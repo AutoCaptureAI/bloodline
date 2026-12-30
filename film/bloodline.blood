@@ -3097,7 +3097,7 @@ priv fn edit_prompt(mut st:bloodshot.Stage,f:Frame) {
     let py=270.0-y*z
     let at=px+16.0*z
     let top=py+519.0*z
-
+    
     field_lights(mut st,u,57.0)
     bench(mut st,28u32,x,y,z,1.0)
     // Reveal whole glyphs. Two natural clauses, a short breath, then Push in.
@@ -3124,7 +3124,7 @@ priv fn exposure_demo(f:Frame,mut st:bloodshot.Stage,mut v:ui.View<bloodshot.Pre
     let u=f.u
     let pale=rgb(0xffece0)
     let red=rgb(0xff3022)
-
+    
     let grow=source_ease(u,0.0,0.64)
     let exit=source_ease(u,0.61,1.00)
     let z=0.835+0.074*u+0.085*exit
@@ -3157,7 +3157,7 @@ priv fn exposure_demo(f:Frame,mut st:bloodshot.Stage,mut v:ui.View<bloodshot.Pre
             plate(mut st,54u32,end-52.0,dy,104.0,h,bright)
         }
     }
-
+    
     // Match the incoming camera. The normal playback section starts at
     // source frame 804, the same exposure used to pull the bridge plate.
     let land=source_ease(u,0.769,1.013)

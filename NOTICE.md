@@ -6,6 +6,7 @@ Bloodline is published by **The Emonad Foundation**. The [MIT license](LICENSE) 
 
 - The [Lucide distribution](assets/lucide/LICENSE) supplies the icon font and codepoint map. Its ISC and MIT notices remain with the files.
 - The Foundation's Bloodline identity graphics, thumbnails, timeline strips and sample waveform audio support the editor and its procedural starter scene. Identity artwork is drawn in [Blood](studio/identity.blood). The sample film is defined in [the renderer](film/bloodline.blood). The code license does not grant permission to represent a fork as an official Foundation product.
+- The supplied [EMO mark](assets/film/emo-mark.svg) represents The Emonad Foundation. The Interface scene uses Bloodline and Bloodshot output. The five `game` texture atlases contain frames of **Into the Quiet** rendered by Bloodline. The Media screen shows the same film. The six timeline sheets show the procedural lens sequence.
 - Raw footage, gameplay captures, narration, instrument banks, private pairing software and personal project files are excluded. References in test data to development media describe fixtures. They do not supply the media.
 
 ## Separately obtained components

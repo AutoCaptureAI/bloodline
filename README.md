@@ -8,7 +8,7 @@ A local film studio by **The Emonad Foundation**. Shape a shot in the viewport, 
 
 This tree targets Apple silicon. Bloodline's own application, helpers, tests and build tools are written in Blood. The build also uses the Blood toolchain, two pinned Bloodshot checkouts, the upstream variable-speed C helper, Apple frameworks and FFmpeg. See [credits and scope](NOTICE.md).
 
-The supported path is local editing, preview, project recovery, Native Film and export. No AI account or second computer is needed. The Director's online providers require a separate compatible client and credentials. This checkout omits PC pairing, development-only capture and plate services, private sound banks and production footage. Windows builds and standalone signed distribution are outside this alpha.
+The supported path is local editing, preview, project recovery, Native Film and export. No AI account or second computer is needed. The Director's online providers require a separately installed compatible OpenCode client at `mac/runtime/bin/opencode` and your own credentials. This checkout omits PC pairing, development-only capture and plate services, private sound banks and production footage. The offline coordinator rehearsal requires the private Premiere cut and its exact media manifest. Windows builds and standalone signed distribution are outside this alpha.
 
 ## Build from a fresh checkout
 

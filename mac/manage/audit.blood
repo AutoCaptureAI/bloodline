@@ -20,6 +20,12 @@ priv fn source_file(mut r:Inventory,name:str,body:str) {
     if name=="LICENSE" || name=="assets/lucide/LICENSE" || name=="assets/lucide/font/lucide.ttf" ||
         name=="assets/default.wav" || name==".github/workflows/mac.yml" {return}
     if name.starts_with("assets/") && name.ends_with(".png") {
+        for plate in ["mark","ivory","scarlet","director","stage","timeline","media","overview","launch","focus","helix","exploded","inner","dim"] {
+            if name=="assets/film/$plate.png" {return}
+        }
+        for i in 0..6u64 {
+            if name=="assets/film/roll$i.png" || (i<5 && name=="assets/film/game$i.png") {return}
+        }
         for art in ["abstract","bloodline","bloodline-small","hero","interface","optic","orbit","pulse","relay","relic","signature","stage","summit","type","wordmark"] {
             if name=="assets/$art.png" {return}
         }
@@ -42,7 +48,9 @@ priv fn inspect(mut r:Inventory,root:str,name:str) needs {std.sys.Fs} fails {std
             inspect(mut r,root,"$name/${child.name}")?
         }
     } else if info.kind==.File {
-        if name.ends_with(".blood") {source_file(mut r,name,read(path,16777216)?)}
+        if name=="assets/film/emo-mark.svg" {
+            require(digest_file(path,65536)?=="dc7ee88b58a575cca2197082442ec6759a513da8ab74f450215a6a4b8de70683","Unexpected identity graphic")?
+        } else if name.ends_with(".blood") {source_file(mut r,name,read(path,16777216)?)}
         else {source_file(mut r,name,"")}
     } else {r.findings.push("link or special file · $name")}
 }
@@ -71,4 +79,14 @@ test "audit reports extensionless helpers, native manifests and shell scripts" {
     source_file(mut r,"capture.blood","#!$bin/bash")
     source_file(mut r,"data.json","")
     assert r.blood==4 && r.findings.len()==5
+}
+
+test "archive accepts only the reviewed sample artwork names" {
+    let r=Inventory {}
+    source_file(mut r,"assets/film/roll5.png","")
+    source_file(mut r,"assets/film/game4.png","")
+    source_file(mut r,"assets/film/game5.png","")
+    source_file(mut r,"assets/film/narration.wav","")
+    source_file(mut r,"assets/film/anything.svg","")
+    assert r.findings.len()==3
 }

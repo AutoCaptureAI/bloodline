@@ -63,3 +63,23 @@
 !/examples/Into the Quiet/
 /examples/Into the Quiet/*
 !/examples/Into the Quiet/project.blood
+
+# Exclude fresh captures, soundtrack stems and private show material.
+/assets/film/*
+!/assets/film/emo-mark.svg
+!/assets/film/mark.png
+!/assets/film/ivory.png
+!/assets/film/scarlet.png
+!/assets/film/director.png
+!/assets/film/stage.png
+!/assets/film/timeline.png
+!/assets/film/media.png
+!/assets/film/overview.png
+!/assets/film/launch.png
+!/assets/film/focus.png
+!/assets/film/helix.png
+!/assets/film/exploded.png
+!/assets/film/inner.png
+!/assets/film/dim.png
+!/assets/film/roll[0-5].png
+!/assets/film/game[0-4].png

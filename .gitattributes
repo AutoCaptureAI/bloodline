@@ -3,3 +3,5 @@
 *.png binary
 *.ttf binary
 *.wav binary
+# The offline dispatch protocol binds this file by the exact byte digest.
+film/bloodline.blood -text
