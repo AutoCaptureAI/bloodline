@@ -4,6 +4,9 @@
 
 [Build on Apple silicon](#build-from-a-fresh-checkout) · [Explore the example films](#example-films) · [Make a first cut](#make-a-first-cut) · [MIT license](LICENSE)
 
+> [!WARNING]
+> **Bloodline is in early development.** Expect bugs and possible changes to the project format. Work on copies, keep separate backups of your projects and original media, and check the full export before delivery.
+
 [![Bloodline Media with a clockwork butterfly at frame 583, three picture clips and the selected Bloodsynth audio track](docs/images/editor.jpg)](docs/images/editor.jpg)
 
 **Media** · The butterfly reel at 60 fps. Three picture clips share a [Bloodsynth](#scoring-the-trailer-with-bloodsynth) track. Selecting the track opens its gain control on the right.
@@ -15,7 +18,11 @@
 
 ## Example films
 
-Both films ship as editable Blood programs. Open **Native Film**, choose a film and review its source. Select **Build film…**, then **Verify**. Use **Render still** to check a frame, or **Render MP4** and **Open in Media** to start cutting.
+Both films ship as editable Blood programs. Open **Native Film** and choose a film to inspect its source.
+
+**Before you build**, review the code, including any AI-generated changes. Native films run on your Mac with your account’s permissions. [Only build films you trust.](SECURITY.md#trust-boundary)
+
+Select **Build film…**, then **Verify**. Use **Render still** to check a frame, or **Render MP4** and **Open in Media** to start cutting.
 
 ### [Butterfly](native/Butterfly/film.blood) · 20 seconds
 
@@ -103,7 +110,7 @@ After the initial setup, run `./mac/manage-tools build` for application changes 
 
 1. Start `./Bloodline`. A fresh workspace opens **Into the Quiet**, a three-shot cut. A [reference copy](examples/Into%20the%20Quiet/project.blood) is included.
 2. Scrub the timeline, change the light on a shot and undo the edit. Verify the saved revision before exporting. Your working cut lives under `projects/` and deliveries go to `exports/`.
-3. In **Native Film**, inspect [First Light](native/FirstLight/film.blood), build it and verify the 96-frame film. Try the sweep and glow controls. Only compile films you trust.
+3. In **Native Film**, inspect [First Light](native/FirstLight/film.blood), build it and verify the 96-frame film. Try the sweep and glow controls.
 
 For a local development bundle, run `./mac/manage-tools bundle` once. Keep `Bloodline.app` next to its matching `Bloodline` checkout. It is ad hoc signed, uses the adjacent runtime and refuses to replace an existing bundle. Do not move the bundle alone.
 
