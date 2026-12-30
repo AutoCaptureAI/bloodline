@@ -1,8 +1,57 @@
 # Bloodline
 
-A local film studio by **The Emonad Foundation**. Shape a shot in the viewport, keyframe its parameters on the timeline, inspect the generated Blood cut and render it with Bloodshot. Work directly with footage in Media or write a procedural film in Native Film.
+**A film studio written in [Blood](https://github.com/anomalyco/blood) by The Emonad Foundation.** Light a 3D scene, animate it with keyframes or code, and cut the rendered shots together with your footage. [Bloodshot](https://github.com/anomalyco/bloodshot) renders the frames locally.
 
-![Sun over the mountain ridges in Into the Quiet](assets/hero.png)
+[Build on Apple silicon](#build-from-a-fresh-checkout) · [Explore the example films](#example-films) · [Make a first cut](#make-a-first-cut) · [MIT license](LICENSE)
+
+[![Bloodline Media with a clockwork butterfly at frame 583, a three-clip sequence and the export inspector](docs/images/editor.jpg)](docs/images/editor.jpg)
+
+**Media** · The butterfly reel on a 60 fps timeline. Split and trim clips, adjust the mix, then export a still or the finished cut.
+
+| Studio | Native Film |
+| :--- | :--- |
+| [![Studio showing a suspended crystal, three lights and the shot timeline](docs/images/stage.png)](docs/images/stage.png) | [![Native Film with the FirstLight source, five local films and build controls](docs/images/native.png)](docs/images/native.png) |
+| Adjust the lights in the inspector, set keyframes and preview the shot. | Inspect a film’s Blood source, build it and verify the take before rendering. |
+
+## Example films
+
+Both films ship as editable Blood programs. Open **Native Film**, choose a film and review its source. Select **Build film…**, then **Verify**. Use **Render still** to check a frame, or **Render MP4** and **Open in Media** to start cutting.
+
+### [Butterfly](native/Butterfly/film.blood) · 20 seconds
+
+Four camera angles show the same five seconds of flight. The close-up reveals a turning dial between the wings. The program checks the gap between the dial and all 48 vanes at 2,401 points in the motion.
+
+<p>
+  <a href="docs/images/butterfly.jpg"><img src="docs/images/butterfly.jpg" width="49%" alt="Clockwork butterfly with outstretched enamel wings"></a>
+  <a href="docs/images/mechanism.jpg"><img src="docs/images/mechanism.jpg" width="49%" alt="Close-up of the rotating dial between the wing roots"></a>
+</p>
+
+### [Underwater](native/Underwater/film.blood) · 8 seconds
+
+A wave travels down the koi’s body to its tail. Four seconds in, the camera cuts to a jellyfish whose glowing tentacles trail each pulse of the bell.
+
+<p>
+  <a href="docs/images/koi.jpg"><img src="docs/images/koi.jpg" width="49%" alt="Porcelain koi with overlapping red, pearl and gold scales"></a>
+  <a href="docs/images/medusa.jpg"><img src="docs/images/medusa.jpg" width="49%" alt="Bioluminescent jellyfish with a scalloped dome and trailing filaments"></a>
+</p>
+
+<details>
+<summary>Render the four gallery frames</summary>
+
+After building both films in Bloodline, run these commands from the checkout. They sample the films at 60 fps and write 4K PNGs to a new directory. The gallery uses 1080p copies.
+
+```sh
+(
+set -eu
+out="$(mktemp -d "${TMPDIR:-/tmp}/bloodline-stills.XXXXXXXX")"
+printf 'Stills go to %s\n' "$out"
+cd .native-engine
+../native/Butterfly/film --fps 60 --size 3840x2160 --scale 1 --stills "$out/Butterfly" --at f142,f580
+../native/Underwater/film --fps 60 --size 3840x2160 --scale 1 --stills "$out/Underwater" --at f114,f337
+)
+```
+
+</details>
 
 ## Mac source alpha
 
@@ -14,10 +63,10 @@ The supported path is local editing, preview, project recovery, Native Film and 
 
 Use an Apple silicon Mac with Xcode and the command line tools, Git and Homebrew. Development verification used macOS 26.5.2, Apple Clang 17 and FFmpeg 9. Install `brew install ffmpeg-full` if needed. Several media tools use `/opt/homebrew/opt/ffmpeg-full/bin` directly. Allow several GB for tools, compiler caches and exports.
 
-Clone into a new directory named **Bloodline** beneath a directory ending in **.noindex**. This keeps development bundles separate from installed apps. Set `SOURCE` to the repository URL or the path to an existing local repository.
+Clone into a new directory named **Bloodline** beneath a directory ending in **.noindex**. This keeps development bundles separate from installed apps.
 
 ```sh
-git clone "$SOURCE" "$HOME/Developer/bloodline.noindex/Bloodline"
+git clone https://github.com/LordEmonad/bloodline.git "$HOME/Developer/bloodline.noindex/Bloodline"
 cd "$HOME/Developer/bloodline.noindex/Bloodline"
 ```
 

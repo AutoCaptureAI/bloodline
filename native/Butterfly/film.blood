@@ -1,0 +1,300 @@
+namespace bloodshot.custom_film
+
+@derive(Copy)
+priv struct Kit {
+    orb:bloodshot.MeshId
+    lens:bloodshot.MeshId
+    tile:bloodshot.MeshId
+    rim:bloodshot.MeshId
+    band:bloodshot.MeshId
+    panel:bloodshot.MeshId
+    pin:bloodshot.MeshId
+    gem:bloodshot.MeshId
+}
+priv fn v(x:f32,y:f32,z:f32) -> bloodshot.V3 {bloodshot.v3(x,y,z)}
+priv fn at(x:f32,y:f32,z:f32) -> bloodshot.Transform3D {bloodshot.Transform3D.at(v(x,y,z))}
+priv fn roll(m:bloodshot.Transform3D,a:f32) -> bloodshot.Transform3D {m.rotated_about(v(0.0,0.0,1.0),a)}
+priv fn sn(x:f32) -> f32 {std.f32.sin(x)}
+priv fn cs(x:f32) -> f32 {std.f32.cos(x)}
+priv fn ease(t:f32,a:f32,b:f32) -> f32 {let u=ui.clamp01((t-a)/(b-a));0.5-0.5*cs(3.14159265*u)}
+priv fn arc(t:f32,a:f32,b:f32,c:f32) -> f32 {ease(t,a,b)-ease(t,b,c)}
+priv fn seed(i:u64) -> f32 {
+    let h=i+0x9e3779b9
+    h=((h^(h>>15))*0x7feb352d)&0xffffffff
+    h=(h^(h>>16))*0x846ca68b
+    ((h^(h>>16))&0xffff).to_f32()/65535.0
+}
+priv fn metal(c:bloodshot.V3,r:f32) -> bloodshot.Material3D {
+    bloodshot.Material3D {albedo:c,metallic:0.9,roughness:r,clearcoat:0.39,coat_roughness:0.14}
+}
+priv fn light(r:f32,g:f32,b:f32) -> bloodshot.Material3D {bloodshot.Material3D {emission:v(r,g,b)}}
+priv fn brass() -> bloodshot.Material3D {metal(v(0.94,0.497,0.161),0.245)}
+priv fn ink() -> bloodshot.Material3D {metal(v(0.021,0.032,0.044),0.24)}
+priv fn fire() -> bloodshot.Material3D {light(8.5,0.048,0.009)}
+priv fn scarlet() -> bloodshot.Material3D {
+    bloodshot.Material3D {albedo:v(0.532,0.029,0.039),roughness:0.21,metallic:0.32,clearcoat:0.84,coat_roughness:0.13}
+}
+priv fn mount(mut s:bloodshot.Scene3D,id:bloodshot.MeshId,p:bloodshot.Transform3D,q:bloodshot.Transform3D,m:bloodshot.Transform3D,mat:bloodshot.Material3D){
+    s.moving_instance(id,p.compose(m),q.compose(m),mat)
+}
+
+// A sprung watch escapement. All four views sample exactly the same flight.
+priv fn rise(t:f32) -> f32 {ease(t,2.43,3.32)}
+priv fn root(t:f32) -> bloodshot.Transform3D {
+    let air=rise(t)
+    let hush=arc(t,1.06,1.36,1.71)
+    let x=air*(0.66*sn((t-3.21)*2.1)+0.12*sn(t*4.2))
+    let y=0.037*sn(4.2*t)-0.071*hush+air*(0.63+0.43*sn((t-2.98)*2.54)+0.103*sn(t*8.3))+1.09*ease(t,4.36,5.29)
+    let z=0.078*sn(4.1*t)-0.10*hush+air*(0.83+0.32*cs(t*3.0))+1.81*ease(t,4.16,5.22)
+    let yaw=0.091*sn(3.6*t)+air*(0.34*cs(3.45*t)-0.24*sn(3.05*t))
+    roll(at(x,y,z),-0.08*cs(3.4*t)-air*0.34*cs((t-3.1)*2.16)).yaw(yaw).pitch(0.08*sn(t*2.2)+air*0.29)
+}
+priv fn joint(t:f32,u:f32,side:f32,rear:bool) -> bloodshot.Transform3D {
+    let delay=u*0.061+if side>0.0 {0.028}else{0.0}
+    let h=t-delay-if rear {0.088}else{0.0}
+    let unfold=ease(h,1.34,1.92)+0.09*arc(h,1.7,1.91,2.16)-0.042*arc(h,2.07,2.25,2.49)
+    let down=arc(h,2.03,2.45,2.81)
+    let fly=ease(h,2.55,2.87)
+    let wave=sn((h-2.67)*8.36-0.71*ease(h,3.27,4.44)-0.25*u)
+    let flap=0.98*(1.0-unfold)-0.27*down+0.77*arc(h,2.36,2.62,2.9)+fly*(0.17+wave*(0.668-0.26*arc(h,3.01,3.88,4.42)))+0.055*u
+    let r=if rear {-0.19-1.01*u}else{0.838-u*1.01}
+    let swept=r-(1.0-unfold)*(if rear {0.086}else{0.48})-0.077*down+0.032*wave*fly
+    let pivot=at(side*HINGE,if rear {-0.148}else{0.141},if rear {-0.19}else{-0.133})
+    pivot.yaw(-flap*side).compose(roll(at(0.0,0.0,0.0),swept*side))
+}
+priv const HINGE:f32=0.501
+priv fn feather(t:f32,u:f32,side:f32,rear:bool) -> bloodshot.Transform3D {
+    root(t).compose(joint(t,u,side,rear))
+}
+priv fn fan(mut s:bloodshot.Scene3D,k:Kit,t:f32,dt:f32,side:f32,rear:bool) {
+    let n=if rear {10u64}else{14u64}
+    for i in 0..n {
+        let u=i.to_f32()/(n-1).to_f32()
+        let a=feather(t,u,side,rear)
+        let b=feather(t+dt,u,side,rear)
+        let size=if rear {1.41+0.29*sn(4.87*u)+0.37*ease(u,0.77,1.03)}else{2.02+0.65*sn(1.02+u*3.29)-0.28*(1.0-ease(u,0.0,0.18))}
+        let w=if rear {0.101}else{0.098}
+        let z=0.031-0.062*u
+        let edge=if i%4==0 || i+1==n {brass()}else{metal(v(0.33,0.157,0.074),0.23)}
+        let cool=metal(v(0.016,0.23+0.15*sn(8.0*u),0.272+0.12*cs(9.0*u)),0.244)
+        let coat=if rear {scarlet()}else{cool}
+        let x=size*side
+        mount(mut s,k.orb,a,b,at(0.51*x,0.0,z).scaled(size*0.49,w,0.039),edge)
+        mount(mut s,k.orb,a,b,at(0.51*x,0.0,z+0.012).scaled(size*0.473,w*0.887,0.038),ink())
+        mount(mut s,k.orb,a,b,at(0.59*x,0.0,z+0.027).scaled(size*0.347,w*0.713,0.031),coat)
+        mount(mut s,k.orb,a,b,at(0.39*x,0.0,z+0.044).scaled(size*0.322,0.011,0.021),brass())
+        mount(mut s,k.orb,a,b,at(0.789*x,0.0,z+0.049).scaled(size*0.099,0.060,0.018),brass())
+        mount(mut s,k.orb,a,b,at(0.79*x,0.0,z+0.06).scaled(size*0.081,0.048,0.021),ink())
+        mount(mut s,k.orb,a,b,at(0.78*x,0.0,z+0.07).scaled(size*0.055,0.034,0.026),if rear {metal(v(0.029,0.41,0.41),0.15)}else{scarlet()})
+        let lit=ease(t-u*0.41,1.59,1.77)+rise(t)*0.5
+        mount(mut s,k.gem,a,b,at(x*0.932,0.0,z+0.024).scaled(0.027,0.021,0.017),light(0.61+lit*3.3,0.21+lit*1.61,0.031+lit*0.59))
+    }
+}
+
+priv fn balance(mut s:bloodshot.Scene3D,k:Kit,t:f32,dt:f32,macro_lens:bool) {
+    let a=root(t)
+    let b=root(t+dt)
+    let gem=scarlet()
+    let power=0.23+0.52*ease(t,0.29,0.77)+0.13*sn(t*3.1)
+    mount(mut s,k.orb,a,b,at(0.0,0.0,0.0).scaled(0.342,0.46,0.241),ink())
+    mount(mut s,k.orb,a,b,at(0.0,0.445,0.02).scaled(0.201,0.194,0.178),brass())
+    mount(mut s,k.orb,a,b,at(0.0,0.48,0.047).scaled(0.185,0.153,0.16),ink())
+    for i in 0..9 {
+        let j=i.to_f32()
+        let w=0.201-0.015*j
+        let y= -0.4-0.126*j+0.0037*j*j
+        let f=roll(at(0.0,-0.34,0.0),0.018*j*sn(t*5.3-j*0.48)).compose(at(0.0,y+0.34,-0.002*j*j))
+        mount(mut s,k.orb,a,b,f.scaled(w,0.132,w),brass())
+        mount(mut s,k.orb,a,b,f.compose(at(0.0,-0.016,0.0)).scaled(1.014*w,0.107,1.02*w),if i%3==0 {gem}else{ink()})
+        if macro_lens {
+            let seat=f.compose(at(0.0,0.0,w))
+            mount(mut s,k.orb,a,b,seat.scaled(0.031,0.046,0.014),brass())
+            mount(mut s,k.gem,a,b,seat.compose(at(0.0,0.0,0.009)).scaled(0.025,0.037,0.021),gem)
+            let glint=0.007+0.005*power
+            mount(mut s,k.orb,a,b,seat.compose(at(0.0,0.0,0.029)).scaled(glint,glint*1.51,0.003),light(0.48+6.03*power,0.012+0.43*power,0.009))
+        } else {
+            mount(mut s,k.orb,a,b,f.compose(at(0.0,0.0,w)).scaled(0.026,0.041,0.015),light(4.51*power,0.102,0.003))
+        }
+    }
+    for j in 0..2 {
+        let side=if j==0 {-1.0f32}else{1.0f32}
+        mount(mut s,k.orb,a,b,at(0.131*side,0.51,0.114).scaled(0.099,0.118,0.09),brass())
+        mount(mut s,k.gem,a,b,at(0.136*side,0.516,0.13).scaled(0.091,0.107,0.087),gem)
+        for i in 0..19 {
+            let u=i.to_f32()/18.0
+            let x=0.081+0.53*u*u+0.062*sn(t*4.1-1.6*u)*u
+            let y=0.558+0.81*u-0.38*u*u+0.075*u*sn(t*3.11-1.3*u)
+            let d=0.014+0.015*(1.0-u)
+            let tr=roll(at(x*side,y,0.06+0.139*u),-side*1.47*u)
+            mount(mut s,k.orb,a,b,tr.scaled(d,0.04,d),brass())
+            if i==18 {mount(mut s,k.orb,a,b,tr.scaled(0.031,0.084,0.031),gem)}
+        }
+        for h in 0..2 {
+            let y=if h==0 {0.141}else{-0.148}
+            let z=if h==0 {-0.133}else{-0.19}
+            mount(mut s,k.orb,a,b,at(side*0.372,y,z).scaled(0.155,0.044,0.04),brass())
+            mount(mut s,k.orb,a,b,at(side*HINGE,y,z).scaled(0.099,0.087,0.094),brass())
+            mount(mut s,k.orb,a,b,at(side*HINGE,y,z+0.059).scaled(0.068,0.067,0.054),ink())
+            mount(mut s,k.gem,a,b,at(side*HINGE,y,z+0.096).scaled(0.046,0.044,0.032),gem)
+        }
+        fan(mut s,k,t,dt,side,false)
+        fan(mut s,k,t,dt,side,true)
+    }
+    let face=at(0.0,0.032,0.208).pitch(1.5707963)
+    mount(mut s,k.lens,a,b,face.scaled(0.344,0.073,0.344),brass())
+    mount(mut s,k.lens,a,b,at(0.0,0.032,0.245).pitch(1.5707963).scaled(0.318,0.018,0.318),ink())
+    for j in 0..4 {
+        let z=0.261+0.014*j.to_f32()
+        let r=0.311-0.071*j.to_f32()
+        mount(mut s,k.rim,a,b,at(0.0,0.032,z).pitch(1.5707963).scaled(r,0.56,r),if j==1 {gem}else{brass()})
+    }
+    for j in 0..48 {
+        let u=j.to_f32()*0.1308997
+        let m=roll(at(0.0,0.032,0.266),u).compose(at(0.0,0.278,0.0))
+        mount(mut s,k.tile,a,b,m.scaled(0.009,if j%4==0 {0.048}else{0.021},0.012),brass())
+    }
+    // The dial is an enclosed assembly. The spinner, hand and setting have separate heights.
+    for j in 0..12 {
+        let u=j.to_f32()*0.523599
+        let l=roll(at(0.0,0.032,0.31),u+drive(t))
+        let r=roll(at(0.0,0.032,0.31),u+drive(t+dt))
+        mount(mut s,k.orb,a.compose(l),b.compose(r),at(0.0,0.163,0.0).scaled(0.018,0.063,0.012),if j%2==0 {brass()}else{gem})
+    }
+    mount(mut s,k.lens,a,b,at(0.0,0.032,0.327).pitch(1.5707963).scaled(0.076,0.047,0.076),brass())
+    let po=a.compose(roll(at(0.0,0.032,0.364),hand(t)))
+    let pc=b.compose(roll(at(0.0,0.032,0.364),hand(t+dt)))
+    mount(mut s,k.tile,po,pc,at(0.0,0.148,0.0).scaled(0.017,0.214,0.012),brass())
+    mount(mut s,k.tile,po,pc,at(0.0,0.157,0.007).scaled(0.007,0.175,0.004),light(2.31,1.27,0.58))
+    mount(mut s,k.orb,po,pc,at(0.0,0.249,0.0).scaled(0.019,0.028,0.009),brass())
+    mount(mut s,k.lens,a,b,at(0.0,0.032,0.393).pitch(1.5707963).scaled(0.073,0.019,0.073),ink())
+    mount(mut s,k.rim,a,b,at(0.0,0.032,0.405).pitch(1.5707963).scaled(0.066,0.23,0.066),brass())
+    mount(mut s,k.gem,a,b,at(0.0,0.032,0.417).yaw(0.48).scaled(0.055,0.056,0.043),scarlet())
+    for j in 0..8 {
+        let pin=roll(at(0.0,0.032,0.418),0.7853982*j.to_f32()).compose(at(0.0,0.064,0.0))
+        mount(mut s,k.orb,a,b,pin.scaled(0.005,0.012,0.009),brass())
+    }
+}
+priv fn hand(t:f32)->f32 {-0.631*t-1.28*ease(t,0.84,1.95)-0.81*ease(t,2.49,3.73)}
+priv fn drive(t:f32)->f32 {0.43*t+0.74*ease(t,0.71,1.91)+0.51*ease(t,2.41,3.85)}
+// All eight ellipsoid pieces of one vane are contained in the union of these two boxes.
+// Project both onto the outward body axis. Negative control pushes the hinge into the dial.
+priv fn clearance(t:f32,offset:f32)->f32 {
+    let lowest=100.0f32
+    for side in [-1.0f32,1.0] {
+        for rear in [true,false] {
+            let n=if rear {10u64}else{14u64}
+            for i in 0..n {
+                let u=i.to_f32()/(n-1).to_f32()
+                let m=joint(t,u,side,rear)
+                let z=0.031-0.062*u
+                let ax=m.x.x
+                let ay=std.f32.abs(m.y.x)
+                let az=m.z.x*side
+                let root_x=side*m.origin.x-offset
+                let low=root_x+std.f32.min(0.0,2.8*ax)-0.104*ay+z*az-0.067*std.f32.abs(az)
+                let tip=root_x+std.f32.min(0.8*ax,2.8*ax)-0.104*ay+z*az-0.102*std.f32.abs(az)
+                lowest=std.f32.min(lowest,std.f32.min(low,tip)-0.345)
+            }
+        }
+    }
+    lowest
+}
+priv fn proof()->bool needs {std.sys.Stdio} {
+    let minimum=100.0f32
+    let when=0u64
+    for j in 0..=2400u64 {
+        let gap=clearance(j.to_f32()/480.0,0.0)
+        if gap<minimum {minimum=gap;when=j}
+    }
+    let bad=clearance(0.0,0.3)
+    std.sys.Stdio.eprintln("Dial clearance $minimum at tick $when / 480 Hz. Inward fault $bad. 2401 times x 48 vanes.")
+    minimum>0.009 && bad<0.0
+
+}
+priv fn camera(t:f32,angle:u64) -> bloodshot.Camera3D {
+    let p=root(t).origin
+    let center=p.add(v(0.0,0.05,0.197))
+    let target=center
+    let eye=center
+    let f:f32=0.368
+    let ap:f32=5.41
+    let d=ease(t,0.93,2.15)
+    if angle==0 {
+        eye=p.add(v(1.02-0.34*t,-0.26+0.22*sn(t),7.28+1.31*d+0.63*rise(t)-0.72*ease(t,4.22,5.95)))
+        target=p.add(v(0.0,-0.096+0.34*d,0.28))
+    } else if angle==1 {
+        target=p.add(v(0.017*sn(2.1*t),0.142+0.112*sn(t*2.32-1.16),0.362))
+        eye=target.add(v(-0.42+0.66*sn(1.12*t),-0.36*cs(t*1.01),1.92+0.62*d+0.71*rise(t)))
+        ap=8.9
+        f=0.455
+    } else if angle==2 {
+        eye=p.add(v(5.15+1.61*d,1.41*sn(1.12*t-1.43),4.1+0.69*t))
+        target=p.add(v(0.14,0.091,0.21))
+        f=0.37
+    } else {
+        let a= -1.17+2.41*ease(t,-0.35,6.7)
+        eye=p.add(v(7.41*sn(a),2.33*cs(t*1.12),6.9*cs(a)+0.38))
+        target=p.add(v(0.0,0.031,0.22))
+        f=0.318
+    }
+    bloodshot.Camera3D.photograph(eye,target,eye.distance(target),0.24,f,ap)
+}
+priv fn set(mut s:bloodshot.Scene3D,k:Kit,t:f32) {
+    let p=root(t).origin
+    let up=v(0.0,1.0,0.0)
+    s.area_light(k.panel,p.add(v(-3.72,2.47,3.41)),p,up,1.14,4.16,v(151.0,141.0,114.0))
+    s.area_light(k.panel,p.add(v(3.57,1.34,-1.83)),p,up,0.72,4.6,v(33.0,141.0,199.0))
+    s.area_light(k.panel,p.add(v(-2.6,-3.68,-0.85)),p,up,3.4,0.41,v(240.0,33.0,11.2))
+    s.area_light(k.panel,p.add(v(3.12-1.33*sn(t*1.95),-2.02,3.2)),p,up,2.26,0.33,v(87.0,48.0,37.0))
+    s.area_light(k.panel,p.add(v(0.52,2.91,2.69)),p,up,2.41,0.44,v(31.1,36.6,52.1))
+    for i in 0..143 {
+        let u=seed(i+19)
+        let x=(u-0.5)*16.0+0.21*sn(1.1*t+u*26.0)
+        let z= -0.94-6.6*seed(i*3+97)
+        let y=(seed(i*7+2)-0.5)*12.0+t*0.24
+        let d=0.002+0.011*seed(i*5+35)
+        let m=if i%6==0 {light(2.2,8.52,9.61)}else{light(8.51,4.2,1.61)}
+        s.instance(k.pin,at(x,y,z).scaled(d,d,d),m)
+    }
+}
+impl bloodshot.Painter for Kit {
+    fn draw(k:Kit,sample:bloodshot.Sample,mut st:bloodshot.Stage,mut view:ui.View<bloodshot.PreviewMsg>) {
+        let angle=sample.t_ns/5000000000
+        let t=bloodshot.secs(sample.t_ns%5000000000)
+        let dt=st.shutter_s
+        view.stack("mainspring",ui.Box {w:ui.Sizing.Fill,h:ui.Sizing.Fill}) {mut _pane =>
+            st.scene3d.begin_shutter(camera(t,angle),camera(t+dt,angle),bloodshot.Trace3D {
+                spp:18u32,bounces:3u32,sample_key:.Some(417u64)
+                denoise_passes:3u32,coverage_filter:0.71,environment:v(0.003,0.008,0.012),exposure:1.07,filter_glossy:1.0,firefly_limit:7.0
+            })
+            balance(mut st.scene3d,k,t,dt,true)
+            set(mut st.scene3d,k,t)
+            st.set_cinema_grade(bloodshot.gpu.CinemaGrade {log_contrast:1.036,bloom_threshold:1.12,bloom_intensity:0.111,bloom_radius_px:26.0,vignette:0.28})
+        }
+    }
+}
+priv fn film() -> bloodshot.Scene<Kit> needs {std.sys.Fs} fails {bloodshot.Error} {
+    let g=bloodshot.Geometry3D {}
+    let rig=Kit {
+        orb:g.add(bloodshot.Mesh3D.sphere(1.0,4))
+        lens:g.add(bloodshot.Mesh3D.cylinder(1.0,1.0,48,true))
+        tile:g.add(bloodshot.Mesh3D.slab_segs(v(1.0,1.0,1.0),0.041,2))
+        rim:g.add(bloodshot.Mesh3D.ring(0.978,1.0,0.033,0.004,112))
+        band:g.add(bloodshot.Mesh3D.ring(0.9,1.3,0.13,0.022,92))
+        panel:g.add(bloodshot.Mesh3D.panel())
+        pin:g.add(bloodshot.Mesh3D.sphere(1.0,1))
+        gem:g.add(bloodshot.Mesh3D.sphere(1.0,2))
+    }
+    let seq=bloodshot.Seq.new()
+    for i in 0..4 {
+        let _=seq.beat(["Front","Mechanism","Profile","Orbit"][i])
+        seq.seek(bloodshot.ms((i+1)*5000))
+    }
+    bloodshot.Scene<Kit> {title:"Bloodline",duration_ns:bloodshot.ms(20000),spec:bloodshot.CanvasSpec {fps:60u32,..bloodshot.CanvasSpec.hd1080p60()},rig:rig,geometry:move g,tl:seq.compile_timeline()?,audio:[]}
+}
+pub fn main() -> u8 {
+    provide {bloodshot.FilmHost} {
+        if !proof() {return 1}
+        try {bloodshot.run_cli(film()?)} catch {e=>{std.sys.Stdio.eprintln(e.detail);1u8}}
+    }
+}

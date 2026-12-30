@@ -53,6 +53,8 @@
 /mac/coverage/
 /native/*
 !/native/FirstLight/
+!/native/Butterfly/
+!/native/Underwater/
 !/native/ExposureStudy/
 !/native/OrbitSix/
 /native/*/*
@@ -83,3 +85,14 @@
 !/assets/film/dim.png
 !/assets/film/roll[0-5].png
 !/assets/film/game[0-4].png
+
+# Reviewed images for the public gallery and social preview.
+/docs/images/*
+!/docs/images/social.png
+!/docs/images/editor.jpg
+!/docs/images/stage.png
+!/docs/images/native.png
+!/docs/images/butterfly.jpg
+!/docs/images/mechanism.jpg
+!/docs/images/koi.jpg
+!/docs/images/medusa.jpg

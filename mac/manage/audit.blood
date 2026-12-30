@@ -19,6 +19,13 @@ priv fn source_file(mut r:Inventory,name:str,body:str) {
     }
     if name=="LICENSE" || name=="assets/lucide/LICENSE" || name=="assets/lucide/font/lucide.ttf" ||
         name=="assets/default.wav" || name==".github/workflows/mac.yml" {return}
+    if name.starts_with("docs/images/") {
+        for image_name in ["social.png","editor.jpg","stage.png","native.png","butterfly.jpg","mechanism.jpg","koi.jpg","medusa.jpg"] {
+            if name=="docs/images/$image_name" {return}
+        }
+        r.findings.push("unreviewed gallery file · $name")
+        return
+    }
     if name.starts_with("assets/") && name.ends_with(".png") {
         for plate in ["mark","ivory","scarlet","director","stage","timeline","media","overview","launch","focus","helix","exploded","inner","dim"] {
             if name=="assets/film/$plate.png" {return}
@@ -88,5 +95,17 @@ test "archive accepts only the reviewed sample artwork names" {
     source_file(mut r,"assets/film/game5.png","")
     source_file(mut r,"assets/film/narration.wav","")
     source_file(mut r,"assets/film/anything.svg","")
+    assert r.findings.len()==3
+}
+
+test "gallery accepts the reviewed screenshots and film stills only" {
+    let r=Inventory {}
+    source_file(mut r,"docs/images/social.png","")
+    source_file(mut r,"docs/images/butterfly.jpg","")
+    source_file(mut r,"docs/images/native.png","")
+    assert r.findings.is_empty()
+    source_file(mut r,"docs/images/capture.png","")
+    source_file(mut r,"docs/images/raw.jpg","")
+    source_file(mut r,"docs/images/cut.json","")
     assert r.findings.len()==3
 }

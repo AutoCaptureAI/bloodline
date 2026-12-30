@@ -1,0 +1,290 @@
+/// Two swimming studies. Model coordinates, world units. 60 frames a second.
+namespace bloodshot.custom_film
+@derive(Copy)
+priv struct Sea {
+    orb:bloodshot.MeshId
+    small:bloodshot.MeshId
+    bead:bloodshot.MeshId
+    panel:bloodshot.MeshId
+    bell:bloodshot.MeshId
+    torus:bloodshot.MeshId
+    rod:bloodshot.MeshId
+}
+priv fn v(x:f32,y:f32,z:f32)->bloodshot.V3 {bloodshot.v3(x,y,z)}
+priv fn at(x:f32,y:f32,z:f32)->bloodshot.Transform3D {bloodshot.Transform3D.at(v(x,y,z))}
+priv fn roll(m:bloodshot.Transform3D,a:f32)->bloodshot.Transform3D {m.rotated_about(v(0.0,0.0,1.0),a)}
+priv fn sin(x:f32)->f32 {std.f32.sin(x)}
+priv fn cos(x:f32)->f32 {std.f32.cos(x)}
+priv fn abs(x:f32)->f32 {std.f32.abs(x)}
+priv fn sat(x:f32)->f32 {ui.clamp01(x)}
+priv fn seed(i:u64)->f32 {
+    let h=i+0x9e3779b9
+    h=((h^(h>>16))*0x7feb352d)&0xffffffff
+    h=((h^(h>>15))*0x846ca68b)&0xffffffff
+    ((h^(h>>16))&0xffff).to_f32()/65535.0
+}
+priv fn metal(c:bloodshot.V3,metallic:f32=0.83,r:f32=0.23)->bloodshot.Material3D {
+    bloodshot.Material3D {albedo:c,metallic,roughness:r,clearcoat:0.54,coat_roughness:0.15}
+}
+priv fn gold()->bloodshot.Material3D {metal(v(0.98,0.542,0.133),0.89,0.203)}
+priv fn ink()->bloodshot.Material3D {metal(v(0.009,0.023,0.043),0.44,0.15)}
+priv fn pearl()->bloodshot.Material3D {metal(v(0.841,0.77,0.58),0.42,0.236)}
+priv fn vermilion()->bloodshot.Material3D {metal(v(0.776,0.047,0.011),0.39,0.199)}
+priv fn glow(r:f32,g:f32,b:f32)->bloodshot.Material3D {bloodshot.Material3D {emission:v(r,g,b)}}
+priv fn put(mut s:bloodshot.Scene3D,id:bloodshot.MeshId,a:bloodshot.Transform3D,b:bloodshot.Transform3D,x:bloodshot.Transform3D,m:bloodshot.Material3D) {
+    s.moving_instance(id,a.compose(x),b.compose(x),m)
+}
+priv fn bone(a:bloodshot.V3,b:bloodshot.V3,r:f32,w:f32,stick:bool)->bloodshot.Transform3D {
+    let y=b.sub(a)
+    let x=if abs(y.unit().z)<0.94 {y.cross(v(0.0,0.0,1.0)).unit()}else{y.cross(v(1.0,0.0,0.0)).unit()}
+    let z=x.cross(y).unit()
+    bloodshot.Transform3D {origin:a.lerp(b,0.5),x:x.mul(r),y:y.mul(if stick {1.057}else{0.585}),z:z.mul(w)}
+}
+priv fn swim(t:f32)->bloodshot.Transform3D {
+    let y=0.115*sin(1.28*t-0.7)+0.043*sin(3.22*t)
+    roll(at(-0.34+0.185*t,y,0.0),0.114*sin(t*1.8+0.09)).yaw(-0.329+0.359*sin(t*1.61-0.66)).pitch(0.19*sin(t*1.64))
+}
+priv fn axis(t:f32,u:f32)->f32 {
+    -0.061*sin(t*4.6)+u*(0.24+0.226*u)*sin(t*4.6-u*5.11)
+}
+priv fn radius(u:f32)->f32 {0.112+0.418*(0.5+0.5*cos(3.85*(u-0.17)))}
+priv fn row(p:bloodshot.V3,u:f32,t:f32)->bloodshot.Transform3D {
+    bloodshot.Transform3D.at(p).yaw(axis(t,u)).pitch(u*0.171*sin(t*3.7-3.0*u))
+}
+priv fn tail(skin:bloodshot.Transform3D,t:f32,h:f32)->bloodshot.Transform3D {
+    let ht=abs(h)
+    let delayed=t-0.14*ht
+    let angle=0.628*h+0.081*h*sin(delayed*5.8)+0.054*sin(delayed*3.3)
+    skin.compose(roll(at(-0.014,0.03*h,0.0),angle)).yaw(0.246*sin(delayed*4.6-5.84))
+}
+priv fn paddle(skin:bloodshot.Transform3D,t:f32,u:f32,side:f32)->bloodshot.Transform3D {
+    let wave=sin((t-0.086*u)*4.6)
+    skin.compose(roll(at(0.04,-0.153,0.287*side),0.38+0.5*u+0.14*wave)).yaw(side*(0.41+0.56*(1.0-u)+0.12*wave))
+}
+priv fn koi(mut s:bloodshot.Scene3D,k:Sea,t:f32,dt:f32) {
+    let a=swim(t)
+    let b=swim(t+dt)
+    let x=at(0.763,0.013,0.0)
+    let c=a.compose(x)
+    let d=b.compose(x)
+    // A glazed head and overlapping opercula. Every metal fitting follows the skull.
+    put(mut s,k.orb,c,d,at(0.247,0.0,0.0).scaled(0.593,0.456,0.408),pearl())
+    put(mut s,k.orb,c,d,at(0.375,0.218,0.0).scaled(0.365,0.243,0.292),vermilion())
+    put(mut s,k.orb,c,d,at(0.721,-0.041,0.0).scaled(0.151,0.139,0.233),pearl())
+    put(mut s,k.orb,c,d,at(0.85,-0.064,0.0).scaled(0.039,0.052,0.144),gold())
+    put(mut s,k.orb,c,d,at(0.872,-0.061,0.0).scaled(0.023,0.022+0.008*sin(5.3*t),0.121),ink())
+    for sign in [-1.0f32,1.0] {
+        let g=at(0.055,-0.023,0.294*sign).yaw(0.28*sign)
+        put(mut s,k.orb,c,d,g.scaled(0.263,0.351,0.126),gold())
+        put(mut s,k.orb,c,d,g.compose(at(0.014,0.0,0.012*sign)).scaled(0.233,0.34,0.128),pearl())
+        let e=at(0.547,0.081,0.319*sign)
+        put(mut s,k.orb,c,d,e.scaled(0.12,0.12,0.061),gold())
+        put(mut s,k.orb,c,d,e.compose(at(0.017,0.001,0.032*sign)).scaled(0.092,0.093,0.073),ink())
+        put(mut s,k.orb,c,d,e.compose(at(0.066,0.036,0.084*sign)).scaled(0.016,0.016,0.016),glow(3.12,3.41,2.7))
+        for i in 0..11 {
+            let u=i.to_f32()/10.0
+            let p=a.compose(paddle(at(0.747,0.0,0.0),t,u,sign))
+            let q=b.compose(paddle(at(0.747,0.0,0.0),t+dt,u,sign))
+            let size=0.64+0.232*cos(u*2.11)
+            put(mut s,k.small,p,q,at(-0.51*size,0.0,0.0).scaled(0.53*size,0.045,0.035),if i%4==0 {gold()}else{vermilion()})
+        }
+        for i in 0..16 {
+            let u=i.to_f32()/16.0
+            let xx=0.764-0.337*u
+            let yy= -0.108-0.269*sin(u*2.36)
+            let zz=sign*(0.177+0.36*u)
+            let p=at(xx,yy,zz+0.07*u*sin(4.12*t-2.93*u))
+            put(mut s,k.small,c,d,p.scaled(0.017,0.024,0.021),if i==15 {gold()}else{vermilion()})
+        }
+    }
+    let pos=v(0.79,0.0,0.0)
+    let end=pos
+    let last=c
+    let next=d
+    for i in 0..22 {
+        let u=i.to_f32()/21.0
+        let r=radius(u)
+        let l=row(pos,u,t)
+        let m=row(end,u,t+dt)
+        let p=a.compose(l)
+        let q=b.compose(m)
+        last=p
+        next=q
+        put(mut s,k.small,p,q,at(0.0,0.0,0.0).scaled(0.168,0.974*r,0.796*r),pearl())
+        // A ring of staggered scale plates on each rib. Field markings wrap over the spine.
+        for h in 0..18 {
+            let w=h.to_f32()*0.34906585+0.1745329*(i%2).to_f32()
+            let m0=cos(w-0.13)
+            let b0=sin(w)
+            let mark=sin(u*16.7+1.83*b0)+0.59*cos(w*4.26+u*13.3)+0.3*m0
+            let pigment=if m0< -0.67 {pearl()}else if mark>0.48 {vermilion()}else if mark< -0.96 {ink()}else if i%7==0 && h%3==0 {gold()}else{pearl()}
+            let scale=at(-0.019,r*0.963*cos(w),r*0.791*sin(w)).pitch(w)
+            put(mut s,k.small,p,q,scale.scaled(0.091,0.023,r*0.191),gold())
+            put(mut s,k.small,p,q,scale.compose(at(0.007,0.008,0.0)).scaled(0.084,0.022,r*0.164),pigment)
+        }
+        if i>3 && i<17 {
+            let len=0.183+0.162*sin((u-0.18)*5.25)
+            put(mut s,k.small,p,q,roll(at(-len*0.44,r+len*0.468,0.0),0.719).scaled(0.054,len*0.872,0.019),if i%3==1 {gold()}else{vermilion()})
+        }
+        pos=pos.sub(l.x.mul(0.094))
+        end=end.sub(m.x.mul(0.094))
+    }
+    for i in 0..31 {
+        let h=(i.to_f32()-15.0)/15.0
+        let x=tail(last,t,h)
+        let y=tail(next,t+dt,h)
+        let len=0.79+0.592*sin(abs(h)*1.96)+0.11*h
+        put(mut s,k.small,x,y,at(-0.5*len,0.0,0.0).scaled(0.54*len,0.042,0.033),if i%5==0 {gold()}else if i%3==0 {pearl()}else{vermilion()})
+        put(mut s,k.small,x,y,at(-0.666*len,0.0,0.023).scaled(0.327*len,0.012,0.014),gold())
+    }
+}
+priv fn tide(t:f32)->f32 {
+    let wave=0.5+0.5*cos(t*3.698-1.37)
+    wave*wave
+}
+priv fn center(t:f32)->bloodshot.Transform3D {
+    roll(at(0.364-0.184*t,0.48+0.127*t+0.128*sin(t*3.698-1.52),0.0),0.264*sin(1.1*t+0.52)).yaw(t*0.32).pitch(-0.197+0.132*sin(2.2*t))
+}
+priv fn dome(t:f32)->bloodshot.Transform3D {
+    let p=tide(t)
+    center(t).scaled(1.05-0.193*p,0.921+0.216*p,1.05-0.193*p)
+}
+priv fn filament(t:f32,i:u64,u:f32)->bloodshot.V3 {
+    let a=i.to_f32()*0.19634954
+    let core=i%4==0
+    let q=t-0.63*u
+    let curl=a+u*(1.18+0.395*sin(q*3.56+a))+0.06*sin(a*3.0+11.6*u-t*3.41)
+    let r=if core {0.43-0.26*u+0.136*sin(11.7*u-q*3.12+a*1.8)}else{(0.988-0.14*u)*(1.05-0.19*tide(q))+u*0.216*sin(7.1*u-q*3.12+a*1.8)}
+    let l=if core {2.51+0.53*cos(3.0*a)}else{1.02+1.19*seed(i+141)}
+    let y= -u*l*(0.963+0.053*sin(q*3.698+a))-0.057
+    let x=r*cos(curl)+u*(0.345+0.33*sin(5.63*u-t*2.34))
+    center(t).compose(at(x,y,r*sin(curl)+u*0.18*cos(t*2.7-4.1*u))).origin
+}
+priv fn medusa(mut s:bloodshot.Scene3D,k:Sea,t:f32,dt:f32) {
+    let x=dome(t)
+    let y=dome(t+dt)
+    let azure=metal(v(0.021,0.253,0.39),0.62,0.244)
+    let rose=metal(v(0.871,0.186,0.165),0.57,0.251)
+    let fire=glow(11.0,2.61,0.61)
+    let pulse=glow(0.45,3.04+4.4*tide(t),5.71+6.57*tide(t))
+    put(mut s,k.bell,x,y,at(0.0,0.0,0.0),azure)
+    for j in 0..3 {
+        let z=j.to_f32()
+        let r=1.044-0.026*z
+        put(mut s,k.torus,x,y,at(0.0,0.014-0.041*z,0.0).scaled(r,1.0,r),if j==1 {pulse}else{gold()})
+    }
+    put(mut s,k.orb,x,y,at(0.0,0.026,0.0).scaled(0.76,0.31,0.76),rose)
+    for j in 0..16 {
+        let a=j.to_f32()*0.39269908
+        let p=x.yaw(a)
+        let q=y.yaw(a)
+        for i in 0..23 {
+            let u=i.to_f32()/23.0
+            let b=1.535*u
+            let r=1.034*cos(b)
+            let h=0.861*sin(b)
+            let d=(1.04-u*0.73)*0.024
+            let m=if i%3==0 {gold()}else{pulse}
+            put(mut s,k.small,p,q,roll(at(r,h,0.0),b).scaled(d,d*1.32,d),m)
+            let l=0.195+0.18*sin(u*3.14159)
+            put(mut s,k.bead,p.yaw(l),q.yaw(l),at(1.006*cos(b),h,0.0).scaled(d,d,d),fire)
+        }
+        put(mut s,k.small,p,q,at(0.926,-0.055,0.191).scaled(0.093,0.103,0.087),gold())
+        put(mut s,k.small,p,q,at(0.956,-0.096,0.192).scaled(0.068,0.089,0.066),rose)
+        put(mut s,k.small,p,q,at(0.949,-0.189,0.192).scaled(0.034,0.041,0.034),fire)
+    }
+    for i in 0..32 {
+        let a=filament(t,i,0.0)
+        let b=filament(t+dt,i,0.0)
+        let core=i%4==0
+        for j in 0..36 {
+            let u=(j+1).to_f32()/36.0
+            let c=filament(t,i,u)
+            let d=filament(t+dt,i,u)
+            let w=if core {(0.11-0.093*u)*(0.84+0.22*cos(u*30.1-t*5.76+i.to_f32()))}else{0.013-0.009*u}
+            let h=if core {0.44*w}else{w}
+            let m=if core {if i%8==0 {rose}else{gold()}}else if i%3==0 {gold()}else if i%2==0 {azure}else{pulse}
+            s.moving_instance(k.rod,bone(a,c,w,h,true),bone(b,d,w,h,true),m)
+            if j%4==3 || core {
+                let r=if j==35 {0.021}else if core {0.011}else{0.013}
+                put(mut s,k.bead,bloodshot.Transform3D.at(c),bloodshot.Transform3D.at(d),at(w*0.94,0.0,0.0).scaled(r,r,r),if i%2==1 {pulse}else{fire})
+            }
+            a=c
+            b=d
+        }
+    }
+}
+priv fn camera(t:f32,angle:u64)->bloodshot.Camera3D {
+    let e=0.5-0.5*cos(sat((t+0.04)/3.401)*3.141593)
+    let target=swim(t).origin.add(v(0.871-1.386*e,0.02,0.391*(1.0-e)))
+    let eye=target.add(v(0.772-2.06*e,0.35+0.61*sin(0.85*t),2.21+2.762*e+0.14*t))
+    if angle==1 {
+        target=center(t).origin.add(v(0.0,0.008-0.867*e,0.73*(1.0-e)))
+        let b=1.11-0.713*t
+        let r=3.702+6.35*e+0.16*t
+        eye=target.add(v(r*sin(b),1.9-3.02*e,r*cos(b)))
+    }
+    bloodshot.Camera3D.photograph(eye,target,eye.distance(target),0.24,0.359,6.4)
+}
+priv fn set(mut s:bloodshot.Scene3D,k:Sea,t:f32) {
+    let p=v(0.0,0.0,0.0)
+    let up=v(0.0,1.0,0.0)
+    s.area_light(k.panel,v(-2.54,3.771,-2.51),p,up,3.7,0.68,v(46.1,114.6,172.0))
+    s.area_light(k.panel,v(2.93,2.43,3.566),p,up,3.42,1.17,v(63.0,49.41,36.4))
+    s.area_light(k.panel,v(-3.31,-2.45,2.6),p,up,1.12,1.61,v(33.0,23.1,64.1))
+    s.area_light(k.panel,v(0.0,-2.32,-3.65),p,up,2.31,0.61,v(191.0,46.1,12.6))
+    for i in 0..391 {
+        let r=4.8+9.24*seed(i*3+11)
+        let a=6.283*seed(i*7+39)
+        let y=(seed(i*13+3)-0.56)*13.0+t*0.43
+        let d=0.004+0.011*seed(i+23)
+        s.instance(k.bead,at(r*sin(a)+0.26*sin(t*1.1+a),y,r*cos(a)).scaled(d,d,d),if i%6==0 {glow(8.4,2.4,1.13)}else{glow(0.21,1.6,2.81)})
+    }
+}
+impl bloodshot.Painter for Sea {
+    fn draw(k:Sea,sample:bloodshot.Sample,mut st:bloodshot.Stage,mut view:ui.View<bloodshot.PreviewMsg>) {
+        let angle=sample.t_ns/4000000000
+        let t=bloodshot.secs(sample.t_ns%4000000000)
+        let dt=st.shutter_s
+        view.stack("nacre",ui.Box {w:ui.Sizing.Fill,h:ui.Sizing.Fill}) {mut _pane =>
+            st.scene3d.begin_shutter(camera(t,angle),camera(t+dt,angle),bloodshot.Trace3D {
+                spp:18u32,bounces:3u32,sample_key:.Some(417u64)
+                denoise_passes:3u32,coverage_filter:0.71,environment:v(0.002,0.009,0.018),exposure:1.07,filter_glossy:1.0,firefly_limit:7.0
+            })
+            if angle==0 {koi(mut st.scene3d,k,t,dt)}else{medusa(mut st.scene3d,k,t,dt)}
+            set(mut st.scene3d,k,t)
+            st.set_cinema_grade(bloodshot.gpu.CinemaGrade {log_contrast:1.036,bloom_threshold:1.12,bloom_intensity:0.111,bloom_radius_px:26.0,vignette:0.28})
+        }
+    }
+}
+priv fn film() -> bloodshot.Scene<Sea> needs {std.sys.Fs} fails {bloodshot.Error} {
+    let g=bloodshot.Geometry3D {}
+    let prof:Vec<bloodshot.Profile3D>=[]
+    let ribs:Vec<f32>=[]
+    for i in 0..33 {
+        let a=i.to_f32()*0.04908738
+        prof.push(bloodshot.profile3d(if i==32 {0.0}else{cos(a)},0.858*sin(a)))
+        ribs.push(0.036*cos(a))
+    }
+    let rig=Sea {
+        orb:g.add(bloodshot.Mesh3D.sphere(1.0,4))
+        small:g.add(bloodshot.Mesh3D.sphere(1.0,2))
+        bead:g.add(bloodshot.Mesh3D.sphere(1.0,1))
+        panel:g.add(bloodshot.Mesh3D.panel())
+        torus:g.add(bloodshot.Mesh3D.ring(0.98,1.0,0.031,0.004,128))
+        bell:g.add(bloodshot.Mesh3D.lathe_scalloped(prof.view_of(),ribs.view_of(),bloodshot.ScallopOptions {segments:192u32,flutes:16u32,shape_power:0.83}))
+        rod:g.add(bloodshot.Mesh3D.cylinder(1.0,1.0,10,true))
+    }
+    let seq=bloodshot.Seq.new()
+    for i in 0..2 {
+        let _=seq.beat(["Porcelain","Bioluminescence"][i])
+        seq.seek(bloodshot.ms((i+1)*4000))
+    }
+    bloodshot.Scene<Sea> {title:"Bloodline",duration_ns:bloodshot.ms(8000),spec:bloodshot.CanvasSpec {fps:60u32,..bloodshot.CanvasSpec.hd1080p60()},rig:rig,geometry:move g,tl:seq.compile_timeline()?,audio:[]}
+}
+pub fn main() -> u8 {
+    provide {bloodshot.FilmHost} {
+
+        try {bloodshot.run_cli(film()?)} catch {e=>{std.sys.Stdio.eprintln(e.detail);1u8}}
+    }
+}
