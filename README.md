@@ -4,9 +4,9 @@
 
 [Build on Apple silicon](#build-from-a-fresh-checkout) · [Explore the example films](#example-films) · [Make a first cut](#make-a-first-cut) · [MIT license](LICENSE)
 
-[![Bloodline Media with a clockwork butterfly at frame 583, a three-clip sequence and the export inspector](docs/images/editor.jpg)](docs/images/editor.jpg)
+[![Bloodline Media with a clockwork butterfly at frame 583, three picture clips and the selected Bloodsynth audio track](docs/images/editor.jpg)](docs/images/editor.jpg)
 
-**Media** · The butterfly reel on a 60 fps timeline. Split and trim clips, adjust the mix, then export a still or the finished cut.
+**Media** · The butterfly reel at 60 fps. Three picture clips share a [Bloodsynth](#scoring-the-trailer-with-bloodsynth) track. Selecting the track opens its gain control on the right.
 
 | Studio | Native Film |
 | :--- | :--- |
@@ -52,6 +52,14 @@ cd .native-engine
 ```
 
 </details>
+
+## Scoring the trailer with Bloodsynth
+
+We scored the Bloodline trailer in [Bloodsynth](https://github.com/LordEmonad/bloodsynth), The Emonad Foundation’s sound design studio written in Blood. We timed the cues to picture, exported six stereo WAVs and mixed them in Bloodshot with the clicks of the butterfly’s mechanism and the rush of water around the jellyfish.
+
+To score your own cut, export a WAV from Bloodsynth. In Bloodline, open **Media**, move the playhead to the first frame of the cue and choose **Add audio**. Select the WAV, then adjust the new track’s gain.
+
+For films written in Blood, [Bloodshot’s shared audio workflow](https://github.com/LordEmonad/bloodsynth/blob/main/docs/Shared-audio.md) also lets you turn events such as collisions into editable Bloodsynth cues using a compatible build.
 
 ## Mac source alpha
 
