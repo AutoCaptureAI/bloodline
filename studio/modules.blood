@@ -1,0 +1,381 @@
+namespace studio
+
+/// Each module is a snapshot, independent of the project it came from.
+/// Files use the same non-executable literal grammar as project persistence.
+pub struct ShotModule {
+    pub id: str
+    pub shot: Shot
+}
+
+pub struct ModuleBank {
+    pub active: bool = false
+    pub archived: bool = false
+    pub entries: Vec<ShotModule> = []
+    pub rejected: u64 = 0
+}
+
+priv fn mod_suffix(archived: bool) -> str {
+    if archived { ".blood.archived" } else { ".blood" }
+}
+
+priv fn mod_path(id: str, archived: bool) -> str {
+    let suffix = mod_suffix(archived)
+    "modules/$id$suffix"
+}
+
+priv fn mod_read(id: str, archived: bool) -> Option<ShotModule> needs { std.sys.Fs } {
+    if !valid_project_name(id) || !project_directory("modules") { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(mod_path(id, archived), 1572864) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let src = data.to_str() catch { std.Malformed { .. } => return .None }
+    let p = parse_project(src)?
+    if p.shots.len() != 1 { return .None }
+    .Some(ShotModule { id: id.clone(), shot: p.shots[0].clone() })
+}
+
+priv fn mod_bank(archived: bool) -> ModuleBank needs { std.sys.Fs } {
+    let bank = ModuleBank { active: true, archived }
+    if !project_directory("modules") { return bank }
+    let names: Vec<str> = []
+    let suffix = mod_suffix(archived)
+    let entries = std.sys.Fs.list("modules") ?? []
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(suffix) && e.name.len() > suffix.len() {
+            names.push(e.name[0..e.name.len() - suffix.len()].clone())
+        }
+    }
+    names.sort()
+    names.reverse()
+    for id in names {
+        if mod_read(id, archived) is .Some(entry) {
+            bank.entries.push(entry.clone())
+        } else {
+            bank.rejected += 1
+        }
+    }
+    bank
+}
+
+priv fn mod_next_id() -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("modules") catch { std.sys.IoError { .. } => return .None }
+    let occupied: Vec<u64> = []
+    let next: u64 = 1
+    for item in entries {
+        let name = std.text.ascii_lower_str(item.name)
+        if !name.starts_with("m") { continue }
+        if !(name.len() == 13 && name.ends_with(".blood"))
+            && !(name.len() == 22 && name.ends_with(".blood.archived")) { continue }
+        // Test the bytes first so a foreign filename can't split a UTF-8 sequence.
+        let numeric = true
+        for j in 1..7 {
+            if name.byte(j) < '0' || name.byte(j) > '9' { numeric = false }
+        }
+        if numeric {
+            let value = std.num.parse_u64(name[1..7]) ?? 0
+            occupied.push(value)
+            next = std.num.max(next, value + 1)
+        }
+    }
+    // An imported M999999 must not prevent captures when other IDs are free.
+    if next > 999999 {
+        occupied.sort()
+        next = 1
+        for number in occupied {
+            if number > next { break }
+            if number == next { next += 1 }
+        }
+        if next > 999999 { return .None }
+    }
+    let serial = next + 1000000
+    let digits = "$serial"
+    let code = digits[1..7].clone()
+    .Some("M$code")
+}
+
+priv fn mod_capture(shot: Shot) -> Option<str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("modules") catch { std.sys.IoError { .. } => return .None }
+    if !project_directory("modules") { return .None }
+    let id = mod_next_id()?
+    let doc = Project { name: id.clone(), shots: [shot.clone()] }
+    if !valid_project(doc) { return .None }
+    let source = project_source(doc)
+    if source.len() > 1572864 { return .None }
+    let path = mod_path(id, false)
+    // Exclusive creation protects another writer's capture if both chose the same ID.
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => return .None }
+    let written = try { std.sys.Fs.write_all(fd, source)?; true } catch { std.sys.IoError { .. } => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !written || !closed {
+        std.sys.Fs.remove(path) ?? ()
+        return .None
+    }
+    .Some(move id)
+}
+
+priv fn mod_archive(entry: ShotModule, archived: bool) -> bool needs { std.sys.Fs } {
+    let .Some(current) = mod_read(entry.id, archived) else { return false }
+    if std.json.encode(current.shot) != std.json.encode(entry.shot) { return false }
+    let id = entry.id.clone()
+    if !exact_entry("modules", "$id.blood") || !exact_entry("modules", "$id.blood.archived") { return false }
+    let dest = mod_path(entry.id, !archived)
+    if std.sys.Fs.exists(dest) ?? true { return false }
+    std.sys.Fs.rename(mod_path(entry.id, archived), dest) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn mod_instance_name(p: Project, entry: ShotModule) -> str {
+    let id = entry.id[0..entry.id.floor_char_boundary(std.num.min(18, entry.id.len()))].clone()
+    let name = entry.shot.name.clone()
+    let serial: u64 = 1
+    loop {
+        let suffix = " · $id.$serial"
+        let head = name[0..name.floor_char_boundary(std.num.min(80 - suffix.len(), name.len()))].clone()
+        let candidate = "$head$suffix"
+        let used = false
+        for shot in p.shots {
+            if shot.name == candidate { used = true }
+        }
+        if !used { return candidate }
+        serial += 1
+    }
+}
+
+priv fn mod_insert(mut p: Project, index: u64, entry: ShotModule) -> bool {
+    if p.shots.len() >= 24 || !valid_project_name(entry.id) || !valid_shot(entry.shot) { return false }
+    if index >= std.num.max(1, p.shots.len()) { return false }
+    let target = if p.shots.is_empty() { 0 } else { index + 1 }
+    let inserted = entry.shot.clone()
+    inserted.name = mod_instance_name(p, entry)
+    p.shots.insert(target, move inserted) catch { NotFound {} => return false }
+    true
+}
+
+/// Transfer the cast and grade. Translate the target's existing light, haze and
+/// scale curves by the change in their neutral values, retaining key timings.
+priv fn mod_grade(mut target: Shot, source: Shot) {
+    let dl = source.light - target.light
+    let dh = source.haze - target.haze
+    let ds = source.size - target.size
+    for key in mut target.keys {
+        match key.param {
+            0 => key.value = std.num.clamp(key.value + dl, 0.0, 100.0)
+            1 => key.value = std.num.clamp(key.value + dh, 0.0, 100.0)
+            6 => key.value = std.num.clamp(key.value + ds, 20.0, 200.0)
+            _ => {}
+        }
+    }
+    target.actor = source.actor
+    target.palette = source.palette.clone()
+    target.light = source.light
+    target.haze = source.haze
+    target.size = source.size
+}
+
+pub fn shots_count(s: Studio) -> u64 {
+    if s.bank.active { s.bank.entries.len() } else { s.project.shots.len() }
+}
+
+pub fn module_action(mut s: Studio, action: str, arg: u64) needs { std.sys.Fs } {
+    s.dirty = true
+    if action == "module-sequence" {
+        s.bank.active = false
+        s.list_offset = 0
+        return
+    }
+    if action == "module-back" { s.list_offset = s.list_offset.saturating_sub(1); return }
+    if action == "module-forward" {
+        s.list_offset = std.num.min(s.list_offset + 1, shots_count(s).saturating_sub(1))
+        return
+    }
+    if action == "module-open" || action == "module-refresh" || action == "module-archive-list" {
+        let archived = action == "module-archive-list" || (action == "module-refresh" && s.bank.archived)
+        s.bank = mod_bank(archived)
+        s.list_offset = 0
+        if s.bank.rejected > 0 {
+            let count = s.bank.rejected
+            notify(mut s, "Skipped $count invalid or unreadable module files")
+        }
+        return
+    }
+    let empty = s.project.shots.is_empty()
+    if empty && (action == "module-capture" || action == "module-look") {
+        notify(mut s, "Add a shot first")
+        return
+    }
+    let ix = if empty { 0 } else { index_of(s) }
+    if action == "module-capture" {
+        let .Some(id) = mod_capture(s.project.shots[ix]) else {
+            notify(mut s, "Could not save a module in the modules folder")
+            return
+        }
+        s.bank = mod_bank(false)
+        s.list_offset = 0
+        for i in 0..s.bank.entries.len() {
+            if s.bank.entries[i].id == id { s.list_offset = i; break }
+        }
+        notify(mut s, "Captured modules/$id.blood")
+        return
+    }
+    if arg >= s.bank.entries.len() { return }
+    let entry = s.bank.entries[arg].clone()
+    let id = entry.id.clone()
+    if action == "module-archive" {
+        let restoring = s.bank.archived
+        if !mod_archive(entry, restoring) {
+            notify(mut s, "The file changed or the destination is occupied. Reload the library.")
+            return
+        }
+        s.bank = mod_bank(restoring)
+        s.list_offset = std.num.min(s.list_offset, s.bank.entries.len().saturating_sub(1))
+        notify(mut s, if restoring { "Restored $id to Modules" } else { "Archived $id · Restore from Archive" })
+        return
+    }
+    if s.bank.archived { return }
+    let old = snapshot(s)
+    if action == "module-insert" {
+        if !mod_insert(mut s.project, ix, entry) { notify(mut s, "A cut can have up to 24 shots"); return }
+        s.frame = if empty { 0 } else { start_frame(s.project, ix + 1) }
+        s.bank.active = false
+        s.list_offset = ix.saturating_sub(1)
+        commit(mut s, move old)
+        notify(mut s, "Inserted an independent copy of $id · Cmd+Z to undo")
+    } else if action == "module-look" {
+        mod_grade(mut s.project.shots[ix], entry.shot)
+        let same = std.json.encode(old.project) == std.json.encode(s.project)
+        commit(mut s, move old)
+        notify(mut s, if same { "Look already matches $id" } else { "Applied look from $id · Cmd+Z to undo" })
+    }
+}
+
+priv fn mod_button(mut sh: ui.Window, mut m: Mouse, r: ui.Rect, label: str, action: str,
+                   arg: u64, hint: str, on: bool = false) {
+    let over = hit(mut m, r, action, arg, hint)
+    let bg = if on { 0x363740 } else if over { HOVER } else { FIELD }
+    fill(mut sh, r, bg, 5.0, if on || over { 0x484A55 } else { LINE })
+    txt(mut sh, label, r.x + 2.0, r.y + r.h * 0.5, r.w - 4.0, 11.5, if on || over { INK } else { SOFT }, 2, 1)
+}
+
+priv fn mod_thumb(s: Studio, mut sh: ui.Window, shot: Shot, box: ui.Rect) {
+    fill(mut sh, box, BASE, 3.0)
+    for i in 0..s.thumbs.len() {
+        if shot.scene == scene_at(i) {
+            let _ = s.thumbs[i].draw(mut sh, box)
+            break
+        }
+    }
+}
+
+priv fn mod_sequence_row(s: Studio, mut sh: ui.Window, mut m: Mouse, r: ui.Rect, i: u64) {
+    let shot = s.project.shots[i]
+    let over = hit(mut m, r, "seek", start_frame(s.project, i), shot.name)
+    fill(mut sh, r, if over { HOVER } else { FIELD }, 7.0, if i == index_of(s) { ACCENT } else { LINE })
+    let frame=rr(r.x+7.0,r.y+7.0,78.0,44.0)
+    let (first,count)=strip_at(s,i)
+    let mid=first+count/2
+    if !shot.hidden && count>0 && mid<s.strips.len() && !s.strips[mid].id.is_none() {
+        cover(mut sh,s.strips[mid],frame)
+    } else if !shot.hidden && i==index_of(s) && s.shown_rev==s.revision && s.shown_frame==s.frame &&
+        !s.poster.id.is_none() {
+        cover(mut sh,s.poster,frame)
+    } else {mod_thumb(s,mut sh,shot,frame)}
+    txt(mut sh, shot.name, r.x + 96.0, r.y + 18.0, r.w - 105.0, 12.5, INK, 2)
+    let number = pair(i + 1)
+    let duration = tc(shot.frames)
+    txt(mut sh, "$number   $duration", r.x + 96.0, r.y + 39.0, r.w - 105.0, 11.0, SUB, 4)
+}
+
+priv fn mod_row(s: Studio, mut sh: ui.Window, mut m: Mouse, r: ui.Rect, i: u64) {
+    let entry = s.bank.entries[i]
+    let shot = entry.shot
+    let id = entry.id.clone()
+    fill(mut sh, r, 0x1F2026, 7.0, LINE)
+    mod_thumb(s, mut sh, shot, rr(r.x + 8.0, r.y + 8.0, 64.0, 36.0))
+    txt(mut sh, shot.name, r.x + 82.0, r.y + 15.0, r.w - 90.0, 12.5, INK, 2)
+    let pal = shot.palette.clone()
+    let code: u64 = 0
+    for n in 0..5u64 { if pal == palette_at(n) { code = n } }
+    bar(mut sh, r.x + 82.0, r.y + 31.0, 7.0, 7.0, accent_at(code), 3.5)
+    let frames = shot.frames
+    let info = if shot.actor { "$pal  ·  $frames f  ·  Cast" } else { "$pal  ·  $frames f" }
+    txt(mut sh, info, r.x + 94.0, r.y + 34.0, r.w - 101.0, 10.5, SOFT, 1)
+    let y = r.y + 51.0
+    if s.bank.archived {
+        txt(mut sh, id, r.x + 9.0, y + 12.0, r.w - 104.0, 11.5, SOFT, 4)
+        mod_button(mut sh, mut m, rr(r.x + r.w - 90.0, y, 82.0, 24.0), "Restore", "module-archive", i, "Restore $id to Modules")
+    } else {
+        if s.project.shots.is_empty() {
+            mod_button(mut sh, mut m, rr(r.x + 8.0, y, r.w - 46.0, 24.0), "Insert first shot", "module-insert", i, "Start the sequence with a copy of $id")
+        } else {
+            let half = (r.w - 51.0) / 2.0
+            mod_button(mut sh, mut m, rr(r.x + 8.0, y, half, 24.0), "Insert", "module-insert", i, "Insert a copy of $id after this shot")
+            mod_button(mut sh, mut m, rr(r.x + half + 13.0, y, half, 24.0), "Apply look", "module-look", i, "Apply $id cast, palette, light, haze and scale")
+        }
+        let box = rr(r.x + r.w - 33.0, y, 25.0, 24.0)
+        let hot = hit(mut m, box, "module-archive", i, "Archive $id")
+        if hot { fill(mut sh, box, HOVER, 4.0) }
+        symbol(mut sh, 0xE7B8, box.x + 12.5, y + 12.0, 12.0, if hot { INK } else { SUB })
+    }
+}
+
+/// Loading from disk happens on explicit actions. Scrubbing and drawing use memory only.
+pub fn draw_shots(s: Studio, mut sh: ui.Window, mut m: Mouse, r: ui.Rect) {
+    let x = r.x
+    let y = r.y
+    let w = r.w
+    let half = (w - 5.0) / 2.0
+    let bank = s.bank.active
+    let empty = s.project.shots.is_empty()
+    mod_button(mut sh, mut m, rr(x, y, half, 27.0), "Sequence", "module-sequence", 0, "Shots in this cut", !bank)
+    mod_button(mut sh, mut m, rr(x + half + 5.0, y, half, 27.0), "Modules", "module-open", 0, "Saved shots and looks across projects", bank)
+    if bank {
+        if empty {
+            txt(mut sh, if s.bank.archived { "Archived" } else { "Saved shots" }, x + 2.0, y + 49.0, w - 112.0, 11.5, SOFT, 2)
+        } else {
+            mod_button(mut sh, mut m, rr(x, y + 35.0, w - 110.0, 28.0), "Capture shot", "module-capture", 0, "Capture the current shot as a reusable module")
+        }
+        let label = if s.bank.archived { "Active" } else { "Archive" }
+        let action = if s.bank.archived { "module-open" } else { "module-archive-list" }
+        mod_button(mut sh, mut m, rr(x + w - 105.0, y + 35.0, 73.0, 28.0), label, action, 0, "View $label modules")
+        icon_btn(mut sh, mut m, x + w - 13.0, y + 49.0, 0xE72C, "module-refresh", "Reload modules from disk")
+    } else if empty {
+        mod_button(mut sh, mut m, rr(x, y + 35.0, w, 28.0), "+  Add first shot", "add", 0, "Start a new sequence")
+    } else {
+        mod_button(mut sh, mut m, rr(x, y + 35.0, half, 28.0), "+  Add shot", "add", 0, "Add a shot after the current shot")
+        mod_button(mut sh, mut m, rr(x + half + 5.0, y + 35.0, half, 28.0), "Capture shot", "module-capture", 0, "Capture this shot in Modules")
+    }
+    let n = shots_count(s)
+    if n == 0 {
+        let title = if !bank { "No shots yet" } else if s.bank.archived { "Archive is empty" } else { "Save a reusable shot" }
+        txt(mut sh, title, x, y + 101.0, w, 13.0, INK, 2, 1)
+        let body = if !bank { "Describe a shot in Director, add one here or insert a saved module." }
+                   else if s.bank.archived { "Archived modules can be restored here." }
+                   else { "Capture a shot once. Insert it or apply its look to any project." }
+        let lines = wrapped(body, ((w - 24.0) / 6.7).to_u64())
+        for i in 0..lines.len() {
+            let top = y + 126.0 + 17.0 * i.to_f32()
+            if top > r.y + r.h - 10.0 { break }
+            txt(mut sh, lines[i], x + 10.0, top, w - 20.0, 11.5, SOFT, 1, 1)
+        }
+        return
+    }
+    let pitch: f32 = if bank { 90.0 } else { 66.0 }
+    let top = y + 73.0
+    let bottom = r.y + r.h
+    let paginate = n.to_f32() * pitch > bottom - top + 7.0 || s.list_offset != 0
+    let count = std.num.max(1, ((bottom - top + 7.0 - if paginate { 30.0 } else { 0.0 }) / pitch).to_u64())
+    let offset = std.num.min(s.list_offset, n.saturating_sub(1))
+    let end = std.num.min(n, offset + count)
+    for i in offset..end {
+        let row = rr(x, top + (i - offset).to_f32() * pitch, w, pitch - 7.0)
+        if bank { mod_row(s, mut sh, mut m, row, i) }
+        else { mod_sequence_row(s, mut sh, mut m, row, i) }
+    }
+    if paginate {
+        let first = offset + 1
+        let label = if bank && s.bank.archived { "Archived" } else if bank { "Modules" } else { "Shots" }
+        txt(mut sh, "$label  ·  $first–$end of $n", x + 2.0, bottom - 13.0, w - 65.0, 11.0, SUB, 1)
+        if offset > 0 { icon_btn(mut sh, mut m, x + w - 44.0, bottom - 14.0, 0xE70E, "module-back", "Scroll up") }
+        if end < n { icon_btn(mut sh, mut m, x + w - 14.0, bottom - 14.0, 0xE70D, "module-forward", "Scroll down") }
+    }
+}

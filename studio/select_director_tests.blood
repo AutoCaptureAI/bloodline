@@ -1,0 +1,111 @@
+namespace studio
+
+test "Local timeline framing and jumps reuse manual selection and zoom without changing the cut" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        let before=std.json.encode(s.media.cut)
+        for phrase in ["Zoom in","Go to shot 3","Clip end","Previous frame","Clip start","Next frame","Zoom out","Fit timeline"] {
+            local_selection(mut s,phrase)
+            assert !s.media.director.error && !s.media.director.review
+            if phrase=="Zoom in" {assert media_span(s.media)==15 && s.media.first==8}
+            if phrase=="Clip end" {assert s.media.frame==29}
+            if phrase=="Previous frame" {assert s.media.frame==28}
+            if phrase=="Clip start" {assert s.media.frame==20}
+        }
+        assert s.media.frame==21 && s.media.first==0 && media_span(s.media)==30
+        assert before==std.json.encode(s.media.cut)
+        for phrase in ["Go to shot 0","Go to shot 4","Go to shot 1 and export","Zoom in and slip"] {
+            assert cut_local(phrase,s.media).is_none()
+        }
+    }
+}
+
+priv fn local_selection(mut s:Studio,word:str) needs {std.sys.Fs} {
+    s.media.director.open=true
+    s.media_job=direction_snapshot(s)
+    let .Some(p)=cut_local(word,s.media) else {assert false;return}
+    assert cut_contract(p)
+    direction_intent(mut s,p)
+}
+
+test "Local Selects marks use the same inclusive frame clock as manual marks" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        s.media.busy=false
+        for item in ["Mark In","Mark Out"] {
+            local_selection(mut s,item)
+            assert !s.media.director.review && !s.media.director.error
+            s.media.frame+=2
+        }
+        let .Some(row)=selects_current(s.media) else {assert false;return}
+        assert row.frames==3 && row.first==17
+        s.media.frame=2
+        local_selection(mut s,"Mark Out")
+        assert s.media.director.error && selects_current(s.media).is_some()
+        local_selection(mut s,"Go to In")
+        assert s.media.frame==15
+        local_selection(mut s,"Go to Out")
+        assert s.media.frame==17
+        local_selection(mut s,"Clear marks")
+        assert !selects_active(s.media) && s.media.cut.revision==5
+        for bad in ["Mark In and split","Save select here","Append select 0","Append select 513",
+            "Append select ../thing.mov","Locate select 1 and append","Locate select -1"] {
+            assert cut_local(bad,s.media).is_none()
+        }
+    }
+}
+
+test "Local bin changes need explicit approval and a matching row after review" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        s.media.busy=false
+        local_selection(mut s,"Mark In")
+        local_selection(mut s,"Mark Out")
+        local_selection(mut s,"Save select")
+        assert s.media.director.review && s.media.director.output
+        assert !(std.sys.Fs.exists("selects/bin.json") ?? true)
+        s.media.selects.name="Different name"
+        direction_commit(mut s)
+        assert s.media.director.error && !(std.sys.Fs.exists("selects/bin.json") ?? true)
+        local_selection(mut s,"Save select")
+        direction_commit(mut s)
+        assert !s.media.director.error && !s.media.director.review && !selects_active(s.media)
+        local_selection(mut s,"List selects")
+        assert s.media.director.answer.contains("Different name") && !s.media.director.answer.contains(".mov")
+        s.media.frame=0
+        local_selection(mut s,"Locate select 1")
+        assert s.media.frame==15 && selects_current(s.media).is_some()
+        local_selection(mut s,"Append select 1")
+        assert s.media.director.review && s.media.director.description.contains("+1f")
+        let .Some(bin)=selects_read(false) else {assert false;return}
+        bin.ranges[0].first+=1
+        assert put_local("selects/bin.json",std.json.encode(bin))
+        direction_commit(mut s)
+        assert s.media.director.error && !s.media.busy && s.media.seq==9
+        local_selection(mut s,"Append select 1")
+        assert put_local("selects/bin.json","damaged")
+        direction_commit(mut s)
+        assert s.media.director.error && !s.media.busy && s.media.seq==9
+        assert read_local("selects/bin.json")=="damaged"
+    }
+}
+
+test "Offline mark edits cannot grant a provider access to the saved bin" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        s.media.busy=false
+        s.remote=true
+        local_selection(mut s,"Mark In")
+        assert s.media.director.error && !selects_active(s.media)
+        s.remote=false
+        local_selection(mut s,"Mark In")
+        local_selection(mut s,"Mark Out")
+        s.media.frame=5
+        local_selection(mut s,"Smart insert")
+        assert s.media.director.review
+        s.media.selects.marks.end=.Some(16)
+        direction_commit(mut s)
+        assert s.media.director.error && !s.media.busy && s.media.seq==9
+        assert !cut_context(s.media).contains("x.mov")
+    }
+}

@@ -1,0 +1,244 @@
+namespace studio
+
+// Offline, fixed-fixture-only analysis result. No network peer, command,
+// supplied path, executable, picture data or modification to the user's edit.
+priv const PILOT_CLIP:str="../evidence/preparation/windows/Pilot-252.mp4"
+priv const PILOT_INDEX:str="../evidence/preparation/return-index"
+priv const PILOT_SOURCE_HASH:str="05bf05e028652e3d40b590e0e5695942606c920b3059abc927764c9bb45dafac"
+
+// Shared by resident cut data and in-memory footage frames. Keep compatibility with unrelated on-disk
+// preview receipts, while detecting same-size rewrites with restored mtime.
+@derive(std.Eq)
+priv struct PilotStamp {
+    slot:u64,len:u64,time:i64,changed:i64,dev:u64,inode:u64,inode_hi:u64
+}
+
+priv fn pilot_stamp(path:str,slot:u64) -> Option<PilotStamp> needs {std.sys.Fs} {
+    let .Ok(f)=try std.sys.Fs.lstat(path) else {return .None}
+    if f.kind!=.File || f.len==0 {return .None}
+    .Some(PilotStamp {slot,len:f.len,time:f.modified.ns,changed:f.changed.ns,
+        dev:f.dev,inode:f.inode,inode_hi:f.inode_hi})
+}
+
+priv fn pilot_same(stamp:PilotStamp,path:str,slot:u64) -> bool needs {std.sys.Fs} {
+    let .Some(now)=pilot_stamp(path,slot) else {return false}
+    now==stamp
+}
+
+priv struct PilotRequest {
+    media:u64=0,rev:u64=0,trim:u64=0,frames:u64=0
+    stamps:Vec<PilotStamp>=[]
+}
+
+priv struct PilotCuts {
+    request:PilotRequest=PilotRequest {}
+    ticket:u64=0,session:u64=0,rev:u64=0
+    stage:str="",cuts:Vec<u64>=[]
+    last_check:u64=0,worker_us:u64=0
+    cache_hits:u64=0,cache_misses:u64=0,cache_bytes:u64=0,cache_hit:bool=false
+}
+
+priv fn pilot_enabled(s:Studio) -> bool {
+    let lane=s.shared
+    lane.enabled && !lane.unavailable && !lane.paused && !lane.revoked && !lane.suspended && s.show_media &&
+        (lane.mode=="Auto" || lane.mode=="Both") && !lane.simulation
+}
+
+priv fn pilot_trim(v:Media) -> Option<u64> {
+    let cut=v.cut
+    if v.id==0 || v.pending!=0 || v.links_stale || !v.err.is_empty() || cut.revision==0 ||
+        v.frames!=cut.frames || cut.rate!=24 || cut.scale!=1 || cut.audio || cut.codec!="h264" ||
+        cut.width!=640 || cut.height!=360 || cut.pixels_w!=640 || cut.pixels_h!=360 ||
+        cut.banked || cut.canvas_fitted ||
+        !v.path.ends_with("/evidence/preparation/windows/Pilot-252.mp4") || cut.primary!=v.path ||
+        cut.cameras.len()!=1 || cut.cameras[0]!=v.path || cut.clips.len()!=1 ||
+        cut.camera_offsets.len()!=1 ||
+        cut.starts.len()!=1 || cut.starts[0]!=0 || cut.offsets.len()!=1 {return .None}
+    let c=cut.clips[0]
+    if c.offset>=252 || c.offset!=cut.offsets[0] || cut.camera_offsets[0]!=c.offset.to_i64() ||
+        c.at!=0 || c.frames==0 || c.frames>252-c.offset ||
+        c.frames!=cut.frames || c.layer!=0 || c.nested || !c.video || c.audio || c.position!=4 ||
+        !c.canvas_fill || c.path!=v.path {return .None}
+    .Some(c.offset)
+}
+
+priv fn pilot_source() -> Option<str> needs {std.sys.Fs} {
+    for dir in ["../evidence","../evidence/preparation","../evidence/preparation/windows",PILOT_INDEX] {
+        if !project_directory(dir) {return .None}
+    }
+    let stamp=pilot_stamp(PILOT_CLIP,0)?
+    if stamp.len!=7456480 {return .None}
+    let .Ok(path)=try std.sys.Fs.resolve(PILOT_CLIP) else {return .None}
+    .Some(move path)
+}
+
+// Explicit pilot-open and each new worker cache identity. The worker
+// rechecks the metadata on every request, including an index hit.
+priv fn pilot_open_source() -> Option<str> needs {std.sys.Fs} {
+    let path=pilot_source()?
+    let stamp=pilot_stamp(PILOT_CLIP,0)?
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(PILOT_CLIP,7456480) else {return .None}
+    if bytes.len()!=7456480 || dispatch.digest(bytes.view_of())!=PILOT_SOURCE_HASH ||
+        !pilot_same(stamp,PILOT_CLIP,0) || pilot_source()?!=path {return .None}
+    .Some(move path)
+}
+
+// Use the second receipt for its original edit. All other subranges
+// are derived locally from the full source receipt on the worker.
+priv fn pilot_base(trim:u64,frames:u64) -> u64 {if trim==5 && frames==247 {5} else {0}}
+priv fn pilot_csv(trim:u64,frames:u64) -> str {"$PILOT_INDEX/index-${pilot_base(trim,frames)}.csv"}
+
+priv fn pilot_request(v:Media,t:u64) -> Option<PilotRequest> needs {std.sys.Fs} {
+    if pilot_trim(v)!=.Some(t) || pilot_source()?!=v.path || !project_directory(media_dir(v.id)) {return .None}
+    let source=pilot_stamp(PILOT_CLIP,0)?
+    let index=pilot_stamp(pilot_csv(t,v.frames),1)?
+    let plan=pilot_stamp(record_plan_path(v.id,v.cut.revision),2)?
+    .Some(PilotRequest {media:v.id,rev:v.cut.revision,trim:t,frames:v.frames,stamps:[move source,move index,move plan]})
+}
+
+priv fn pilot_current(req:PilotRequest) -> bool needs {std.sys.Fs} {
+    req.media!=0 && req.rev!=0 && req.trim<252 && req.frames>0 && req.frames<=252-req.trim && req.stamps.len()==3 &&
+        pilot_source().is_some() && project_directory(media_dir(req.media)) &&
+        pilot_same(req.stamps[0],PILOT_CLIP,0) && pilot_same(req.stamps[1],pilot_csv(req.trim,req.frames),1) &&
+        pilot_same(req.stamps[2],record_plan_path(req.media,req.rev),2)
+}
+
+// Invoked only on the existing background worker. Recheck file identity
+// on both sides of the digest and CSV work, including the current edit plan.
+priv fn pilot_worker(req:PilotRequest) -> Option<Vec<u64>> needs {std.sys.Fs} {
+    if !pilot_current(req) {return .None}
+    let .Ok(source)=try std.sys.Fs.read_regular_bounded_nofollow(PILOT_CLIP,7456480) else {return .None}
+    if dispatch.digest(source.view_of())!=PILOT_SOURCE_HASH {return .None}
+    let .Ok(body)=try std.sys.Fs.read_regular_bounded_nofollow(pilot_csv(req.trim,req.frames),24576) else {return .None}
+    let cuts=verified_cuts(body.view_of(),pilot_base(req.trim,req.frames),req.trim,req.frames)?
+    if !pilot_current(req) {return .None}
+    .Some(move cuts)
+}
+
+priv fn pilot_bound(s:Studio) -> bool {
+    let a=s.shared.pilot
+    pilot_enabled(s) && shared_record(s) && a.ticket!=0 && a.session==s.shared.session &&
+        a.rev==s.media.cut.revision && a.request.rev==a.rev &&
+        a.request.media==s.media.id && a.request.frames==s.media.frames && pilot_trim(s.media)==.Some(a.request.trim)
+}
+
+// These anchors are part of the two pinned indexes, not generic cut guesses.
+priv fn pilot_anchors(cuts:Vec<u64>,trim:u64,frames:u64) -> bool {
+    if trim>=252 || frames==0 || frames>252-trim {return false}
+    let n=0u64
+    for source in [72u64,168u64] {
+        if source<=trim || source>=trim+frames {continue}
+        if n>=cuts.len() || cuts[n]!=source-trim {return false}
+        n+=1
+    }
+    n==cuts.len()
+}
+
+priv fn pilot_accept(mut s:Studio,p:RangePacket,cuts:Vec<u64>) {
+    let a=s.shared.pilot
+    if a.stage!="pending" || !pilot_bound(s) || p.id!=a.ticket || p.session!=a.session || p.rev!=a.rev ||
+        p.remote || p.simulated || p.first!=a.request.trim || p.attempt!=1 || p.width!=640 ||
+        !p.frames.is_empty() || !p.problem.is_empty() || p.invalidate {return}
+    if p.pilot_failed || p.pilot_frames!=a.request.frames ||
+        !pilot_anchors(cuts,a.request.trim,a.request.frames) {pilot_block(mut s);return}
+    s.shared.pilot.cuts=cuts.clone()
+    s.shared.pilot.stage="checking"
+    s.shared.pilot.worker_us=p.pilot_us
+    s.shared.pilot.cache_hits=p.pilot_hits
+    s.shared.pilot.cache_misses=p.pilot_misses
+    s.shared.pilot.cache_bytes=p.pilot_bytes
+    s.shared.pilot.cache_hit=p.pilot_hit
+}
+
+priv fn pilot_visible(s:Studio) -> bool {
+    let a=s.shared.pilot
+    a.stage=="ready" && pilot_bound(s) && pilot_anchors(a.cuts,a.request.trim,a.request.frames) &&
+        !s.media.selects.open && !s.media.log_open && !s.media.browse
+}
+
+priv fn pilot_block(mut s:Studio) {
+    s.shared.pilot=PilotCuts {stage:"blocked",ticket:s.shared.pilot.ticket,
+        session:s.shared.pilot.session,rev:s.shared.pilot.rev,request:s.shared.pilot.request.clone()}
+    s.shared.cancel=true
+    s.dirty=true
+}
+
+priv fn pilot_tick(mut s:Studio,jobs:std.sync.Channel<RangeTask>) needs {std.sys.Fs} {
+    // This is also called when the Media tab is hidden. Signal the same
+    // worker interrupt once per pressure episode, even after a tab switch.
+    if s.shared.enabled && !s.shared.unavailable &&
+        (s.shared.load.thermal>=2 || s.shared.load.ram_mib<1536 || s.shared.load.disk_mib<2048) {
+        if s.shared.pilot.stage!="pressure" {
+            s.shared.pilot=PilotCuts {stage:"pressure"}
+            s.shared.cancel=true
+            s.dirty=true
+        }
+        return
+    }
+    if s.shared.pilot.stage=="pressure" {s.shared.pilot=PilotCuts {}}
+    if s.shared.pilot.ticket!=0 && !pilot_bound(s) {s.shared.pilot=PilotCuts {};s.dirty=true}
+    if !pilot_enabled(s) || s.shared.cancel || !shared_record(s) {return}
+    let .Some(t)=pilot_trim(s.media) else {return}
+    let a=s.shared.pilot
+    let now=now_ms()
+    if a.stage=="checking" || (a.stage=="ready" && now>=a.last_check+500) {
+        if !pilot_anchors(a.cuts,a.request.trim,a.request.frames) || !pilot_current(a.request) {pilot_block(mut s);return}
+        if a.stage=="checking" {s.dirty=true}
+        s.shared.pilot.stage="ready"
+        s.shared.pilot.last_check=now
+        return
+    }
+    if a.stage=="pending" && now>a.last_check+5000 {pilot_block(mut s);return}
+    if a.ticket!=0 || s.media.busy || s.media.need || s.media.playing || s.shared.active.id!=0 ||
+        s.media.selects.open || s.media.log_open || s.media.browse || s.queued_export || s.batch.id!=0 {return}
+    let .Some(req)=pilot_request(s.media,t) else {return}
+    let ticket=s.serial+1
+    let job=RangeTask {id:ticket,rev:s.media.cut.revision,session:s.shared.session,first:t,queued:now,
+        pilot:.Some(req.clone())}
+    if jobs.try_send(move job) is .Err {return}
+    s.serial=ticket
+    s.shared.pilot=PilotCuts {ticket,session:s.shared.session,rev:s.media.cut.revision,
+        request:move req,stage:"pending",last_check:now}
+    s.dirty=true
+}
+
+priv fn pilot_jump(mut s:Studio,i:u64) needs {std.sys.Fs} {
+    if !pilot_visible(s) || i>=s.shared.pilot.cuts.len() {return}
+    if !pilot_current(s.shared.pilot.request) {pilot_block(mut s);return}
+    let f=s.shared.pilot.cuts[i]
+    media_seek(mut s.media,f)
+}
+
+priv fn pilot_nav_mode(width:f32) -> u64 {
+    if width<648.0 {0} else if width<816.0 {1} else {2}
+}
+
+priv fn pilot_nav(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let a=s.shared.pilot
+    let y=r.y+r.h-22.0
+    let mode=pilot_nav_mode(r.w)
+    if mode==0 || !pilot_visible(s) {return}
+    let x=r.x+r.w-214.0
+    if a.cuts.is_empty() {
+        txt(mut sh,"No cuts",r.x+r.w-102.0,y,92.0,12.0,SOFT,2)
+        return
+    }
+    if mode==2 {txt(mut sh,"Helios cuts",x,y,88.0,12.0,GOLD,2)}
+    for i in 0..a.cuts.len() {
+        let frame=a.cuts[i]
+        button(mut sh,mut m,rr(x+81.0+59.0*i.to_f32(),y-12.0,54.0,24.0),"f$frame",
+            "media-pilot-cut",i,s.media.frame==frame,"Jump to cut · Verified Helios index saved on this Mac")
+    }
+}
+
+priv fn pilot_marks(s:Studio,mut sh:ui.Window,r:ui.Rect) {
+    if !pilot_visible(s) {return}
+    let from=s.media.first
+    let span=media_span(s.media)
+    for f in s.shared.pilot.cuts {
+        if f<from || f-from>=span {continue}
+        let x=r.x+122.0+(f-from).to_f32()*(r.w-144.0)/span.to_f32()
+        let y=r.y+66.0
+        tri(mut sh,x-4.0,y,x+4.0,y,x,y+7.0,GOLD)
+    }
+}

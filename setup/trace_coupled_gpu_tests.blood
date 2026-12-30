@@ -1,0 +1,44 @@
+namespace setup
+
+test "Coupled GPU stage avoids a second thermal pass on an exterior ray" {
+    let path="if(hasFire && inside==none) {"
+    let pane=r#"if(hasFire) {
+            let v=flame(s.r,s.h.t,time,draw(n,k+5u),
+            let v=coldSegment(s.r,s.h.t,time,n,i,pitch,incoming+walked*pitch,select(vec3f(1),share,s.pdf>0.));"#
+    coupled_gpu_routes(mut path,mut pane)?
+    assert path.contains("if(hasFire && !hasCold && inside==none)")
+    assert pane.contains("if(hasFire && (!hasCold || !exterior))")
+    assert pane.contains("mixedSegment(s.r,s.h.t,time,n,i,depth,pitch,incoming+walked*pitch,")
+    assert pane.split("coldSegment(").len()==2
+    assert (try coupled_gpu_routes(mut path,mut pane)).is_err()
+}
+
+test "Coupled GPU shadows are reciprocal and retain the independent visibility gates" {
+    let pane=r#"        if(peak(E)>0.) {sum+=E*coldPhase(dot(rd,to),g,coldTau(ray,dist));}
+        if(peak(sky)>0.) {sum+=sky*exp(-.55*coldTau(ray,far));}"#
+    let thermal="    let vis=visibilityFrom(ray,dist,time,start,0u);"
+    coupled_gpu_shadows(mut pane,mut thermal)?
+    assert pane.contains("E*=soot(ray,dist,time,.5)")
+    assert pane.contains("sky*=soot(ray,far,time,.5)")
+    assert thermal.contains("vis=visibilityFrom(ray,dist,time,start,0u)")
+    assert thermal.contains("if(hasCold && peak(vis)>0.) {vis*=exp(-coldTau(ray,dist));}")
+    assert (try coupled_gpu_shadows(mut pane,mut thermal)).is_err()
+}
+
+test "Coupled GPU adapter refuses drift in Metal density units or thermal span" {
+    let metal="float sigma = cv.a+cc.a; light += T * (l0 * absorb + cv.rgb * spanInt);"
+    let density=r#"        let fp=tm*pitch+width;
+        coeff+=a*o.base.xyz;
+        if(sigma<=1.e-6) {continue;}
+        incident=coldIncident(p,r.d,time,g);
+        let l0=coeff*incident/sigma;"#
+    let thermal="        let tau0=ds*v.w;\n        radiance+=e*(tr*span);"
+    let shader=coupled_gpu_march(density,thermal,metal)?
+    assert shader.contains("let tau0=ds*sigma;")
+    assert shader.contains("return vec4f(coeff*(*cache).incoming,sigma)")
+    assert shader.contains("light+=e*(T*span);")
+    assert shader.contains("if(!hot && !cold) {tc=stop;continue;}")
+    assert (try coupled_gpu_march(density,thermal,"")).is_err()
+    assert (try coupled_gpu_march(density,"",metal)).is_err()
+    assert (try coupled_gpu_march(density.replace("incident=","stale="),thermal,metal)).is_err()
+}

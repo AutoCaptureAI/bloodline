@@ -1,0 +1,13 @@
+namespace studio
+pub fn enter_root() -> bool needs {FolderHost,std.sys.Process,std.sys.Fs} {
+    let root=std.path.parent_in(std.path.host_flavor(),std.sys.Process.self_path() ?? "") ?? ""
+    if root.ends_with("/Contents/MacOS") {
+        if !root.ends_with("/Bloodline.app/Contents/MacOS") {return false}
+        root=std.sys.Fs.resolve("$root/../../../Bloodline") ?? ""
+        if root.is_empty() || (preview_text("$root/.shared-profile",4096) ?? "")!=root {return false}
+    }
+    if root!="" && (std.sys.Fs.exists("$root/assets/library.tsv") ?? false) {
+        return mac_enter(root)
+    }
+    false
+}

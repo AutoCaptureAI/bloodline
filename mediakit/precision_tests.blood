@@ -1,0 +1,157 @@
+namespace mediakit
+
+priv fn trim_fixture() -> Version fails {std.sys.IoError} {
+    let cut=MediaCut {revision:17,rate:24000,scale:1001,frames:30,width:320,height:180,clips:[
+        MediaClip {id:"one",frames:10,offset:3,source_frames:20,audio:true}
+        MediaClip {id:"two",at:10,frames:10,offset:5,source_frames:19,audio:true}
+        MediaClip {id:"three",at:20,frames:10,offset:4,source_frames:23,audio:true}
+        MediaClip {id:"A",layer:4,frames:10,offset:7,source_frames:24,video:false,audio:true}
+        MediaClip {id:"B",layer:4,at:10,frames:10,offset:13,source_frames:25,video:false,audio:true,gain:80}
+        MediaClip {id:"C",layer:4,at:20,frames:10,offset:10,source_frames:22,video:false,audio:true}
+        MediaClip {id:"mastercam_52",layer:6,frames:30,offset:20,source_frames:55,audio:true,video:false}
+        MediaClip {id:"part_r18_6",layer:8,at:10,frames:3,source_frames:3}
+        MediaClip {id:"detail",layer:8,at:18,frames:4,offset:2,source_frames:6}
+    ]}
+    pack_timeline(mut cut)?
+    Version {rev:17,info:move cut}
+}
+
+priv fn trim_job(op:str,delta:i64=0,paired:u64=0) -> Job {
+    Job {op:op.clone(),seq:18,delta,revision:17,rate:48000,scale:2002,frame:13,clip_id:"two",value:paired}
+}
+
+test "source handles use complete timeline frames, not rounded seconds or the source's native frame count" {
+    assert source_capacity("1001/24000",24000,1001)==1
+    assert source_capacity("1000999/24000000",24000,1001)==0
+    assert source_capacity("1001",30000,1001)==30000
+    assert source_capacity("3600",30000,1001)==107892
+    assert source_capacity("5000000000000000000/5000000000000000000",60,1)==60
+    assert source_capacity("18446744073709551615",24,1)==0
+    assert source_capacity("1/18446744073709551615",1,1001)==0
+    for text in ["","0","0/1","2/0","-3","4/2/2","2.5"] {assert source_capacity(text,24,1)==0}
+    let src=r#"{"e":{"video":true,"audio":true,"path":"/Volumes/Roll/a.mov","rate":"60","frames":60,"seconds":"1"}}"#
+    let row=r#"{"id":"event","src":"e","track":0,"at":0,"in":3,"duration":12}"#
+    let c=read_clip(std.json.Cursor.new(row),std.json.Cursor.new(src),320,180,24000,1001)?
+    assert c.source_frames==23 && c.offset==3 && c.audio && c.video
+}
+
+test "roll returns the outgoing frame and preserves the incoming source out at both limits" {
+    let v=trim_fixture()?
+    for delta in [-4i64,-1,1,4] {
+        let j=trim_job("roll",delta)
+        let (ops,focus)=precision_edit(v,j)?
+        let op=std.json.Cursor.new(ops).index(0)?
+        assert op.field("op")?.as_str()?=="roll" && op.field("delta")?.as_i64()?==delta
+        assert op.field("left")?.as_str()?=="two" && op.field("right")?.as_str()?=="three"
+        assert focus==(19i64+delta).to_u64()
+        let next=v.info.clone()
+        next.frame=focus
+        next.clips[1].frames=(10i64+delta).to_u64()
+        next.clips[2].at=focus+1
+        next.clips[2].offset=(4i64+delta).to_u64()
+        next.clips[2].frames=(10i64-delta).to_u64()
+        verify_precision(v.info,next,j)?
+        next.clips[6].offset+=1
+        assert (try verify_precision(v.info,next,j)).is_err()
+    }
+    for delta in [-5i64,0,5] {assert (try precision_edit(v,trim_job("roll",delta))).is_err()}
+}
+
+test "coupled slip respects the shorter audio handle and does not change unrelated sound" {
+    let v=trim_fixture()?
+    let j=trim_job("slip",2,4)
+    let (ops,focus)=precision_edit(v,j)?
+    assert focus==13
+    assert ops==r#"[{"op":"slip","id":"two","delta":2},{"op":"slip","id":"B","delta":2}]"#
+    let next=v.info.clone()
+    next.frame=13
+    next.clips[1].offset=7
+    next.clips[4].offset=15
+    verify_precision(v.info,next,j)?
+    next.clips[4].offset=13
+    assert (try verify_precision(v.info,next,j)).is_err()
+    assert (try precision_edit(v,trim_job("slip",3,4))).is_err()
+    assert precision_edit(v,trim_job("slip",4))?.1==13
+    assert precision_edit(v,trim_job("slip",-5,4))?.1==13
+    assert (try precision_edit(v,trim_job("slip",-6,4))).is_err()
+    assert (try precision_edit(v,trim_job("slip",1,6))).is_err()
+    assert (try precision_edit(v,trim_job("slip",1,8))).is_err()
+}
+
+test "slide keeps source and duration fixed while coupled picture and audio neighbors absorb signed deltas" {
+    let v=trim_fixture()?
+    for d in [-4i64,1,7] {
+        let job=trim_job("slide",d,4)
+        let (ops,focus)=precision_edit(v,job)?
+        assert focus==(13i64+d).to_u64()
+        assert ops.contains("\"op\":\"slide\",\"id\":\"two\"") && ops.contains("\"op\":\"slide\",\"id\":\"B\"")
+        let next=v.info.clone()
+        next.frame=focus
+        for i in [0u64,3] {
+            next.clips[i].frames=(10i64+d).to_u64()
+            next.clips[i+1].at=(10i64+d).to_u64()
+            next.clips[i+2].at=(20i64+d).to_u64()
+            next.clips[i+2].frames=(10i64-d).to_u64()
+            next.clips[i+2].offset=(v.info.clips[i+2].offset.to_i64()+d).to_u64()
+        }
+        verify_precision(v.info,next,job)?
+        next.clips[1].offset+=1
+        assert (try verify_precision(v.info,next,job)).is_err()
+    }
+    assert (try precision_edit(v,trim_job("slide",8))).is_err()
+    v.info.clips[5].frames-=1
+    assert (try precision_edit(v,trim_job("roll",1,4))).is_err()
+    assert (try precision_edit(v,trim_job("slide",1,4))).is_err()
+    assert precision_edit(v,trim_job("slide",1))?.1==14
+}
+
+test "ripple in and out lift the same half-open range from every layer and retain the source before and after it" {
+    let v=trim_fixture()?
+    v.info.clips[7].id="mastercam_part_r18_6"
+    for op in ["ripple-in","ripple-out"] {
+        let j=trim_job(op)
+        let (ops,focus)=precision_edit(v,j)?
+        let head=op=="ripple-in"
+        let start=if head {10u64} else {14u64}
+        let end=if head {13u64} else {20u64}
+        assert focus==if head {10u64} else {13u64}
+        let split=std.json.Cursor.new(ops).index(2)?
+        assert split.field("op")?.as_str()?=="lift" && split.field("track")?.as_u64()?==6
+        assert split.field("start")?.as_u64()?==start && split.field("end")?.as_u64()?==end
+        assert split.field("right_id")?.as_str()?=="mastercam_part_r18_6_1"
+        let plan=precision_plan(v.info,j)?
+        assert plan.frames==30-(end-start) && plan.ops.len()==4
+        let next=MediaCut {frames:plan.frames,frame:focus,rate:24000,scale:1001,width:320,height:180,clips:plan.clips.clone()}
+        pack_timeline(mut next)?
+        verify_precision(v.info,next,j)?
+        assert next.clips[6].frames==start && next.clips[6].offset==20
+        assert next.clips[7].at==start && next.clips[7].offset==20+end
+        assert next.clips[7].frames==30-end && next.clips[7].id=="mastercam_part_r18_6_1"
+        assert next.clips[4].offset-next.clips[1].offset==8
+        assert next.clips[4].frames==next.clips[1].frames && next.clips[5].at==next.clips[2].at
+        if head {
+            assert next.clips.len()==9 && next.clips[8].id=="detail" && next.clips[8].at==15
+        } else {
+            assert next.clips.len()==10 && next.clips[9].at==14 && next.clips[9].offset==4 && next.clips[9].frames==2
+        }
+    }
+}
+
+test "precision requests reject stale identities, clocks, gaps, bad deltas, empty trims and missing handles" {
+    let v=trim_fixture()?
+    let j=trim_job("roll",1)
+    for bad in [
+        Job {revision:0,..j.clone()},Job {revision:16,..j.clone()},Job {clip_id:"one",..j.clone()},
+        Job {scale:0,..j.clone()},Job {rate:0,..j.clone()},Job {rate:24,scale:1,..j.clone()},
+        Job {rate:std.u64.MAX,..j.clone()},Job {frame:30,..j.clone()},Job {frame:20,clip_id:"three",..j.clone()},
+        Job {op:"slide",frame:0,clip_id:"one",..j.clone()},Job {op:"invalid",..j.clone()},
+        Job {delta:std.i64.MIN,..j.clone()},Job {delta:std.i64.MAX,..j.clone()},
+        Job {delta:10,..j.clone()},Job {delta: -10,..j.clone()},Job {value:3,..j.clone()},
+        Job {layer:8,frame:10,clip_id:"part_r18_6",..j.clone()},
+        Job {op:"ripple-in",..j.clone()},Job {op:"ripple-in",delta:0,frame:10,..j.clone()},
+        Job {op:"ripple-out",delta:0,frame:19,..j.clone()},Job {op:"ripple-in",delta:0,layer:4,clip_id:"B",..j.clone()}
+    ] {assert (try precision_edit(v,bad)).is_err()}
+    v.info.clips[1].source_frames=0
+    assert (try precision_edit(v,j)).is_err()
+    assert (try precision_edit(v,trim_job("slip",1))).is_err()
+}

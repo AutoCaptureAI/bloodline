@@ -1,0 +1,90 @@
+namespace studio
+
+test "narration leaves old projects unchanged and survives Blood project and module round trips" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        let prior = project_source(p)
+        assert !prior.contains("narration:") && !prior.contains("voice_off:")
+        let .Some(legacy) = parse_project(prior) else { assert false; return }
+        assert project_source(legacy) == prior
+        let plain = std.json.decode<Shot>("{\"name\":\"Old shot\"}")?
+        assert plain.narration == 0 && !plain.voice_off
+        p.shots[0].narration = 1
+        p.shots[1].narration = 1728
+        p.shots[1].voice_off = true
+        p.shots[1].stage = StagePlan { parts: [Part {}] }
+        assert valid_project(p)
+        let src = project_source(p)
+        assert src.contains("narration: 1,") && src.contains("voice_off: true,")
+        assert save_project(p)
+        let .Some(restored) = load_project(p.name) else { assert false; return }
+        assert std.json.encode(restored) == std.json.encode(p)
+        assert project_source(restored) == src
+        let .Some(id) = mod_capture(p.shots[1]) else { assert false; return }
+        let .Some(entry) = mod_read(id, false) else { assert false; return }
+        assert entry.shot.narration == 1728 && entry.shot.voice_off
+        for invalid in ["-1", "1729", "18446744073709551615", "read()", "false"] {
+            assert parse_project(src.replace("narration: 1,", "narration: $invalid,")).is_none()
+        }
+        assert parse_project(src.replace("narration: 1,", "narration: 1,\nnarration: 2,")).is_none()
+        assert parse_project(src.replace("voice_off: true,", "voice_off: 1,")).is_none()
+        p.shots[0].narration = 1729
+        assert !valid_project(p) && !save_project(p)
+        p.shots[0].narration = std.u64.MAX
+        assert !valid_project(p)
+    }
+}
+
+test "narration follows source frames across split trim and duplication" {
+    let p = Project { shots: [Shot { narration: 241, offset: 10, frames: 100, voice_off: true }] }
+    assert edit(mut p, 0, 36, "split") == 1
+    for f in 0..100u64 {
+        let i = locate(p, f)
+        let s = p.shots[i]
+        assert s.narration == 241 && s.voice_off
+        let master = s.narration - 1 + s.offset + (f - start_frame(p, i))
+        assert master == 250 + f
+    }
+    assert edit(mut p, 1, 49, "trim_in") == 1
+    assert edit(mut p, 1, 60, "trim_out") == 1
+    assert p.shots[1].offset == 59 && p.shots[1].narration == 241
+    assert edit(mut p, 1, 36, "duplicate") == 2
+    assert p.shots[2].offset == 59 && p.shots[2].narration == 241 && p.shots[2].voice_off
+    assert edit(mut p, 2, 0, "add") == 3
+    assert p.shots[3].narration == 0 && !p.shots[3].voice_off
+}
+
+test "narration toggle has independent undo and survives reset" {
+    let s = Studio { project: Project { shots: [Shot { narration: 120, volume: 64.0 }] }, frame: 0 }
+    shot_action(mut s, "voice", 0)
+    assert s.project.shots[0].voice_off && !s.project.shots[0].muted && s.project.shots[0].volume == 64.0
+    history(mut s, false)
+    assert !s.project.shots[0].voice_off
+    history(mut s, true)
+    shot_action(mut s, "reset", 0)
+    assert s.project.shots[0].narration == 120 && s.project.shots[0].voice_off
+    shot_action(mut s, "mute", 0)
+    shot_action(mut s, "voice", 0)
+    assert !s.project.shots[0].voice_off && s.project.shots[0].muted
+    let untouched = Studio { project: initial() }
+    shot_action(mut untouched, "voice", 0)
+    assert untouched.undo.is_empty() && !untouched.project.shots[0].voice_off
+}
+
+test "narration changes through local direction leave the sound bed and unvoiced shots alone" {
+    let p = initial()
+    p.shots[0].narration = 73
+    let _ = direct(mut p, 0, "Mute narration on all shots")
+    assert p.shots[0].voice_off && !p.shots[0].muted
+    assert !p.shots[1].voice_off && !p.shots[1].muted
+    let _ = direct(mut p, 0, "Switch to Orbit then make it colder")
+    assert p.shots[0].scene == "orbit" && p.shots[0].narration == 73 && p.shots[0].voice_off
+    let _ = direct(mut p, 0, "Restore narration")
+    assert !p.shots[0].voice_off && !p.shots[0].muted
+    let _ = direct(mut p, 0, "Remove the voice-over from this shot")
+    assert p.shots.len() == 3 && p.shots[0].voice_off
+    let _ = direct(mut p, 0, "VO on")
+    assert !p.shots[0].voice_off
+    let _ = direct(mut p, 0, "Mute shot 1")
+    assert p.shots[0].muted && !p.shots[0].voice_off
+}

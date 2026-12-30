@@ -1,0 +1,136 @@
+namespace helios
+
+priv fn take_root(slug:str,id:u64) -> str {"exports/$slug-take-$id"}
+
+priv fn take_parents(root:str,name:str,create:bool) needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    let parts=name.split("/")
+    let folder=root.clone()
+    for i in 0..parts.len()-1 {
+        folder.push("/${parts[i]}")
+        if create && !std.sys.Fs.exists(folder)? {std.sys.Fs.create_dir_mode(folder,448)?}
+        if std.sys.Fs.lstat(folder)?.kind!=.Dir {fail problem("Asset directory changed")}
+    }
+}
+
+// The same check runs before publication and again in the local renderer.
+// Every file has a role. The bundle never contains an executable.
+priv fn take_check(m:TakeManifest,root:str,full:bool) -> Vec<str>
+    needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    if take_key(m)?!=m.key || std.sys.Fs.lstat(root)?.kind!=.Dir ||
+        std.sys.Fs.lstat("$root/engine")?.kind!=.Dir {fail problem("Invalid packaged take")}
+    let src=take_text("$root/film.blood")?
+    if fingerprint(src)!=m.source {fail problem("Packaged source changed")}
+    let names=take_names(m.slug,src)?
+    if names.len()!=m.assets.len() {fail problem("Incomplete asset list")}
+    let stamps:Vec<str>=[]
+    let left=268435456u64
+    for i in 0..names.len() {
+        let a=m.assets[i]
+        let name=a.name
+        if name!=names[i] {fail problem("Mismatched asset name")}
+        take_parents(".",name,false)?
+        take_parents(root,name,false)?
+        let live=source_stamp(name)?
+        let copy=source_stamp("$root/$name")?
+        let size=std.sys.Fs.lstat(name)?.len
+        if size>left || std.sys.Fs.lstat("$root/$name")?.len!=size ||
+            (full && (identify(name)?!=a.hash || identify("$root/$name")?!=a.hash)) ||
+            source_stamp(name)?!=live || source_stamp("$root/$name")?!=copy {fail problem("Asset changed · $name")}
+        left-=size
+        stamps.push(live.clone())
+    }
+    move stamps
+}
+
+priv fn take_command(slug:str,root:str,sets:Vec<str>,move args:Vec<str>,t:Tools) -> std.sys.Command
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let cmd=std.sys.command(std.sys.Fs.resolve("native/$slug/film")?)
+    for pair in sets {args.push("--set");args.push(pair.clone())}
+    cmd.args=move args
+    cmd.cwd=std.sys.Fs.resolve("$root/engine")?
+    let env=t.environment.clone()
+    env.push("BLOODSHOT_ROOT=${cmd.cwd}")
+    env.push("BLOODSHOT_TRACE=auto")
+    env.push("BLOOD_THREADS=2")
+    cmd.env=.Some(move env)
+    cmd.timeout_ns=120000000000
+    move cmd
+}
+
+priv fn take_run(move cmd:std.sys.Command) -> str needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let out=std.sys.Process.run_status(cmd)?
+    if out.timed_out || out.status!=(std.sys.Exit.Code {code:0}) {
+        std.sys.Stdio.eprintln(out.stderr)
+        fail problem("Bloodshot could not evaluate this take")
+    }
+    out.stdout.clone()
+}
+
+priv fn take_frames(text:str) -> u64 fails {std.json.Bad} {
+    let doc=std.json.Cursor.new(text)
+    if !doc.field("clean")?.as_bool()? || doc.field("findings")?.field("total")?.as_u64()?!=0 {return 0}
+    doc.field("frames")?.as_u64()?
+}
+
+priv fn take_verify(slug:str,root:str,sets:Vec<str>,t:Tools) -> u64
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let opts:Vec<str>=["--size","1920x1080","--fps","60","--scale","1","--lint","--json"]
+    let cmd=take_command(slug,root,sets,move opts,t)?
+    let frames=take_frames(take_run(move cmd)?) ?? 0
+    if frames==0 || frames>90000 {fail problem("Expected a CLEAN take of 1–90000 frames at 1080p60")}
+    frames
+}
+
+priv fn take_prepare(id:u64) needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,Error} {
+    let dir=".runtime/take-$id"
+    if id==0 || std.sys.Fs.lstat(".runtime")?.kind!=.Dir || std.sys.Fs.lstat(dir)?.kind!=.Dir {
+        fail problem("Invalid preparation directory")
+    }
+    let file="$dir/request"
+    let request=take_text(file,32768)?
+    let p=std.json.decode<TakeRequest>(request) ?? fail problem("Unreadable take request")
+    let src=take_build(p.slug,p.binary)?
+    if fingerprint(src)!=p.source || !take_args(p.sets) {fail problem("Source or controls changed")}
+    // A previous export is only a hint. Revalidate the whole package,
+    // then run normal Bloodshot verification again before reusing it.
+    let prior:Option<TakeReceipt>=try take_previous(p)
+    if prior is .Some(previous) {
+        let root=take_root(p.slug,previous.reused)
+        if take_text(file,32768)?!=request || take_build(p.slug,p.binary)?!=src {fail problem("Selection changed")}
+        let frames=take_verify(p.slug,root,p.sets,tools()?)?
+        let checked=take_previous(p)?
+        if frames!=previous.take.frames || checked.reused!=previous.reused || checked.take.key!=previous.take.key ||
+            take_text(file,32768)?!=request || take_build(p.slug,p.binary)?!=src {fail problem("Package changed")}
+        std.sys.Fs.write_atomic("$dir/ready",std.json.encode(checked))?
+        return
+    }
+    let names=take_names(p.slug,src)?
+    let root="$dir/bundle"
+    std.sys.Fs.create_dir_mode(root,448)?
+    std.sys.Fs.create_dir_mode("$root/engine",448)?
+    std.sys.Fs.write_atomic("$root/film.blood",src)?
+    let assets:Vec<TakeAsset>=[]
+    let left=268435456u64
+    for name in names {
+        if take_text(file,32768)?!=request {fail problem("Preparation withdrawn")}
+        take_parents(".",name,false)?
+        take_parents(root,name,true)?
+        let st=std.sys.Fs.lstat(name)?
+        if st.kind!=.File || st.len==0 || st.len>left {fail problem("Use up to 256 MiB of regular asset files")}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(name,st.len)?
+        if bytes.len()!=st.len {fail problem("Asset changed")}
+        std.sys.Fs.write_atomic("$root/$name",bytes.view_of())?
+        left-=bytes.len()
+        assets.push(TakeAsset {name:name.clone(),hash:fingerprint(bytes.view_of())})
+    }
+    if take_text(file,32768)?!=request || take_build(p.slug,p.binary)?!=src {fail problem("Selection changed")}
+    let frames=take_verify(p.slug,root,p.sets,tools()?)?
+    let m=TakeManifest {version:2,slug:p.slug.clone(),source:p.source.clone(),frames,sets:p.sets.clone(),
+        assets:move assets,key:""}
+    m.key=take_key(m)?
+    let stamps=take_check(m,root,true)?
+    if take_text(file,32768)?!=request || take_build(p.slug,p.binary)?!=src {fail problem("Selection changed")}
+    std.sys.Fs.write_atomic("$root/take.json",std.json.encode(m))?
+    std.sys.Fs.write_atomic("$dir/ready",std.json.encode(TakeReceipt {take:move m,stamps:move stamps,binary:p.binary.clone()}))?
+}

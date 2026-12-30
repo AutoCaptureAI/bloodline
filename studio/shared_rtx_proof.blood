@@ -1,0 +1,99 @@
+namespace studio
+
+priv fn rtx_proof_digest(path:str) -> str needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlockNoFollow) else {return ""}
+    defer std.sys.close_quiet(move fd)
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else {return ""}
+    if st.kind!=.File || st.len!=177907565 || st.nlink!=1 {return ""}
+    let hash=std.crypto.Sha256.new()
+    let offset=0u64
+    while offset<st.len {
+        let chunk=std.bytes.Bytes.new()
+        let n=std.num.min(1048576,st.len-offset)
+        if (std.sys.Fs.read_at(fd,offset,n,mut chunk) ?? 0)!=n {return ""}
+        hash.update(chunk.view_of())
+        offset+=n
+    }
+    let .Ok(post)=try std.sys.Fs.lstat(path) else {return ""}
+    if st!=post {return ""}
+    std.enc.hex_32(hash.finish())
+}
+
+// One live MediaKit process for each normal open. There is no pairing
+// helper here. This drives the same action IDs that the Deliver panel sends.
+priv fn rtx_delivery_proof() -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"RTX delivery QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    s.show_media=true
+    let project_before=std.json.encode(s.project)
+    if !clarity_shortcut(s) || !proof_step(mut s,mut sh,"media-clarity-max") {return 3}
+    let admitted=s.media.cut.rtx_profiles
+    let profile=if rtx_available(admitted,10) {10u64} else {9u64}
+    std.sys.Stdio.eprintln("RTX loaded profile mask $admitted, 33 cuts expected, ${s.media.cut.clips.len()} seen")
+    if !rtx_available(admitted,profile) || !rtx_unchanged(s.media) {return 4}
+    if !proof_step(mut s,mut sh,"media-scrub",1) || !proof_step(mut s,mut sh,"media-split") {return 5}
+    if s.media.cut.rtx_profiles!=0 || s.media.cut.clips.len()!=34 {return 6}
+    media_action(mut s,mut sh,"media-deliver",0)
+    media_action(mut s,mut sh,"media-rtx-panel",0)
+    s.shared.load=shared_local_load()
+    s.shared.sample_at=now_ms()+700
+    let before=s.media.seq
+    media_action(mut s,mut sh,"media-rtx-export",profile)
+    if s.media.busy || s.media.seq!=before || s.media.rtx.note=="" {return 7}
+    std.sys.Stdio.eprintln("RTX modified revision refused before dispatch")
+    s.focus="media-path"
+    s.input=clarity_open_source() ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || !rtx_unchanged(s.media) {return 8}
+    media_action(mut s,mut sh,"media-deliver",0)
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/rtx-delivery.png") {return 9}
+    media_action(mut s,mut sh,"media-rtx-panel",0)
+    s.shared.load=shared_local_load()
+    s.shared.sample_at=now_ms()+700
+    media_action(mut s,mut sh,"media-rtx-export",profile)
+    if !s.media.busy || s.media.op!="rtx-review" {
+        std.sys.Stdio.eprintln("RTX declined ${s.status}")
+        return 10
+    }
+    let cancelled=rtx_expected(s.media)
+    media_action(mut s,mut sh,"media-rtx-cancel",0)
+    let until=now_ms()+15000
+    while s.media.busy && now_ms()<until {
+        media_tick(mut s,mut sh)
+        std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+    }
+    if s.media.busy || s.media.err=="" || (std.sys.Fs.exists(cancelled) ?? true) ||
+        !s.media.rtx.saved.is_empty() || s.media.review_gate.owner!=0 {return 11}
+    std.sys.Stdio.eprintln("RTX cancelled without publication · ${s.media.err}")
+    s.shared.load=shared_local_load()
+    s.shared.sample_at=now_ms()+700
+    let begin=std.perf.now_ns()
+    if !proof_step(mut s,mut sh,"media-rtx-export",profile) {return 12}
+    let ns=std.perf.now_ns()-begin
+    let output=s.media.saved.clone()
+    if output!=rtx_expected(s.media) || s.media.rtx.saved!=output || !rtx_unchanged(s.media) {return 13}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/rtx-delivery-complete.png") {return 14}
+    let digest=rtx_proof_digest(output)
+    if digest!="c1b51b0bc4fe9c075069b99ac2c59931467a01a99cd32941a394b893f53691b4" ||
+        digest!=rtx_proof_digest("../fixtures/Review/Afterburn-RTX.mp4") {return 15}
+    let previous=s.media.id
+    s.shared.load=shared_local_load()
+    s.shared.sample_at=now_ms()+700
+    if !proof_step(mut s,mut sh,"media-rtx-open") || s.media.id==previous || s.media.frames!=2256 ||
+        s.media.cut.clips.len()!=1 || s.media.cut.rate!=24 || !s.media.cut.audio ||
+        s.media.path!=(std.sys.Fs.resolve(output) ?? "") || s.shared.helios.issued ||
+        project_before!=std.json.encode(s.project) {return 16}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/rtx-delivery-open.png") {return 17}
+    std.sys.Stdio.eprintln("Verified C$profile review · 2256 frames · 177907565 bytes · SHA-256 $digest · $ns ns")
+    let body="profile,verified_export_ns,bytes,sha256,modified_refused,cancelled,opened,lan_bytes,path\nC$profile,$ns,177907565,$digest,1,1,1,0,$output\n"
+    if !put_local("$PROOF_DIR/rtx-delivery.csv",body) {return 18}
+    0
+}

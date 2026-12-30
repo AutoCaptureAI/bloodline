@@ -1,0 +1,91 @@
+namespace studio
+
+test "a moving playhead admits future pictures only from the unchanged playback pass" {
+    let s=import_fixture()
+    s.media.playing=true
+    s.media.sound.muted=true
+    s.media.started=1000
+    s.media.base=2260
+    assert rolling_ready(s,Mouse {},1010)
+    let q=import_packet(s)
+    let a=Forecast {media:1,revision:31,origin:2280,session:s.shared.session,
+        rolling_start:1000,rolling_base:2260,plan:move q,sequence:s.media.seq}
+    assert rolling_matches(a,s.media,s.shared.session)
+    s.media.frame+=1
+    assert !rolling_matches(a,s.media,s.shared.session)
+    s.media.frame-=1
+    s.media.seq+=1
+    assert !rolling_matches(a,s.media,s.shared.session)
+    s.media.seq-=1
+    s.media.started+=1
+    assert !rolling_matches(a,s.media,s.shared.session)
+    s.media.started-=1
+    s.media.cut.revision+=1
+    assert !rolling_matches(a,s.media,s.shared.session)
+}
+
+test "rolling playback yields to scrubs, foreground seeks, power limits, pressure and audio setup" {
+    for n in 0..9u64 {
+        let s=import_fixture()
+        s.media.playing=true
+        s.media.started=1000
+        s.media.base=2200
+        s.media.sound.active=true
+        s.media.sound.muted=false
+        s.media.sound.mix="ready"
+        assert rolling_ready(s,Mouse {},1010)
+        assert !rolling_ready(s,Mouse {drag:"scrub"},1010)
+        if n==0 {s.media.sound.mix="preparing"}
+        if n==1 {s.shared.load.battery=true}
+        if n==2 {s.media.busy=true}
+        if n==3 {s.media.need=true}
+        if n==4 {s.shared.paused=true}
+        if n==5 {s.shared.load.thermal=1}
+        if n==6 {s.shared.load.ram_mib=3200}
+        if n==7 {s.queued_export=true}
+        if n==8 {s.shared.revoked=true}
+        assert !rolling_ready(s,Mouse {},1010)
+    }
+}
+
+test "rolling preview retains cut boundaries, recent frames and frequently visited frames at capacity" {
+    let s=import_fixture()
+    let c=move s.shared.footage
+    for i in 0..250u64 {c.items.push(FootageFrame {at:i,rgba:[],frequent:i==1})}
+    c.bytes=250*921600
+    rolling_room(mut c,220,258)
+    assert c.items.len()==226 && c.bytes==226*921600
+    assert forecast_contains(c,0) && forecast_contains(c,1) && !forecast_contains(c,2)
+    for i in 160..250u64 {assert forecast_contains(c,i)}
+}
+
+test "compute results never claim another source, frame range, job or backend" {
+    let r=ExchangeReply {state:"ready",stamp:"current",cuts:[4,39],encoder:"h264_nvenc",name:"review-42.mp4"}
+    assert exchange_accept(r,"current",40,42)
+    assert !exchange_accept(r,"previous",40,42)
+    assert !exchange_accept(r,"current",39,42)
+    assert !exchange_accept(r,"current",40,43)
+    r.cuts=[3,3]
+    assert !exchange_accept(r,"current",40,42)
+    r.cuts=[]
+    r.encoder="unknown"
+    assert !exchange_accept(r,"current",40,42)
+}
+
+test "worker scene suggestions only reprioritize uncached in-range seeks in the approved edit" {
+    let s=import_fixture()
+    let stamp=exchange_stamp(s.shared.footage.path,s.shared.footage.stamps[0])
+    s.exchange=Exchange {stamp,owner:s.media.id,revision:s.media.cut.revision,cuts:[10,80,2256,2315,2350,2501]}
+    s.shared.footage.items.push(FootageFrame {at:2315,rgba:[]})
+    assert exchange_hints(s,false)==[2350u64,2501]
+    assert exchange_hints(s,true)==[2256u64,80]
+    s.media.cut.revision+=1
+    assert exchange_hints(s,false).is_empty()
+}
+
+test "the folder picker never selects an empty choice, root or ambiguous location" {
+    assert exchange_folder_ok("/Volumes/Private/Helios Work")
+    for p in ["","/","relative","/Volumes/Q/..","/Volumes/../Movie","/Volumes/trailing ","/Volumes/line\nbreak"] {
+        assert !exchange_folder_ok(p)
+    }
+}

@@ -1,0 +1,11 @@
+namespace studio.agent
+test "Bloodshot operation proposals never start jobs and require explicit input names" {
+    let plan=r#"{"args":["frames","in/take.mp4","--at","0,20","--out","out/sheet.png"]}"#
+    let brief="Make a sheet from in/take.mp4"
+    assert proposal(plan,brief)?.starts_with("PLAN [")
+    assert (proposal(plan,"make a sheet") ?? "")==""
+    assert (proposal(plan,"use in/take.mp4.exe") ?? "")==""
+    for response in ["bad",r#"{"args":["sync"]}"#,r#"{"args":["project","init","/etc/passwd"]}"#,r#"{"args":["setup"]}"#] {
+        assert (proposal(response,brief) ?? "")==""
+    }
+}

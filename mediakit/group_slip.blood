@@ -1,0 +1,73 @@
+namespace mediakit
+
+// A nonempty list changes the meaning of this job. Never downgrade it to
+// a single slip, a preview, or an unrelated operation on a malformed list.
+priv fn validate_group_use(j:Job) fails {std.sys.IoError} {
+    if j.group_slide {validate_group_slide(j)?;return}
+    if j.slip_ids.is_empty() {return}
+    if j.op!="slip" || j.layer!=0 || j.slip_ids.len()<2 || j.slip_ids.len()>64 ||
+        !j.path.is_empty() || j.duration!=0 || j.seq<=j.revision || j.seq>=2_000_000_000 {
+        fail std.sys.io(.Invalid,"Select 2 to 64 consecutive picture clips for a group slip")
+    }
+    if j.delta==0 || j.delta< -10000 || j.delta>10000 {
+        fail std.sys.io(.Invalid,"Slip the group by 1 to 10000 frames in either direction")
+    }
+}
+
+priv fn group_slip_member(mut plan:PrecisionPlan,cut:MediaCut,j:Job,i:u64,picture:u64)
+    fails {std.sys.IoError} {
+    let c=cut.clips[i]
+    if !media_key(c.id) || (try checked_source(c)).is_err() {
+        fail std.sys.io(.Invalid,"Refresh the selected clips to verify their source ranges")
+    }
+    // Building this candidate never moves a live clip. The shared planner
+    // checks signed source bounds and appends one operation per member.
+    precision_track(mut plan,cut,j,i,picture) catch {
+        std.sys.IoError {..} => fail std.sys.io(.Invalid,"The group slip exceeds a picture or sound handle")
+    }
+}
+
+priv fn group_slip(mut plan:PrecisionPlan,cut:MediaCut,j:Job,cursor:u64) fails {std.sys.IoError} {
+    let count=j.slip_ids.len()
+    let position=for k in 0..count {
+        if j.slip_ids[k]==j.clip_id {break k}
+    } else {count}
+    if position==count || position>cursor {
+        fail std.sys.io(.Invalid,"Include the current picture clip in the selection")
+    }
+    let first=cursor-position
+    if count>cut.clips.len()-first {
+        fail std.sys.io(.Invalid,"Select consecutive picture clips in timeline order")
+    }
+
+    // pack_timeline sorts by layer and time. One audio lookup suffices for
+    // the whole range because every partner must touch the next exactly.
+    let start=cut.clips[first].at
+    let audio=if j.value==0 {0u64} else {precision_index(cut,j.value,start)?}
+    if j.value!=0 && count>cut.clips.len()-audio {
+        fail std.sys.io(.Invalid,"Select matching sound edits for the whole group")
+    }
+    let seen=Set.new<str>()
+    for c in cut.clips {
+        if !seen.insert(c.id.clone()) {fail std.sys.io(.Invalid,"The cut contains repeated clip IDs")}
+    }
+    if j.group_slide {group_slide(mut plan,cut,j,first,audio)?;return}
+    let at=start
+    for k in 0..count {
+        let i=first+k
+        let c=cut.clips[i]
+        if c.id!=j.slip_ids[k] || c.layer!=0 || !c.video || c.at!=at ||
+            c.at>=cut.frames || c.frames==0 || c.frames>cut.frames-c.at {
+            fail std.sys.io(.Invalid,"Select consecutive picture clips in timeline order")
+        }
+        group_slip_member(mut plan,cut,j,i,i)?
+        if j.value!=0 {
+            let sound=cut.clips[audio+k]
+            if sound.layer!=j.value || !sound.audio || sound.video || !same_span(c,sound) {
+                fail std.sys.io(.Invalid,"Match every sound boundary or turn off the audio link")
+            }
+            group_slip_member(mut plan,cut,j,audio+k,i)?
+        }
+        at+=c.frames
+    }
+}

@@ -1,0 +1,69 @@
+namespace studio
+
+priv fn rtx_fixture() -> Studio {
+    let s=clarity_fixture()
+    s.media.seq=7
+    s.media.deliver_open=true
+    s.media.cut.rtx_profiles=1
+    for i in 0..s.media.cut.clips.len() {s.media.cut.clips[i].audio=true}
+    s.media.rtx=RtxChoice {owner:s.media.id,revision:s.media.cut.revision,open:true}
+    s.shared.mode="Auto"
+    s.shared.load.disk_mib=2388
+    s.shared.load.sampled_ms=11
+    s.shared.sample_at=1700
+    move s
+}
+
+test "RTX delivery honors profile selection, edit identity, disk reserve and Shared limits" {
+    let valid=rtx_fixture()
+    assert rtx_issue(valid,9,1000)==""
+    assert rtx_issue(valid,10,1000)!="" && rtx_issue(valid,9,4001)!=""
+    assert rtx_available(3,9) && rtx_available(3,10) && !rtx_available(3,11) && !rtx_available(4,9)
+    for i in 0..20u64 {
+        let s=rtx_fixture()
+        if i==0 {s.media.cut.clips[7].gain=90}
+        if i==1 {s.media.cut.clips[3].audio=false}
+        if i==2 {s.media.cut.clips[1].frames+=1}
+        if i==3 {s.media.cut.revision+=1}
+        if i==4 {s.media.id+=1}
+        if i==5 {s.shared.load.disk_mib=2387}
+        if i==6 {s.shared.load.sampled_ms=0}
+        if i==7 {s.shared.mode="Windows Only"}
+        if i==8 {s.shared.mode="Mac Only"}
+        if i==9 {s.shared.revoked=true}
+        if i==10 {s.shared.simulation=true}
+        if i==11 {s.shared.paused=true}
+        if i==12 {s.shared.enabled=false}
+        if i==13 {s.shared.suspended=true}
+        if i==14 {s.media.rtx.open=false}
+        if i==15 {s.media.deliver_open=false}
+        if i==16 {s.media.director.review=true}
+        if i==17 {s.media.playing=true}
+        if i==18 {s.media.path="/unrelated/edit.json"}
+        if i==19 {s.media.busy=true}
+        assert rtx_issue(s,9,1000)!=""
+    }
+}
+
+test "RTX delivery keeps the ordinary Mac mailbox distinct and invalidates late replies" {
+    provide {std.sys.MemFs} {
+        let s=rtx_fixture()
+        std.sys.Fs.make_dir_all(media_dir(s.media.id))?
+        let path="${media_dir(s.media.id)}/request"
+        media_submit(mut s,"export")
+        let normal=std.json.decode<MediaJob>(read_local(path))?
+        assert normal.op=="export" && normal.path=="" && normal.value==0
+        s.media.busy=false
+        s.shared.sample_at=now_ms()+700
+        rtx_dispatch(mut s,9)
+        let j=std.json.decode<MediaJob>(read_local(path))?
+        assert j.op=="rtx-review" && j.value==9 && j.path=="" && j.review_epoch!=0 && j.seq==9
+        let expected=rtx_expected(s.media)
+        assert rtx_accept(s,expected)
+        assert !rtx_accept(s,"exports/other.mp4")
+        shared_control(mut s,"shared-purge",0)
+        sync_review_gate(mut s)
+        assert !rtx_accept(s,expected)
+        assert s.media.rtx.saved==""
+    }
+}

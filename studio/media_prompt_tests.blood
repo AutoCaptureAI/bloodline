@@ -1,0 +1,37 @@
+namespace studio
+
+test "media prompt preserves multiline paste, local text undo and the studio draft" {
+    let s=Studio {project:Project {},show_media:true,prompt:"Studio draft",input:"D:/clip.mp4",focus:"media-prompt"}
+    s.media=Media {id:4,frame:50,frames:91,director:MediaPrompt {open:true}}
+    insert_text(mut s,"Split here\r\nThen mute",0,true,false)
+    assert s.media.director.prompt=="Split here\nThen mute"
+    press_field(mut s,32,0)
+    insert_text(mut s,"🎬",600,true,false)
+    assert s.media.director.prompt=="Split here\nThen mute 🎬"
+    press_field(mut s,122,1)
+    assert s.media.director.prompt=="Split here\nThen mute "
+    press_field(mut s,97,1)
+    insert_text(mut s,"Summarize cut",700,true,false)
+    assert s.media.director.prompt=="Summarize cut"
+    assert s.prompt=="Studio draft" && s.input=="D:/clip.mp4"
+    assert s.media.frame==50 && !s.media.playing && s.media.queued.is_none()
+}
+
+test "media prompt scroll separates reply and composer and leaves the timeline alone" {
+    let s=Studio {project:Project {},show_media:true,prompt_scroll:19,chat_offset:8}
+    s.media.director.open=true
+    let m=Mouse {x:830.0,y:180.0,director_view:DirectorView {
+        box:rr(720.0,310.0,244.0,52.0),first:4,max_first:5,limit:7
+    }}
+    assert media_prompt_scroll(mut s,m,1000.0,660.0,-1)
+    assert s.media.director.scroll==3 && s.media.director.draft_scroll==0
+    m.y=320.0
+    assert media_prompt_scroll(mut s,m,1000.0,660.0,1)
+    assert s.media.director.scroll==3 && s.media.director.draft_scroll==3
+    m.y=541.0
+    assert !media_prompt_scroll(mut s,m,1000.0,660.0,-1)
+    m.x=300.0
+    m.y=210.0
+    assert !media_prompt_scroll(mut s,m,1000.0,660.0,-1)
+    assert s.chat_offset==8 && s.prompt_scroll==19
+}

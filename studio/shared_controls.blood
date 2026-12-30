@@ -1,0 +1,179 @@
+namespace studio
+
+priv fn range_mode(i:u64) -> str {
+    match i {0=>"Mac Only",1=>"Windows Only",2=>"Both",_=>"Auto"}
+}
+priv fn range_preset(i:u64) -> str {
+    match i {0=>"Quiet",1=>"Balanced",_=>"Maximum"}
+}
+priv fn fault_name(i:u64) -> str {
+    match i {1=>"delay",2=>"reject",3=>"disconnect",4=>"duplicate",5=>"corrupt",6=>"late",_=>""}
+}
+
+// Session-scoped on purpose. No persistent authorization, connection, or
+// change to the launch project. Disconnect and revoke invalidate queued work.
+priv fn shared_control(mut s:Studio,action:str,arg:u64) {
+    let lane=s.shared
+    if action=="shared-page" {s.shared.page=arg==1;return}
+    if action=="shared-c10" {
+        if arg==0 && helios_requestable(lane) {s.shared.helios.pending=true}
+        return
+    }
+    if s.poster.path.starts_with("verified/") {s.need_frame=true}
+    if action=="shared-enable" {
+        let page=lane.page
+        let on= !lane.enabled
+        let session=lane.helios.clone()
+        session.requested=false
+        session.pending=false
+        s.serial+=1
+        s.shared=PreviewLane {helios:move session,enabled:on,page,session:s.serial,cancel:true,revoked:lane.revoked,
+            audio_id:lane.audio_id,audio_rev:lane.audio_rev,
+            mode:if on {"Auto"} else {"Mac Only"},reason:if on {"Mac available"} else {"Disabled"}}
+        return
+    }
+    if !lane.enabled {return}
+    // Reselecting a lit button must not discard a healthy session.
+    if !lane.failed && !lane.suspended && !lane.unavailable &&
+        ((action=="shared-mode" && arg<4 && lane.mode==range_mode(arg)) ||
+        (action=="shared-preset" && arg<3 && lane.preset==range_preset(arg))) {return}
+    // A quick pause/resume or purge/seek can occur in the same event turn.
+    if action=="shared-pause" || action=="shared-purge" || action=="shared-cancel" ||
+        action=="shared-stop-link" {s.media.review_gate.retired=true}
+    if action=="shared-stop-link" {helios_stop(mut s.shared);return}
+    if action=="shared-cancel" || action=="shared-purge" || action=="shared-pause" ||
+        action=="shared-disconnect" || action=="shared-revoke" || action=="shared-test" {helios_stop(mut s.shared)}
+    let cancel=s.shared.active.id!=0 || s.shared.cancel || action=="shared-revoke" || action=="shared-disconnect"
+    if action=="shared-pause" {
+        s.shared.paused= !s.shared.paused
+        forecast_cancel(mut s.shared)
+        if s.shared.preset=="Maximum" {s.shared.footage.request=0}
+        s.shared.pilot=PilotCuts {}
+        s.shared.cancel=true
+        abort_range(mut s.shared)
+        s.shared.reason=if s.shared.paused {"Paused"} else {"Resumed"}
+        return
+    }
+    if action=="shared-cancel" {
+        forecast_cancel(mut s.shared)
+        if s.shared.preset=="Maximum" {s.shared.footage.request=0}
+        s.shared.pilot=PilotCuts {}
+        s.shared.cancel=true
+        abort_range(mut s.shared)
+        s.shared.suspended=true
+        s.shared.reason="Cancelled · seek to resume"
+        return
+    }
+    if action=="shared-purge" {
+        s.shared.cancel=true
+        abort_range(mut s.shared)
+        purge_units(mut s.shared)
+        s.shared.suspended=true
+        s.shared.reason="Cache cleared · seek to resume"
+        return
+    }
+    if action=="shared-mode" && arg<4 {s.shared.mode=range_mode(arg)}
+    else if action=="shared-preset" && arg<3 {s.shared.preset=range_preset(arg)}
+    else if action=="shared-test" && !s.shared.revoked {
+        s.shared.simulation= !s.shared.simulation
+        if s.shared.simulation && s.shared.mode=="Mac Only" {s.shared.mode="Both"}
+    } else if action=="shared-fault" && arg<7 && s.shared.simulation {
+        s.shared.fault=fault_name(arg)
+    } else if action=="shared-disconnect" || action=="shared-revoke" {
+        s.shared.peer=.None
+        s.shared.simulation=false
+        if action=="shared-revoke" {s.shared.revoked=true}
+    } else {return}
+    if !s.shared.simulation {s.shared.fault=""}
+    abort_range(mut s.shared)
+    s.shared.suspended=false
+    s.shared.cancel=cancel
+    s.serial+=1
+    s.shared.session=s.serial
+    s.shared.reason=if s.shared.revoked {"Test peer revoked"} else if s.shared.simulation {"Offline test ready"}
+        else if s.shared.mode=="Windows Only" {"No paired node · choose Mac Only"} else {"Local preview ready"}
+    purge_units(mut s.shared)
+}
+
+priv fn usage(value:u64) -> str {if value>100 {"—"} else {"$value%"}}
+
+priv fn shared_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    fill(mut sh,r,BASE)
+    let w=std.num.min(920.0,r.w-64.0)
+    let x=r.x+(r.w-w)*0.5
+    let y=r.y+(r.h-560.0)*0.5
+    let l=x+26.0
+    let row=w-52.0
+    let lane=s.shared
+    let on=lane.enabled
+    surface(mut sh,rr(x,y,w,560.0),PANEL,14.0,LINE)
+    txt(mut sh,"Shared computing",l,y+36.0,340.0,23.0,INK,3)
+    for i in 0..3u64 {
+        let section=match i {0=>"Mac previews",1=>"Helios jobs",_=>"Folder queue"}
+        let label=if (s.quiet.id!=0 && i==1) || (s.exchange.ticket!=0 && ((s.exchange.link!=0 && i==1) || (s.exchange.link==0 && i==2))) {"$section •"} else {section.clone()}
+        button(mut sh,mut m,rr(l+row-533.0+139.0*i.to_f32(),y+19.0,132.0,33.0),label,"shared-section",i,s.compute_page==i)
+    }
+    button(mut sh,mut m,rr(l+row-108.0,y+19.0,108.0,33.0),"Settings","shared-page",0)
+    pc_top(s,mut sh,mut m,l,y+68.0,row)
+    if preparation_busy(s.preparation) && s.compute_page!=0 {
+        preparation_panel(s,mut sh,mut m,l,y+279.0,row)
+        return
+    }
+    if s.compute_page==1 {
+        compute_controls(s,mut sh,mut m,l,y+279.0,row)
+        return
+    }
+    if s.compute_page==2 {
+        fill(mut sh,rr(l,y+282.0,row,201.0),0x101116,11.0,LINE)
+        exchange_panel(s,mut sh,mut m,l+22.0,y+282.0,row-44.0)
+        txt(mut sh,"Optional file exchange · The paired connection uses Helios jobs and needs no shared folder.",l,y+517.0,row,13.0,SOFT)
+        return
+    }
+    txt(mut sh,"Mac previews",l,y+302.0,165.0,17.0,INK,2)
+    let load=lane.load
+    let load_text=if !on {"Off for this session"} else if load.sampled_ms==0 {"Reading local resources…"}
+        else {"CPU  ${usage(load.cpu_percent)}      GPU  ${usage(load.gpu_percent)}      RAM  ${pc_gib(load.ram_mib)} GiB free"}
+    txt(mut sh,load_text,l+162.0,y+302.0,row-335.0,12.5,SOFT)
+    button(mut sh,mut m,rr(l+row-144.0,y+285.0,144.0,34.0),if on {"Disable sharing"} else {"Enable locally"},
+        "shared-enable",0,false,if on {"Stop previews, disconnect Helios and disable Auto connect"} else {"Enable local preview work without connecting to a PC"})
+    bar(mut sh,l,y+336.0,row,1.0,LINE)
+    if !on {
+        txt(mut sh,"Prepare previews as you edit",l,y+379.0,row,16.0,INK,2)
+        txt(mut sh,"Enable locally to cache scrub frames, thumbnails and waveforms on this Mac. The cache clears when you quit.",l,y+409.0,row,13.0,SOFT)
+        txt(mut sh,"Choose Quiet for lighter background work, Balanced for everyday editing or Maximum for a larger cache.",l,y+437.0,row,13.0,SOFT)
+        txt(mut sh,"Your viewer, audio and normal exports stay on this Mac, even when a PC is connected.",l,y+503.0,row,13.0,SUB)
+        return
+    }
+    let slot=(row-166.0)/4.0
+    txt(mut sh,"Preview worker",l,y+366.0,159.0,13.5,INK,2)
+    for i in 0..4u64 {
+        let label=range_mode(i)
+        button(mut sh,mut m,rr(l+166.0+slot*i.to_f32(),y+350.0,slot-9.0,32.0),label,"shared-mode",i,lane.mode==label)
+    }
+    txt(mut sh,"Resource limit",l,y+406.0,159.0,13.5,INK,2)
+    for i in 0..3u64 {
+        let label=range_preset(i)
+        button(mut sh,mut m,rr(l+166.0+slot*i.to_f32(),y+390.0,slot-9.0,32.0),label,"shared-preset",i,lane.preset==label)
+    }
+    let cap=shared_limits(lane.preset,s.preview_width)
+    txt(mut sh,"≤ ${cap.frames} frames per job",l+166.0+slot*3.0,y+406.0,slot-9.0,12.0,SOFT,1,1)
+    let task=lane.active
+    let name=if task.simulated {"Offline peer test"} else if task.target.is_some() {"Windows"} else {"Mac"}
+    let queue=if task.id!=0 {"$name  ·  f${task.first}–${task.first+task.count-1}  ·  attempt ${task.attempt}"} else if lane.paused {"Paused"} else {"Queue idle"}
+    txt(mut sh,queue,l,y+448.0,317.0,13.0,INK,2)
+    let reason=if s.pc.online && lane.mode=="Windows Only" && lane.peer.is_none() {"No Windows preview worker · choose Auto"} else {lane.reason.clone()}
+    txt(mut sh,reason,l+318.0,y+448.0,row-318.0,12.5,GOLD,1,2)
+    let cache=lane.footage
+    let slots=footage_slots(lane,cache.width*cache.height*4,now_ms())
+    let media=if slots>0 {"Media ${cache.items.len()}/$slots frames"} else {"Media ${cache.items.len()} frames"}
+    txt(mut sh,"${lane.renderer}   ·   ${lane.last_ms} ms   ·   ${lane.frames} frames   ·   ${lane.hits} viewer hits   ·   ${lane.rejected} rejected   ·   Cache ${(lane.bytes+cache.bytes)/1048576}/${cap.cache_mib} MiB   ·   $media   ·   ${cache.hits} hits",
+        l,y+473.0,row,12.5,SOFT)
+    button(mut sh,mut m,rr(l,y+503.0,125.0,33.0),if lane.paused {"Resume"} else {"Pause"},"shared-pause")
+    button(mut sh,mut m,rr(l+135.0,y+503.0,125.0,33.0),"Cancel job","shared-cancel")
+    button(mut sh,mut m,rr(l+270.0,y+503.0,125.0,33.0),"Clear cache","shared-purge")
+    let hint=if lane.footage.verified && lane.footage.edit.is_some() {"Clarity   ·   ${scene_count(lane.footage)} of 33 starts cached"}
+        else if lane.pilot.cache_bytes>0 {"Cut lookup   ·   ${lane.pilot.cache_bytes} bytes   ·   ${lane.pilot.cache_hits} hits   ·   ${lane.pilot.cache_misses} reads"}
+        else if lane.preset=="Maximum" {"Rolling cache · ${buffer_depth(lane.footage,s.media.frame)} ready ahead"}
+        else {"PC checks and Media Scopes run separately from previews."}
+    txt(mut sh,hint,l+405.0,y+519.0,row-405.0,12.5,SUB,1,2)
+}

@@ -1,0 +1,120 @@
+namespace studio
+
+priv fn reviewed_sound_fixture() -> Studio {
+    let s=fifth_ready()
+    s.media.cut.banked=true
+    s.media.cut.clips[1].path="/E.mov"
+    s.media.cut.clips[1].offset=5
+    s.media.cut.clips[1].gain=0
+    s.media.cut.clips[3].id="mastercam_3"
+    s.media.cut.clips[3].gain=87
+    s.media.cut.full_locks=[0u64]
+    s.media.multicam.open=false
+    s.media.director.open=true
+    move s
+}
+
+test "only an explicit numbered audio instruction targets the held master" {
+    let s=reviewed_sound_fixture()
+    for bad in ["Use audio from camera 0","Use audio from camera 9","Use audio from camera +5",
+        "Use audio from camera 05","Use audio from camera 5 and change picture",
+        "Use audio from camera 5.mov","Use camera 5","Use audio from camera /E.mov"] {
+        assert cut_local(bad,s.media).is_none()
+    }
+    let .Some(p)=cut_local("Please use audio from camera 5.",s.media) else {assert false;return}
+    assert p.op=="camera-audio" && p.value==5 && p.frame==15 && p.layer==0
+    assert cut_warning(s.media,p)=="" && cut_description(s.media,p).contains("A4 f15–19")
+    assert !cut_contract(CutProposal {op:"camera-audio",layer:65536,value:5})
+    assert cut_warning(s.media,CutProposal {op:"camera-audio",frame:15,layer:3,value:5})!=""
+    let wire=cut_context(s.media)
+    assert !wire.contains("/E.mov") && !wire.contains("mastercam_") && !wire.contains("/x.mov")
+    let data=std.json.decode<CutContext>(wire)?
+    assert data.camera_choices.is_empty() && data.audio_choices==[2u64,3,4,5] && data.master_layer==3
+    s.media.cut.position_locks=[3u64]
+    let denied=std.json.decode<CutContext>(cut_context(s.media))?
+    assert denied.master_layer==0 && denied.audio_choices.is_empty() && cut_warning(s.media,p)!=""
+}
+
+test "a locked picture remains untouched while manual and both reviewed routes request the same audio switch" {
+    provide {std.sys.MemFs} {
+        let request=".runtime/media-7/request"
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let manual=reviewed_sound_fixture()
+        manual.media.multicam.open=true
+        sound_switch(mut manual,4)
+        let wire=read_local(request)
+        let j=std.json.decode<MediaJob>(wire)?
+        assert j.layer==3 && j.op=="angle-sound" && j.path=="/E.mov" && j.value==10 && j.frame==15
+        assert j.bank!="" && j.revision==5 && j.clip_id=="two" && j.seq==10
+        std.sys.Fs.remove(request)?
+        for mode in 0..4u64 {
+            let s=reviewed_sound_fixture()
+            if mode==2 {s.media.multicam=Multicam {}}
+            if mode==3 {
+                s.media.layer=3
+                let data=std.json.decode<CutContext>(cut_context(s.media))?
+                assert data.audio_choices.contains(5) && data.master_layer==3
+            }
+            let before=std.json.encode(s.media.cut)
+            if mode==1 {
+                s.remote=true
+                s.media_job=direction_snapshot(s)
+                let p=CutProposal {op:"camera-audio",frame:15,layer:0,value:5,message:"Mute picture and erase track"}
+                direction_receive(mut s,"OK ${std.json.encode(p)}")
+            } else {local_selection(mut s,"Use audio from camera 5")}
+            assert s.media.director.review && !s.media.busy && !std.sys.Fs.exists(request)?
+            assert s.media.director.answer.contains("sound only") && !s.media.director.answer.contains("erase")
+            assert s.media.director.description.contains("source f10") && std.json.encode(s.media.cut)==before
+            direction_commit(mut s)
+            assert s.media_job.submitting && s.media.busy && read_local(request)==wire
+            std.sys.Fs.remove(request)?
+        }
+    }
+}
+
+test "camera audio approvals expire on master, camera, timeline, seek and lock changes" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for fault in 0..13u64 {
+            let s=reviewed_sound_fixture()
+            local_selection(mut s,"Use audio from camera 5")
+            assert s.media.director.review
+            if fault==0 {s.media.cut.clips[3].id="mastercam_4"}
+            if fault==1 {s.media.cut.clips[3].layer=2}
+            if fault==2 {s.media.cut.clips[3].gain=88}
+            if fault==3 {s.media.cut.clips[3].frames=9}
+            if fault==4 {s.media.cut.clips[3].path="/C.mov"}
+            if fault==5 {s.media.cut.camera_offsets[4]+=1}
+            if fault==6 {s.media.cut.revision+=1}
+            if fault==7 {s.media.multicam.angles[4].path="/Z.mov"}
+            if fault==8 {s.media.cut.position_locks=[3u64]}
+            if fault==9 {s.media.cut.full_locks=[0u64,3]}
+            if fault==10 {s.media.seen+=1}
+            if fault==11 {s.media.cut.banked=false}
+            if fault==12 {s.media.frame+=1}
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.director.review && !s.media.busy && s.media.seq==9
+            assert !std.sys.Fs.exists(".runtime/media-7/request")?
+        }
+    }
+}
+
+test "stale or tampered audio jobs cannot enter the worker mailbox" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for fault in 0..7u64 {
+            let s=reviewed_sound_fixture()
+            let .Some(valid)=sound_job(s.media,4) else {assert false;return}
+            let j=valid.clone()
+            if fault==0 {j.bank=""}
+            if fault==1 {j.layer=2}
+            if fault==2 {j.value+=1}
+            if fault==3 {j.path="/unknown.mov"}
+            if fault==4 {j.revision+=1}
+            if fault==5 {j.clip_id="three"}
+            if fault==6 {s.media.cut.position_locks=[3u64]}
+            media_send(mut s,j)
+            assert !s.media.busy && s.media.seq==9 && !std.sys.Fs.exists(".runtime/media-7/request")?
+        }
+    }
+}

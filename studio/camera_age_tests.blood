@@ -1,0 +1,141 @@
+namespace studio
+
+test "live takes allow one transported tick but never a stale replacement or a deferred press" {
+    let v=multicam_fixture()
+    v.playing=true
+    v.base=10
+    v.frame=11
+    v.multicam.pending=true
+    v.multicam.sent_frame=11
+    camera_take(mut v,1)
+    assert v.multicam.live.decisions.len()==1 && v.multicam.live.decisions[0].value==9
+    let kept=std.json.encode(v.multicam.live.decisions)
+    v.multicam.angles[2].shown=9
+    v.multicam.angles[2].shown_source=9
+    camera_take(mut v,2)
+    assert std.json.encode(v.multicam.live.decisions)==kept && v.multicam.message.contains("choose again")
+    v.frame=12
+    v.multicam.sent_frame=12
+    camera_take(mut v,2)
+    assert std.json.encode(v.multicam.live.decisions)==kept
+    camera_test_frame(mut v,2)
+    assert std.json.encode(v.multicam.live.decisions)==kept
+    camera_take(mut v,2)
+    assert v.multicam.live.decisions.len()==2 && v.multicam.live.decisions[1].frame==12
+    assert v.multicam.message==""
+}
+
+test "displayed revision and signed source clock authorize the exact visible take" {
+    let v=multicam_fixture()
+    v.playing=true
+    v.base=10
+    assert angle_fresh(v,1)
+    v.frame=9
+    assert !angle_fresh(v,1)
+    v.frame=11
+    v.base=11
+    assert !angle_fresh(v,1)
+    v.base=10
+    assert angle_fresh(v,1)
+    v.cut.revision+=1
+    v.multicam.sent_revision=v.cut.revision
+    v.multicam.sent_frame=11
+    v.multicam.sent_version=v.multicam.version
+    assert angle_current(v) && !angle_fresh(v,1)
+    camera_take(mut v,1)
+    assert !camera_recording(v)
+    v.cut.revision-=1
+    v.cut.clips.push(MediaClip {id:"mastercam_1",path:v.multicam.angles[0].path.clone(),
+        layer:2,at:11,offset:30,frames:20,audio:true})
+    assert angle_source(v,0)==30 && !angle_fresh(v,0)
+    camera_take(mut v,0)
+    assert !camera_recording(v)
+    v.multicam.angles[1].shift= -11
+    v.multicam.angles[1].shown_source= -1
+    assert angle_source(v,1)==0 && !angle_fresh(v,1)
+    v.playing=false
+    assert !angle_fresh(v,2)
+    camera_test_frame(mut v,2)
+    assert angle_fresh(v,2)
+    v.multicam.angles[2].shown_source+=1
+    assert angle_job(v,2).is_none()
+}
+
+test "seek out and back drains the old response without reinstating any preview" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let v=multicam_fixture()
+        let sh=ui.Window.headless(.Dark)
+        v.multicam.sent_version=v.multicam.version
+        v.multicam.sent_revision=v.cut.revision
+        v.multicam.sent_frame=v.frame
+        v.multicam.seq=4
+        v.multicam.received=3
+        v.multicam.pending=true
+        let root=angle_root(v.multicam)
+        media_seek(mut v,18)
+        media_seek(mut v,10)
+        assert !angle_current(v) && !angle_fresh(v,1)
+        assert angle_receive(mut v,mut sh,root,AngleReply {seq:4,error:"late"})
+        assert !v.multicam.pending && v.multicam.received==3
+        for c in v.multicam.angles {assert !c.ready && c.duration==200}
+        camera_test_frame(mut v,1)
+        assert angle_fresh(v,1)
+        angle_stop(mut v.multicam)
+        assert !angle_fresh(v,1)
+    }
+}
+
+test "restart from the tail invalidates old angles before Record priming" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(4)
+        s.media.frame=79
+        camera_test_frame(mut s.media,1)
+        let version=s.media.multicam.version
+        media_action(mut s,mut sh,"media-play",0)
+        assert s.media.frame==0 && s.media.prime_record && s.media.multicam.version>version
+        assert !s.media.multicam.angles[1].ready && record_seek_due(s.media)
+        camera_take(mut s.media,1)
+        assert !camera_recording(s.media)
+    }
+}
+
+test "suspend only redundant Record seeks until the live pass is applied or discarded" {
+    for mute in [true,false] {
+        let v=multicam_fixture()
+        v.playing=true
+        v.need=true
+        v.sound.muted=mute
+        assert record_seek_due(v)
+        camera_take(mut v,1)
+        assert camera_recording(v) && !record_seek_due(v) && v.need
+        v.prime_record=true
+        assert record_seek_due(v)
+        v.prime_record=false
+        camera_discard(mut v,"")
+        assert record_seek_due(v) && v.sound.muted==mute && !v.playing
+    }
+}
+
+test "the last check before dispatch rejects a once-current tile after a quick seek back" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-26")?
+        let s=pages_fixture(4)
+        let .Some(job)=angle_job(s.media,1) else {assert false;return}
+        media_seek(mut s.media,18)
+        media_seek(mut s.media,10)
+        assert job.bank==camera_bank_wire(s.media) && job.frame==s.media.frame
+        media_send(mut s,job)
+        assert !s.media.busy && s.media.seq==9 && !std.sys.Fs.exists(".runtime/media-26/request")?
+    }
+}
+
+test "audio switch on an open tile rejects old revision or wrong sync at the current frame" {
+    let s=audio_tile_fixture()
+    assert sound_job(s.media,4).is_some()
+    s.media.multicam.angles[4].shown_revision-=1
+    assert sound_job(s.media,4).is_none()
+    camera_test_frame(mut s.media,4)
+    s.media.multicam.angles[4].shown_source+=1
+    assert sound_job(s.media,4).is_none()
+}

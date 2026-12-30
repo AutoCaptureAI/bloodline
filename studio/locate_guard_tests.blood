@@ -1,0 +1,106 @@
+namespace studio
+
+test "bin extensions and duplicate keys reject saves and deletes without dropping bytes or marks" {
+    provide {std.sys.MemFs} {
+        let s=handle_state()
+        let .Some(row)=selects_current(s.media) else {assert false;return}
+        let bin=SelectBin {version:1,ranges:[row.clone()]}
+        let next=SelectBin {version:1,ranges:[]}
+        s.media.selects.bin=bin.clone()
+        let root=".runtime"
+        std.sys.Fs.make_dir_all(root)?
+        let file="$root/media-proof-selects.json"
+        let text=std.json.encode(bin)
+        for invalid in [
+            text.replace("{\"version\":","{\"external\":true,\"version\":")
+            text.replace("{\"name\":","{\"external\":42,\"name\":")
+            text.replace("{\"version\":","{\"version\":1,\"version\":")
+            text.replace("{\"name\":","{\"name\":\"x\",\"name\":")
+            text.replace("{\"name\":","{\"na\\u006de\":\"x\",\"name\":")
+        ] {
+            assert invalid!=text
+            std.sys.Fs.write_atomic(file,invalid)?
+            assert selects_read(true).is_none()
+            assert !selects_store(mut s.media.selects,true,next)
+            let _=selects_save(mut s.media,true)
+            assert std.sys.Fs.read_text(file)?==invalid && std.json.encode(s.media.selects.bin)==text
+            assert selects_active(s.media)
+        }
+        std.sys.Fs.write_atomic(file,text)?
+        assert selects_store(mut s.media.selects,true,next)
+    }
+}
+
+test "failed manual and Offline location preserves an expanded select and reports the same cause" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let base=handle_state()
+        let .Some(row)=selects_current(base.media) else {assert false;return}
+        let _=change_handles(mut base.media,true)
+        let .Some(expanded)=selects_current(base.media) else {assert false;return}
+        let key=mark_key(base.media)
+        let path=".runtime/media-proof-selects.json"
+        std.sys.Fs.make_dir_all(".runtime")?
+        for reason in 0..4u64 {
+            let s=base.clone()
+            let target=row.clone()
+            if reason==0 {target.path=row.path.lower()}
+            if reason==1 {target.scale=1000}
+            if reason==2 {target.first=145}
+            if reason==3 {
+                let duplicate=MediaClip {id:"duplicate",audio:true,gain:0,at:190,..s.media.cut.clips[1].clone()}
+                s.media.cut.clips.push(move duplicate)
+                s.media.cut.source_ids.push("alternate")
+            }
+            let bin=SelectBin {version:1,ranges:[target.clone()]}
+            s.media.selects.bin=bin.clone()
+            let error=selects_location_error(s.media,target)
+            assert error!="" && selects_location(s.media,target).is_none()
+            if reason==3 {assert error.contains("Multiple")}
+            assert selects_seek(mut s.media,target)==error
+            selects_action(mut s,mut sh,"media-select-pick",0)
+            assert handles_full(s.media) && mark_key(s.media)==key && s.media.frame==126 && s.media.layer==1
+            std.sys.Fs.write_atomic(path,std.json.encode(bin))?
+            s.media.selects.open=false
+            local_selection(mut s,"Locate select 1")
+            assert s.media.director.error && s.media.director.answer==error
+            assert handles_full(s.media) && mark_key(s.media)==key && s.media.frame==126 && s.media.layer==1
+            let .Some(still)=selects_current(s.media) else {assert false;return}
+            assert std.json.encode(still)==std.json.encode(expanded)
+            let _=change_handles(mut s.media,false)
+            let .Some(restored)=selects_current(s.media) else {assert false;return}
+            assert std.json.encode(restored)==std.json.encode(row)
+        }
+    }
+}
+
+test "same movie in adjacent shots resolves one complete match and rejects repeated uses across layers" {
+    let s=precision_session()
+    let v=s.media
+    let ranges:Vec<u64>=[0u64,29,64]
+    let lengths=[29u64,35,32]
+    v.cut.clips.clear()
+    v.cut.frames=96
+    v.frames=96
+    v.cut.starts=ranges.clone()
+    v.cut.offsets=ranges.clone()
+    for i in 0..3u64 {
+        v.cut.clips.push(MediaClip {id:"shot$i",path:"/Skyline.mov",source_frames:96,video:true,
+            at:ranges[i],offset:ranges[i],frames:lengths[i]})
+    }
+    let row=SelectRange {name:"Scene",path:"/Skyline.mov",first:31,frames:5,rate:48000,scale:2002}
+    assert selects_location(v,row)==.Some(1) && selects_location_error(v,row)==""
+    let _=selects_seek(mut v,row)
+    assert v.frame==31 && v.selects.marks.clip==1 && v.selects.marks.end==.Some(35)
+    v.cut.clips.push(MediaClip {layer:3,id:"alt",frames:5,at:42,offset:31,..v.cut.clips[1].clone()})
+    assert selects_location(v,row).is_none() && selects_location_error(v,row).contains("Multiple")
+    v.cut.clips[3].frames=4
+    assert selects_location(v,row)==.Some(1)
+    for bad in [SelectRange {first:25,..row.clone()},SelectRange {first:61,..row.clone()},
+        SelectRange {first:std.u64.MAX,..row.clone()},SelectRange {frames:0,..row.clone()},
+        SelectRange {scale:std.u64.MAX,..row.clone()}] {
+        assert selects_location(v,bad).is_none()
+    }
+    v.cut.clips[1].source_frames=35
+    assert selects_location(v,row).is_none()
+}

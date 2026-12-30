@@ -1,0 +1,271 @@
+namespace studio
+
+pub fn initial() -> Project {
+    Project {
+        shots: [
+            Shot {
+                keys: [
+                    Automation { frame: 0, param: 0, value: 68.0 },
+                    Automation { frame: 48, param: 0, value: 78.0 },
+                    Automation { frame: 143, param: 0, value: 84.0 }
+                ]
+            },
+            Shot {
+                name: "Pale Orbit", scene: "orbit", palette: "ice",
+                frames: 96, span: 96, sun_x: 42.0, sun_y: 47.0,
+                light: 63.0, haze: 24.0, size: 114.0, drift: 30.0,
+                keys: [
+                    Automation { frame: 0, param: 1, value: 20.0 },
+                    Automation { frame: 95, param: 1, value: 32.0 }
+                ]
+            },
+            Shot {
+                name: "Afterglow", scene: "abstract", palette: "rose",
+                frames: 48, span: 48, sun_x: 50.0, sun_y: 50.0,
+                light: 81.0, haze: 56.0, drift: 61.0,
+                keys: [
+                    Automation { frame: 0, param: 3, value: 51.0 },
+                    Automation { frame: 47, param: 3, value: 69.0 }
+                ]
+            }
+        ]
+    }
+}
+
+/// The edit and the renderer share a zero-based, half-open frame clock.
+pub fn total(p: Project) -> u64 {
+    start_frame(p, p.shots.len())
+}
+
+pub fn start_frame(p: Project, index: u64) -> u64 {
+    let t: u64 = 0
+    for i in 0..std.num.min(index, p.shots.len()) {
+        t += p.shots[i].frames
+    }
+    t
+}
+
+/// An empty cut has cursor position zero and no selected shot.
+pub fn locate(p: Project, frame: u64) -> u64 {
+    let end: u64 = 0
+    for i in 0..p.shots.len() {
+        end += p.shots[i].frames
+        if frame < end { return i }
+    }
+    if p.shots.is_empty() { 0 } else { p.shots.len() - 1 }
+}
+
+priv fn printable(s: str, multiline: bool) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 && !(multiline && (c == '\n' || c == '\r' || c == '\t')) { return false }
+    }
+    true
+}
+
+/// Keep project names portable across platforms. No path components or device names.
+pub fn valid_project_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 80 || s.trim() != s || s.ends_with(".") { return false }
+    if !printable(s, false) { return false }
+    for c in ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"] {
+        if s.contains(c) { return false }
+    }
+    let stem = std.text.ascii_lower_str(s.split(".")[0].trim())
+    for reserved in ["con", "prn", "aux", "nul", "conin$$", "conout$$"] {
+        if stem == reserved { return false }
+    }
+    for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+        if stem == "com$digit" || stem == "lpt$digit" { return false }
+    }
+    true
+}
+
+priv fn percentage(v: f64) -> bool { v >= 0.0 && v <= 100.0 }
+
+priv fn plan_number(value: f64, low: f64, high: f64) -> bool {
+    // Positive range checks also reject NaN.
+    value >= low && value <= high
+}
+
+priv fn plan_color(color: str) -> bool {
+    if color.len() != 6 { return false }
+    for i in 0..6 {
+        let c = color.byte(i)
+        if c >= '0' && c <= '9' { continue }
+        if c >= 'A' && c <= 'F' { continue }
+        if c >= 'a' && c <= 'f' { continue }
+        return false
+    }
+    true
+}
+
+priv fn plan_position(x: f64, y: f64, z: f64) -> bool {
+    plan_number(x, -20.0, 20.0) && plan_number(y, -20.0, 20.0) && plan_number(z, -20.0, 20.0)
+}
+
+priv fn valid_plan_part(p: Part) -> bool {
+    if p.shape != "box" && p.shape != "sphere" && p.shape != "cylinder"
+        && p.shape != "ring" && p.shape != "cone" && p.shape != "crystal" && p.shape != "torus" { return false }
+    if p.finish != "metal" && p.finish != "matte" && p.finish != "glass" && p.finish != "ceramic" { return false }
+    plan_color(p.color) && plan_position(p.x, p.y, p.z)
+        && plan_number(p.w, 0.02, 20.0) && plan_number(p.h, 0.02, 20.0) && plan_number(p.d, 0.02, 20.0)
+        && plan_number(p.yaw, -360.0, 360.0) && plan_number(p.pitch, -360.0, 360.0)
+        && plan_number(p.roll, -360.0, 360.0) && plan_number(p.spin, -1440.0, 1440.0)
+        && plan_number(p.rise, -10.0, 10.0) && plan_number(p.roughness, 0.0, 1.0)
+        && plan_number(p.glow, 0.0, 12.0)
+}
+
+priv fn valid_stage_plan(plan: StagePlan) -> bool {
+    if plan.parts.len() > 48 || plan.lamps.len() > 6 { return false }
+    if plan.world != "studio" && plan.world != "void" && plan.world != "dusk" && plan.world != "ice" { return false }
+    if !plan_number(plan.yaw, -360.0, 360.0) || !plan_number(plan.elevation, -10.0, 75.0)
+        || !plan_number(plan.orbit, -360.0, 360.0) { return false }
+    for part in plan.parts {
+        if !valid_plan_part(part) { return false }
+    }
+    for lamp in plan.lamps {
+        if !plan_color(lamp.color) || !plan_position(lamp.x, lamp.y, lamp.z)
+            || !plan_number(lamp.power, 0.0, 300.0) || !plan_number(lamp.width, 0.1, 12.0)
+            || !plan_number(lamp.height, 0.1, 12.0) { return false }
+    }
+    true
+}
+
+priv fn valid_shot(s: Shot) -> bool {
+    if s.name.len() > 80 || s.name.trim().is_empty() || !printable(s.name, false) { return false }
+    if s.title.len() > 512 || !printable(s.title, true) { return false }
+    if s.scene == "stage" {
+        if s.stage.parts.is_empty() { return false }
+    } else if s.scene != "summit" && s.scene != "orbit" && s.scene != "relay" && s.scene != "abstract" &&
+        s.scene != "relic" && s.scene != "optic" && s.scene != "pulse" && s.scene != "interface" &&
+        s.scene != "type" && s.scene != "signature" && s.scene != "emo" { return false }
+    if !valid_stage_plan(s.stage) { return false }
+    if s.palette != "ember" && s.palette != "ice" && s.palette != "rose" && s.palette != "mono" && s.palette != "jade" { return false }
+    // Check the largest bound first so even hostile u64 inputs cannot wrap or trap.
+    if s.span < 12 || s.span > 1440 || s.offset >= s.span { return false }
+    if s.frames == 0 || s.frames > s.span - s.offset { return false }
+    if s.narration > 1728 { return false }
+    if !valid_keys(s) { return false }
+    percentage(s.light) && percentage(s.haze) && percentage(s.drift)
+        && percentage(s.sun_x) && percentage(s.sun_y) && percentage(s.volume)
+        && s.size >= 20.0 && s.size <= 200.0
+        && s.zoom >= 50.0 && s.zoom <= 200.0
+}
+
+// Explain a rejected change without reflecting model-supplied strings.
+pub fn shot_issue(s:Shot) -> str {
+    if !printable(s.name,false) || s.name.trim().is_empty() || s.name.len()>80 {return "Use a printable name of 1–80 bytes."}
+    if s.title.len()>512 || !printable(s.title,true) {return "Use a printable title of up to 512 bytes."}
+    if s.zoom<50.0 || s.zoom>200.0 {return "Zoom must be 50–200."}
+    if s.size<20.0 || s.size>200.0 {return "Size must be 20–200."}
+    if !percentage(s.sun_x) || !percentage(s.sun_y) {return "Position X and Y must be 0–100."}
+    if !percentage(s.light) || !percentage(s.haze) || !percentage(s.drift) || !percentage(s.volume) {
+        return "Light, haze, drift and volume must each be 0–100."
+    }
+    if s.palette!="ember" && s.palette!="ice" && s.palette!="jade" && s.palette!="mono" && s.palette!="rose" {
+        return "Choose ember, ice, jade, mono or rose."
+    }
+    if !valid_keys(s) {return "Check key timing and control ranges."}
+    let plan=s.stage
+    if !valid_stage_plan(plan) {
+        for i in 0..plan.parts.len() {
+            let part=plan.parts[i]
+            if !valid_plan_part(part) {
+                if !plan_color(part.color) {return "Part ${i+1} requires a six-digit hex color."}
+                if !plan_position(part.x,part.y,part.z) {return "Part ${i+1} coordinates must be within ±20."}
+                if !plan_number(part.w,0.02,20.0) || !plan_number(part.h,0.02,20.0) || !plan_number(part.d,0.02,20.0) {
+                    return "Part ${i+1} dimensions must be 0.02–20."
+                }
+                return "Check part ${i+1} shape, material, glow and motion."
+            }
+        }
+        for i in 0..plan.lamps.len() {
+            let lamp=plan.lamps[i]
+            if !plan_color(lamp.color) || !plan_position(lamp.x,lamp.y,lamp.z) ||
+                !plan_number(lamp.power,0.0,300.0) || !plan_number(lamp.width,0.1,12.0) ||
+                !plan_number(lamp.height,0.1,12.0) {return "Check lamp ${i+1} color, position, power (0–300) and size (0.1–12)."}
+        }
+        return "Check the Stage world and camera. Elevation must be −10 to 75 degrees."
+    }
+    "Check the scene type and shot duration."
+}
+
+pub fn valid_project(p: Project) -> bool {
+    if p.shots.len() > 24 || !valid_project_name(p.name) { return false }
+    for s in p.shots {
+        if !valid_shot(s) { return false }
+    }
+    true
+}
+
+/// A cut changes only the exposed source range. Every frame on either side
+/// of the cut retains its previous source time.
+priv fn splice_shot(mut p: Project, i: u64, at: u64, action: str) -> u64 {
+    if p.shots.len() >= 24 { return i }
+    let right = p.shots[i].clone()
+    if action == "split" {
+        if at == 0 || at >= right.frames { return i }
+        right.offset += at
+        right.frames -= at
+    }
+    p.shots.insert(i + 1, move right) catch { NotFound {} => return i }
+    if action == "split" { p.shots[i].frames = at }
+    i + 1
+}
+
+/// Duration edits retime whole shots. On a cut they expose existing material first.
+priv fn resize_shot(mut s: Shot, longer: bool) {
+    let whole = s.offset == 0 && s.frames == s.span
+    if longer {
+        s.frames = std.num.min(s.frames + 24, 1440 - s.offset)
+    } else if s.frames > 12 {
+        s.frames = if s.frames > 36 { s.frames - 24 } else { 12 }
+    }
+    let end = s.offset + s.frames
+    if whole { retime_keys(mut s, end) }
+    else if end > s.span { s.span = end }
+}
+
+/// All operations ripple. Return the new selection or zero on an empty cut.
+/// An invalid action or inapplicable frame leaves the edit intact.
+pub fn edit(mut p: Project, index: u64, frame: u64, action: str) -> u64 {
+    let n = p.shots.len()
+    if action == "add" && n < 24 && (n == 0 || index < n) {
+        let target = if n == 0 { 0 } else { index + 1 }
+        let number = n + 1
+        let shot = Shot { name: "Shot $number", scene: "relay", span: 72, frames: 72 }
+        p.shots.insert(target, move shot) catch { NotFound {} => return 0 }
+        return target
+    }
+    if n == 0 { return 0 }
+    if index >= n { return n - 1 }
+    if action == "left" && index > 0 {
+        p.shots.swap(index - 1, index)
+        return index - 1
+    }
+    if action == "right" && index + 1 < n {
+        p.shots.swap(index, index + 1)
+        return index + 1
+    }
+    if action == "delete" {
+        let _ = p.shots.try_remove(index)
+        return std.num.min(index, p.shots.len().saturating_sub(1))
+    }
+    if action == "duplicate" {
+        return splice_shot(mut p, index, 0, action)
+    }
+    if action == "longer" || action == "shorter" {
+        resize_shot(mut p.shots[index], action == "longer")
+        return index
+    }
+    let first = start_frame(p, index)
+    if frame < first || frame >= first + p.shots[index].frames { return index }
+    let at = frame - first
+    if action == "split" { return splice_shot(mut p, index, at, action) }
+    if action == "trim_in" {
+        p.shots[index].offset += at
+        p.shots[index].frames -= at
+    }
+    if action == "trim_out" { p.shots[index].frames = at + 1 }
+    index
+}

@@ -1,0 +1,239 @@
+namespace camera_timings
+
+// CPU transport probe only. Each worker fills a solid byte pattern
+// instead of opening a decoder or drawing through the graphics host.
+priv const SIZE:u64=640*360*4
+priv const PERIOD:u64=41_666_667
+priv const CONTROL:u64=25
+priv const DELAYED:u64=2
+
+@derive(std.Json,Copy)
+priv struct Delivery {
+    slot:u64,frame:u64
+    parse:u64,fill:u64,hold:u64,write:u64,ack:u64
+}
+
+@derive(Copy)
+priv struct Arrival {
+    send:u64=0
+    wait:u64=0
+    publish:u64=0
+    receive:u64=0
+}
+
+priv struct Batch {
+    total:u64=0
+    reply:u64=0
+    slots:[Arrival;4]=[Arrival {},Arrival {},Arrival {},Arrival {}]
+}
+
+priv fn marker(slot:u64,n:u64) -> u8 {(1+32*slot+n).to_u8()}
+
+// There is exactly one outstanding request. Never consume a second line
+// or discard extra bytes if the parent violates the test protocol.
+priv fn listen(slot:u64) needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+    let dir="run/slot-$slot"
+    let plate="$dir/frame.bgra"
+    let traces:Vec<Delivery>=[]
+    let input=std.bytes.Bytes.new()
+    for n in 0..CONTROL+1 {
+        input.clear()
+        loop {
+            if std.sys.Stdio.read_in(mut input)?==0 || input.len()>32 {
+                fail std.sys.io(.Invalid,"No complete marker request")
+            }
+            if input.view_of()[input.len()-1]=='\n' {break}
+        }
+        let start=std.perf.now_ns()
+        let line=std.text.from_utf8_slice(input.view_of()) ?? ""
+        let command=line.trim()
+        let fields=command.split(" ")
+        if fields.len()!=3 || (std.num.parse_u64(fields[0]) ?? 1000)!=n ||
+            fields[1]!="640" || fields[2]!="360" || line!="$n 640 360\n" {
+            fail std.sys.io(.Invalid,"Unexpected plate request")
+        }
+        let parsed=std.perf.now_ns()
+        let pixels=std.buf.filled<u8>(SIZE,marker(slot,n))
+        let ready=std.perf.now_ns()
+        if slot==DELAYED && n==CONTROL {std.sys.Clock.sleep(std.time.Duration {ns:55_000_000})}
+        let writing=std.perf.now_ns()
+        std.sys.Fs.write_atomic(plate,pixels.view_of())?
+        let published=std.perf.now_ns()
+        std.sys.Stdio.write_out("ok $n\n")?
+        let done=std.perf.now_ns()
+        traces.push(Delivery {slot,frame:n,parse:parsed-start,fill:ready-parsed,
+            hold:writing-ready,write:published-writing,ack:done-published})
+    }
+    // Wait until the parent has stopped its last measured timer.
+    input.clear()
+    if std.sys.Stdio.read_in(mut input)?!=0 {fail std.sys.io(.Invalid,"Unexpected extra request")}
+    std.sys.Fs.write_atomic("$dir/trace.json",std.json.encode(traces))?
+}
+
+priv fn stop(move children:Vec<std.sys.IoChild>) needs {std.sys.Process} {
+    for child in move children {std.sys.IoChild.abort(move child)}
+}
+
+priv fn launch(slot:u64) -> std.sys.IoChild needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let dir="run/slot-$slot"
+    std.sys.Fs.create_dir(dir)?
+    let cmd=std.sys.command(std.sys.Fs.resolve("probe")?)
+    cmd.args=["child","$slot"]
+    cmd.timeout_ns=20_000_000_000
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.File {path:"$dir/error.log"},
+        reset_sigpipe:true,own_group:true})?
+}
+
+// Fan out, then read in slot order, like camera_timed_seek. Elapsed
+// times here use the parent's clock only. Waiting on one worker can
+// mask a different worker's delivery time.
+priv fn batch(mut children:Vec<std.sys.IoChild>,n:u64) -> Batch
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let result=Batch {}
+    let sent=[0u64,0,0,0]
+    let start=std.perf.now_ns()
+    for i in 0..4u64 {
+        sent[i]=std.perf.now_ns()
+        children[i].write_all("$n 640 360\n")?
+        result.slots[i].send=std.perf.now_ns()-sent[i]
+    }
+    for i in 0..4u64 {
+        let waiting=std.perf.now_ns()
+        let data=std.bytes.Bytes.new()
+        let ack="ok $n\n"
+        while data.len()<ack.len() {
+            if children[i].read_stdout_within(mut data,3_000_000_000)?==0 {fail std.sys.io(.Invalid,"Child closed early")}
+        }
+        if !std.bytes.eq(data.view_of(),ack) {fail std.sys.io(.Invalid,"Unexpected acknowledgement")}
+        let arrived=std.perf.now_ns()
+        result.slots[i].wait=arrived-waiting
+        result.slots[i].receive=arrived-sent[i]
+        let plate="run/slot-$i/frame.bgra"
+        let output="run/slot-$i.bgra"
+        let info=std.sys.Fs.lstat(plate)?
+        if info.kind!=.File || info.len!=SIZE {fail std.sys.io(.Invalid,"Incomplete test plate")}
+        std.sys.Fs.rename(plate,output)?
+        let after=std.sys.Fs.lstat(output)?
+        if info.inode!=after.inode || info.dev!=after.dev || after.len!=SIZE {
+            fail std.sys.io(.Invalid,"Plate changed during publication")
+        }
+        result.slots[i].publish=std.perf.now_ns()-arrived
+    }
+    let publishing=std.perf.now_ns()
+    std.sys.Fs.write_atomic("run/group.reply","{\"seq\":$n,\"errors\":[\"\",\"\",\"\",\"\"],\"durations\":[72,72,72,72]}")?
+    let done=std.perf.now_ns()
+    result.total=done-start
+    result.reply=done-publishing
+    result
+}
+
+priv fn check_output(n:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    for i in 0..4u64 {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("run/slot-$i.bgra",SIZE)?
+        let expected=marker(i,n)
+        if bytes.len()!=SIZE {fail std.sys.io(.Invalid,"Missing plate bytes")}
+        for b in bytes.view_of() {
+            if b!=expected {fail std.sys.io(.Invalid,"Old or mixed plate")}
+        }
+    }
+}
+
+priv fn summary(name:str,move values:Vec<u64>) needs {std.sys.Stdio} {
+    values.sort()
+    let n=values.len()
+    let slow=0u64
+    for t in values {if t>PERIOD {slow+=1}}
+    std.sys.Stdio.eprintln("$name (ns) count=$n p50=${values[(n-1)/2]} p95=${values[(95*n-1)/100]} max=${values[n-1]} above_period=$slow")
+}
+
+priv fn report(times:Vec<Batch>) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let group:Vec<u64>=[]
+    let replies:Vec<u64>=[]
+    let writes:Vec<u64>=[]
+    let publishes:Vec<u64>=[]
+    let waits:Vec<u64>=[]
+    let all:Vec<Vec<Delivery>>=[]
+    for i in 0..4u64 {
+        let samples=std.json.decode<Vec<Delivery>>(std.sys.Fs.read_text("run/slot-$i/trace.json")?)?
+        if samples.len()!=CONTROL+1 {fail std.sys.io(.Invalid,"Missing child timings")}
+        all.push(move samples)
+    }
+    std.sys.Stdio.eprintln("CPU transport probe only · no renderer · all durations ns · 24 fps nominal period $PERIOD ns")
+    std.sys.Stdio.eprintln("f0 startup · f1–24 warm · f25 slot $DELAYED requests 55 ms sleep before write")
+    std.sys.Stdio.eprintln("frame slot parse fill hold atomic_write ack send ordered_wait receive_from_send publish batch_reply batch_total")
+    for n in 0..times.len() {
+        let batch_time=times[n]
+        if n>0 && n<CONTROL {group.push(batch_time.total);replies.push(batch_time.reply)}
+        for i in 0..4u64 {
+            let c=all[i][n]
+            let a=batch_time.slots[i]
+            if c.frame!=n || c.slot!=i {fail std.sys.io(.Invalid,"Wrong timing identity")}
+            if n>0 && n<CONTROL {
+                writes.push(c.write)
+                publishes.push(a.publish)
+                waits.push(a.wait)
+            }
+            std.sys.Stdio.eprintln("$n $i ${c.parse} ${c.fill} ${c.hold} ${c.write} ${c.ack} ${a.send} ${a.wait} ${a.receive} ${a.publish} ${batch_time.reply} ${batch_time.total}")
+        }
+    }
+    summary("warm child write_atomic",move writes)
+    summary("warm parent ordered wait",move waits)
+    summary("warm parent lstat/rename/lstat",move publishes)
+    summary("warm parent group reply",move replies)
+    summary("warm four-camera group",move group)
+    let delayed=all[DELAYED][CONTROL]
+    let end=times[CONTROL]
+    if delayed.hold<PERIOD || end.total<PERIOD || end.slots[DELAYED].receive<PERIOD {
+        fail std.sys.io(.Invalid,"Control failed to exceed the frame budget")
+    }
+    std.sys.Stdio.eprintln("PASS · all 104 plates verified byte for byte · control hold ${delayed.hold} ns · control group ${end.total} ns")
+}
+
+priv fn run() needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    std.sys.Fs.create_dir("run")?
+    let children:Vec<std.sys.IoChild>=[]
+    defer stop(move children)
+    for i in 0..4u64 {children.push(launch(i)?)}
+    let times:Vec<Batch>=[]
+    for n in 0..CONTROL+1 {
+        let start=std.perf.now_ns()
+        times.push(batch(mut children,n)?)
+        check_output(n)?
+        // Each warm group is issued at least one frame period after the
+        // previous start. An overrun never triggers catch-up requests.
+        let elapsed=std.perf.now_ns()-start
+        if n<CONTROL && elapsed<PERIOD {
+            std.sys.Clock.sleep(std.time.Duration {ns:(PERIOD-elapsed).to_i64()})
+        }
+    }
+    for child in mut children {child.close_stdin()}
+    for child in mut children {
+        if !(child.wait_within(3_000_000_000)? is .Some(.Code {code:0})) {
+            fail std.sys.io(.Invalid,"Check the private child error log")
+        }
+    }
+    report(times)?
+}
+
+pub fn main() -> u8 fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    provide {std.sys.Host} {
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        let root=std.sys.Fs.resolve(".")?
+        if private=="" || (std.sys.Env.var("BLOODLINE_CAMERA_PROBE_ROOT") ?? "")!=root ||
+            !(std.path.file_name(root) ?? "").starts_with("camera-publish.") ||
+            (std.path.parent(root) ?? "")!=std.path.join(private,"tmp") ||
+            std.sys.Fs.lstat("probe")?.kind!=.File {return 2}
+        let args=std.os.args()
+        if args.is_empty() {
+            if std.sys.Fs.exists("run")? {return 3}
+            run()?
+        } else {
+            if args.len()!=2 || args[0]!="child" || std.sys.Fs.lstat("run")?.kind!=.Dir {return 4}
+            let index=std.num.parse_u64(args[1]) ?? 4
+            if index>=4 || std.sys.Fs.lstat("run/slot-$index")?.kind!=.Dir {return 5}
+            listen(index)?
+        }
+        0u8
+    }
+}

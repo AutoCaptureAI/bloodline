@@ -1,0 +1,106 @@
+namespace setup
+
+// Match the exact package closure of the pinned Bloodshot workspace.
+// Its windows-setup.ps1 supplies only three package directories on a clean clone.
+priv fn include_engine(relative: str, leaf: str) -> bool {
+    if leaf == "tests" || leaf.ends_with("_tests.blood") { return false }
+    match relative {
+        "abi/export_tests" | "math/tex" | "ui/android" | "ui/app" | "ui/desktop" |
+        "ui/examples" | "ui/inbox" | "ui/ios" | "ui/terminal" | "ui/web" => false
+        _ => true
+    }
+}
+
+priv fn runtime_manifest(original: str, path: str) -> str {
+    let out: str = ""
+    for line in original.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Batch { name: \"tests\"") || trimmed.starts_with("test_deps:") {
+            continue
+        }
+        out.push(line.replace(", exclude: [\"pkg/$path/*_tests.blood\"]", ""))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn stage_tree(relative: str, dst_root: str, runtime: bool)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let src = ".tools/src/pkg/$relative"
+    let dst = "$dst_root/$relative"
+    dir(dst)?
+    for item in std.sys.Fs.list(src)? {
+        let name = item.name
+        let child = "$relative/$name"
+        if runtime && !include_engine(child, name) { continue }
+        let from = "$src/$name"
+        let to = "$dst/$name"
+        match item.kind {
+            .Dir => stage_tree(child, dst_root, runtime)?
+            .File => {
+                if runtime && name == "package.blood" {
+                    std.sys.write_text(to, runtime_manifest(read(from)?, relative))?
+                } else {
+                    // Fs.copy_file asks Windows for identity metadata that
+                    // exFAT does not supply. Stage the bytes atomically.
+                    std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+                }
+            }
+            _ => fail Problem { detail: "Unexpected link or special file at $from" }
+        }
+    }
+}
+
+priv fn package_tree(root: str, packages: Vec<str>, runtime: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let dst = "$root/pkg"
+    let scratch = "$root/pkg.staging"
+    if !std.sys.Fs.exists(dst)? {
+        log("Staging Blood packages in $dst")
+        require(!std.sys.Fs.exists(scratch)?, "Inspect previous incomplete staging at $scratch before retrying")?
+        dir(scratch)?
+        for name in packages { stage_tree(name, scratch, runtime)? }
+        std.sys.Fs.rename(scratch, dst)?
+    }
+    dir(dst)?
+    for name in packages { check_file("$dst/$name/package.blood")? }
+    let nested: Vec<str> = ["authority", "doc", "handoff", "render_plan", "tokens"]
+    for name in nested { check_file("$dst/ui/$name/package.blood")? }
+    if runtime { check_file("$dst/audio/sfx/package.blood")? }
+    check_file("$dst/ui/win/ui_win.h")?
+    check_file("$dst/ui/win/dwrite_c.h")?
+}
+
+priv fn stage_studio()
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    pin(".tools/src", BLOOD)?
+    package_tree("studio", ["abi", "ui", "verify", "image"], false)?
+}
+
+priv fn stage_engine()
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    pin(".tools/src", BLOOD)?
+    pin(".engine", SHOT)?
+    require(read(".engine/scripts/BLOOD_SHA")?.trim() == BLOOD, "Bloodshot compiler pin changed")?
+    package_tree(".engine", ["abi", "ui", "audio", "color", "timeline", "noise", "math", "materials", "motion"], true)?
+}
+
+// Replace only a generated film copy that still matches our previous staging record.
+priv fn stage_film()
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let source = "film/bloodline.blood"
+    let slot = ".engine/src/examples/flagship/bloodline.blood"
+    let receipt = ".tools/bloodline-film.sha256"
+    let digest = checksum(source)?
+    if std.sys.Fs.exists(slot)? {
+        check_file(slot)?
+        let current = checksum(slot)?
+        if current != digest {
+            require(file(receipt) && read(receipt)?.trim() == current, "Local edits found in $slot. Reconcile with $source first.")?
+            std.sys.Fs.write(slot, std.sys.Fs.read(source)?)?
+        }
+    } else {
+        std.sys.Fs.write(slot, std.sys.Fs.read(source)?)?
+    }
+    std.sys.write_text(receipt, digest)?
+}

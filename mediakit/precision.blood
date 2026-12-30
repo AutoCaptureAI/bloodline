@@ -1,0 +1,174 @@
+namespace mediakit
+
+// The project host measures source offsets in whole timeline frames. Match
+// floor(seconds * rate) using the exact stream duration, even for VFR and
+// fractional clocks. Unknown capacity disables extensions, never playback.
+priv fn clock_gcd(n:u64,d:u64) -> u64 {
+    loop (a=n,b=d) {
+        if b==0 {break a}
+        continue(b,a%b)
+    }
+}
+
+priv fn source_capacity(seconds:str,rate:u64,scale:u64) -> u64 {
+    if rate==0 || scale==0 || seconds.is_empty() || seconds.len()>41 {return 0}
+    let parts=seconds.split("/")
+    if parts.len()>2 {return 0}
+    let ticks=number(parts[0])
+    let hz=if parts.len()==1 {1u64} else {number(parts[1])}
+    if ticks==0 || hz==0 {return 0}
+    let a=clock_gcd(ticks,hz)
+    let b=clock_gcd(rate,scale)
+    let c=clock_gcd(ticks/a,scale/b)
+    let d=clock_gcd(hz/a,rate/b)
+    let top=ticks/a/c
+    let bottom=hz/a/d
+    let n=rate/b/d
+    let den=scale/b/c
+    if top>std.u64.MAX/n || bottom>std.u64.MAX/den {return 0}
+    (top*n)/(bottom*den)
+}
+
+priv fn is_precision(op:str) -> bool {
+    op=="roll" || op=="slip" || op=="slide" || op=="ripple-in" || op=="ripple-out"
+}
+
+priv struct PrecisionPlan {
+    ops:Vec<str>=[]
+    frames:u64
+    focus:u64
+    clips:Vec<MediaClip>=[]
+}
+
+priv fn checked_source(c:MediaClip) fails {std.sys.IoError} {
+    if c.source_frames==0 {
+        fail std.sys.io(.Invalid,"Source length unavailable for ${c.id}. Refresh the source before trimming.")
+    }
+    if c.offset>1_000_000_000 || c.offset>=c.source_frames || c.frames>c.source_frames-c.offset {
+        fail std.sys.io(.Invalid,"Not enough source frames on ${c.id}. Shorten the edit or choose a smaller step.")
+    }
+}
+
+priv fn same_span(a:MediaClip,b:MediaClip) -> bool {
+    a.at==b.at && a.frames==b.frames
+}
+
+priv fn precision_index(cut:MediaCut,layer:u64,frame:u64) -> u64 fails {std.sys.IoError} {
+    for i in 0..cut.clips.len() {
+        let c=cut.clips[i]
+        if c.layer==layer && c.at<=frame && frame<c.at+c.frames {return i}
+    }
+    fail std.sys.io(.Invalid,"Select a clip on the target layer")
+}
+
+// The receipt order is guaranteed by pack_timeline. On a coupled edit
+// require matching picture and sound boundaries for every affected clip.
+// The record geometry must match, but separate audio can have its own in.
+priv fn precision_track(mut plan:PrecisionPlan,cut:MediaCut,j:Job,i:u64,primary:u64)
+    fails {std.sys.IoError} {
+    let c=cut.clips[i]
+    let d=j.delta
+    let linked=i!=primary
+    if linked && (c.video || !c.audio || !same_span(c,cut.clips[primary])) {
+        fail std.sys.io(.Invalid,"Choose an audio-only layer with matching cut points")
+    }
+    let id=std.json.encode(c.id)
+    if j.op=="slip" {
+        let offset=c.offset.to_i64()+d
+        if offset<0 {fail std.sys.io(.Invalid,"Slip would start before the source on ${c.id}")}
+        plan.clips[i].offset=offset.to_u64()
+        checked_source(plan.clips[i])?
+        plan.ops.push("{\"op\":\"slip\",\"id\":$id,\"delta\":$d}")
+        return
+    }
+    let slide=j.op=="slide"
+    if i+1>=cut.clips.len() || cut.clips[i+1].layer!=c.layer || cut.clips[i+1].at!=c.at+c.frames {
+        fail std.sys.io(.Invalid,"Choose a clip with an adjacent clip on its right")
+    }
+    if slide && (i==0 || cut.clips[i-1].layer!=c.layer || cut.clips[i-1].at+cut.clips[i-1].frames!=c.at) {
+        fail std.sys.io(.Invalid,"Slide needs an adjacent clip on its left")
+    }
+    let l=if slide {i-1} else {i}
+    let left=cut.clips[l]
+    let right=cut.clips[i+1]
+    if linked && (right.video || !right.audio || !same_span(right,cut.clips[primary+1]) ||
+        (slide && (left.video || !left.audio || !same_span(left,cut.clips[primary-1])))) {
+        fail std.sys.io(.Invalid,"Adjacent audio edits must match the picture edits")
+    }
+    if d<= -left.frames.to_i64() || d>=right.frames.to_i64() {
+        fail std.sys.io(.Invalid,"Leave at least one frame on each side of the edit")
+    }
+    if right.offset.to_i64()+d<0 {
+        fail std.sys.io(.Invalid,"Not enough source frames before ${right.id}")
+    }
+    plan.clips[l].frames=(left.frames.to_i64()+d).to_u64()
+    plan.clips[i+1].frames=(right.frames.to_i64()-d).to_u64()
+    plan.clips[i+1].at=(right.at.to_i64()+d).to_u64()
+    plan.clips[i+1].offset=(right.offset.to_i64()+d).to_u64()
+    checked_source(plan.clips[l])?
+    checked_source(plan.clips[i+1])?
+    if slide {
+        plan.clips[i].at=(c.at.to_i64()+d).to_u64()
+        plan.ops.push("{\"op\":\"slide\",\"id\":$id,\"delta\":$d}")
+        if !linked {plan.focus=(j.frame.to_i64()+d).to_u64()}
+    } else {
+        plan.ops.push("{\"op\":\"roll\",\"left\":$id,\"right\":${std.json.encode(right.id)},\"delta\":$d}")
+        if !linked {plan.focus=plan.clips[i+1].at-1}
+    }
+}
+
+priv fn precision_plan(cut:MediaCut,j:Job) -> PrecisionPlan fails {std.sys.IoError} {
+    validate_ripple_use(j)?
+    validate_group_use(j)?
+    if !is_precision(j.op) || j.revision==0 || j.revision!=cut.revision || j.frame>=cut.frames ||
+        j.rate==0 || j.scale==0 || j.rate>1_000_000_000 || j.scale>1_000_000_000 ||
+        j.rate*cut.scale!=cut.rate*j.scale {
+        fail std.sys.io(.Invalid,"The sequence or timebase changed. Select the edit again.")
+    }
+    let index=precision_index(cut,j.layer,j.frame)?
+    let c=cut.clips[index]
+    if j.clip_id.is_empty() || j.clip_id!=c.id {
+        fail std.sys.io(.Invalid,"The selected clip changed. Select it again.")
+    }
+    if j.op=="ripple-in" || j.op=="ripple-out" {return ripple_plan(cut,j,c)?}
+    if j.delta==0 || j.delta< -1_000_000_000 || j.delta>1_000_000_000 {
+        fail std.sys.io(.Invalid,"Choose a nonzero whole-frame step")
+    }
+    let plan=PrecisionPlan {clips:cut.clips.clone(),frames:cut.frames,focus:j.frame}
+    if !j.slip_ids.is_empty() {
+        group_slip(mut plan,cut,j,index)?
+        return move plan
+    }
+    precision_track(mut plan,cut,j,index,index)?
+    if j.value!=0 {
+        if j.layer!=0 || !c.video {
+            fail std.sys.io(.Invalid,"Choose base picture before linking an audio layer")
+        }
+        let audio=precision_index(cut,j.value,j.frame)?
+        precision_track(mut plan,cut,j,audio,index)?
+    }
+    move plan
+}
+
+priv fn precision_edit(v:Version,j:Job) -> (str,u64) fails {std.sys.IoError} {
+    if j.revision!=v.rev {fail std.sys.io(.Invalid,"The edit belongs to an earlier revision")}
+    let plan=precision_plan(v.info,j)?
+    verify_lock_geometry(v.info,plan.clips)?
+    ("[${std.text.join(plan.ops,",")}]",plan.focus)
+}
+
+// Validate the host result before publishing recovery or entering history.
+// Check every clip, including untouched layers and sound source offsets.
+priv fn verify_precision(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    let expected=precision_plan(before,j)?
+    if before.rate!=after.rate || before.scale!=after.scale || before.width!=after.width ||
+        before.height!=after.height || after.frames!=expected.frames || after.clips.len()!=expected.clips.len() ||
+        after.frame!=expected.focus {
+        fail std.sys.io(.Invalid,"The trimmed timeline differs from the requested edit")
+    }
+    for i in 0..expected.clips.len() {
+        if std.json.encode(expected.clips[i])!=std.json.encode(after.clips[i]) {
+            fail std.sys.io(.Invalid,"Unexpected change to ${expected.clips[i].id}. The edit was cancelled.")
+        }
+    }
+}

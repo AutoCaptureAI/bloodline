@@ -1,0 +1,145 @@
+namespace studio
+
+/// A pending move is only a pointer transform. The cut, verification status,
+/// cached frames and undo stack stay untouched until one successful drop.
+@derive(Copy)
+pub struct Reorder {
+    revision:u64=0
+    frame:u64=0
+    pan:u64=0
+    source:u64=0
+    local:u64=0
+    slot:u64=0
+    moving:bool=false
+    valid:bool=false
+    next_pan:u64=0
+}
+
+priv fn reorder_target(source:u64,slot:u64) -> u64 {
+    if slot>source {slot-1} else {slot}
+}
+
+/// A boundary is numbered in the original sequence. Crossing a shot's
+/// midpoint switches the insertion marker from its leading to trailing edge.
+priv fn reorder_boundary(p:Project,frame:f32) -> u64 {
+    let start:u64=0
+    for i in 0..p.shots.len() {
+        let n=p.shots[i].frames
+        if frame<start.to_f32()+n.to_f32()*0.5 {return i}
+        start+=n
+    }
+    p.shots.len()
+}
+
+pub fn begin_reorder(mut s:Studio,mut m:Mouse,index:u64,box:ui.Rect) {
+    if m.drag!="" || index>=s.project.shots.len() || m.time_rail.w<=0.0 || box.w<=0.0 {return}
+    let span=view_range(s)
+    let duration=s.project.shots[index].frames
+    if span==0 || duration==0 {return}
+    let step=m.time_rail.w/span.to_f32()
+    let start=start_frame(s.project,index)
+    let part=std.num.clamp((m.x-m.time_rail.x)/m.time_rail.w,0.0,1.0)
+    let at=s.pan+std.num.min(span-1,(part*span.to_f32()).to_u64())
+    s.reorder=Reorder {
+        revision:s.revision,frame:s.frame,pan:s.pan,source:index,slot:index,
+        local:std.num.min(duration-1,at.saturating_sub(start))
+    }
+    m.before=.None
+    m.area=box
+    m.origin_x=m.x
+    m.origin_y=m.y
+    m.frame_step=step
+    m.arg=index
+    m.drag="move-shot"
+    s.dirty=true
+}
+
+priv fn move_valid(s:Studio,m:Mouse) -> bool {
+    m.drag=="move-shot" && s.reorder.revision==s.revision &&
+        s.reorder.source<s.project.shots.len() && m.frame_step>0.0
+}
+
+priv fn refresh_reorder(mut s:Studio,m:Mouse,t:u64,allow_pan:bool) {
+    if !move_valid(s,m) {return}
+    let rail=m.time_rail
+    let end=rail.x+rail.w
+    if !s.reorder.moving {
+        let dx=m.x-m.origin_x
+        let dy=m.y-m.origin_y
+        if dx*dx+dy*dy<25.0 {return}
+        s.reorder.moving=true
+        s.reorder.next_pan=t+160
+        notify(mut s,if s.scale>1 {"Hold near either end to scroll the timeline"} else {"Picture, sound and keyframes move together"})
+    }
+    s.reorder.valid=m.y>=rail.y && m.y<=rail.y+rail.h && m.x>=rail.x-12.0 && m.x<=end+12.0
+    if !s.reorder.valid {s.reorder.next_pan=t+160;return}
+    let span=view_range(s)
+    let last=total(s.project).saturating_sub(span)
+    let left=m.x<rail.x+26.0
+    let right=m.x>end-26.0
+    if !left && !right {s.reorder.next_pan=t+120}
+    else if allow_pan && last>0 && t>=s.reorder.next_pan {
+        let delta=std.num.max(1,span/48)
+        let pos=if left {s.pan.saturating_sub(delta)} else {std.num.min(last,s.pan+delta)}
+        if pos!=s.pan {s.pan=pos;s.dirty=true}
+        s.reorder.next_pan=t+32
+    }
+    let frame=s.pan.to_f32()+std.num.clamp((m.x-rail.x)/m.frame_step,0.0,span.to_f32())
+    s.reorder.slot=reorder_boundary(s.project,frame)
+}
+
+pub fn update_reorder(mut s:Studio,m:Mouse) {
+    let before=s.reorder
+    refresh_reorder(mut s,m,now_ms(),true)
+    if before.slot!=s.reorder.slot || before.valid!=s.reorder.valid || before.moving!=s.reorder.moving {
+        s.dirty=true
+    }
+}
+
+pub fn finish_reorder(mut s:Studio,mut m:Mouse,accept:bool) {
+    if m.drag!="move-shot" {return}
+    // The OS may coalesce all moves between press and release.
+    if accept {refresh_reorder(mut s,m,now_ms(),false)}
+    let current=move_valid(s,m)
+    let drop=s.reorder
+    m.drag=""
+    m.before=.None
+    s.reorder=Reorder {}
+    s.dirty=true
+    if !current {
+        align_time(mut s)
+        notify(mut s,"Sequence changed. Move cancelled.")
+        return
+    }
+    let destination=reorder_target(drop.source,drop.slot)
+    if !accept || (drop.moving && (!drop.valid || destination==drop.source)) {
+        s.pan=drop.pan
+        notify(mut s,if !accept || !drop.valid {"Move cancelled"} else {"Shot order unchanged"})
+        return
+    }
+    if !drop.moving {
+        seek(mut s,start_frame(s.project,drop.source)+drop.local)
+        return
+    }
+    if destination>=s.project.shots.len() {s.pan=drop.pan;return}
+    let old=Snapshot {project:s.project.clone(),frame:drop.frame}
+    let pos=drop.source
+    while pos!=destination {
+        let next=if pos<destination {pos+1} else {pos-1}
+        s.project.shots.swap(pos,next)
+        pos=next
+    }
+    s.frame=start_frame(s.project,destination)+drop.local
+    commit(mut s,move old)
+    if s.revision==drop.revision {
+        s.frame=drop.frame
+        s.pan=drop.pan
+        return
+    }
+    s.stage_open=false
+    s.part_index=0
+    s.lamp_index=0
+    s.stage_page=0
+    if s.panel=="shots" {s.list_offset=destination.saturating_sub(1)}
+    notify(mut s,"Moved shot ${pair(drop.source+1)} to ${pair(destination+1)}")
+}

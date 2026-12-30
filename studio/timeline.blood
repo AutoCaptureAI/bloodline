@@ -1,0 +1,446 @@
+namespace studio
+
+// The frame ruler, clip bounds, waveform bins, key targets and scrub hit area
+// share one transform. [first, end) is the visible part of the sequence.
+@derive(Copy)
+priv struct TimelineSpace {
+    x: f32
+    w: f32
+    first: u64
+    end: u64
+    step: f32
+}
+
+priv fn tl_x(t: TimelineSpace, f: u64) -> f32 {
+    t.x + (f.to_f32() - t.first.to_f32()) * t.step
+}
+
+priv fn tl_line(mut sh: ui.Window, x: f32, y: f32, u: f32, v: f32, width: f32, color: u32) {
+    let len = std.f32.sqrt((u - x) * (u - x) + (v - y) * (v - y))
+    if len < 0.01 { return }
+    sh.core.fb.strokes.push(ui.engine.stroke_inst(
+        x, y, (x + u) * 0.5, (y + v) * 0.5, u, v, width * 0.5, len,
+        0.0, 1.0, 0.0, 0.0, 255, ui.engine.STROKE_LINE, 0, rgb(color), 1.0, 0
+    ))
+}
+
+priv fn tl_diamond(mut sh: ui.Window, x: f32, y: f32, radius: f32, color: u32) {
+    tri(mut sh, x - radius, y, x, y - radius, x + radius, y, color)
+    tri(mut sh, x - radius, y, x + radius, y, x, y + radius, color)
+}
+
+priv fn tl_button(mut sh: ui.Window, mut m: Mouse, r: ui.Rect,
+                  action: str, hint: str, icon: u32, name: str, enabled: bool) {
+    let hot = enabled && hit(mut m, r, action, 0, hint)
+    if hot { fill(mut sh, r, HOVER, 5.0) }
+    let fg = if !enabled { FAINT } else if hot { INK } else { SOFT }
+    let mid = r.y + r.h * 0.5
+    if icon > 0 {
+        let at = r.x + if name.is_empty() { r.w * 0.5 } else { 13.0 }
+        symbol(mut sh, icon, at, mid, 13.0, fg)
+    }
+    if !name.is_empty() {
+        let pad: f32 = if icon > 0 { 21.0 } else { 0.0 }
+        txt(mut sh, name, r.x + pad, mid, r.w - pad, 12.0, fg, 2, 1)
+    }
+}
+
+priv fn tl_toolbar(s: Studio, mut sh: ui.Window, mut m: Mouse, r: ui.Rect, lane: f32) {
+    let mid = r.y + 20.0
+    let y = mid - 13.0
+    let n = s.project.shots.len()
+    let i = index_of(s)
+    let first = start_frame(s.project, i)
+    let last = if n==0 {0} else {first+s.project.shots[i].frames-1}
+    fill(mut sh, r, PANEL)
+    bar(mut sh, r.x, r.y, r.w, 1.0, LINE)
+    bar(mut sh, r.x, r.y + r.h - 1.0, r.w, 1.0, LINE)
+    txt(mut sh, tc(s.frame), r.x + 14.0, mid, 76.0, 14.0, ACCENT, 4)
+    txt(mut sh, "/", r.x + 90.0, mid, 9.0, 11.0, FAINT, 4)
+    txt(mut sh, tc(total(s.project)), r.x + 103.0, mid, 61.0, 11.5, SUB, 4)
+    bar(mut sh, lane, mid - 10.0, 1.0, 20.0, LINE)
+    if move_valid(s,m) && s.reorder.moving {
+        tl_move_title(s,mut sh,lane,mid,r.x+r.w)
+        return
+    }
+    let x = lane + 9.0
+    tl_button(mut sh, mut m, rr(x, y, 62.0, 26.0), "split", "Split at playhead", 0xE8C6, "Split", s.frame > first && n < 24)
+    tl_button(mut sh, mut m, rr(x + 65.0, y, 30.0, 26.0), "duplicate", "Duplicate shot", 0xE8C8, "", n > 0 && n < 24)
+    tl_button(mut sh, mut m, rr(x + 97.0, y, 30.0, 26.0), "delete", "Delete shot", 0xE74D, "", n > 0)
+    bar(mut sh, x + 134.0, mid - 9.0, 1.0, 18.0, LINE)
+    tl_button(mut sh, mut m, rr(x + 142.0, y, 59.0, 26.0), "trim_in", "Set first frame", 0, "Trim in", s.frame > first)
+    tl_button(mut sh, mut m, rr(x + 202.0, y, 65.0, 26.0), "trim_out", "Set last frame", 0, "Trim out", s.frame < last)
+    bar(mut sh, x + 274.0, mid - 9.0, 1.0, 18.0, LINE)
+    tl_button(mut sh, mut m, rr(x + 282.0, y, 28.0, 26.0), "left", "Move shot left", 0xE72A, "", i > 0)
+    tl_button(mut sh, mut m, rr(x + 312.0, y, 28.0, 26.0), "right", "Move shot right", 0xE72B, "", i + 1 < n)
+    bar(mut sh, x + 348.0, mid - 9.0, 1.0, 18.0, LINE)
+    tl_button(mut sh, mut m, rr(x + 356.0, y, 86.0, 26.0), "add", "Insert a new shot", 0xE710, "Add shot", n < 24)
+    bar(mut sh, x + 450.0, mid - 9.0, 1.0, 18.0, LINE)
+    tl_button(mut sh,mut m,rr(x+456.0,y,43.0,26.0),"shorter","Shorten this shot by one second",0,"−1 s",n>0 && s.project.shots[i].frames>12)
+    tl_button(mut sh,mut m,rr(x+501.0,y,43.0,26.0),"longer","Extend this shot by one second",0,"+1 s",n>0 && s.project.shots[i].offset+s.project.shots[i].frames<1440)
+    let end = r.x + r.w - 12.0
+    // Leave eight points between the duration buttons and the readout.
+    let available=end-198.0-(x+544.0)-8.0
+    if available>=115.0 {
+        let unit = if n == 1 { "shot" } else { "shots" }
+        txt(mut sh, "$n $unit  ·  24 fps", end - 313.0, mid, 115.0, 11.0, SUB, 1, 2)
+    } else if available>=45.0 {
+        txt(mut sh,"24 fps",end-243.0,mid,45.0,11.0,SUB,1,2)
+    }
+    if end-x>736.0 {
+        let snap=rr(end-188.0,y,69.0,26.0)
+        let hovered=hit(mut m,snap,"toggle-snap",0,"Snap to cuts, keys and playhead   N  ·  Hold Shift to bypass")
+        if s.snapping || hovered {fill(mut sh,snap,if hovered {HOVER} else {0x362329},5.0)}
+        let ink=if s.snapping {ACCENT} else {SUB}
+        txt(mut sh,"Snap",snap.x+8.0,mid,38.0,12.0,ink,2,1)
+        txt(mut sh,"N",snap.x+48.0,mid,14.0,10.0,SOFT,1,1)
+    }
+    bar(mut sh, end - 111.0, mid - 9.0, 1.0, 18.0, LINE)
+    tl_button(mut sh, mut m, rr(end - 100.0, y, 28.0, 26.0), "zoom-out", "Zoom out   −   ·   Ctrl + wheel over a frame", 0xE738, "", s.scale > 1)
+    let level = s.scale
+    let reset=s.scale>1 && hit(mut m,rr(end-72.0,y,44.0,26.0),"zoom-fit",0,"Fit entire timeline")
+    if reset {fill(mut sh,rr(end-71.0,y,42.0,26.0),HOVER,5.0)}
+    txt(mut sh, "$level×", end - 72.0, mid, 44.0, 12.0, if reset {INK} else {SOFT}, 4, 1)
+    tl_button(mut sh, mut m, rr(end - 28.0, y, 28.0, 26.0), "zoom-in", "Zoom in   +   ·   Ctrl + wheel over a frame", 0xE710, "", view_range(s) > 12)
+}
+
+priv fn tl_stride(px: f32) -> u64 {
+    let steps: Vec<u64> = [1, 2, 3, 6, 12, 24, 48, 72, 120, 240, 360, 720, 1440, 2880, 4320]
+    for size in steps {
+        if size.to_f32() * px >= 62.0 { return size }
+    }
+    7200
+}
+
+priv fn tl_ruler(s: Studio, mut sh: ui.Window, t: TimelineSpace, top: f32) {
+    let stride = tl_stride(t.step)
+    let minor = if stride % 4 == 0 { stride / 4 } else if stride % 3 == 0 { stride / 3 } else { 1 }
+    let head = tl_x(t, s.frame)
+    let f = ((t.first + minor - 1) / minor) * minor
+    while f < t.end {
+        let x = tl_x(t, f)
+        let major = f % stride == 0
+        let h: f32 = if major { 8.0 } else { 4.0 }
+        bar(mut sh, x, top + 25.0 - h, 1.0, h, if major { FAINT } else { 0x40424E })
+        if major {
+            let label = if stride >= 24 { pair(f / 1440) } else { pair((f / 24) % 60) }
+            let second = if stride >= 24 { pair((f / 24) % 60) } else { pair(f % 24) }
+            if (x + 41.0 < head - 6.0 || x > head + 5.0) && x + 40.0 < t.x + t.w {
+                txt(mut sh, "$label:$second", x + 4.0, top + 10.0, 40.0, 10.5, SUB, 4)
+            }
+        }
+        f += minor
+    }
+}
+
+priv fn tl_label(mut sh: ui.Window, r: ui.Rect, badge: str, name: str, ink: u32, tint: u32) {
+    let cy = r.y + r.h * 0.5
+    bar(mut sh, r.x + 13.0, cy - 9.5, 26.0, 19.0, tint, 4.0)
+    txt(mut sh, badge, r.x + 13.0, cy, 26.0, 10.5, ink, 4, 1)
+    txt(mut sh, name, r.x + 48.0, cy, r.w - 83.0, 12.0, 0xD1D3DD, 2)
+}
+
+priv fn tl_headers(s: Studio, mut sh: ui.Window, mut m: Mouse,
+                   picture: ui.Rect, sound: ui.Rect, params: ui.Rect) {
+    tl_label(mut sh, picture, "V1", "Picture", 0xAEC9FF, 0x2A3851)
+    tl_label(mut sh, sound, "A1", "Audio", 0x77DEC8, 0x1B3B37)
+    tl_label(mut sh, params, "FX", "Easing", 0xD5B3FF, 0x382D4D)
+    if s.project.shots.is_empty() {return}
+    let shot = s.project.shots[index_of(s)]
+    let x = picture.x + picture.w - 20.0
+    let vy = picture.y + picture.h * 0.5
+    let ay = sound.y + sound.h * 0.5
+    let vr = rr(x - 13.0, vy - 12.0, 26.0, 24.0)
+    let ar = rr(x - 13.0, ay - 12.0, 26.0, 24.0)
+    if hit(mut m, vr, "hide", 0, if shot.hidden { "Show selected picture" } else { "Hide selected picture" }) {
+        fill(mut sh, vr, HOVER, 4.0)
+    }
+    if hit(mut m, ar, "mute", 0, if shot.muted { "Unmute selected shot" } else { "Mute selected shot" }) {
+        fill(mut sh, ar, HOVER, 4.0)
+    }
+    symbol(mut sh, if shot.hidden { 0xE8F4 } else { 0xE7B3 }, x, vy, 14.0, if shot.hidden { ACCENT } else { SOFT })
+    symbol(mut sh, if shot.muted { 0xE74F } else { 0xE767 }, x, ay, 14.0, if shot.muted { ACCENT } else { SOFT })
+    let hot=hit(mut m,params,"ease-open",0,"Open keyframe easing  ·  Ease In, Ease Out, Ease Both")
+    if hot || s.ease_open {bar(mut sh,x-12.0,params.y+params.h*0.5-11.0,24.0,22.0,0x49375E,6.0)}
+    tl_diamond(mut sh, x, params.y + params.h * 0.5, 4.5, 0xBFA1EB)
+}
+
+priv fn tl_thumb(scene: str) -> u64 {
+    match scene {
+        "summit"=>0,"orbit"=>1,"abstract"=>2,"relay"=>3,"relic"=>4,"stage"=>5
+        "optic"=>6,"pulse"=>7,"interface"=>8,"type"=>9,"signature"=>10,"emo"=>11
+        _=>SCENE_COUNT
+    }
+}
+
+priv fn tl_audio(s: Studio, mut sh: ui.Window, r: ui.Rect, i: u64,
+                 first: u64, last: u64, start: u64) {
+    let shot = s.project.shots[i]
+    let cy = r.y + r.h * 0.5
+    if shot.muted {
+        fill(mut sh, r, 0x202729, 4.0, 0x2D3739)
+        if r.w > 60.0 { txt(mut sh, "Muted", r.x + 10.0, cy, r.w - 16.0, 11.0, SUB, 2) }
+        return
+    }
+    fill(mut sh, r, 0x143937, 4.0, 0x21514B)
+    if r.w <= 9.0 { return }
+    let ready = s.peaks.len() >= last
+    if !ready && !animated(shot, 7) {
+        // Until the mix is available show real gain, never a placeholder waveform.
+        let label: f32 = if r.w >= 122.0 { 79.0 } else { 6.0 }
+        if label > 6.0 {
+            let gain = shot.volume.to_u64()
+            txt(mut sh, "Level  $gain%", r.x + 10.0, cy, 66.0, 10.5, 0x80D7CA, 2)
+        }
+        let w = r.w - label - 10.0
+        bar(mut sh, r.x + label, cy - 2.0, w, 4.0, 0x28544D, 2.0)
+        bar(mut sh, r.x + label, cy - 2.0, w * shot.volume.to_f32() / 100.0, 4.0, 0x57BCAA, 2.0)
+        return
+    }
+    let columns = std.num.max(1, ((r.w - 8.0) / 3.0).to_u64())
+    let width = (r.w - 8.0) / columns.to_f32()
+    let range = last - first
+    for k in 0..columns {
+        let a = first + k * range / columns
+        let b = std.num.max(a + 1, first + (k + 1) * range / columns)
+        let x = r.x + 4.0 + k.to_f32() * width
+        if ready {
+            let peak: f32 = 0.0
+            for f in a..b { peak = std.num.max(peak, s.peaks[f]) }
+            let h = 1.4 + std.f32.sqrt(std.num.clamp(peak, 0.0, 1.0)) * (r.h - 9.0)
+            bar(mut sh, x, cy - h * 0.5, std.num.max(1.0, width - 1.0), h, 0x69CFBB, 0.8)
+        } else {
+            let level = evaluated(shot, shot.offset + (a - start), 7).to_f32() * 0.01
+            let y = r.y + 5.0 + (r.h - 10.0) * (1.0 - level)
+            bar(mut sh, x, y, width, 2.0, 0x69CFBB)
+        }
+    }
+}
+
+priv fn tl_key_y(r: ui.Rect, value: f64, param: u64) -> f32 {
+    let extent = limits(param)
+    let fraction = (value - extent.0) / (extent.1 - extent.0)
+    r.y + 6.0 + (r.h - 12.0) * (1.0 - fraction.to_f32())
+}
+
+priv fn tl_key_color(param: u64) -> u32 {
+    match param {
+        0 => 0xD1B6FD, 1 => 0xA4BFFF, 2 => 0xEBC0FD, 3 => 0xF89DC4
+        4 => 0xFBD19A, 5 => 0x92C6FF, 6 => 0xFE9D94, _ => 0x7BE8CF
+    }
+}
+
+priv fn tl_automation(mut sh: ui.Window, mut m: Mouse, r: ui.Rect, shot: Shot, t: TimelineSpace,
+                      first: u64, last: u64, start: u64) {
+    fill(mut sh, r, 0x302341, 4.0, 0x49335F)
+    if r.w < 15.0 { return }
+    if shot.keys.is_empty() {
+        let cy = r.y + r.h * 0.5
+        bar(mut sh, r.x + 7.0, cy, r.w - 14.0, 1.0, 0x644A85)
+        return
+    }
+    let a = shot.offset + (first - start)
+    let b = shot.offset + (last - start)
+    let xmin = r.x + 6.0
+    let xmax = r.x + r.w - 6.0
+    let density = std.num.max(8.0, t.w / 700.0 * 8.0)
+    for param in 0..8u64 {
+        if !animated(shot, param) { continue }
+        let color = tl_key_color(param)
+        let x = xmin
+        let y = tl_key_y(r, evaluated(shot, a, param), param)
+        let x_done = xmin - density - 1.0
+        let k = key_index(shot, a, param)
+        while k < shot.keys.len() {
+            let key = shot.keys[k]
+            if key.frame >= b || key.param != param { break }
+            k += 1
+            let frame = first + (key.frame - a)
+            let dx = std.num.clamp(tl_x(t, frame), xmin, xmax)
+            if dx - x_done < density { continue }
+            let dy = tl_key_y(r, key.value, param)
+            tl_line(mut sh, x, y, dx, dy, 1.25, color)
+            let label = field_name(param)
+            let time = tc(frame)
+            let hint = "$label  ·  $time   /   Drag to change timing or value"
+            let hot = hit(mut m, rr(dx - 6.0, dy - 6.0, 12.0, 12.0), "drag-key", frame*8+param, hint)
+            tl_diamond(mut sh, dx, dy, if hot { 5.5 } else { 4.0 }, if hot { INK } else { color })
+            x = dx
+            y = dy
+            x_done = dx
+        }
+        tl_line(mut sh, x, y, xmax, tl_key_y(r, evaluated(shot, b - 1, param), param), 1.25, color)
+    }
+}
+
+pub fn draw_timeline(s: Studio, mut sh: ui.Window, mut m: Mouse, r: ui.Rect) {
+    if r.h < 130.0 || r.w < 300.0 { return }
+    let empty=s.project.shots.is_empty()
+    // A fixed ruler gives an empty timeline a scale without creating frames.
+    let count = if empty {288} else {view_range(s)}
+    if count == 0 { return }
+    let gutter: f32 = if r.w >= 1440.0 { 184.0 } else { 171.0 }
+    let w = r.w - gutter - 12.0
+    let t = TimelineSpace { x: r.x + gutter, w, first: s.pan, end: s.pan + count, step: w / count.to_f32() }
+    let top = r.y + 40.0
+    let y = top + 26.0
+    let available = r.h - 74.0
+    let picture = rr(r.x, y, gutter, std.f32.floor(available * 0.45))
+    let audio = rr(r.x, y + picture.h, gutter, std.f32.floor(available * 0.30))
+    let params = rr(r.x, audio.y + audio.h, gutter, available - picture.h - audio.h)
+    let bottom = params.y + params.h
+    let scrub = rr(t.x, top, t.w, bottom - top)
+    if m.drag=="" {m.time_rail=scrub;m.key_height=std.num.max(1.0,params.h-17.0)}
+    let over = !empty && hit(mut m, scrub, "scrub")
+    let moving=move_valid(s,m) && s.reorder.moving
+    fill(mut sh, r, 0x121318)
+    tl_toolbar(s, mut sh, mut m, rr(r.x, r.y, r.w, 40.0), t.x)
+    bar(mut sh, r.x, top, gutter, r.h - 40.0, 0x191A1F)
+    bar(mut sh, t.x - 1.0, top, 1.0, r.h - 40.0, LINE)
+    let ix = index_of(s)
+    let number = pair(ix + 1)
+    txt(mut sh, if empty {"TIMELINE"} else {"SHOT  $number"}, r.x + 14.0, top + 13.0, 78.0, 10.5, SUB, 4)
+    let prev = if ix == 0 { 0 } else { start_frame(s.project, ix - 1) }
+    let next = start_frame(s.project, ix + 1)
+    if ix > 0 && hit(mut m, rr(t.x - 63.0, top, 26.0, 25.0), "seek", prev, "Previous shot") {
+        bar(mut sh, t.x - 63.0, top + 2.0, 26.0, 21.0, HOVER, 4.0)
+    }
+    if ix + 1 < s.project.shots.len() && hit(mut m, rr(t.x - 34.0, top, 26.0, 25.0), "seek", next, "Next shot") {
+        bar(mut sh, t.x - 34.0, top + 2.0, 26.0, 21.0, HOVER, 4.0)
+    }
+    if !empty {
+        symbol(mut sh, 0xE76B, t.x - 50.0, top + 13.0, 10.0, if ix > 0 { SOFT } else { FAINT })
+        symbol(mut sh, 0xE76C, t.x - 21.0, top + 13.0, 10.0, if ix + 1 < s.project.shots.len() { SOFT } else { FAINT })
+    }
+    tl_headers(s, mut sh, mut m, picture, audio, params)
+    tl_ruler(s, mut sh, t, top)
+    if s.preview_id>0 || (s.batch.kind=="preview" && s.batch.rev==s.revision && s.cached_frames>0) {
+        let start_ready=if s.preview_id>0 {s.preview_first} else {pending_first(s)}
+        let end_ready=if s.preview_id>0 {playable_end(s)} else {start_ready+s.cached_frames}
+        let a=std.num.max(t.first,start_ready)
+        let b=std.num.min(t.end,end_ready)
+        if b>a {bar(mut sh,tl_x(t,a),picture.y-3.0,tl_x(t,b)-tl_x(t,a),3.0,OKAY)}
+    }
+    for edge in [picture.y, audio.y, params.y, bottom] {
+        bar(mut sh, r.x, edge, r.w, 1.0, 0x26272E)
+    }
+    let cursor: u64 = 0
+    for i in 0..s.project.shots.len() {
+        let shot = s.project.shots[i]
+        let start = cursor
+        cursor += shot.frames
+        if cursor <= t.first || start >= t.end { continue }
+        let first = std.num.max(start, t.first)
+        let end = std.num.min(cursor, t.end)
+        let x = tl_x(t, first)
+        let span = tl_x(t, end) - x
+        let gap: f32 = if span < 6.0 { 0.0 } else { 1.5 }
+        let a = x + gap
+        let width = std.num.max(span - gap * 2.0, 1.0)
+        let body=rr(a,picture.y+3.0,width,picture.h-5.0)
+        filmstrip(s, mut sh, body, i, i == ix,first,end,start)
+        // The picture body moves the whole shot. Register trim grips after
+        // it so they keep priority. Ruler and sound stay available to scrub.
+        if s.project.shots.len()>1 && width>=3.0 {
+            let hot=hit(mut m,body,"move-shot",i,"Click to seek  ·  Drag to move the shot with its sound and keyframes")
+            let pad=if width>34.0 {8.0f32} else {0.0f32}
+            if hot && m.drag=="" && width>=30.0 && m.x>a+pad && m.x<a+width-pad {
+                tl_grip(mut sh,a+width*0.5,picture.y+picture.h-13.0)
+            }
+            if moving && s.reorder.source==i {
+                tl_outline(mut sh,body,0x788898,1.5)
+            }
+        }
+        if width>34.0 {
+            let cy=picture.y+picture.h*0.5
+            if first==start {
+                let active=hit(mut m,rr(a,picture.y+4.0,7.0,picture.h-8.0),"edge-in",i,"Drag to trim the start of this shot")
+                if active || (m.drag=="edge-in" && m.arg==i) {tl_line(mut sh,a+2.5,cy-9.0,a+2.5,cy+9.0,3.5,INK)}
+            }
+            if end==cursor {
+                let active=hit(mut m,rr(a+width-7.0,picture.y+4.0,7.0,picture.h-8.0),"edge-out",i,"Drag to trim the end or restore source frames")
+                if active || (m.drag=="edge-out" && m.arg==i) {tl_line(mut sh,a+width-2.5,cy-9.0,a+width-2.5,cy+9.0,3.5,INK)}
+            }
+        }
+        tl_audio(s, mut sh, rr(a, audio.y + 3.0, width, audio.h - 5.0), i, first, end, start)
+        tl_automation(mut sh, mut m, rr(a, params.y + 3.0, width, params.h - 5.0), shot, t, first, end, start)
+    }
+    if over && !s.playing && m.drag.is_empty() {
+        tl_line(mut sh, m.x, top + 18.0, m.x, bottom, 1.0, 0x989BAB)
+    }
+    if !moving && s.frame >= t.first && s.frame < t.end {
+        let x = tl_x(t, s.frame) + if s.playing { t.step * s.fraction } else { 0.0 }
+        bar(mut sh, x - 6.0, top + 3.0, 12.0, 8.0, ACCENT, 1.5)
+        tri(mut sh, x - 6.0, top + 10.0, x + 6.0, top + 10.0, x, top + 16.0, ACCENT)
+        tl_line(mut sh, x, top + 12.0, x, bottom + 1.0, 1.7, ACCENT)
+    }
+    if !s.snap_label.is_empty() && m.drag!="" && !moving {
+        let at=tl_x(t,s.frame)
+        let x=std.num.clamp(at+8.0,t.x,t.x+t.w-76.0)
+        fill(mut sh,rr(x,top+1.0,75.0,18.0),0x332B1D,4.0,GOLD)
+        txt(mut sh,s.snap_label,x,top+10.0,75.0,10.5,GOLD,2,1)
+    }
+    if moving {tl_move_overlay(s,mut sh,m,t,picture,top,bottom)}
+    if count < total(s.project) {
+        let px = t.w / total(s.project).to_f32()
+        bar(mut sh, t.x + px * t.first.to_f32(), bottom + 3.0, count.to_f32() * px, 3.0, FAINT, 1.5)
+    }
+}
+
+priv fn tl_move_title(s:Studio,mut sh:ui.Window,lane:f32,mid:f32,right:f32) {
+    let d=s.reorder
+    let destination=reorder_target(d.source,d.slot)
+    let changed=destination!=d.source
+    let tint=if !d.valid {ACCENT} else if changed {OKAY} else {GOLD}
+    let shot=s.project.shots[d.source]
+    let x=lane+14.0
+    let width=std.num.clamp((right-lane)*0.34,102.0,305.0)
+    fill(mut sh,rr(x,mid-13.0,width,26.0),0x242B35,6.0,0x3A4251)
+    txt(mut sh,pair(d.source+1),x+11.0,mid,21.0,11.5,tint,4)
+    txt(mut sh,shot.name,x+40.0,mid,width-48.0,12.0,INK,2)
+    let label=if !d.valid {"Release to cancel"} else if !changed {"Drag past another shot’s center"}
+        else {"Move to position ${pair(destination+1)}  ·  ${tc(shot.frames)}"}
+    let start=x+width+16.0
+    txt(mut sh,label,start,mid,right-start-104.0,12.0,tint,2)
+    txt(mut sh,"Esc  Cancel",right-101.0,mid,82.0,11.5,SUB,1,2)
+}
+
+priv fn tl_outline(mut sh:ui.Window,r:ui.Rect,ink:u32,size:f32) {
+    if r.w<2.0*size || r.h<2.0*size {return}
+    let right=r.x+r.w
+    let end=r.y+r.h
+    tl_line(mut sh,r.x,r.y,right,r.y,size,ink)
+    tl_line(mut sh,right,r.y,right,end,size,ink)
+    tl_line(mut sh,right,end,r.x,end,size,ink)
+    tl_line(mut sh,r.x,end,r.x,r.y,size,ink)
+}
+
+priv fn tl_grip(mut sh:ui.Window,cx:f32,cy:f32) {
+    for row in 0..2u64 {
+        for col in 0..3u64 {
+            let x=cx-5.0+5.0*col.to_f32()
+            let y=cy-2.0+4.0*row.to_f32()
+            tl_line(mut sh,x-0.3,y,x+0.3,y,4.0,0x101218)
+            tl_line(mut sh,x-0.3,y,x+0.3,y,2.0,0xF0F4FF)
+        }
+    }
+}
+
+priv fn tl_move_overlay(s:Studio,mut sh:ui.Window,m:Mouse,t:TimelineSpace,picture:ui.Rect,top:f32,bottom:f32) {
+    let d=s.reorder
+    let changed=reorder_target(d.source,d.slot)!=d.source
+    let tint=if !d.valid {ACCENT} else if changed {OKAY} else {GOLD}
+    let width=std.num.clamp(m.area.w,18.0,t.w)
+    let x=std.num.clamp(m.area.x+m.x-m.origin_x,t.x,t.x+t.w-width)
+    let ghost=rr(x,picture.y-1.0,width,picture.h-5.0)
+    tl_outline(mut sh,ghost,0x0E1217,4.0)
+    tl_outline(mut sh,ghost,tint,1.8)
+    tl_grip(mut sh,x+width*0.5,ghost.y+ghost.h-11.0)
+    if !d.valid || !changed {return}
+    let at=if d.slot>=s.project.shots.len() {total(s.project)} else {start_frame(s.project,d.slot)}
+    let mark=std.num.clamp(tl_x(t,at),t.x,t.x+t.w)
+    tl_line(mut sh,mark,top+10.0,mark,bottom,5.5,0x101519)
+    tl_line(mut sh,mark,top+10.0,mark,bottom,2.5,tint)
+    tri(mut sh,mark-7.0,top+5.0,mark+7.0,top+5.0,mark,top+15.0,tint)
+    tri(mut sh,mark-6.0,bottom,mark+6.0,bottom,mark,bottom-8.0,tint)
+}

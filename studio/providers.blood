@@ -1,0 +1,51 @@
+namespace studio
+
+/// Only literal provider/model IDs pass. Extra slashes belong to a model family,
+/// and a colon in the model can name an Ollama tag. No options, URLs or paths.
+pub fn model_id_valid(id:str) -> bool {
+    if id.len()<3 || id.len()>192 {return false}
+    let parts=id.split("/")
+    if parts.len()<2 || parts.len()>10 {return false}
+    for i in 0..parts.len() {
+        let part=parts[i]
+        if part.is_empty() || part.ends_with(":") || part.contains("..") || part.contains("::") {return false}
+        for j in 0..part.len() {
+            let c=part.byte(j)
+            if std.text.is_ascii_alnum(c) {continue}
+            if j==0 {return false}
+            if c=='-' || c=='_' || c=='.' || (c==':' && i>0) {continue}
+            return false
+        }
+    }
+    true
+}
+
+pub fn provider_login_supported(provider:str) -> bool {
+    provider=="chatgpt" || provider=="fortytwo" || provider=="claude" || provider=="opencode"
+}
+
+/// Only a Connect click opens a terminal. Terminal runs the helper directly
+/// with fixed arguments. The official login programs inherit that terminal's streams.
+pub fn connect_provider(mut s:Studio,provider:str) needs {std.sys.Fs,std.sys.Process} {
+    if !provider_login_supported(provider) {
+        s.model_note="Configure this model in OpenCode, then refresh the list."
+        notify(mut s,s.model_note.clone())
+        return
+    }
+    let helper=std.sys.Fs.resolve(DIRECTOR_TOOL) ?? ""
+    if helper.is_empty() || !(std.sys.Fs.exists(helper) ?? false) {
+        s.model_note="Missing $DIRECTOR_TOOL. See docs/director.md."
+        notify(mut s,s.model_note.clone())
+        return
+    }
+    std.sys.Fs.make_dir_all(".runtime") ?? ()
+    let script=std.sys.Fs.resolve("mac/connect-$provider.command") ?? ""
+    let args:Vec<str>=["-a","Terminal",script.clone()]
+    if script!="" && spawn_local("/usr/bin/open",move args,".runtime/connect.log") {
+        s.model_note="Finish sign-in in Terminal, then refresh."
+        notify(mut s,"Finish in Terminal, then refresh models. Keep keys out of chat.")
+    } else {
+        s.model_note="Terminal unavailable. See docs/director.md."
+        notify(mut s,"Could not open Terminal. See docs/director.md for sign-in commands.")
+    }
+}

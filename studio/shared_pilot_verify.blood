@@ -1,0 +1,103 @@
+namespace studio
+
+// Offline references for the fixed 640x360, 24 fps pilot source with
+// SHA-256 05bf05e028652e3d40b590e0e5695942606c920b3059abc927764c9bb45dafac.
+// Callers must bind the clip, requested trim and active project revision.
+// The pure verifier accepts only the two known Mac indexes.
+priv fn pilot_decimal(s:str) -> Option<u64> {
+    if s.len()==0 || s.len()>7 || (s.len()>1 && s.starts_with("0")) {return .None}
+    for c in s.chars() {if c<'0' || c>'9' {return .None}}
+    let value=std.num.parse_u64(s) ?? 1000001
+    if value>1000000 {return .None}
+    .Some(value)
+}
+
+priv fn pilot_digest(s:str) -> bool {
+    if s.len()!=64 {return false}
+    for c in s.chars() {
+        if !((c>='0' && c<='9') || (c>='a' && c<='f')) {return false}
+    }
+    true
+}
+
+// Four neighbors on each side. Frame zero has no predecessor, so
+// it contributes neither a cut nor a comparison to the upper median.
+priv fn pilot_peak(scores:Vec<u64>,i:u64) -> bool {
+    if i==0 || i>=scores.len() || scores[i]<60000 {return false}
+    let base=Vec.with_capacity<u64>(8)
+    let start=std.num.max(1u64,i.saturating_sub(4))
+    let end=std.num.min(scores.len(),i+5)
+    for j in start..end {
+        if j==i {continue}
+        if scores[j]>scores[i] || (scores[j]==scores[i] && j<i) {return false}
+        base.push(scores[j])
+    }
+    if base.is_empty() {return true}
+    base.sort()
+    scores[i]>=20000+2*base[base.len()/2]
+}
+
+// Validate the complete original index before using any of its rows.
+// Only the first retained frame loses its predecessor. All other pairwise
+// changes survive a contiguous trim. Re-evaluate peaks at the new edges.
+priv fn pilot_window(scores:Vec<u64>,first:u64,frames:u64) -> Option<Vec<u64>> {
+    if frames==0 || first>=scores.len() || frames>scores.len()-first {return .None}
+    let local_scores=Vec.with_capacity<u64>(frames)
+    local_scores.push(0)
+    for i in 1..frames {local_scores.push(scores[first+i])}
+    let cuts:Vec<u64>=[]
+    for i in 1..frames {
+        if pilot_peak(local_scores,i) {cuts.push(i)}
+    }
+    .Some(move cuts)
+}
+
+priv fn pilot_parse_scores(data:[u8],trim:u64) -> Option<Vec<u64>> {
+    if (trim!=0 && trim!=5) || data.len()==0 || data.len()>24461 || data[data.len()-1]!=10 {return .None}
+    for c in data {if c!=10 && (c<32 || c>126) {return .None}}
+    let .Ok(text)=try std.bytes.to_str(data) else {return .None}
+    let rows=text.lines()
+    let count=252-trim
+    if rows.len()!=count+1 || rows[0]!="frame,source,pts,sha256,mad_ppm,hist_ppm,change_ppm,candidate" {return .None}
+    let scores=Vec.with_capacity<u64>(count)
+    let flags=Vec.with_capacity<bool>(count)
+    let ordered=""
+    for i in 0..count {
+        let row=rows[i+1]
+        if row.len()>108 {return .None}
+        let s=row.split(",")
+        let source=i+trim
+        if s.len()!=8 || s[0]!="$i" || s[1]!="$source" || s[2]!="${source*512}" || !pilot_digest(s[3]) {return .None}
+        let .Some(mad)=pilot_decimal(s[4]) else {return .None}
+        let .Some(hist)=pilot_decimal(s[5]) else {return .None}
+        let .Some(score)=pilot_decimal(s[6]) else {return .None}
+        if score!=(mad+hist)/2 || (i==0 && (mad!=0 || hist!=0)) || (s[7]!="0" && s[7]!="1") {return .None}
+        ordered.push("${s[3]}\n")
+        scores.push(score)
+        flags.push(s[7]=="1")
+    }
+    // Pin the ordered plane identity column including LF after each digest.
+    let expected=if trim==0 {"1bfd679a692ea4d58882cc497fc254f573c46d86b8069af8f0451b7e19f2b2a6"}
+        else {"479c8bd429c0ea0c3da224b7e6e15610b0c01285383b7ee44fcd891b5f6ea9b7"}
+    if std.enc.hex_32(std.crypto.sha256(ordered))!=expected {return .None}
+    for i in 0..count {
+        if flags[i]!=pilot_peak(scores,i) {return .None}
+    }
+    .Some(move scores)
+}
+
+// Only the bounded score column may survive verification on the worker.
+priv fn verified_scores(data:[u8],trim:u64) -> Option<Vec<u64>> {
+    if trim!=0 && trim!=5 {return .None}
+    let size=if trim==0 {24461u64} else {23989u64}
+    if data.len()!=size {return .None}
+    let expected=if trim==0 {"bffbc4b34c1a1bba08f7fce0974dff845ed4867937ced30105a8f925042a1b99"}
+        else {"59548982395a6b9f4d7cb5b636ae123e6befea4c3468d42e67fb8ea99a71bc60"}
+    if std.enc.hex_32(std.crypto.sha256(data))!=expected {return .None}
+    pilot_parse_scores(data,trim)
+}
+
+priv fn verified_cuts(data:[u8],trim:u64,first:u64,frames:u64) -> Option<Vec<u64>> {
+    if first<trim {return .None}
+    pilot_window(verified_scores(data,trim)?,first-trim,frames)
+}

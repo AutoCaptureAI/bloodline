@@ -1,0 +1,58 @@
+namespace dispatch
+
+/// Validate bytes received into a private, bounded frame buffer. Compute on
+/// the worker lane and again on the receiving lane before publication.
+pub fn frame_hash(data:[u8],width:u64) -> Option<str> {
+    if (width!=640 && width!=1280) || data.len()!=width*width*9/4 {return .None}
+    for i in 0..data.len()/4 {
+        if data[4*i+3]!=255 {return .None}
+    }
+    .Some(digest(data))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Frame {
+    index:u64,bytes:u64,sha256:str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Receipt {
+    version:u64,kind:str,request_sha256:str,backend:str,build:str,frames:Vec<Frame>
+}
+
+/// The producer calls this only after checking actual backend evidence.
+/// Hashes must come from the ordered raw frames, never an incoming receipt.
+pub fn receipt(raw:str,hashes:Vec<str>) -> Option<str> {
+    let .Some(r)=parse(raw) else {return .None}
+    let t=r.ticket
+    if hashes.len()!=t.count {return .None}
+    let frames:Vec<Frame>=[]
+    for i in 0..t.count {
+        if !valid_hash(hashes[i]) {return .None}
+        frames.push(Frame {index:t.first+i,bytes:t.width*r.profile.height*4,sha256:hashes[i].clone()})
+    }
+    .Some(std.json.encode(Receipt {version:2,kind:"complete",request_sha256:digest(raw),
+        backend:t.backend.clone(),build:t.build.clone(),frames:move frames}))
+}
+
+/// Byte equality with an independently regenerated receipt rejects additional
+/// fields, duplicates, index shuffles, stale jobs and conflicts without a
+/// second parser. Call with the locally retained request and recomputed hashes.
+pub fn accept(raw:str,reply:str,hashes:Vec<str>) -> bool {
+    if reply.is_empty() || reply.len()>8192 {return false}
+    let .Some(expected)=receipt(raw,hashes) else {return false}
+    expected==reply
+}
+
+/// Cheap check before consuming bulk bytes. Only accept() with digests of the
+/// actual received pictures may release a complete unit for publication.
+pub fn preflight(raw:str,reply:str) -> bool {
+    if !plain(reply,8192) {return false}
+    let .Ok(r)=try std.json.decode<Receipt>(reply) else {return false}
+    if r.frames.len()>24 {return false}
+    let hashes:Vec<str>=[]
+    for f in r.frames {hashes.push(f.sha256.clone())}
+    accept(raw,reply,hashes)
+}

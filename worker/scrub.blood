@@ -1,0 +1,138 @@
+namespace worker
+
+/// TakeSource always publishes the atomic plate before its JSON acknowledgement.
+/// Verify both clocks before handing that plate to the viewport.
+priv fn confirm_plate(text: str, j: Job, frames: u64) fails { std.json.Bad, Issue } {
+    let reply = std.json.Cursor.new(text)
+    if (reply.opt_field("error")?) is .Some(err) { fail problem(err.as_str()?) }
+    let frame = reply.field("frame")?.as_u64()?
+    let count = reply.field("frames")?.as_u64()?
+    let fps = reply.field("fps")?.as_u64()?
+    if frame != j.frame || count != frames || fps != 24 { fail problem("Out-of-sync take reply") }
+}
+
+priv fn plate(
+    mut child: std.sys.IoChild, mut s: Session, j: Job, frames: u64, stage: str
+) needs { std.sys.Fs, std.sys.Clock } fails { Issue, std.sys.IoError } {
+    check_cancel(mut s, j)?
+    if j.frame >= frames { fail problem("Frame ${j.frame} is outside the $frames-frame timeline") }
+    let path = "${base(j.id)}.bgra"
+    available(path)?
+    let started = std.sys.Clock.now()
+    child.write_all("{\"frame\":${j.frame},\"sets\":[]}\n")?
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        check_cancel(mut s, j)?
+        check_progress(.Scrub, started, std.sys.Clock.now())?
+        let n = child.read_stdout_within(mut bytes, 40_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            _ => ?
+        }
+        if n == 0 { fail problem("Bloodshot closed its take source") }
+        if bytes.len() > 65_536 { fail problem("Oversized take reply") }
+        if bytes.view_of()[bytes.len() - 1] == '\n' { break }
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail problem("Invalid take reply") }
+    confirm_plate(text, j, frames) catch {
+        std.json.Bad { .. } => fail problem("Incomplete take reply")
+        _ => ?
+    }
+    let stat = std.sys.Fs.stat(stage)?
+    if !(stat.kind is .File) || stat.len != 921_600 { fail problem("Invalid 640 × 360 take frame") }
+    check_cancel(mut s, j)?
+}
+
+/// Keep native resources only across consecutive requests for the exact same cut.
+/// A new project, still request, cancellation, stop or idle timeout releases them.
+priv fn residency(
+    engine: Engine, mut state: Session, mut current: Job, lane: Lane, fallback: str = ""
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    check_cancel(mut state, current)?
+    let prefix = base(current.id)
+    let snapshot = fetch("$prefix.json", 4_194_304)?
+    let frames = project_frames(snapshot) catch {
+        std.json.Bad { .. } => fail problem("Invalid project snapshot")
+        _ => ?
+    }
+    let stage = "$prefix.wip.bgra"
+    available(stage)?
+    defer remove_file(stage)
+    let file = "$prefix.snapshot"
+    std.sys.Fs.write_atomic(file, snapshot)?
+    defer remove_file(file)
+    let cmd = child_command(engine, current, engine.film, engine_args(current, "../$file", "../$stage"))
+    std.sys.Fs.write_atomic("$prefix.stderr", "")?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: "$prefix.stderr" }
+        own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let seen = 0u64
+    let adapter = ""
+    loop {
+        let clock = project_clock(snapshot, current.frame) catch {
+            std.json.Bad { .. } => fail problem("Invalid project snapshot")
+            _ => ?
+        }
+        current = bind_frame(current, clock)?
+        report(current, frame_status(current))
+        plate(mut child, mut state, current, frames, stage)?
+        // A take source keeps its adapter but may choose a different backend
+        // on every frame. Only inspect dispatch records for this reply.
+        let (info, end) = scan_trace("$prefix.stderr", seen, adapter) ?? (TraceLog { adapter: adapter.clone() }, seen)
+        seen = end
+        adapter = info.adapter.clone()
+        strict_device(current, info)?
+        std.sys.Fs.rename(stage, "${base(current.id)}.bgra")?
+        let label = if fallback.is_empty() { device_name(info) } else { "CPU · GPU retry · $fallback" }
+        publish_device(current.id, label)
+        finish(current.id, "OK Frame ${current.frame} · 640 × 360")?
+        record_receipt(current)
+        let deadline = std.sys.Clock.now() + 8_000_000_000
+        loop {
+            if lane == .All || std.sys.Clock.now() >= deadline || expired(mut state) || stopping(state) { return }
+            let .Some(next) = select_job(lane, engine.trace)? else { pause(4); continue }
+            if next.op != .Scrub || next.trace != current.trace || read_log("${base(next.id)}.json") != snapshot { return }
+            current = next
+            break
+        }
+    }
+}
+
+priv fn scrub(
+    engine: Engine, mut state: Session, j: Job, lane: Lane
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let current = j
+    let err = try {
+        residency(engine, mut state, mut current, lane)?
+        ""
+    } catch {
+        Issue { description } => description
+        std.sys.IoError { kind, path } => error_text(std.sys.IoError { kind, path })
+    }
+    let stderr = "${base(j.id)}.stderr"
+    if !err.is_empty() && current.trace == .Auto {
+        let info = trace_log(read_log(stderr))
+        if retry_gpu(current, info) && !expired(mut state) && !stopping(state) {
+            remove_file(stderr)
+            stderr = "${base(current.id)}.stderr"
+            current.trace = .Cpu
+            // Retry just this frame. The next auto ticket must select its
+            // own backend instead of inheriting a fallback take source.
+            err = try {
+                residency(engine, mut state, mut current, .All, info.failure)?
+                ""
+            } catch {
+                Issue { description } => description
+                std.sys.IoError { kind, path } => error_text(std.sys.IoError { kind, path })
+            }
+        }
+    }
+    if !err.is_empty() && !exists("${base(current.id)}.done") {
+        let detail = read_log(stderr).trim()
+        let reason = if detail.is_empty() { err.clone() } else { "$err · $detail" }
+        finish(current.id, "ERROR $reason")?
+        record_receipt(current, false)
+    }
+    remove_file(stderr)
+}

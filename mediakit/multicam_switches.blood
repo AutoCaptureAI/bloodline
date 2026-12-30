@@ -1,0 +1,308 @@
+namespace mediakit
+
+// A live recording is an ordered list of camera decisions on the cut's
+// clock. value is the source frame displayed at the decision, not a delta.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CameraDecision {
+    frame:u64
+    path:str
+    value:u64
+    until:u64=0
+}
+
+priv struct SwitchSource {
+    path:str
+    delta:i64
+    available:u64=0
+    rect:str=""
+    key:str=""
+}
+
+priv struct CameraPass {
+    points:Vec<CameraDecision>
+    sources:Vec<SwitchSource>=[]
+    slots:Vec<u64>=[]
+    joins:Map<str,u64>=Map.new()
+    end:u64=0
+    serial:u64=0
+}
+
+// Only guarded passes have per-picture caps. Walk the same sorted L0 rows
+// as the accepted revision, including gaps between decisions. Never infer an
+// edit boundary from a supplied frame or let a take spill into the next shot.
+priv fn switch_joins(v:Version,j:Job,mut pass:CameraPass) fails {std.sys.IoError} {
+    validate_camera_payload(j)?
+    let bank=std.json.decode<Vec<BankCamera>>(j.bank) ?? []
+    check_bank(bank,if v.info.primary!="" {v.info.primary.clone()} else {v.info.path.clone()})?
+    for src in pass.sources {require_bank_source(bank,src.path,src.delta)?}
+    let end=0u64
+    let i=0u64
+    for c in v.info.clips {
+        if c.layer!=0 {continue}
+        if !c.video || c.at!=end || c.frames==0 || c.at>=v.info.frames || c.frames>v.info.frames-c.at {
+            fail std.sys.io(.Invalid,"Expected continuous base picture through the recorded pass")
+        }
+        end=c.at+c.frames
+        if i>=pass.points.len() || pass.points[i].frame>=end {continue}
+        if c.nested {fail std.sys.io(.Invalid,"Choose a direct base picture to record a live cut")}
+        if pass.joins.contains(c.id) {fail std.sys.io(.Invalid,"Repeated picture identity in the live pass")}
+        pass.joins.insert(c.id.clone(),i)
+        while i<pass.points.len() && pass.points[i].frame<end {
+            if pass.points[i].frame<c.at || pass.points[i].until!=end {
+                fail std.sys.io(.Invalid,"Original picture boundary changed. Record the camera pass again.")
+            }
+            i+=1
+        }
+    }
+    if end!=v.info.frames || i!=pass.points.len() {
+        fail std.sys.io(.Invalid,"Missing original picture for a camera decision")
+    }
+}
+
+// Return the first decision that touches this original picture. Legacy
+// passes replace the entire interval between the first and last switch.
+priv fn switch_first(pass:CameraPass,old:MediaClip) -> Option<u64> {
+    if old.layer!=0 {return .None}
+    if pass.points[0].until!=0 {return pass.joins.lookup(old.id)}
+    if old.at>=pass.end || old.at+old.frames<=pass.points[0].frame {return .None}
+    .Some(0)
+}
+
+priv fn switch_lead(n:u64,index:u64) -> str {
+    if index==0 {"anglepic_live${n}_lead"} else {"anglepic_live${n}_lead_$index"}
+}
+
+priv fn switch_request(v:Version,j:Job) -> CameraPass fails {std.sys.IoError} {
+    if j.seq>1_000_000_000 || j.revision!=v.rev || v.rev==0 || j.layer!=0 || j.frame>=v.info.frames ||
+        j.rate==0 || j.scale==0 || j.rate>1_000_000_000 || j.scale>1_000_000_000 ||
+        j.rate*v.info.scale!=v.info.rate*j.scale {
+        fail std.sys.io(.Invalid,"The sequence or frame rate changed. Record another camera pass.")
+    }
+    if j.path.len()>1_200_000 {fail std.sys.io(.Invalid,"Camera pass is too large")}
+    let points=std.json.decode<Vec<CameraDecision>>(j.path) ?? []
+    if points.is_empty() || points.len()>128 {fail std.sys.io(.Invalid,"Expected 1 to 128 live camera decisions")}
+    // A stamped pass must not become a legacy overwrite when every cap
+    // was lost in transit. A saved bank also forbids removing both stamps.
+    if (j.bank!="" || v.info.banked) && points[0].until==0 {
+        fail std.sys.io(.Invalid,"Missing original picture boundaries. Record the live pass again.")
+    }
+    let pass=CameraPass {points:move points,serial:j.seq}
+    for i in 0..pass.points.len() {
+        let p=pass.points[i]
+        if (p.until==0)!=(pass.points[0].until==0) {
+            fail std.sys.io(.Invalid,"Use one boundary mode throughout a live camera pass")
+        }
+        if p.frame>j.frame || (i>0 && p.frame<=pass.points[i-1].frame) || p.value>1_000_000_000 ||
+            p.path.len()>4096 || !local_media(p.path,false) {
+            fail std.sys.io(.Invalid,"Choose local cameras with increasing switch frames inside playback")
+        }
+        let path=p.path.clone()
+        let delta=p.value.to_i64()-p.frame.to_i64()
+        let slot=for k in 0..pass.sources.len() {
+            if std.text.eq_fold(pass.sources[k].path,path) {break k}
+        } else {pass.sources.len()}
+        if slot==pass.sources.len() {
+            if slot>=8 || (slot>=4 && j.bank=="") {fail std.sys.io(.Invalid,"Register up to eight live cameras before switching")}
+            pass.sources.push(SwitchSource {path:move path,delta})
+        } else if pass.sources[slot].path!=path || pass.sources[slot].delta!=delta {
+            fail std.sys.io(.Invalid,"Camera sync changed during playback. Record another pass.")
+        }
+        pass.slots.push(slot)
+    }
+    if pass.points[0].until!=0 {switch_joins(v,j,mut pass)?}
+    let last=pass.points[pass.points.len()-1].frame
+    let .Some(tail)=selected(v.info,0,last) else {fail std.sys.io(.Invalid,"Missing picture at the final switch")}
+    pass.end=tail.at+tail.frames
+    loop {
+        let n=pass.serial
+        let used=for id in v.names {
+            if id.starts_with("anglepic_live${n}_") || id.starts_with("mastercam_live${n}_") {break true}
+        } else {false}
+        if !used {break}
+        pass.serial+=1
+    }
+    move pass
+}
+
+priv fn switch_duration(pass:CameraPass,i:u64) -> u64 {
+    let end=if i+1<pass.points.len() {pass.points[i+1].frame} else {pass.end}
+    if pass.points[i].until!=0 {end=std.num.min(end,pass.points[i].until)}
+    end-pass.points[i].frame
+}
+
+priv fn switch_operations(v:Version,mut pass:CameraPass,raw:str) -> str fails {std.json.Bad,std.sys.IoError} {
+    let n=pass.serial
+    let doc=std.json.Cursor.new(raw)
+    let refs=doc.field("media")?
+    let rows=doc.field("clips")?
+    let ops:Vec<str>=[]
+    let serial=0u64
+    let known:Vec<str>=[]
+    for i in 0..pass.sources.len() {
+        let src=pass.sources[i]
+        known.push(src.path.lower())
+        let key=camera_source(mut ops,refs,src.path,src.delta,mut serial)?
+        pass.sources[i].key=move key
+    }
+    // Preserve the original soundtrack once for every affected base clip.
+    // Already-detached beds, unrelated picture and all overlays stay put.
+    let indexes:Map<str,u64>=Map.new()
+    for i in 0..v.info.clips.len() {indexes.insert(v.info.clips[i].id.clone(),i)}
+    let touched=Set.new<str>()
+    while rows.next_elem()? is .Some(row) {
+        let id=row.field("id")?.as_str()?
+        let idx=indexes.get(id) ?? v.info.clips.len()
+        if idx>=v.info.clips.len() {fail std.sys.io(.Invalid,"Missing camera clip")}
+        let old=v.info.clips[idx]
+        let .Some(index)=switch_first(pass,old) else {continue}
+        let first=pass.points[index].frame
+        if pass.points[0].until!=0 {
+            // These are all clip fields whose semantics the lead and new
+            // master bed preserve. An unsupported row must survive intact.
+            let fields=row
+            cut_fields(mut fields,["id","src","track","at","in","duration","rect","video","audio","gain_db"])?
+            if !touched.insert(id.clone()) || row.u64_or("track",0)?!=0 || !row.bool_or("video",true)? ||
+                row.field("at")?.as_u64()?!=old.at || row.field("in")?.as_u64()?!=old.offset ||
+                row.field("duration")?.as_u64()?!=old.frames {
+                fail std.sys.io(.Invalid,"Original picture changed before the camera pass")
+            }
+        }
+        let src=std.json.encode(row.field("src")?.as_str()?)
+        if !known.contains(old.path.lower()) {
+            known.push(old.path.lower())
+            // Old edits can have a different in-point from the currently
+            // saved camera alignment. Replacing them must not roll it back.
+            let delta=old.offset.to_i64()-old.at.to_i64()
+            for i in 0..v.info.cameras.len() {
+                if i<v.info.camera_offsets.len() && std.text.eq_fold(v.info.cameras[i],old.path) {
+                    delta=v.info.camera_offsets[i]
+                    break
+                }
+            }
+            let _=camera_source(mut ops,refs,old.path,delta,mut serial)?
+        }
+        let key=std.json.encode(id)
+        ops.push("{\"op\":\"remove\",\"id\":$key,\"ripple\":false}")
+        if old.audio && row.bool_or("audio",true)? {
+            let layer=master_layer(v.info,old)?
+            let gain=std.json.encode(row.f64_or("gain_db",0.0)?)
+            let bed="{\"op\":\"add\",\"clip\":{\"id\":\"mastercam_live${n}_$idx\",\"src\":$src,\"track\":$layer,"
+            bed.push("\"at\":${old.at},\"in\":${old.offset},\"duration\":${old.frames},\"video\":false,\"audio\":true,\"gain_db\":$gain}}")
+            ops.push(move bed)
+        }
+        if old.at<first {
+            let name=switch_lead(n,index)
+            let lead="{\"op\":\"add\",\"clip\":{\"id\":\"$name\",\"src\":$src,\"track\":0,"
+            lead.push("\"at\":${old.at},\"in\":${old.offset},\"duration\":${first-old.at},\"audio\":false")
+            if row.get_field("rect")? is .Some(box) {
+                let rect=std.json.encode(box.decode<Vec<u64>>()?)
+                lead.push(",\"rect\":$rect")
+            }
+            lead.push("}}")
+            ops.push(move lead)
+        }
+    }
+    if touched.len()!=pass.joins.len() {fail std.sys.io(.Invalid,"Missing picture in live camera pass")}
+    for i in 0..pass.points.len() {
+        let p=pass.points[i]
+        let src=pass.sources[pass.slots[i]]
+        let span=switch_duration(pass,i)
+        if p.value>=src.available || span>src.available-p.value {
+            fail std.sys.io(.Invalid,"Camera at frame ${p.frame} needs $span source frames. Adjust sync or switch sooner.")
+        }
+        let op="{\"op\":\"add\",\"clip\":{\"id\":\"anglepic_live${n}_$i\",\"src\":\"${src.key}\",\"track\":0,"
+        op.push("\"at\":${p.frame},\"in\":${p.value},\"duration\":$span,\"audio\":false,\"rect\":${src.rect}}}")
+        ops.push(move op)
+    }
+    let body=std.text.join(ops,",")
+    "[$body]"
+}
+
+priv fn switch_apply(rt:Runtime,v:Version,j:Job) -> str
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    let pass=switch_request(v,j)?
+    // Probe each distinct camera once regardless of the number of switches.
+    for i in 0..pass.sources.len() {
+        let path=pass.sources[i].path.clone()
+        let dims=dimensions(rt,path)?
+        let tmp=std.path.join(rt.dir,"switch-in-${j.seq}-$i.json")
+        let result=invoke(rt,["init",path,"--rate","${v.info.rate}/${v.info.scale}",
+            "--size","${v.info.width}x${v.info.height}","-o",tmp.clone()])?
+        std.sys.Fs.remove(tmp) ?? ()
+        pass.sources[i].available=std.json.Cursor.new(result).field("frames")?.as_u64()?
+        pass.sources[i].rect=std.json.encode(placement(v.info.width,v.info.height,dims.0,dims.1,4)?)
+    }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(project(rt,v.rev),16_777_216)?
+    switch_operations(v,mut pass,std.text.from_utf8_slice(bytes.view_of()) ?? "")?
+}
+
+priv fn verify_switches(v:Version,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    let pass=switch_request(v,j)?
+    let before=v.info
+    let n=pass.serial
+    if std.json.encode(before.logs)!=std.json.encode(after.logs) {fail std.sys.io(.Invalid,"Camera pass changed source logs")}
+    if before.frames!=after.frames || before.rate!=after.rate || before.scale!=after.scale ||
+        before.width!=after.width || before.height!=after.height {
+        fail std.sys.io(.Invalid,"Sequence changed during live switching")
+    }
+    for src in pass.sources {
+        let aligned=for i in 0..after.cameras.len() {
+            if i<after.camera_offsets.len() && std.text.eq_fold(src.path,after.cameras[i]) &&
+                src.delta==after.camera_offsets[i] {break true}
+        } else {false}
+        if !aligned {fail std.sys.io(.Invalid,"Camera alignment was not saved")}
+    }
+    let ids:Map<str,u64>=Map.new()
+    for i in 0..after.clips.len() {ids.insert(after.clips[i].id.clone(),i)}
+    let expected=pass.points.len()
+    for i in 0..pass.points.len() {
+        let p=pass.points[i]
+        let k=ids.get("anglepic_live${n}_$i") ?? after.clips.len()
+        if k>=after.clips.len() {fail std.sys.io(.Invalid,"Missing camera switch")}
+        let c=after.clips[k]
+        if c.at!=p.frame || c.frames!=switch_duration(pass,i) || c.offset!=p.value || c.audio || !c.video ||
+            c.layer!=0 || c.path!=pass.sources[pass.slots[i]].path {
+            fail std.sys.io(.Invalid,"Incorrect camera sync after recording")
+        }
+    }
+    for i in 0..before.clips.len() {
+        let old=before.clips[i]
+        let .Some(index)=switch_first(pass,old) else {
+            let k=ids.get(old.id) ?? after.clips.len()
+            verify_camera_source(before,after,i,k)?
+            if k>=after.clips.len() || std.json.encode(old)!=std.json.encode(after.clips[k]) {
+                fail std.sys.io(.Invalid,"A clip outside the live pass was altered")
+            }
+            expected+=1
+            continue
+        }
+        let first=pass.points[index].frame
+        if old.at<first {
+            let k=ids.get(switch_lead(n,index)) ?? after.clips.len()
+            if k>=after.clips.len() {fail std.sys.io(.Invalid,"Missing lead picture")}
+            verify_camera_source(before,after,i,k)?
+            let c=after.clips[k]
+            if c.at!=old.at || c.frames!=first-old.at || c.offset!=old.offset || c.path!=old.path ||
+                c.layer!=0 || !c.video || c.audio || c.position!=old.position ||
+                (pass.points[0].until!=0 && c.canvas_fill!=old.canvas_fill) {
+                fail std.sys.io(.Invalid,"Original picture changed before the switch")
+            }
+            expected+=1
+        }
+        let k=ids.get("mastercam_live${n}_$i") ?? after.clips.len()
+        if k<after.clips.len() {
+            verify_camera_source(before,after,i,k)?
+            let bed=after.clips[k]
+            if pass.points[0].until!=0 && bed.layer!=master_layer(before,old)? {
+                fail std.sys.io(.Invalid,"Original sound moved during camera pass")
+            }
+            if !old.audio || !bed.audio || bed.video || bed.layer==0 || bed.path!=old.path || bed.at!=old.at ||
+                bed.offset!=old.offset || bed.frames!=old.frames || bed.gain!=old.gain {
+                fail std.sys.io(.Invalid,"Original soundtrack altered during camera pass")
+            }
+            expected+=1
+        } else if old.audio && old.gain>0 {fail std.sys.io(.Invalid,"Missing original master audio")}
+    }
+    if expected!=after.clips.len() {fail std.sys.io(.Invalid,"Unexpected clips after camera recording")}
+}

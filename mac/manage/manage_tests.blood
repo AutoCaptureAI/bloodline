@@ -1,0 +1,97 @@
+namespace manage
+
+test "motion rates are canonical, inclusive and bounded" {
+    assert valid_fps("10") && valid_fps("120")
+    for s in ["9","010","121","1.2","-10","10,scale=1:1",""] {assert !valid_fps(s)}
+    assert tail(["a","b","c"],1)==["b","c"]
+}
+
+test "plate capture requires explicit trust, valid frames and absolute paths" {
+    let a:Vec<str>=["--trusted","/tmp/a file.blend","cycles-metal","1","/tmp/new","/tmp/receipt"]
+    assert (try parse_plate(a,false)).is_ok()
+    assert (try parse_plate(a,true)).is_err()
+    for i in 0..a.len() {
+        let b=a.clone()
+        b[i]="invalid"
+        assert (try parse_plate(b,false)).is_err()
+    }
+    let r:Vec<str>=["--trusted","/tmp/file.blend","workbench","1048575","1","/tmp/new","/tmp/receipt"]
+    assert (try parse_plate(r,true)).is_ok()
+    r[4]="2"
+    assert (try parse_plate(r,true)).is_err()
+    assert (try parse_plate([],false)).is_err()
+}
+
+test "freeze report binds the actual first frame and exclusive end" {
+    let report="{\"ok\":true,\"takes\":{\"plate\":{\"frames\":8,\"available\":[12,20]}}}"
+    assert verified_freeze(report,12,8)
+    assert !verified_freeze(report,11,8) && !verified_freeze(report,12,7) && !verified_freeze("{}",12,8)
+}
+
+test "review checks the precise frame clock, color and single stream" {
+    let stream="{\"codec_name\":\"h264\",\"nb_read_frames\":\"24\",\"time_base\":\"1/24000\",\"duration_ts\":24000,\"width\":640,\"height\":360,\"avg_frame_rate\":\"24/1\",\"color_space\":\"bt709\",\"color_transfer\":\"bt709\",\"color_primaries\":\"bt709\"}"
+    let movie="{\"streams\":[$stream]}"
+    assert verified_movie(movie,24)
+    assert !verified_movie(movie,25) && !verified_movie(movie.replace("bt709","smpte170m"),24)
+    assert !verified_movie("{\"streams\":[$stream,$stream]}",24)
+}
+
+test "pilot requires exact sample rate, audio duration and frame count" {
+    let report="{\"streams\":[{\"duration\":\"10.500000\",\"nb_read_frames\":\"252\",\"r_frame_rate\":\"24/1\"},{\"duration\":\"10.500000\",\"channels\":2,\"sample_rate\":\"48000\"}]}"
+    assert verified_pilot(report)
+    for field in ["48000","10.500000","252","24/1"] {assert !verified_pilot(report.replace(field,"0"))}
+}
+
+test "a duplicate or conflicting exit line does not authorize publication" {
+    assert logged_digest("line\ncandidate_sha256=abc\n","abc")
+    assert !logged_digest("candidate_sha256=abc\ncandidate_sha256=abc","abc")
+    assert !logged_digest("candidate_sha256=abc\ncandidate_sha256=xyz","abc")
+    assert !logged_digest("candidate_sha256=abcdef","abc")
+}
+
+test "environment changes affect only the intended child" {
+    let env:Vec<str>=["PATH=x","BLOODSHOT_ROOT=x"]
+    let original=env.clone()
+    setting(mut env,"BLOODSHOT_ROOT","new path")
+    setting(mut env,"BLOODSHOT_GPU_INFO","1")
+    assert env==["PATH=x","BLOODSHOT_ROOT=new path","BLOODSHOT_GPU_INFO=1"]
+    assert original==["PATH=x","BLOODSHOT_ROOT=x"]
+}
+
+test "staging refuses symlinked dependencies and preserves their targets" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all("dest")?
+        write("src/name.blood","candidate")?
+        write("other","untouched")?
+        std.sys.Fs.symlink("../other","dest/name.blood")?
+        assert (try units("src","dest",["name"])).is_err()
+        assert read("other")?=="untouched"
+    }
+}
+
+test "trial publication requires both exits and binds all four files" {
+    provide {std.sys.Host} {
+        let dir="trial-${std.sys.Clock.now()}"
+        let held="$dir/held"
+        std.sys.Fs.create_dir_mode(dir,448)?
+        std.sys.Fs.create_dir_mode(held,448)?
+        defer {
+            for file in ["mac_pending.json","mac_final.json","jobs.csv","origin.txt","video.mp4"] {std.sys.Fs.remove("$held/$file") ?? ()}
+            for file in ["log","parent.sha256"] {std.sys.Fs.remove("$dir/$file") ?? ()}
+            std.sys.Fs.remove(held) ?? ()
+            std.sys.Fs.remove(dir) ?? ()
+        }
+        for file in ["mac_pending.json","jobs.csv","origin.txt","video.mp4"] {write("$held/$file",file)?}
+        let digest=file_hash("$held/mac_pending.json")?
+        write("$dir/log","candidate_sha256=$digest\n")?
+        assert (try record_trial_exit(dir,"$dir/log",1,0)).is_err()
+        assert (try record_trial_exit(dir,"$dir/log",0,1)).is_err()
+        assert absent("$dir/parent.sha256")? && absent("$held/mac_final.json")?
+        record_trial_exit(dir,"$dir/log",0,0)?
+        assert absent("$held/mac_pending.json")?
+        assert file_hash("$held/mac_final.json")?==digest
+        assert read("$dir/parent.sha256")?.lines().len()==4
+        assert (try record_trial_exit(dir,"$dir/log",0,0)).is_err()
+    }
+}

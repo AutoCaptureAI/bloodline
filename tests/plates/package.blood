@@ -1,0 +1,9 @@
+Package {
+    name:"plateqa"
+    entry:"plateqa.main"
+    toolchain:"0.0.23"
+    ffi:.Some {value:Ffi {
+        symbols:["socket","bind","listen","accept","send","recv","closesocket","ioctlsocket","WSAGetLastError","DeleteFileW"]
+        windows:Link {libs:["ws2_32","kernel32"]}
+    }}
+}

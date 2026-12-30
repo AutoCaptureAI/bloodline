@@ -1,0 +1,98 @@
+namespace studio
+
+test "shared capabilities expose only offline preview and derived filmstrip" {
+    let p=studio.premiere.premiere_cut()
+    for work in [SharedWork.Preview,SharedWork.Filmstrip] {
+        let cap=shared_capability(work)
+        assert cap.offline && !cap.live && !cap.reason.is_empty()
+        assert shared_eligible(p,work,1500,24,640)
+        assert !shared_eligible(p,work,1500,24,640,true)
+    }
+    for work in [SharedWork.MediaProxy,SharedWork.OptimizedMedia,SharedWork.Waveform,
+        SharedWork.Decode,SharedWork.EffectsCache,SharedWork.Analysis,SharedWork.Tracking,
+        SharedWork.Simulation,SharedWork.Encode,SharedWork.FinalRender,SharedWork.Audio,
+        SharedWork.Assembly,SharedWork.Viewer,SharedWork.Typography,SharedWork.Trace,
+        SharedWork.Transition] {
+        let cap=shared_capability(work)
+        assert !cap.offline && !cap.live && !cap.reason.is_empty()
+        assert !shared_eligible(p,work,1500,24,640)
+        assert !shared_eligible(p,work,1500,24,640,true)
+    }
+}
+
+test "shared partitions reserve whole sources, continuity and Mac responsibilities" {
+    assert shared_capability(.Preview).partition==.WithinShot
+    assert shared_capability(.Filmstrip).partition==.FromPreview
+    for w in [SharedWork.MediaProxy,SharedWork.OptimizedMedia,SharedWork.Waveform,SharedWork.Decode] {
+        assert shared_capability(w).partition==.WholeSource
+    }
+    assert shared_capability(.Analysis).partition==.WholeShot
+    assert shared_capability(.Trace).partition==.WholeShot
+    assert shared_capability(.Encode).partition==.WholeStream
+    for w in [SharedWork.Tracking,SharedWork.Simulation,SharedWork.EffectsCache,
+        SharedWork.Transition,SharedWork.FinalRender] {
+        assert shared_capability(w).partition==.Continuity
+    }
+    for w in [SharedWork.Viewer,SharedWork.Audio,SharedWork.Assembly,SharedWork.Typography] {
+        assert shared_capability(w).partition==.MacOnly
+    }
+}
+
+test "shared preview stays within approved Premiere 2D slots and never spans a cut" {
+    let p=studio.premiere.premiere_cut()
+    for i in 0..20u64 {
+        let start=start_frame(p,i)
+        let last=start+p.shots[i].frames-1
+        let ok=p.shots[i].scene=="pulse" || p.shots[i].scene=="interface"
+        assert shared_eligible(p,.Preview,start,1,640)==ok
+        assert shared_eligible(p,.Preview,last,1,1280)==ok
+        assert !shared_eligible(p,.Preview,last,2,640)
+        assert !shared_eligible(p,.Filmstrip,last-10,12,640)
+    }
+    p.shots[0].scene="pulse"
+    assert !shared_eligible(p,.Preview,0,24,640)
+    p.shots[9].scene="interface"
+    p.shots[9].stage=StagePlan {}
+    assert !shared_eligible(p,.Preview,804,1,1280)
+}
+
+test "shared capabilities respect head trims and actual filmstrip sample positions" {
+    let p=studio.premiere.premiere_cut()
+    p.shots[16].frames=24
+    p.shots[16].offset=6
+    p.shots[10].palette="rose"
+    for width in [640u64,1280u64] {
+        assert shared_eligible(p,.Preview,1500,24,width)
+        assert !shared_eligible(p,.Preview,1501,24,width)
+        for k in 0..24u64 {
+            assert shared_eligible(p,.Filmstrip,1500+k,1,width)==(k%4==2)
+        }
+    }
+    p.shots[16].offset=29
+    p.shots[16].frames=1
+    assert shared_eligible(p,.Filmstrip,1500,1,640)
+    assert !shared_eligible(p,.Filmstrip,1500,2,640)
+}
+
+test "shared capabilities reject unsupported edits and malformed dimensions without overflow" {
+    let p=studio.premiere.premiere_cut()
+    let max=18446744073709551615u64
+    assert !shared_eligible(initial(),.Preview,0,1,640)
+    assert !shared_eligible(p,.Preview,max,1,640)
+    assert !shared_eligible(p,.Preview,1500,max,640)
+    assert !shared_eligible(p,.Preview,1500,25,640)
+    assert !shared_eligible(p,.Preview,1500,0,640)
+    assert !shared_eligible(p,.Preview,1500,1,1920)
+    assert !shared_eligible(p,.Preview,1500,1,0)
+    p.shots[10].palette="jade"
+    assert !shared_eligible(p,.Preview,1500,1,640)
+    p.shots[10].palette="ember"
+    assert shared_eligible(p,.Preview,887,3,1280)
+    p.shots[10].stage.parts.push(Part {})
+    assert !shared_eligible(p,.Preview,887,3,1280)
+    p.shots[16].offset=max
+    assert !shared_eligible(p,.Preview,1500,1,640)
+    p.shots[16].offset=0
+    p.shots[0].frames=max
+    assert !shared_eligible(p,.Preview,1500,1,640)
+}

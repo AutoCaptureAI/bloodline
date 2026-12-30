@@ -1,0 +1,85 @@
+/// Only the local review panel owns this cursor. Project parameters, take
+/// timing and the wire format for an optional critique stay unchanged.
+namespace studio
+
+@derive(Copy,std.Eq)
+priv enum ContactMode { None, Poses, Handoff, Adjacent, Join }
+
+@derive(Copy)
+priv struct ContactCursor { mode:ContactMode=.None, frame:u64=0 }
+
+// An initial capture uses the conservative limit from the 24 Hz picker.
+// After capture use the exact 60 Hz count returned by the trusted worker.
+priv fn contact_request(c:ContactCursor,total:u64) -> Option<ReviewRequest> {
+    if total<4 || total>4294967296 || c.frame>=total {return .None}
+    let t=c.frame
+    let last=total-1
+    let p=ReviewPacket {width:1920,height:1080,fps:60}
+    match c.mode {
+        .Handoff=>{
+            // Surround the support change with a windup and a recovery.
+            // Never relabel an edge pose as a two-sided contact.
+            if t<2 || t>=last {return .None}
+            p.frames=[t.saturating_sub(10),t-1,t,std.num.min(last,t+9)]
+            p.intent="Handoff f$t · Trace support from the first pose through f${t-1} and f$t to the last pose. Inspect both grips, the load and each actor’s response."
+        }
+        .Adjacent=>{
+            let a=std.num.min(last-3,t.saturating_sub(1))
+            p.frames=[a,a+1,a+2,a+3]
+            p.intent="Contact f$t · Compare all three steps for drift, joint flips, changing volume and the point bearing weight. Allow for camera movement."
+        }
+        .Join=>{
+            p.frames=[0,1,last-1,last]
+            p.intent="Loop · Read bottom row then top. Compare f$last to f0 for pose, support, spacing, camera and loose parts. Check all four frames."
+        }
+        _=>return .None
+    }
+    .Some(ReviewRequest {packet:move p,cursor:c})
+}
+
+priv fn first_handoff(page:NativeSettings) -> Option<ReviewRequest> {
+    if page.frames<4 || page.frames>4294967296 || page.frame>=page.frames {return .None}
+    let total=std.num.min(4294967296,(page.frames-1)*60/24+1)
+    contact_request(ContactCursor {mode:.Handoff,frame:page.frame*60/24},total)
+}
+
+priv fn contact_ready(r:VisualReview) -> bool {
+    r.id!=0 && r.trial==0 && !r.applied && !r.show_b && r.note.take==0 &&
+        r.note.control.is_empty() && r.packet.controls.is_empty() && r.packet.fps==60 &&
+        r.packet.frames.len()==4 && r.packet.width==1920 && r.packet.height==1080 &&
+        r.cursor.mode!=.None && r.checked_frames>=4 && r.checked_frames<=4294967296 &&
+        r.cursor.frame<r.checked_frames && r.packet.frames[3]<r.checked_frames
+}
+
+priv fn contact_step(r:VisualReview,action:str) -> Option<ReviewRequest> {
+    if !contact_ready(r) {return .None}
+    let c=r.cursor
+    match action {
+        "native-review-earlier"=>{
+            if c.frame==0 || c.mode==.Join {return .None}
+            c.frame-=1
+            c.mode=.Adjacent
+        }
+        "native-review-later"=>{
+            if c.frame+1>=r.checked_frames || c.mode==.Join {return .None}
+            c.frame+=1
+            c.mode=.Adjacent
+        }
+        "native-review-transfer"=>c.mode=.Handoff
+        "native-review-detail"=>c.mode=.Adjacent
+        "native-review-wrap"=>c.mode=.Join
+        _=>return .None
+    }
+    if c.mode==r.cursor.mode && c.frame==r.cursor.frame {return .None}
+    contact_request(c,r.checked_frames)
+}
+
+priv fn contact_notes(c:ContactCursor) -> str {
+    let note=match c.mode {
+        .Handoff=>"Compare top right to bottom left. Who supports the weight? Check thumb contact, finger curl, wrist load, release and the receiver’s reaction. Use Scan 4 to isolate the instant."
+        .Adjacent=>"Compare the same landmark across three intervals. Check planted soles, attached shoulders, elbow direction, fingertip contact and constant limb volume."
+        .Join=>"Read the bottom row first, then the top. Track the camera, silhouette, support and trailing parts through the join. Play several loops at delivery speed."
+        _=>"Look for intention, a readable silhouette, weight over support and a distinct consequence. Inspect contact separately."
+    }
+    "$note\nInspect occluded contacts from another view. Check the full motion at speed before judging the performance.\n"
+}

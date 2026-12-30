@@ -1,0 +1,245 @@
+namespace studio
+
+// Headless only. Every sample uses a real MediaKit seek or a real Record
+// cache presentation, including the UI draw. Hash after the timer stops.
+priv struct ClarityRows {
+    visits:str="mode,visit,frame,elapsed_ns,seeks,hits,slots,bytes,rgba_sha256\n"
+    phases:str="mode,frame,elapsed_ns,input_ns,pump_ns,media_ns,forecast_ns,wait_ns,draw_ns,polls,longest_poll_ns\n"
+    batches:str="origin,reverse,queued_ms,ready_ms,verified_before,count,bytes,available_mib,thermal,cpu_percent\n"
+    pairs:str="origin,position,frame,cut,manual_ns,prepared_ns,manual_sha256,prepared_sha256\n"
+    refs:Vec<str>=[]
+    off:Vec<u64>=[],fill:Vec<u64>=[],reuse:Vec<u64>=[]
+    targets:Vec<u64>=[],hashes:Vec<str>=[]
+    manual:Vec<u64>=[],prepared:Vec<u64>=[]
+}
+
+// Keep the measured timeline identical to ahead_action, but separate time
+// asleep waiting for the real decoder from CPU work on each UI iteration.
+priv fn clarity_seek(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,mode:str,n:u64,mut rows:ClarityRows)
+    -> u64 needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let start=std.perf.now_ns()
+    media_action(mut s,mut sh,"media-scrub",n)
+    let input=std.perf.now_ns()-start
+    let pump=0u64
+    let media=0u64
+    let forecast=0u64
+    let wait=0u64
+    let polls=0u64
+    let longest=0u64
+    loop {
+        let a=std.perf.now_ns()
+        pump_ranges(mut s,m,jobs,returns)
+        let b=std.perf.now_ns()
+        media_tick(mut s,mut sh)
+        let c=std.perf.now_ns()
+        pilot_tick(mut s,jobs)
+        forecast_tick(mut s,m,jobs)
+        let d=std.perf.now_ns()
+        pump+=b-a
+        media+=c-b
+        forecast+=d-c
+        if !s.media.err.is_empty() || d-start>=15000000000 {return 0}
+        if !s.media.busy && !s.media.need && s.media.queued.is_none() {break}
+        ahead_sleep(s,m)
+        let delay=std.perf.now_ns()-d
+        wait+=delay
+        longest=std.num.max(longest,delay)
+        polls+=1
+    }
+    if s.media.seen!=s.media.frame || s.media.monitor.id.is_none() {return 0}
+    let before=std.perf.now_ns()
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    let end=std.perf.now_ns()
+    let draw=end-before
+    let elapsed=end-start
+    rows.phases.push("$mode,$n,$elapsed,$input,$pump,$media,$forecast,$wait,$draw,$polls,$longest\n")
+    elapsed
+}
+
+priv fn clarity_visits(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,mode:str,mut rows:ClarityRows) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",2255)==0 {return false}
+    if mode=="fill" {
+        shared_control(mut s,"shared-enable",0)
+        shared_control(mut s,"shared-preset",2)
+    }
+    let starts=scene_starts()
+    let rev=s.media.cut.revision
+    for i in 0..66u64 {
+        // Every authored start once, with one fine step at each landing.
+        let n=starts[((i/2)*13+7)%33]+i%2
+        let before=s.media.seq
+        let old=s.shared.footage.hits
+        let dt=clarity_seek(mut s,mut sh,mut m,jobs,returns,mode,n,mut rows)
+        let reads=s.media.seq-before
+        let hits=s.shared.footage.hits-old
+        let count=s.shared.footage.items.len()
+        let bytes=s.shared.footage.bytes
+        if dt==0 || s.media.seen!=n || s.media.cut.revision!=rev || s.media.monitor.pixels.len()!=2073600 ||
+            reads+hits!=1 || hits!=if mode=="reuse" {1u64} else {0u64} ||
+            bytes!=count*2073600 || (mode=="disabled" && (s.shared.enabled || bytes!=0)) ||
+            (mode=="fill" && count!=i+1) {
+            std.sys.Stdio.eprintln("$mode f$n count=$count seeks=$reads hits=$hits bytes=$bytes")
+            return false
+        }
+        let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+        rows.visits.push("$mode,$i,$n,$dt,$reads,$hits,$count,$bytes,$hash\n")
+        if mode=="disabled" {rows.refs.push(move hash);rows.off.push(dt)}
+        else {
+            if hash!=rows.refs[i] {return false}
+            if mode=="fill" {rows.fill.push(dt)} else {rows.reuse.push(dt)}
+        }
+    }
+    true
+}
+
+priv fn clarity_wait(mut s:Studio,mut sh:ui.Window,m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,mut rows:ClarityRows) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let start=now_ms()
+    let origin=s.media.frame
+    let seq=s.media.seq
+    let queued=0u64
+    let bytes=s.shared.footage.bytes
+    let prior=s.shared.footage.verified
+    loop {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        let f=s.shared.forecast
+        let age=now_ms()-start
+        if s.media.seq!=seq || s.media.frame!=origin || !s.media.err.is_empty() ||
+            s.shared.peer.is_some() || s.shared.simulation || s.shared.active.id!=0 {return false}
+        if f.token!=0 && queued==0 {queued=age}
+        let load=s.shared.load
+        if f.asked && f.token==0 && f.received && s.shared.footage.verified && s.shared.footage.bytes==bytes+8294400 {
+            let cache=s.shared.footage
+            if !f.pictures.is_empty() || f.plan.positions.len()!=4 || f.plan.verified!=prior ||
+                f.plan.edit.is_none() || !forecast_current(f.plan) || !footage_matches(cache,s.media) ||
+                !load.power_known || load.battery || s.shared.preset!="Maximum" || load.thermal!=0 {return false}
+            let starts=scene_starts()
+            for i in 0..4u64 {
+                let n=f.plan.positions[i]
+                if !forecast_contains(cache,n) || (i<2 && !starts.contains(n)) {return false}
+                rows.targets.push(n)
+            }
+            rows.batches.push("$origin,${f.reverse},$queued,$age,$prior,4,${cache.bytes},${load.ram_mib},${load.thermal},${load.cpu_percent}\n")
+            return true
+        }
+        if age>8000 || (f.asked && f.token==0) {
+            std.sys.Stdio.eprintln("Clarity no batch f$origin age=$age asked=${f.asked} received=${f.received} verified=${s.shared.footage.verified} plan=${std.json.encode(f.plan.positions)} capacity=${forecast_capacity(s.shared,2073600,now_ms())} load=${std.json.encode(load)}")
+            return false
+        }
+        ahead_sleep(s,m)
+    }
+}
+
+priv fn clarity_predictions(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,mut rows:ClarityRows) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let origins=[53u64,1523,925]
+    let rev=s.media.cut.revision
+    for manual in [false,true] {
+        for k in 0..origins.len() {
+            let origin=origins[k]
+            if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",origin)==0 || s.media.seen!=origin {return 20}
+            if !manual {
+                if k==0 {
+                    shared_control(mut s,"shared-enable",0)
+                    shared_control(mut s,"shared-preset",2)
+                }
+                if !clarity_wait(mut s,mut sh,m,jobs,returns,mut rows) {return 21}
+                if k==0 {
+                    if !scene_ready(s) {return 30}
+                    let start=std.perf.now_ns()
+                    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scene-grid",0)==0 ||
+                        !s.scenes.open || s.scenes.tiles.len()!=33 {return 31}
+                    let elapsed=std.perf.now_ns()-start
+                    let clicks=0u64
+                    for cell in m.cells {if cell.action=="media-scene-jump" {clicks+=1}}
+                    if clicks!=33 || !sh.screenshot("$PROOF_DIR/clarity-scenes.png") {return 32}
+                    media_action(mut s,mut sh,"media-scene-jump",33)
+                    if !s.scenes.open || s.media.frame!=origin {return 33}
+                    std.sys.Stdio.eprintln("Scenes $SCENE_HOST items=$clicks open_ns=$elapsed")
+                }
+            }
+            for i in 0..4u64 {
+                let index=4*k+i
+                let frame=rows.targets[index]
+                let seq=s.media.seq
+                let hits=s.shared.footage.hits
+                let grid= !manual && index==0
+                let dt=if grid {ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scene-jump",1)}
+                    else {ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",frame)}
+                if dt==0 || s.media.seen!=frame || s.media.cut.revision!=rev ||
+                    s.media.monitor.pixels.len()!=2073600 {return 22}
+                let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+                if manual {
+                    if s.shared.enabled || s.media.seq!=seq+1 || s.shared.footage.bytes!=0 || hash!=rows.hashes[index] {return 23}
+                    rows.manual.push(dt)
+                    rows.pairs.push("$origin,$i,$frame,${i<2},$dt,${rows.prepared[index]},$hash,${rows.hashes[index]}\n")
+                } else {
+                    if s.media.seq!=seq || s.shared.footage.hits!=hits+1 {return 24}
+                    rows.prepared.push(dt)
+                    rows.hashes.push(move hash)
+                    if index==0 && !sh.screenshot("$PROOF_DIR/clarity.png") {return 25}
+                }
+            }
+        }
+        if !manual {
+            if !ahead_cancel_proof(mut s,mut sh,m,jobs,returns) || s.shared.footage.verified {return 26}
+            shared_control(mut s,"shared-enable",0)
+            if s.shared.enabled || s.shared.footage.bytes!=0 {return 27}
+        }
+    }
+    0
+}
+
+priv fn clarity_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"Clarity QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    let rows=ClarityRows {}
+    let initial=std.json.encode(s.project)
+    s.show_media=true
+    if s.shared.enabled || !clarity_shortcut(s) {return 3}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/clarity-entry.png") {return 35}
+    let cold=ahead_action(mut s,mut sh,mut m,jobs,returns,"media-clarity-max",0)
+    if !s.shared.enabled || s.shared.preset!="Maximum" || s.shared.helios.issued || clarity_shortcut(s) {return 36}
+    if cold==0 || !clarity_saved(s.media) || s.media.seen!=0 || s.media.monitor.pixels.len()!=2073600 {
+        std.sys.Stdio.eprintln("Clarity opening failed ${s.media.err} ${s.media.path} clips=${s.media.cut.clips.len()}")
+        return 4
+    }
+    let first=dispatch.digest(s.media.monitor.pixels.view_of())
+    let entry=ClarityRows {}
+    if !clarity_wait(mut s,mut sh,m,jobs,returns,mut entry) || !scene_ready(s) {return 37}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/clarity-start.png") {return 38}
+    shared_control(mut s,"shared-enable",0)
+    for mode in ["disabled","fill","reuse"] {
+        if !clarity_visits(mut s,mut sh,mut m,jobs,returns,mode,mut rows) {return 5}
+        std.sys.Stdio.eprintln("Clarity $mode completed")
+    }
+    shared_control(mut s,"shared-enable",0)
+    if s.shared.enabled || s.shared.footage.bytes!=0 || rows.refs[4]!=first {return 6}
+    let outcome=clarity_predictions(mut s,mut sh,mut m,jobs,returns,mut rows)
+    if outcome!=0 {return outcome}
+    if !scene_walk(mut s,mut sh,mut m,jobs,returns,rows) {return 34}
+    if std.json.encode(s.project)!=initial || rows.manual.len()!=12 || rows.prepared.len()!=12 {return 7}
+    let stats="mode,n,median_ns,p95_ns,max_ns\nopen,1,$cold,$cold,$cold\ndisabled,${ahead_metrics(rows.off)}\nfill,${ahead_metrics(rows.fill)}\nreuse,${ahead_metrics(rows.reuse)}\nmanual,${ahead_metrics(rows.manual)}\nprepared,${ahead_metrics(rows.prepared)}\n"
+    if !put_local("$PROOF_DIR/clarity-visits.csv",rows.visits) ||
+        !put_local("$PROOF_DIR/clarity-phases.csv",rows.phases) ||
+        !put_local("$PROOF_DIR/clarity-batches.csv",rows.batches) ||
+        !put_local("$PROOF_DIR/clarity-ahead.csv",rows.pairs) ||
+        !put_local("$PROOF_DIR/clarity-summary.csv",stats) {return 8}
+    std.sys.Stdio.write_out(stats) ?? ()
+    std.sys.Stdio.eprintln("Clarity 33 clips, 66/66 exact revisits, 12/12 exact predictions, stale packet discarded after purge.")
+    if !clarity_clock(mut s,mut sh,mut m,jobs,returns) {return 39}
+    0
+}

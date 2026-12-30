@@ -1,0 +1,77 @@
+namespace studio
+
+// The selected picture remains fixed. An explicit audio target wins over
+// automatic matching. Never guess between two takes or override a linked lane.
+priv fn alignment_layer(v:Media,p:CutProposal,picture:MediaClip) -> (u64,str) {
+    if p.layer!=0 {return (p.layer,"")}
+    if v.sync_layer!=0 {return (v.sync_layer,"")}
+    let layer=0u64
+    for c in v.cut.clips {
+        if c.layer==0 || c.video || !c.audio || c.path!=picture.path {continue}
+        if p.frame<c.at || p.frame-c.at>=c.frames {continue}
+        if layer!=0 {return (0,"Choose one matching audio layer before moving sound")}
+        layer=c.layer
+    }
+    if layer==0 {return (0,"Select a frame shared by picture and separated sound")}
+    (layer,"")
+}
+
+priv fn alignment_range(v:Media,c:MediaClip) -> bool {
+    !c.id.is_empty() && c.frames>0 && c.at<v.frames && c.frames<=v.frames-c.at &&
+        c.offset<=1_000_000_000 && c.offset<c.source_frames && c.frames<=c.source_frames-c.offset
+}
+
+priv fn alignment_move(v:Media,p:CutProposal) -> (CutProposal,str) {
+    let empty=CutProposal {}
+    if p.op!="align-audio" || p.value!=0 || p.frame>=v.frames || v.frames>1_000_000_000 || !valid_edit_rate(v.cut) {
+        return (empty,"Select a valid frame in the current timeline")
+    }
+    let .Some(pi)=cut_target(v,CutProposal {frame:p.frame}) else {return (empty,"No picture at this frame")}
+    let pic=v.cut.clips[pi]
+    if !pic.video || pic.audio || pic.path.is_empty() {
+        return (empty,"Select a base picture with its sound separated")
+    }
+    let (layer,reason)=alignment_layer(v,p,pic)
+    if layer==0 {return (empty,reason)}
+    let .Some(ai)=cut_target(v,CutProposal {layer,frame:p.frame}) else {
+        return (empty,"No audio at this frame on L$layer")
+    }
+    let audio=v.cut.clips[ai]
+    if audio.video || !audio.audio || audio.path!=pic.path {
+        return (empty,"Select separated audio over its original picture")
+    }
+    if !alignment_range(v,pic) || !alignment_range(v,audio) || audio.source_frames!=pic.source_frames {
+        return (empty,"Refresh the source to verify picture and audio handles")
+    }
+    // A move and a slip have opposite signs. At the target, both clips
+    // must map their common timeline frames to identical source frames.
+    let .Some(slip)=audio_correction(v,p.frame,layer) else {return (empty,"No matching picture")}
+    if slip==0 {return (empty,"Audio and picture already match")}
+    let start=audio.at.to_i64()-slip
+    if start<0 {return (empty,"Moving sound would cross the start of the timeline")}
+    let to=start.to_u64()
+    if to>v.frames-audio.frames {return (empty,"Moving sound would cross the end of the timeline")}
+    if to>=pic.at+pic.frames || to+audio.frames<=pic.at {
+        return (empty,"The clips have no source frames in common")
+    }
+    (CutProposal {op:"move",layer,frame:p.frame,value:start},"")
+}
+
+priv fn align_warning(v:Media,p:CutProposal) -> str {
+    let (change,reason)=alignment_move(v,p)
+    if reason!="" {return reason}
+    cut_warning(v,change)
+}
+
+priv fn align_description(v:Media,p:CutProposal) -> str {
+    let (change,reason)=alignment_move(v,p)
+    if reason!="" {return reason}
+    let .Some(i)=cut_target(v,change) else {return "No matching audio"}
+    "Move audio L${change.layer} · f${v.cut.clips[i].at} → f${change.value} · Keep picture fixed"
+}
+
+priv fn apply_alignment(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let (change,reason)=alignment_move(s.media,p)
+    if reason!="" {return reason}
+    cut_apply(mut s,change)
+}

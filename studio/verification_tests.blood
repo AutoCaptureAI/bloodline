@@ -1,0 +1,49 @@
+namespace studio
+
+test "verification requires the worker receipt and current complete cut" {
+    let data=r#"{"clean":true,"frames":288,"elapsed_ms":203,"findings":{"total":0},"audit":{"word_collisions":0}}"#
+    let s=Studio {project:initial(),verdict:"CLEAN",checked:1,report:"OK CLEAN · 288 frames\n\n$data"}
+    let .Some(v)=verification_summary(s) else {assert false;return}
+    assert v.clean && v.frames==288
+    assert v.elapsed=="203 ms" && measure_text(v.audit,"word_collisions")=="0"
+    assert measure_text(v.audit,"peak_quads")=="—"
+    s.revision=2
+    let .Some(stale)=verification_summary(s) else {assert false;return}
+    assert !stale.clean
+    s.checked=2
+    s.report="ERROR Unknown worker result\n\n$data"
+    let .Some(rejected)=verification_summary(s) else {assert false;return}
+    assert !rejected.clean && rejected.detail=="Unknown worker result"
+    s.report="OK CLEAN\n\n$data".replace("288","289")
+    let .Some(short)=verification_summary(s) else {assert false;return}
+    assert !short.clean
+}
+
+test "verification keeps extended audio advisories distinct from the gate" {
+    let report=r#"{"clean":true,"frames":288,"findings":{"total":0},"audio_qa":{"passed":false,"integrated_lufs":-19.17,"checks":{"lufs":true,"dc":false,"seam":false}}}"#
+    let s=Studio {project:initial(),verdict:"CLEAN",checked:1,report:"OK CLEAN\n\n$report"}
+    let .Some(v)=verification_summary(s) else {assert false;return}
+    assert v.clean
+    assert measure_text(v.audio,"integrated_lufs"," LUFS")=="-19.17 LUFS"
+    assert audio_advisory(v.audio)=="DC offset · Loop seam"
+    assert audio_advisory(.Null)==""
+}
+
+test "verification targets the first failure including frame zero but excludes the end" {
+    let report=r#"{"clean":false,"frames":288,"findings":{"total":1},"first_defect":{"frame":0,"rule":"dropped_shapes","detail":"Stage capacity"}}"#
+    let s=Studio {project:initial(),verdict:"Review",report:"ERROR Frame 0 · {caption}\n\n$report"}
+    let .Some(v)=verification_summary(s) else {assert false;return}
+    assert !v.clean && v.issues==1
+    assert v.defect==.Some(0) && v.rule=="dropped shapes" && v.detail=="Stage capacity"
+    s.report=s.report.replace("\"frame\":0","\"frame\":288")
+    let .Some(bad)=verification_summary(s) else {assert false;return}
+    assert bad.defect.is_none()
+}
+
+test "verification rejects invalid or missing data and leaves text reports readable" {
+    let s=Studio {project:initial()}
+    for text in ["","Worker timed out","OK\n\n{","OK\n\n{}","OK\n\n{\"frames\":-9}"] {
+        s.report=text.clone()
+        assert verification_summary(s).is_none()
+    }
+}

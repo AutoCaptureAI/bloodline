@@ -1,0 +1,15 @@
+namespace mediakit
+
+test "BL-561 exact absolute PCM samples across edits and long monitor windows" {
+    provide {std.sys.Host} {
+        let ok=true
+        for rate in [24000u64,30000] {
+            let result=probe_trial(rate) catch {
+                std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln("Failure at $rate · $path");false}
+                std.json.Bad {..}=>{std.sys.Stdio.eprintln("Invalid JSON at $rate");false}
+            }
+            if !result {ok=false}
+        }
+        assert ok
+    }
+}

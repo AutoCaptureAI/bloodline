@@ -1,0 +1,134 @@
+namespace mediakit
+
+priv fn detach_log_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1",
+    "media":{"src1":"Reference.mov","other":"Reference.mov","third":"Reference.mov","bl_picture_7_1":"Reference.mov"},
+    "clips":[{"id":"C","src":"src1","track":0,"at":28,"in":43,"duration":15},
+             {"id":"B","src":"other","track":0,"at":15,"in":22,"duration":13,"gain_db":-3.875},
+             {"id":"D","src":"src1","track":0,"at":43,"in":4,"duration":10,"gain_db":-120},
+             {"id":"A","src":"src1","track":0,"at":0,"in":2,"duration":15},
+             {"id":"E","src":"third","track":0,"at":53,"in":45,"duration":10}],
+    "events":{"src1":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,
+                      "tags":["day one"],"meta":{"custom":"Do not drop", "future":-193,"valid":true}}],
+              "other":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,
+                      "tags":["other source"],"meta":{"custom":"Separate ID", "take":"003"}}]}}"#
+}
+
+priv fn check_detached_logs(raw:str,original:str) fails {std.json.Bad} {
+    let before=std.json.Cursor.new(original).field("events")?
+    let after=std.json.Cursor.new(raw).field("events")?
+    for pair in [["src1","bl_picture_7_2"],["other","bl_picture_7_3"]] {
+        let payload=log_member(before,pair[0],"")?
+        assert payload!="" && log_member(after,pair[0],"")?==payload
+        assert log_member(after,pair[1],"")?==payload
+    }
+    assert after.opt_field("bl_picture_7_1")?.is_none() && after.opt_field("bl_picture_7_4")?.is_none()
+}
+
+@timeout(ms: 120000)
+test "separating audio preserves distinct source logs on one file across repeats, undo, reopen and relink" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_SPLIT_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("logging-split.")
+        assert (std.path.parent(root) ?? "")==std.path.join(std.sys.Env.var("BL_PRIVATE") ?? "","tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        assert std.sys.Fs.lstat("Reference.mov")?.kind==.File
+        for path in [".runtime","exports","relocated"] {assert !std.sys.Fs.exists(path)?}
+        std.sys.Fs.make_dir_all(".runtime/media-923")?
+        for dir in ["exports","relocated"] {
+            std.sys.Fs.create_dir(dir)?
+            let _=std.sys.Fs.copy_file("Reference.mov","$dir/Reference.mov")?
+        }
+        let rt=runtime(923)?
+        let body=detach_log_fixture()
+        std.sys.Fs.write_atomic("exports/logged.json",body)?
+        std.sys.Fs.write_atomic(".runtime/media-923/source",std.sys.Fs.resolve("exports/logged.json")?)?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        assert cut.current.info.source_ids==["src1","other","src1","src1","third"]
+        let a=Job {op:"source-log",clip_id:"A",frame:4}
+        let b=Job {op:"source-log",clip_id:"B",frame:16}
+        let actions=[Job {value:13,log_text:"007",..a.clone()},Job {value:16,log_text:"Crépuscule",..a.clone()},
+            Job {value:11,log_text:"001",..a.clone()},Job {value:1,..b.clone()},Job {value:7,..b.clone()}]
+        for i in 0..actions.len() {change(rt,mut cut,Job {seq:i+2,revision:i+1,..actions[i].clone()},false)?}
+        let before=portable_read(project(rt,6))?
+        let prior=cut.current.hash.clone()
+        let info=cut.current.info.clone()
+        let embedded=std.path.join(rt.dir,"embedded.wav")
+        let separated=std.path.join(rt.dir,"detached.wav")
+        let _=monitor_bounce(rt,project(rt,6),embedded)?
+        let split=Job {seq:7,op:"detach-audio",frame:16,revision:6,clip_id:"B"}
+        change(rt,mut cut,split,false)?
+        let hash=cut.current.hash.clone()
+        let ids=cut.current.info.source_ids.clone()
+        assert ids==["bl_picture_7_2","bl_picture_7_3","bl_picture_7_2","src1","bl_picture_7_4","src1","other","src1","third"]
+        assert cut.current.info.logs.len()==4 && cut.current.info.layer==1
+        let saved_logs=std.json.encode(cut.current.info.logs)
+        let after=portable_read(project(rt,7))?
+        check_detached_logs(after,before)?
+        assert portable_read(project(rt,6))?==before && portable_read("exports/logged.json")?==body
+        let _=monitor_bounce(rt,project(rt,7),separated)?
+        let left=std.sys.Fs.read_regular_bounded_nofollow(embedded,1_000_000)?
+        let right=std.sys.Fs.read_regular_bounded_nofollow(separated,1_000_000)?
+        assert left.view_of()==right.view_of() && left.len()>700_000
+        std.sys.Stdio.eprintln("PASS · 4 IDs on one file · repeats, mute, unlogged clip and alias collision · ${std.json.encode(ids)}")
+        std.sys.Stdio.eprintln("PASS · original and alias event arrays byte-identical, unknown scalars preserved · ${left.len()} WAV bytes unchanged")
+        for fault in 0..5u64 {
+            let wrong=cut.current.info.clone()
+            match fault {
+                0=>wrong.source_ids[1]="bl_picture_7_2"
+                1=>wrong.source_ids[2]="bl_picture_7_8"
+                2=>wrong.source_ids[6]="src1"
+                3=>wrong.logs[2].take="altered"
+                _=>wrong.logs=[]
+            }
+            assert (try verify_separation(info,wrong,split)).is_err()
+        }
+        change(rt,mut cut,Job {seq:8,op:"undo",frame:16,layer:1,revision:7},false)?
+        assert cut.current.hash==prior && portable_read(project(rt,8))?==before
+        change(rt,mut cut,Job {seq:9,op:"redo",frame:16,revision:8},false)?
+        assert cut.current.hash==hash && portable_read(project(rt,9))?==after
+        let path=export_cut(rt,cut,Job {seq:10,op:"save",revision:9,frame:16},false)?
+        std.sys.Fs.make_dir_all(".runtime/media-924")?
+        std.sys.Fs.write_atomic(".runtime/media-924/source",std.sys.Fs.resolve(path)?)?
+        let again=runtime(924)?
+        let reopened=Cut {}
+        change(again,mut reopened,Job {seq:1,op:"open"},false)?
+        assert reopened.current.hash==hash && reopened.current.info.source_ids==ids
+        check_detached_logs(portable_read(project(again,1))?,before)?
+        change(again,mut reopened,Job {seq:2,revision:1,value:13,log_text:"009",..a.clone()},false)?
+        let edited=std.json.Cursor.new(portable_read(project(again,2))?).field("events")?
+        assert edited.field("bl_picture_7_2")?.index(0)?.field("meta")?.field("take")?.as_str()?=="009"
+        assert edited.field("src1")?.index(0)?.field("meta")?.field("take")?.as_str()?=="007"
+        assert edited.field("bl_picture_7_3")?.index(0)?.field("meta")?.field("take")?.as_str()?=="003"
+        change(again,mut reopened,Job {seq:3,op:"undo",frame:4,revision:2},false)?
+        change(again,mut reopened,Job {seq:4,op:"relink",revision:3,path:std.sys.Fs.resolve("relocated")?},false)?
+        let relinked=portable_read(project(again,4))?
+        assert relinked.contains("relocated/Reference.mov") && reopened.current.info.source_ids==ids
+        assert std.json.encode(reopened.current.info.logs)==saved_logs
+        check_detached_logs(relinked,before)?
+        std.sys.Stdio.eprintln("PASS · undo, redo, save and reopen, independent picture log edit, alias-preserving relink · $path")
+        // Exercise the ordinary no-event path with the same repeated keys.
+        let plain=log_set(body,"events","{}")?
+        std.sys.Fs.write_atomic("exports/plain.json",plain)?
+        std.sys.Fs.make_dir_all(".runtime/media-925")?
+        std.sys.Fs.write_atomic(".runtime/media-925/source",std.sys.Fs.resolve("exports/plain.json")?)?
+        let empty=runtime(925)?
+        let clean=Cut {}
+        change(empty,mut clean,Job {seq:1,op:"open"},false)?
+        for fault in 0..3u64 {
+            let v=clean.current.clone()
+            if fault==0 {v.info.source_ids=["src1"]}
+            if fault==1 {v.info.source_ids[0]="missing"}
+            if fault==2 {v.info.clips[2].path="/other.mov"}
+            assert (try separate_audio(v,Job {revision:1,..split.clone()})).is_err()
+        }
+        change(empty,mut clean,Job {revision:1,..split.clone()},false)?
+        assert clean.current.info.logs.is_empty() && clean.current.info.source_ids==ids
+        std.sys.Stdio.eprintln("PASS · no phantom events in unlogged cut · missing, partial and conflicting source receipts refused")
+    }
+}

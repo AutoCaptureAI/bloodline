@@ -1,0 +1,86 @@
+namespace studio
+
+// Preserve the slot numbers so a two-up roll cannot accidentally compare
+// a blank outer plate to an actual outgoing or incoming frame.
+priv fn skyline_boundary_hashes(s:Studio,op:str) -> Vec<str> {
+    let view=s.media.slip_view
+    if !s.media.director.review || !direction_matches(s) || !view.valid || view.message!="" ||
+        view.seq!=s.media.seq || view.plates.len()!=4 {return []}
+    let .Some(p)=s.media_job.proposal else {return []}
+    if p.op!=op || p.value!=1 || p.layer!=0 || p.frame!=43 {return []}
+    let hashes:Vec<str>=[]
+    for i in 0..4u64 {
+        let plate=view.plates[i]
+        if op=="roll" && (i==0 || i==3) {
+            if !plate.id.is_none() || !plate.pixels.is_empty() {return []}
+            hashes.push("")
+        } else {
+            if plate.id.is_none() || plate.w!=s.media.monitor.w || plate.h!=s.media.monitor.h ||
+                plate.pixels.len()!=plate.w*plate.h*4 {return []}
+            hashes.push(std.enc.hex_32(std.crypto.sha256(plate.pixels)))
+        }
+    }
+    move hashes
+}
+
+priv fn skyline_boundaries(mut s:Studio,mut sh:ui.Window,mut m:Mouse) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let clips=s.media.cut.clips.clone()
+    if s.media.frames!=96 || clips.len()!=4 || s.media.sync_layer!=0 || s.remote {return false}
+    let starts=[0u64,29,64,96]
+    for i in 0..3u64 {
+        if clips[i].layer!=0 || !clips[i].video || clips[i].at!=starts[i] || clips[i].offset!=starts[i] ||
+            clips[i].frames!=starts[i+1]-starts[i] {return false}
+    }
+    if clips[3].layer!=1 || !clips[3].audio || clips[3].video || clips[3].at!=0 || clips[3].frames!=96 {return false}
+    let original=std.json.encode(clips)
+    for op in ["roll","slide"] {
+        let slide=op=="slide"
+        let prompt=if slide {"Slide +1"} else {"Roll +1"}
+        if !s.media.precision {media_action(mut s,mut sh,"media-precision",0)}
+        if !s.media.precision || s.media.director.open || !proof_step(mut s,mut sh,"media-layer",0) ||
+            !proof_step(mut s,mut sh,"media-scrub",43) {return false}
+        let revision=s.media.cut.revision
+        let monitor=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if !proof_step(mut s,mut sh,"media-precision-show-$op",1) {return false}
+        let hashes=skyline_boundary_hashes(s,op)
+        if hashes.len()!=4 || s.media.cut.revision!=revision || std.json.encode(s.media.cut.clips)!=original ||
+            hashes[1]==hashes[2] || (slide && hashes[0]!=hashes[1]) {return false}
+        if !proof_step(mut s,mut sh,"media-director-cancel") || s.media.director.review || s.media.slip_view.valid ||
+            s.media.cut.revision!=revision || std.json.encode(s.media.cut.clips)!=original ||
+            monitor!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return false}
+        command_draft(mut s,prompt)
+        if s.media.director.prompt!=prompt || !proof_step(mut s,mut sh,"media-director-send") ||
+            skyline_boundary_hashes(s,op)!=hashes || s.media.cut.revision!=revision ||
+            std.json.encode(s.media.cut.clips)!=original ||
+            monitor!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return false}
+        draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+        if !sh.screenshot(".runtime/skyline-$op.png") {return false}
+
+        // Roll lengthens the middle shot. Slide lengthens the first and
+        // keeps the middle shot's 35 original frames, repeating source f29.
+        let expected=clips.clone()
+        if slide {
+            expected[0].frames=30
+            expected[1].at=30
+        } else {expected[1].frames=36}
+        expected[2].at=65
+        expected[2].offset=65
+        expected[2].frames=31
+        if !proof_step(mut s,mut sh,"media-director-apply") || s.media.cut.revision==revision ||
+            s.media.frames!=96 || std.json.encode(s.media.cut.clips)!=std.json.encode(expected) {return false}
+        media_action(mut s,mut sh,"media-director",0)
+        if !proof_step(mut s,mut sh,"media-scrub",43) {return false}
+        let frames=if slide {[29u64,30,64,65]} else {[0u64,64,65,0]}
+        for i in 0..4u64 {
+            if hashes[i].is_empty() {continue}
+            if !proof_step(mut s,mut sh,"media-scrub",frames[i]) ||
+                hashes[i]!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return false}
+            std.sys.Stdio.eprintln("$prompt · manual, Director and committed frame f${frames[i]} · ${hashes[i]}")
+        }
+        if !proof_step(mut s,mut sh,"media-undo") || s.media.frames!=96 ||
+            std.json.encode(s.media.cut.clips)!=original {return false}
+        std.sys.Stdio.eprintln("$prompt preview passed · one undo restored all shots and the independent bed")
+    }
+    true
+}

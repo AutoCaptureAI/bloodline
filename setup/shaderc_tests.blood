@@ -1,0 +1,56 @@
+namespace setup
+
+test "Shaderc is optional and refuses incomplete or unverified bundles" {
+    provide { std.sys.MemFs } {
+        assert !shaders_present()?
+        pack_shaders("bundle")?
+        assert !std.sys.Fs.exists("bundle")?
+        dir("$HOST/bin")?
+        std.sys.Fs.write("$HOST/bin/glslc.exe", [1u8, 2u8])?
+        assert (try { pack_shaders("bundle")?; false } catch { Problem { .. } => true, _ => ? })
+        assert !std.sys.Fs.exists("bundle")?
+        std.sys.Fs.remove("$HOST/bin/glslc.exe")?
+        dir("$HOST/notices/shaderc")?
+        assert (try { let _ = shaders_present()?; false } catch { Problem { .. } => true, _ => ? })
+    }
+}
+
+test "Shaderc will not publish a tampered source or replace an unrelated installation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("source", [2u8])?
+        let digest = checksum("source")?
+        assert (try { shader_place("source", "target", SHADERC_EXE_SHA)?; false } catch { Problem { .. } => true, _ => ? })
+        assert !std.sys.Fs.exists("target")?
+        std.sys.Fs.write("target", [3u8])?
+        assert (try { shader_place("source", "target", digest)?; false } catch { Problem { .. } => true, _ => ? })
+        assert std.sys.Fs.read("target")?[0] == 3u8
+    }
+}
+
+test "Shaderc rejects a partial SDK before writing an embedded archive" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("partial.sdk", [55u8, 122u8])?
+        assert (try { shader_extract_payload("partial.sdk", "Bin.7z")?; false } catch { Problem { .. } => true, _ => ? })
+        assert !std.sys.Fs.exists("Bin.7z")?
+    }
+}
+
+test "Shaderc verifies cached bytes and the pinned independent component licenses" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("compiler", [77u8, 90u8])?
+        let original = checksum("compiler")?
+        shader_check_file("compiler", original)?
+        std.sys.Fs.write("compiler", [77u8, 90u8, 1u8])?
+        assert (try { shader_check_file("compiler", original)?; false } catch { Problem { .. } => true, _ => ? })
+        assert (try { check_shaders("compiler", "licenses")?; false } catch { Problem { .. } => true, _ => ? })
+    }
+    let items = shader_notices()
+    assert items.len() == 4
+    for i in 0..items.len() {
+        let parts = items[i].source.split("/")
+        assert parts.len() == 4 && parts[2].len() == 40
+        assert items[i].digest.len() == 64 && items[i].name.ends_with(".txt")
+        assert !items[i].name.contains("/") && !items[i].name.contains("\\")
+        for j in 0..i { assert items[i].name != items[j].name }
+    }
+}

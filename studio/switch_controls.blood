@@ -1,0 +1,158 @@
+namespace studio
+
+priv fn switch_grid_active(v:Media) -> bool {
+    v.multicam.open && v.multicam.session==v.id && v.cut.banked && !v.playing &&
+        !camera_recording(v) && v.multicam.swap_mark==""
+}
+
+priv fn switch_find(mut v:Media) {
+    if !switch_grid_active(v) || !media_can_edit(v) || v.cut.clips.len()<2 {return}
+    let first=v.frames
+    let next=v.frames
+    for i in 1..v.cut.clips.len() {
+        let a=v.cut.clips[i-1]
+        let b=v.cut.clips[i]
+        if a.layer!=0 || b.layer!=0 || !a.video || !b.video || a.at>=b.at || b.at>=v.frames ||
+            a.frames!=b.at-a.at || b.frames==0 || a.path==b.path || a.id==b.id ||
+            switch_slot(v.cut,a.path)==0 || switch_slot(v.cut,b.path)==0 {continue}
+        first=std.num.min(first,b.at)
+        if b.at>v.frame {next=std.num.min(next,b.at)}
+    }
+    if first==v.frames {v.multicam.message="No switch between registered cameras.";return}
+    v.multicam.message=""
+    media_seek(mut v,if next<v.frames {next} else {first})
+}
+
+priv fn switch_from_grid(mut s:Studio,arg:u64) needs {std.sys.Fs} {
+    if arg>1 || !switch_grid_active(s.media) {return}
+    s.media.multicam.open=false
+    let issue=review_switch(mut s,if arg==0 { -1i64} else {1i64})
+    if issue!="" {
+        s.media.multicam.open=true
+        s.media.multicam.message=issue.clone()
+        notify(mut s,issue)
+        return
+    }
+    angle_stop(mut s.media.multicam)
+    s.media.multicam.message=""
+    s.media.deliver_open=false
+}
+
+priv fn switch_grid_buttons(v:Media,mut sh:ui.Window,mut m:Mouse,x:f32,cy:f32,right:f32) {
+    let w=right-x
+    if w<84.0 || !switch_grid_active(v) {return}
+    if switch_pair(v).is_none() {
+        button(mut sh,mut m,rr(x,cy-13.0,std.num.min(w,126.0),26.0),if w>=120.0 {"Find switch · T"} else {"Find cut"},
+            "media-cam-find",0,false,"Next camera switch   T")
+        return
+    }
+    let label=if w>=180.0 {86.0f32} else if w>=132.0 {44.0f32} else {0.0f32}
+    if label>0.0 {txt(mut sh,if label>50.0 {"Trim switch"} else {"Trim"},x,cy,label,12.5,SOFT,2)}
+    button(mut sh,mut m,rr(x+label,cy-13.0,39.0,26.0),"−1","media-cam-roll",0,false,"Preview one frame earlier   ,")
+    button(mut sh,mut m,rr(x+label+44.0,cy-13.0,39.0,26.0),"+1","media-cam-roll",1,false,"Preview one frame later   .")
+}
+
+priv fn switch_step(value:i64,arg:u64) -> i64 {
+    let n=if arg==0 { -1i64} else if arg==1 {1i64} else if arg==2 {5i64} else { -5i64}
+    if value+n!=0 {value+n} else if n>0 {1i64} else { -1i64}
+}
+
+priv fn switch_adjust_buttons(v:Media,p:CutProposal,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,y:f32,ready:bool) -> f32 {
+    let span=v.slip_view.span
+    let space=if r.w>=245.0 {72.0f32} else {0.0f32}
+    if space>0.0 {txt(mut sh,"Adjust",r.x+8.0,y-23.0,62.0,12.0,SOFT,2)}
+    let step=(r.w-space)/4.0
+    let labels=["−5","−1","+1","+5"]
+    let ids=[3u64,0,1,2]
+    for i in 0..4u64 {
+        let box=rr(r.x+space+i.to_f32()*step+2.0,y-37.0,step-4.0,27.0)
+        let d=switch_step(p.value,ids[i])
+        if ready && d>= -span.earlier.to_i64() && d<=span.later.to_i64() {
+            button(mut sh,mut m,box,labels[i],"media-switch-adjust",ids[i],false,"Preview a trim of $d frames")
+        } else {
+            fill(mut sh,box,FIELD,5.0,LINE)
+            txt(mut sh,labels[i],box.x,y-23.0,box.w,12.0,SUB,2,1)
+        }
+    }
+    y-46.0
+}
+
+priv fn switch_adjust(mut s:Studio,mut sh:ui.Window,arg:u64) needs {std.sys.Fs,ui.WindowHost} {
+    if arg>3 || !s.media.director.open || !s.media.director.review || s.media_job.submitting {return}
+    let .Some(request)=s.media_job.proposal else {return}
+    if request.op!="camera-roll" {return}
+    if !direction_matches(s) || !same_switch(s) {
+        direction_fail(mut s,"The switch changed. Select it again.")
+        return
+    }
+    if !switch_ready(s.media,request) {notify(mut s,"Wait for both camera frames.");return}
+    let p=request.clone()
+    p.value=switch_step(p.value,arg)
+    p.message=""
+    let issue=switch_warning(s.media,p)
+    if issue!="" {notify(mut s,issue);return}
+    close_slip(mut s.media,mut sh)
+    direction_intent(mut s,p)
+}
+
+priv fn switch_key(mut s:Studio,mut sh:ui.Window,key:i32,scalar:bool,mods:u32) -> bool
+    needs {std.sys.Fs,ui.WindowHost} {
+    if (mods&15)!=0 {return false}
+    let grid=switch_grid_active(s.media)
+    let review=s.media.director.open && s.media.director.review &&
+        (s.media_job.proposal is .Some(p) && p.op=="camera-roll")
+    if !scalar && key==27 && review && !s.media_job.submitting {
+        media_director_cancel(mut s)
+        close_slip(mut s.media,mut sh)
+        s.dirty=true
+        return true
+    }
+    if !scalar {return false}
+    if grid && key==116 {switch_find(mut s.media);s.dirty=true;return true}
+    if key!=44 && key!=46 {return false}
+    let arg=if key==44 {0u64} else {1u64}
+    if grid {switch_from_grid(mut s,arg)}
+    else if review {switch_adjust(mut s,mut sh,arg)}
+    else {return false}
+    s.dirty=true
+    true
+}
+
+// Check the entire proposed edit against the submitted switch, including
+// the original audio layers. The cursor may have moved since submission.
+priv fn valid_switch_receipt(v:Media,next:MediaCut) -> bool {
+    if v.op!="camera-roll" {return true}
+    let .Some(j)=v.switch_commit else {return false}
+    let prior=v.cut
+    if j.op!=v.op || j.seq!=v.seq || next.revision!=j.seq || prior.revision!=j.revision ||
+        j.rate!=prior.rate || j.scale!=prior.scale || j.delta==0 || j.delta< -10000 || j.delta>10000 ||
+        !prior.banked || !next.banked || !valid_bank_receipt(prior) || !valid_bank_receipt(next) ||
+        saved_bank_wire(prior)!=j.bank || saved_bank_wire(next)!=j.bank || next.primary!=prior.primary ||
+        prior.frames!=next.frames || prior.width!=next.width || prior.height!=next.height ||
+        prior.rate!=next.rate || prior.scale!=next.scale || prior.audio!=next.audio || next.layer!=0 ||
+        next.source_ids!=prior.source_ids || std.json.encode(prior.logs)!=std.json.encode(next.logs) ||
+        prior.starts.len()!=prior.offsets.len() || prior.starts.len()<2 {return false}
+    for k in 0..prior.starts.len()-1 {
+        if k+1>=prior.clips.len() {return false}
+        let a=prior.clips[k]
+        if a.id!=j.clip_id {continue}
+        let b=prior.clips[k+1]
+        if b.id!=j.path || a.layer!=0 || b.layer!=0 || a.at>=b.at || b.at-a.at!=a.frames ||
+            (j.frame!=b.at && j.frame!=b.at-1) || !alignment_range(v,a) || !alignment_range(v,b) {return false}
+        let span=switch_range(prior,k)
+        if j.delta< -span.0.to_i64() || j.delta>span.1.to_i64() {return false}
+        let clips=prior.clips.clone()
+        let starts=prior.starts.clone()
+        let offsets=prior.offsets.clone()
+        let edge=(b.at.to_i64()+j.delta).to_u64()
+        clips[k].frames=edge-a.at
+        clips[k+1].frames=(b.frames.to_i64()-j.delta).to_u64()
+        clips[k+1].at=edge
+        clips[k+1].offset=(b.offset.to_i64()+j.delta).to_u64()
+        starts[k+1]=edge
+        offsets[k+1]=clips[k+1].offset
+        return next.frame==edge-1 && starts==next.starts && offsets==next.offsets &&
+            std.json.encode(clips)==std.json.encode(next.clips)
+    }
+    false
+}

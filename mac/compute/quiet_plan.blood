@@ -1,0 +1,174 @@
+namespace helios
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct QuietPlan {
+    stamp:str,binary:str,first:u64,count:u64
+    slug:str="FirstLight",frames:u64=240,take:u64=0
+}
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields:true)
+priv struct QuietLease {serial:u64,mac:bool,pc:bool,pack:bool,rest:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct QuietProgress {
+    beat:u64=0
+    phase:str="scan",hits:u64=0,mac:u64=0,pc:u64=0,round:u64=0,first:u64=0,count:u64=0
+    failed:bool=false,local_ms:u64=0,remote_ms:u64=0
+}
+
+priv const QUIET_KEY:str="75b0c09d6f088a7758d166256e0bdd3bfd072af1c5e9fa7e1ca4e2b6f39e16f2"
+priv const QUIET_SOURCE:str="4c8d88b983a3a47abfd8bd42d1abec60e491fa8cfdcc0252a1642ef58a32a745"
+priv const QUIET_BYTES:u64=8294400
+priv const QUIET_CACHE:str=".runtime/quiet-frames"
+priv const QUIET_BIN:str="native/FirstLight/film"
+
+// V1 remains the fixed FirstLight request. V2 must also match the reviewed
+// local build, current inputs and portable manifest before launch.
+priv fn quiet_valid(p:QuietPlan) -> bool {
+    let approved=if p.take==0 {p.slug=="FirstLight" && p.frames==240 && p.stamp==QUIET_KEY}
+        else {take_slug(p.slug) && key_ok(p.stamp) && p.stamp!=QUIET_KEY}
+    approved && key_ok(p.binary) && p.frames>0 && p.frames<=90000 && p.first<p.frames &&
+        p.count>0 && p.count<=240 && p.count<=p.frames-p.first
+}
+
+priv fn quiet_take(p:QuietPlan) -> TakeManifest needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    if !quiet_valid(p) {fail problem("Bad take or interval")}
+    let src=take_build(p.slug,p.binary)?
+    if p.take==0 {
+        if fingerprint(src)!=QUIET_SOURCE {fail problem("Stock take changed")}
+        return TakeManifest {version:1,slug:p.slug.clone(),source:QUIET_SOURCE,frames:240,sets:[],assets:[],key:QUIET_KEY}
+    }
+    let root=take_root(p.slug,p.take)
+    if std.sys.Fs.lstat("exports")?.kind!=.Dir || std.sys.Fs.lstat(root)?.kind!=.Dir {fail problem("Unexpected take directory")}
+    let m=std.json.decode<TakeManifest>(take_text("$root/take.json",65536)?) ?? fail problem("Invalid take")
+    if m.slug!=p.slug || m.frames!=p.frames || m.key!=p.stamp || m.source!=fingerprint(src) {
+        fail problem("The selected take changed")
+    }
+    let _=take_check(m,root,true)?
+    move m
+}
+
+priv fn quiet_origin(p:QuietPlan,m:TakeManifest) -> str needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    let base="native/${p.slug}/film"
+    let text=source_stamp(base)?
+    text.push(source_stamp("$base.blood")?)
+    if p.take!=0 {
+        let root=take_root(p.slug,p.take)
+        if std.sys.Fs.lstat(root)?.kind!=.Dir || std.sys.Fs.lstat("$root/engine")?.kind!=.Dir {fail problem("Take changed")}
+        text.push(source_stamp("$root/take.json")?)
+        text.push(source_stamp("$root/film.blood")?)
+        for a in m.assets {
+            take_parents(".",a.name,false)?
+            take_parents(root,a.name,false)?
+            text.push(source_stamp(a.name)?)
+            text.push(source_stamp("$root/${a.name}")?)
+        }
+    }
+    fingerprint(text)
+}
+
+priv fn quiet_namespace(p:QuietPlan,t:Tools) -> str {
+    fingerprint("review-v1|${p.stamp}|${p.binary}|${t.ffhash}|bgra|1920x1080|60|silent")
+}
+
+priv fn quiet_receipt(key:str,f:u64,via:str,hash:str) -> str {
+    "$via,$hash,${fingerprint("$key|$f|$via|$hash")}"
+}
+
+priv fn quiet_cached(key:str,f:u64) -> bool needs {std.sys.Fs} {
+    let base="$QUIET_CACHE/f${f%240}"
+    let text=small_text("$base.ok") ?? return false
+    let cols=text.split(",")
+    if cols.len()!=3 || (cols[0]!="mac" && cols[0]!="pc") || !key_ok(cols[1]) ||
+        quiet_receipt(key,f,cols[0],cols[1])!=text {return false}
+    let st=std.sys.Fs.lstat("$base.bgra") ?? return false
+    st.kind==.File && st.len==QUIET_BYTES && (identify("$base.bgra") ?? "")==cols[1]
+}
+
+priv fn quiet_commit(key:str,f:u64,via:str,file:str) needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    let base="$QUIET_CACHE/f${f%240}"
+    let st=std.sys.Fs.lstat(file)?
+    if f>=90000 || st.kind!=.File || st.len!=QUIET_BYTES {fail problem("Bad frame size")}
+    let hash=identify(file)?
+    std.sys.Fs.rename(file,"$base.bgra")?
+    std.sys.Fs.write_atomic("$base.ok",quiet_receipt(key,f,via,hash))?
+}
+
+// The last local frame incurs no rest before packing. Price the rest that
+// is already due separately from the current lease's pacing.
+priv fn quiet_local_time(n:u64,render:u64,rest:u64,due:u64) -> u64 {
+    if n==0 {return 0}
+    let pause=std.num.min(5000u64,render*std.num.min(rest,300u64)/100)
+    std.num.min(5000u64,due)+n*render+(n-1)*pause
+}
+
+// Try each admissible batch and minimize the later of the two finishes.
+// A claim is useful only if it beats clearing all missing frames locally.
+priv fn quiet_claim(mut r:QuietProgress,done:[bool;240],p:QuietPlan,local:bool,rest:u64=0,
+                    rates:QuietRates=QuietRates {},due:u64=0) -> bool {
+    if !quiet_valid(p) || r.failed || r.count!=0 || r.round>=p.count {return false}
+    let end=p.first+p.count
+    while end>p.first && done[(end-1)%240] {end-=1}
+    let left=0u64
+    for i in p.first..end {if !done[i%240] {left+=1}}
+    if left==0 || (local && left<4) {return false}
+    let a=if quiet_rates_ok(rates) {rates.clone()} else {QuietRates {}}
+    let render=if a.mac_ms!=0 {a.mac_ms} else if r.local_ms==0 {1100u64}
+        else {std.num.min(60000u64,r.local_ms)}
+    // The first custom Mac frame includes a delivery reference. Until we
+    // have a warm measurement, avoid offloading on that one sample alone.
+    if local && p.take!=0 && a.mac_ms==0 && (r.mac==0 || (r.mac==1 && render<4000)) {return false}
+    let step=if a.step!=0 {a.step} else if r.remote_ms==0 {600u64}
+        else {std.num.min(60000u64,r.remote_ms)}
+    let cold=p.take!=0 && a.trips==0 && r.remote_ms==0
+    // Cold probes use three slots. Ramp toward five seconds of frame work,
+    // allowing up to three extra seconds for measured startup and return.
+    let samples=if a.trips>0 {a.trips} else {r.round}
+    let slots=std.num.min(QUIET_LIMIT,3*(1+std.num.min(3u64,samples)))
+    let budget=std.num.min(8000u64,5000+a.setup)
+    let cap=std.num.min(slots,std.num.max(1u64,budget.saturating_sub(a.setup)/step))
+    let solo=quiet_local_time(left,render,rest,due)
+    let margin=std.num.min(200u64,solo/10)
+    // A cache hit can leave a one-frame tail. Prefer a contiguous earlier
+    // gap if both workers are available and it saves an extra round trip.
+    let gap=0u64
+    let longest=0u64
+    for i in p.first..end {
+        gap=if done[i%240] {0u64} else {gap+1}
+        if gap>longest {longest=gap}
+    }
+    let limit=std.num.min(cap,if local {longest} else {gap})
+    let best=solo
+    let goal=0u64
+    for n in 1..=limit {
+        if !local {goal=n;continue}
+        // Offline cold custom probes took 4–8 seconds. Include the whole
+        // cost even for a short tail. Leave headroom for a near tie.
+        let trip=if cold {8000u64} else {a.setup+step*n}
+        // Decode and cache writes occupy this same helper. The Mac cannot
+        // issue another frame during that part of the trip.
+        let collect=if n==left {0u64} else {a.collect}
+        let finish=std.num.max(trip,quiet_local_time(left-n,render,rest,due)+collect)
+        if finish<best && finish+margin<solo {
+            best=finish
+            goal=n
+        }
+    }
+    if goal==0 {return false}
+    gap=0
+    while gap<goal {
+        if done[(end-gap-1)%240] {end-=gap+1;gap=0}
+        else {gap+=1}
+    }
+    r.first=end-goal
+    r.count=goal
+    r.round+=1
+    true
+}
+
+priv fn quiet_cost(old:u64,elapsed:u64,n:u64) -> u64 {
+    if n==0 || elapsed==0 {return old}
+    let sample=std.num.min(60000u64,std.num.max(1u64,elapsed/n))
+    if old==0 || old>60000 {sample} else {(old*3+sample+2)/4}
+}

@@ -1,0 +1,189 @@
+namespace studio
+
+// Exercise the same sequence numbers and insert path as a decoder reply.
+// The source, revision plan and renderer stamps belong to MemFs.
+priv fn residency_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    let path="/Users/test/clip.mov"
+    let plan=record_plan_path(1,14)
+    let engine=".engine/target/project_render"
+    std.sys.Fs.make_dir_all("/Users/test")?
+    std.sys.Fs.make_dir_all(".runtime/media-1")?
+    std.sys.Fs.make_dir_all(".engine/target")?
+    std.sys.Fs.write_atomic(path,"clip")?
+    std.sys.Fs.write_atomic(plan,"plan")?
+    std.sys.Fs.write_atomic(engine,"engine")?
+    let c=MediaCut {primary:path.clone(),revision:14,rate:24,scale:1,
+        pixels_w:640,pixels_h:360,frames:252,clips:[MediaClip {path:path.clone(),frames:252}]}
+    let s=Studio {project:initial(),show_media:true,
+        media:Media {id:1,seq:14,path:path.clone(),cut:move c,op:"seek"},
+        shared:PreviewLane {enabled:true,load:SharedLoad {ram_mib:4096}}}
+    s.media.monitor.pixels=std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(921600))
+    let stamps:Vec<PilotStamp>=[]
+    for file in [path,plan,engine] {
+        if pilot_stamp(file,stamps.len()) is .Some(stamp) {stamps.push(move stamp)}
+    }
+    s.shared.footage=FootageCache {id:1,rev:14,path:s.media.path.clone(),width:640,height:360,
+        rate:24,scale:1,stamps:move stamps}
+    move s
+}
+
+priv fn residency_reply(mut s:Studio,n:u64) needs {std.sys.Fs} {
+    s.media.seq+=1
+    s.media.frame=n
+    s.shared.footage.request=s.media.seq
+    s.shared.footage.requested_frame=n
+    s.media.monitor.pixels[0]=n.to_u8()
+    remember_footage(mut s,n)
+}
+
+test "Balanced preserves the 24 exact footage positions across a second pass" {
+    provide {std.sys.MemFs} {
+        let s=residency_fixture()?
+        assert s.shared.preset=="Balanced" && shared_limits(s.shared.preset,640).frames==12
+        let hits=0u64
+        for pass in 0..2u64 {
+            for i in 0..24u64 {
+                let n=1+((i*7)%24)*10
+                let found=false
+                for pic in s.shared.footage.items {
+                    if pic.at==n {
+                        assert pass==1 && pic.rgba.len()==921600 && pic.rgba[0]==n.to_u8()
+                        found=true
+                        hits+=1
+                        break
+                    }
+                }
+                if !found {residency_reply(mut s,n)}
+            }
+        }
+        assert hits==24 && s.media.seq==38
+        assert s.shared.footage.items.len()==24 && s.shared.footage.bytes==22118400
+    }
+}
+
+test "resident bounds are independent of render work, with FIFO eviction" {
+    provide {std.sys.MemFs} {
+        let s=residency_fixture()?
+        let quiet=shared_limits("Quiet",640)
+        let normal=shared_limits("Balanced",640)
+        let max=shared_limits("Maximum",640)
+        assert quiet.frames==6 && quiet.footage_frames==24
+        assert normal.frames==12 && normal.footage_frames==48
+        assert max.frames==24 && max.footage_frames==96
+        assert shared_limits("Unknown",640).footage_frames==0
+        for n in 0..50u64 {residency_reply(mut s,n)}
+        assert s.shared.footage.items.len()==48 && s.shared.footage.bytes==48*921600
+        for i in 0..48u64 {
+            let pic=s.shared.footage.items[i]
+            assert pic.at==i+2 && pic.rgba[0]==(i+2).to_u8()
+        }
+    }
+}
+
+test "a partial slot cannot compete with preview bytes or exceed the combined quota" {
+    provide {std.sys.MemFs} {
+        let s=residency_fixture()?
+        let quota=shared_limits(s.shared.preset,640).cache_mib*SHARED_MIB
+        s.shared.bytes=quota-3*921600+1
+        for n in 0..5u64 {residency_reply(mut s,n)}
+        assert s.shared.footage.items.len()==2 && s.shared.footage.items[0].at==3
+        assert s.shared.footage.bytes==2*921600
+        s.shared.bytes=quota-921600
+        residency_reply(mut s,5)
+        assert s.shared.footage.items.len()==1 && s.shared.footage.items[0].at==5
+        assert s.shared.footage.bytes+s.shared.bytes==quota
+        for used in [quota-921599,quota,std.u64.MAX] {
+            s.shared.bytes=used
+            residency_reply(mut s,6)
+            assert s.shared.footage.bytes==0 && s.shared.footage.items.is_empty()
+            assert s.shared.footage.request==0
+        }
+        s.shared.bytes=0
+        s.shared.load.ram_mib=2047
+        residency_reply(mut s,7)
+        assert s.shared.footage.items.is_empty()
+        s.shared.load.ram_mib=4096
+        s.media.monitor.pixels=[123u8]
+        residency_reply(mut s,8)
+        assert s.shared.footage.bytes==0 && s.shared.footage.request==0
+    }
+}
+
+test "revision or plan replacement blocks every resident frame, stale replies stay out" {
+    provide {std.sys.MemFs} {
+        for change in 0..2u64 {
+            let s=residency_fixture()?
+            residency_reply(mut s,2)
+            s.shared.footage.request=s.media.seq+1
+            s.shared.footage.requested_frame=3
+            remember_footage(mut s,3)
+            assert s.shared.footage.items.len()==1 && s.shared.footage.items[0].at==2
+            if change==0 {s.media.cut.revision+=1}
+            else {std.sys.Fs.write_atomic(record_plan_path(1,14),"replacement plan")?}
+            residency_reply(mut s,3)
+            assert s.shared.footage.blocked
+            assert s.shared.footage.items.is_empty() && s.shared.footage.bytes==0
+        }
+    }
+}
+
+priv fn warm_residents() -> FootageCache {
+    let cache=FootageCache {}
+    for at in 0..6u64 {cache.items.push(FootageFrame {at,rgba:[at.to_u8()]})}
+    move cache
+}
+
+test "resident scan gives a repeat one extra turn without copying or changing pixels" {
+    let cache=warm_residents()
+    cache.items[0].revisited=true
+    yield_cold_frame(mut cache,[])
+    assert cache.items[0].at==1 && cache.items[5].at==0 && !cache.items[5].revisited
+    for pic in cache.items {assert pic.rgba[0]==pic.at.to_u8()}
+}
+
+test "resident cut destinations survive a full turn even with all frames hot" {
+    let cache=warm_residents()
+    for i in 0..cache.items.len() {cache.items[i].revisited=true}
+    yield_cold_frame(mut cache,[0,1])
+    assert cache.items.len()==6 && cache.items[0].at==2
+    for pic in cache.items {assert !pic.revisited && pic.rgba[0]==pic.at.to_u8()}
+    yield_cold_frame(mut cache,[])
+    assert cache.items[0].at==2
+}
+
+test "resident cut preferences expire immediately when the verified list goes away" {
+    let cache=warm_residents()
+    yield_cold_frame(mut cache,[])
+    assert cache.items[0].at==0
+    yield_cold_frame(mut cache,[0])
+    assert cache.items[0].at==1 && cache.items[5].at==0
+    yield_cold_frame(mut cache,[2,3])
+    assert cache.items[0].at==1
+}
+
+test "resident priority cannot defeat shrinking quotas or stall the decoder" {
+    provide {std.sys.MemFs} {
+        let s=residency_fixture()?
+        let quota=shared_limits("Balanced",640).cache_mib*SHARED_MIB
+        for n in 0..48u64 {residency_reply(mut s,n);s.shared.footage.items[n].revisited=true}
+        residency_reply(mut s,48)
+        assert s.shared.footage.items[0].at==1 && s.shared.footage.items[47].at==48
+        assert s.shared.footage.bytes==48*921600
+        s.shared.bytes=quota
+        residency_reply(mut s,49)
+        assert s.shared.footage.items.is_empty() && s.shared.footage.bytes==0
+    }
+}
+
+test "resident eviction checks cut identity only when a cut could be displaced" {
+    let cache=warm_residents()
+    assert !cut_at_risk(cache,[]) && !cut_at_risk(cache,[1,2])
+    assert cut_at_risk(cache,[0,1]) && cut_at_risk(cache,[0])
+    cache.items[0].revisited=true
+    assert cut_at_risk(cache,[1,2]) && !cut_at_risk(cache,[2])
+    cache.items[1].revisited=true
+    assert cut_at_risk(cache,[2]) && !cut_at_risk(cache,[4,5])
+    assert !cut_at_risk(cache,[0,1,2])
+    for i in 0..cache.items.len() {cache.items[i].revisited=true}
+    assert cut_at_risk(cache,[5]) && !cut_at_risk(cache,[6,7])
+}

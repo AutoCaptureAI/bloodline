@@ -1,0 +1,117 @@
+namespace studio
+
+// Legacy cuts infer candidates from clip sources. Only a saved directory
+// owns numbered slots and can replace the active setup on undo or redo.
+priv fn valid_bank_receipt(cut:MediaCut) -> bool {
+    if !cut.banked {return true}
+    let n=cut.cameras.len()
+    if n==0 || n>8 || cut.camera_offsets.len()!=n || !cut.cameras.contains(cut.primary) {return false}
+    for i in 0..n {
+        let shift=cut.camera_offsets[i]
+        if cut.cameras[i].is_empty() || cut.cameras[i].len()>4096 ||
+            shift< -1_000_000_000 || shift>1_000_000_000 {return false}
+        for k in 0..i {if std.text.eq_fold(cut.cameras[k],cut.cameras[i]) {return false}}
+    }
+    true
+}
+
+priv fn bank_slot_matches(take:CameraTake,cut:MediaCut,i:u64) -> bool {
+    i<cut.cameras.len() && take.path==cut.cameras[i] && take.shift==(cut.camera_offsets.get(i) ?? 0)
+}
+
+// Undoing a directory swap takes drafts with the underlying source. For
+// replacement history there is no permutation, so the draft retains its
+// original number. A collision keeps the full setup untouched.
+priv fn bank_permutation(before:MediaCut,after:MediaCut) -> bool {
+    if !before.banked || !after.banked || before.primary!=after.primary ||
+        before.cameras.len()!=after.cameras.len() || before.cameras==after.cameras {return false}
+    for path in before.cameras {if !after.cameras.contains(path) {return false}}
+    true
+}
+
+priv fn bank_destination(before:MediaCut,after:MediaCut,i:u64) -> u64 {
+    if i<before.cameras.len() {
+        for k in 0..after.cameras.len() {
+            if before.cameras[i]==after.cameras[k] {return k}
+        }
+    }
+    i
+}
+
+priv fn restored_angles(v:Media,cut:MediaCut) -> Option<Vec<CameraTake>> {
+    let slots:Vec<CameraTake>=[]
+    for i in 0..cut.cameras.len() {
+        slots.push(CameraTake {path:cut.cameras[i].clone(),shift:cut.camera_offsets[i]})
+    }
+    let moved=bank_permutation(v.cut,cut)
+    for i in 0..v.multicam.angles.len() {
+        let take=v.multicam.angles[i]
+        let k=if moved {bank_destination(v.cut,cut,i)} else {i}
+        if bank_slot_matches(take,v.cut,i) || bank_slot_matches(take,cut,k) {continue}
+        if k>slots.len() {return .None}
+        let draft=CameraTake {path:take.path.clone(),shift:take.shift}
+        if k==slots.len() {slots.push(move draft)} else {slots[k]=move draft}
+    }
+    for i in 1..slots.len() {
+        for k in 0..i {if std.text.eq_fold(slots[k].path,slots[i].path) {return .None}}
+    }
+    if cut.primary!="" {
+        let found=for take in slots {if take.path==cut.primary {break true}} else {false}
+        if !found {return .None}
+    }
+    .Some(move slots)
+}
+
+priv fn restore_camera_history(mut v:Media,mut sh:ui.Window,cut:MediaCut) -> bool
+    needs {ui.WindowHost,std.sys.Fs} {
+    if v.pending!=0 || v.multicam.session!=v.id || v.multicam.angles.is_empty() {return false}
+    if v.op=="angle" || v.op=="switches" {
+        // The reference clock can come from the detached bed at a decision
+        // frame. Adopt its accepted offset even after leaving that bed.
+        // Other tiles may contain replacements or unsaved sync changes.
+        if !cut.banked || cut.primary=="" || !valid_bank_receipt(cut) {return false}
+        for i in 0..cut.cameras.len() {
+            if cut.cameras[i]!=cut.primary || i>=v.multicam.angles.len() ||
+                v.multicam.angles[i].path!=cut.primary || v.multicam.angles[i].shift==cut.camera_offsets[i] {continue}
+            v.multicam.angles[i].shift=cut.camera_offsets[i]
+            v.multicam.angles[i].ready=false
+            v.multicam.version+=1
+            break
+        }
+        return false
+    }
+    if v.op!="undo" && v.op!="redo" && v.op!="camera-swap" {return false}
+    // Old outstanding replies are drained by the decoder loop. Even if
+    // the cursor did not move, they cannot authorize a new cut.
+    v.multicam.version+=1
+    for take in mut v.multicam.angles {take.ready=false}
+    if !cut.banked || (v.cut.banked && cut.cameras==v.cut.cameras &&
+        cut.camera_offsets==v.cut.camera_offsets) {return false}
+    let .Some(slots)=restored_angles(v,cut) else {
+        v.multicam.message="Kept the unsaved camera setup. Check the slots before switching."
+        return true
+    }
+    let retained=slots.len()!=cut.cameras.len()
+    for i in 0..slots.len() {
+        if !bank_slot_matches(slots[i],cut,i) {retained=true}
+    }
+    let opened=v.multicam.open
+    let capacity=angle_capacity(v.multicam)
+    let page=std.num.min(v.multicam.page,slots.len().saturating_sub(1)/capacity)
+    if bank_permutation(v.cut,cut) {
+        // History restores a bookmark. The outgoing cursor can be over a
+        // different shot by the time Undo or Redo is requested.
+        for clip in cut.clips {
+            if clip.layer!=0 || !clip.video || cut.frame<clip.at || cut.frame-clip.at>=clip.frames {continue}
+            for i in 0..slots.len() {
+                if std.text.eq_fold(slots[i].path,clip.path) {page=i/capacity;break}
+            }
+            break
+        }
+    }
+    let version=v.multicam.version
+    multicam_reset(mut v,mut sh)
+    v.multicam=Multicam {session:v.id,open:opened,capacity,page,version,angles:move slots}
+    if retained {v.multicam.message="Kept unsaved camera changes."}
+    retained
+}

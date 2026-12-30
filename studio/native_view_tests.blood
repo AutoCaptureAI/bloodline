@@ -1,0 +1,60 @@
+namespace studio
+
+test "native film names select one local safe folder" {
+    for name in ["FirstLight","A1","Film-22","Shot_A"] {assert native_slug(name)}
+    for name in ["","123","../film","A/B","a.b","A ","Foo:alt","Nul","cOn","lPt9","aux","COM1","prn","A\\B",
+        "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw"] {
+        assert !native_slug(name)
+    }
+}
+
+test "native source refresh binds trust and outputs to one exact revision" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial()}
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.Fs.make_dir_all("native/Other")?
+        std.sys.Fs.write_atomic("native/FirstLight/film.blood","namespace bloodshot.custom_film\n")?
+        std.sys.Fs.write_atomic("native/Other/film.blood","// another film\n")?
+        native_refresh(mut s)
+        assert s.native.films.len()==2 && s.native.slug=="FirstLight"
+        assert !s.native.negative
+        assert !s.native.armed && !s.native.built && !s.native.clean
+        s.native.built=true
+        s.native.clean=true
+        s.native.trusted_source=s.native.source.clone()
+        s.native.movie="movie.mp4"
+        s.native.still="frame.png"
+        s.native.negative=true
+        native_refresh(mut s)
+        assert s.native.built && s.native.clean && s.native.negative
+        s.native.armed=true
+        std.sys.Fs.write_atomic("native/FirstLight/film.blood","// changed\n")?
+        native_refresh(mut s)
+        assert !s.native.armed && !s.native.built && !s.native.clean
+        assert !s.native.negative
+        assert s.native.trusted_source=="" && s.native.still=="" && s.native.movie==""
+        s.native.built=true
+        s.native.negative=true
+        s.input="not a film prompt"
+        native_refresh(mut s,"Other")
+        assert !s.native.negative
+        assert !s.native.built && s.input=="" && s.native.source=="// another film\n"
+        assert native_source("..")==""
+        std.sys.Fs.write_atomic("native/Other/film.blood",Vec.filled<u8>(2097153,65))?
+        assert native_source("Other")==""
+    }
+}
+
+test "experimental geometry requires new trust and clears stale output" {
+    let n=NativeView {source:"film",armed:true,built:true,clean:true,still:"old",movie:"old"}
+    assert !n.geometry_candidate
+    native_geometry_toggle(mut n)
+    assert n.geometry_candidate && !n.armed && !n.built && !n.clean
+    assert n.still=="" && n.movie==""
+    n.job.id=12
+    native_geometry_toggle(mut n)
+    assert n.geometry_candidate
+    n.job.id=0
+    native_geometry_toggle(mut n)
+    assert !n.geometry_candidate
+}

@@ -1,0 +1,178 @@
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeAsset {name:str,hash:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeManifest {
+    version:u64,slug:str,source:str,frames:u64,sets:Vec<str>,assets:Vec<TakeAsset>,key:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeRequest {slug:str,binary:str,source:str,sets:Vec<str>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeReceipt {take:TakeManifest,stamps:Vec<str>,binary:str,reused:u64=0}
+
+priv struct TakePreparation {
+    id:u64=0,started:u64=0,next:u64=0,slug:str="",binary:str="",values:str=""
+    image:Option<std.sys.Stat>=.None
+}
+priv struct TakeFile {path:str,stamp:PilotStamp}
+priv struct ReadyTake {
+    id:u64=0,source:str="",key:str="",frames:u64=0,values:str=""
+    image:Option<std.sys.Stat>=.None,files:Vec<TakeFile>=[]
+}
+
+priv fn take_root(slug:str,id:u64) -> str {"exports/$slug-take-$id"}
+
+priv fn selected_recipe(n:NativeView) -> Option<FilmRecipe> {
+    if n.take.id==0 {return approved_film(n.slug)}
+    .Some(FilmRecipe {source:n.take.source.clone(),frames:n.take.frames,take:n.take.id})
+}
+
+priv fn take_present(n:NativeView) -> bool needs {std.sys.Fs} {
+    let a=n.take
+    if a.id==0 || !native_slug(n.slug) || !pilot_digest(a.key) || a.files.len()<2 || a.files.len()>130 ||
+        a.image!=n.trusted_binary || a.values!=n.clean_values || !project_directory("exports") ||
+        !project_directory(take_root(n.slug,a.id)) {return false}
+    for f in a.files {
+        if !pilot_same(f.stamp,f.path,0) {return false}
+    }
+    true
+}
+
+priv fn take_end(mut s:Studio,msg:str) needs {std.sys.Fs} {
+    if s.take.id==0 {return}
+    std.sys.Fs.remove(".runtime/take-${s.take.id}/request") ?? ()
+    s.take=TakePreparation {}
+    if !msg.is_empty() {notify(mut s,msg)}
+    s.dirty=true
+}
+
+priv fn take_start(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    let n=s.native
+    if !n.range_open || s.take.id!=0 || s.quiet.id!=0 || s.exchange.ticket!=0 || n.job.id!=0 {return}
+    let sets=native_values(n.params)
+    if !n.clean || n.clean_source!=n.source || n.clean_values!=std.json.encode(sets) || n.armed ||
+        n.geometry_candidate || s.trace_mode!="auto" || !trusted_film(n) || !project_directory("exports") ||
+        !project_directory(".runtime") || !project_directory("dist") {
+        notify(mut s,"Review, build and verify this take with Auto tracing first.");return
+    }
+    let root=std.sys.Fs.resolve(".") ?? ""
+    let .Ok(helper)=try std.sys.Fs.read_regular_bounded_nofollow("dist/helios",4000000) else {return}
+    let .Ok(image)=try std.sys.Fs.read_regular_bounded_nofollow("native/${n.slug}/film",67108864) else {return}
+    let id=std.perf.now_ns()
+    let dir=".runtime/take-$id"
+    if root.is_empty() || dispatch.digest(helper.view_of())!=COMPUTE_IMAGE || !trusted_film(n) ||
+        (try std.sys.Fs.create_dir_mode(dir,448)) is .Err {notify(mut s,"Take helper or workspace changed.");return}
+    sets.sort()
+    let r=TakeRequest {slug:n.slug.clone(),binary:dispatch.digest(image.view_of()),
+        source:dispatch.digest(n.source.replace("\r\n","\n")),sets:move sets}
+    let task=TakePreparation {id,slug:n.slug.clone(),binary:r.binary.clone(),image:n.trusted_binary,
+        values:n.clean_values.clone(),started:now_ms()}
+    let cmd=std.sys.command("/usr/bin/nice")
+    cmd.args=["-n","12","$root/dist/helios","prepare-take","$id"]
+    cmd.env=exchange_command(root,id).env
+    if !put_local("$dir/request",std.json.encode(r)) || !spawn_logged(move cmd,"$dir/log") {
+        notify(mut s,"Could not start take preparation.");return
+    }
+    s.take=move task
+    s.dirty=true
+}
+
+priv fn take_record(mut files:Vec<TakeFile>,path:str) -> bool needs {std.sys.Fs} {
+    let .Some(st)=pilot_stamp(path,0) else {return false}
+    files.push(TakeFile {path:path.clone(),stamp:st.clone()})
+    true
+}
+
+priv fn take_receipt(n:NativeView,task:TakePreparation,receipt:TakeReceipt,root:str) -> Option<ReadyTake>
+    needs {std.sys.Fs} {
+    let m=receipt.take
+    let sets=native_values(n.params)
+    sets.sort()
+    if !native_slug(n.slug) || m.version!=2 || m.slug!=n.slug || m.slug!=task.slug || m.frames==0 || m.frames>90000 ||
+        m.source!=dispatch.digest(n.source.replace("\r\n","\n")) || m.sets!=sets || task.binary!=receipt.binary ||
+        !pilot_digest(m.key) || m.assets.len()>64 || receipt.stamps.len()!=m.assets.len() ||
+        !project_directory(root) || !project_directory("$root/engine") ||
+        preview_text("$root/take.json",65536)!=.Some(std.json.encode(m)) ||
+        preview_text("$root/film.blood",2097152)!=.Some(n.source.replace("\r\n","\n")) {return .None}
+    let files:Vec<TakeFile>=[]
+    if !take_record(mut files,"$root/take.json") || !take_record(mut files,"$root/film.blood") {return .None}
+    let lines=""
+    let last=""
+    for i in 0..m.assets.len() {
+        let a=m.assets[i]
+        let name=a.name
+        if name<=last || name.len()>144 || !pilot_digest(a.hash) || name.contains("/.") || name.contains("\\") ||
+            name.contains("//") || (!name.starts_with("assets/") && !name.starts_with("native/${n.slug}/assets/")) {return .None}
+        let stamp=pilot_stamp(name,0)?
+        if exchange_stamp(name,stamp)!=receipt.stamps[i] || !take_record(mut files,name) ||
+            !take_record(mut files,"$root/$name") {return .None}
+        lines.push("$name|${a.hash}\n")
+        last=name.clone()
+    }
+    let values=""
+    for pair in sets {values.push("$pair\n")}
+    let art=if lines.is_empty() {"none"} else {dispatch.digest(lines)}
+    let opts=if values.is_empty() {"defaults"} else {dispatch.digest(values)}
+    if m.key!=dispatch.digest("bloodline-native-v2|${m.source}|$art|$opts|1920x1080|60|${m.frames}|silent") {return .None}
+    .Some(ReadyTake {id:task.id,source:m.source.clone(),key:m.key.clone(),frames:m.frames,files:move files,
+        values:task.values.clone(),image:task.image})
+}
+
+priv fn take_tick(mut s:Studio) needs {std.sys.Fs} {
+    let t=now_ms()
+    if s.take.id==0 || t<s.take.next {return}
+    s.take.next=t+160
+    let task=s.take.clone()
+    let n=s.native
+    let dir=".runtime/take-${task.id}"
+    if task.slug!=n.slug || !n.range_open || !n.clean || n.armed || !trusted_film(n) || n.job.id!=0 ||
+        n.geometry_candidate || s.trace_mode!="auto" || task.image!=n.trusted_binary || n.clean_source!=n.source ||
+        task.values!=n.clean_values || task.values!=std.json.encode(native_values(n.params)) ||
+        !project_directory(dir) || t.saturating_sub(task.started)>300000 {
+        take_end(mut s,"Take changed or timed out · package withdrawn");return
+    }
+    if std.sys.Fs.exists("$dir/failed") ?? true {
+        let log=preview_text("$dir/log",8192) ?? ""
+        take_end(mut s,"Could not prepare this take")
+        native_status(mut s,"Could not prepare this take. Check relative asset paths and the 1080p60 verify.\n$log",true)
+        return
+    }
+    let .Some(text)=preview_text("$dir/ready",65536) else {return}
+    let .Ok(r)=try std.json.decode<TakeReceipt>(text) else {take_end(mut s,"Invalid take receipt");return}
+    let reused=r.reused!=0
+    let index=".runtime/take-last-${task.slug}"
+    if !project_directory("exports") || (reused && preview_text(index,32)!=.Some("${r.reused}")) {
+        take_end(mut s,"Package location changed · try again");return
+    }
+    let chosen=if reused {r.reused} else {task.id}
+    let dest=take_root(task.slug,chosen)
+    let root=if reused {dest.clone()} else {"$dir/bundle"}
+    let .Some(ready)=take_receipt(n,task,r,root) else {take_end(mut s,"Take or asset changed · try again");return}
+    ready.id=chosen
+    if !reused {
+        if (std.sys.Fs.exists(dest) ?? true) || (try std.sys.Fs.rename(root,dest)) is .Err {
+            take_end(mut s,"Could not save the take package");return
+        }
+        for f in mut ready.files {
+            if f.path.starts_with("$dir/bundle/") {f.path=f.path.replace("$dir/bundle/", "$dest/")}
+        }
+        let _=put_local(index,"$chosen")
+    }
+    let m=r.take
+    s.native.take=move ready
+    s.native.range_peer=true
+    let heading=if reused {"Package rechecked"} else {"Take ready"}
+    let report="$heading · ${m.frames} frames · 1080p60 · silent review\nLocal package   $dest\nTake ID   ${m.key}\n"
+    for pair in m.sets {report.push("Control   $pair\n")}
+    for a in m.assets {report.push("Asset   ${a.name}\n")}
+    report.push("No files were sent. Match the full Take ID on Helios.\nIf the ID is new, review, build and approve this package on Windows before sharing work.")
+    take_end(mut s,if reused {"Rechecked existing take"} else {"Local take ready"})
+    s.native.tab="report"
+    s.native.report=move report
+    s.native.report_scroll=0
+}

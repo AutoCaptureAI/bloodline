@@ -1,0 +1,140 @@
+namespace studio
+
+test "auto stays available through a long PC absence, then reuses one healthy connection" {
+    let s=pc_test_panel()
+    shared_control(mut s,"shared-enable",0)
+    s.pc=DeskPC {want:true,paired:true,auto:true}
+    let jobs=std.sync.Channel.new<DeskCommand>(2)
+    let events=std.sync.Channel.new<DeskEvent>(2)
+    defer std.sync.Channel.release<DeskCommand>(move jobs)
+    defer std.sync.Channel.release<DeskEvent>(move events)
+    let absent=desk_end("stage=listening x stage=idle_timeout x desk_error Error.Unavailable\n")
+    assert absent=="No PC answered"
+    for i in 1..33u64 {
+        s.pc.next=0
+        desk_tick(mut s,jobs,events)
+        let .Ok(cmd)=jobs.try_recv() else {assert false;return}
+        assert cmd.kind=="connect" && cmd.owner==i && cmd.automatic
+        let before=now_ms()
+        desk_accept(mut s,DeskEvent {owner:i,kind:"end",text:absent.clone()})
+        assert s.pc.retry==std.num.min(i,5u64) && s.pc.want && s.pc.active==0
+        assert s.pc.next>=before+3000*s.pc.retry && s.pc.next<=now_ms()+15000
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==0
+    }
+    s.pc.next=0
+    desk_tick(mut s,jobs,events)
+    let .Ok(link)=jobs.try_recv() else {assert false;return}
+    assert link.owner==33
+    desk_accept(mut s,DeskEvent {owner:32,kind:"stats",values:[2,5,1024,32768]})
+    assert !s.pc.online
+    desk_accept(mut s,DeskEvent {owner:33,kind:"stats",values:[2,5,1024,32768]})
+    assert s.pc.online && s.pc.retry==0 && s.pc.next==0 && !s.pc.scopes
+    for ticket in 70..72u64 {
+        s.exchange=Exchange {ticket,link:33,waiting:true,sample:true}
+        desk_tick(mut s,jobs,events)
+        let .Ok(work)=jobs.try_recv() else {assert false;return}
+        assert work.kind=="compute" && work.owner==33 && work.id==ticket
+        desk_accept(mut s,DeskEvent {owner:33,kind:"compute",id:ticket,text:"checked"})
+        assert s.pc.job==0 && s.pc.online && s.exchange.checked
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==0 && s.pc.active==33
+    }
+}
+
+test "fresh sessions clear all pixel and job state and ignore previous owners" {
+    let s=pc_test_panel()
+    shared_control(mut s,"shared-enable",0)
+    s.pc=DeskPC {want:true,paired:true,auto:true,online:true,serial:5,active:5,scopes:true,busy:true,job:43,check:true}
+    s.exchange=Exchange {link:5,ticket:43,waiting:true}
+    s.media.scopes.helio="old"
+    let lost=desk_end("stage=tls_authenticated x stage=peer_lost x")
+    desk_accept(mut s,DeskEvent {owner:5,kind:"end",text:lost})
+    assert s.pc.want && !s.pc.online && !s.pc.busy && s.pc.job==0
+    assert !s.pc.scopes && !s.pc.check && s.media.scopes.helio.is_empty()
+    let jobs=std.sync.Channel.new<DeskCommand>(2)
+    let events=std.sync.Channel.new<DeskEvent>(2)
+    defer std.sync.Channel.release<DeskCommand>(move jobs)
+    defer std.sync.Channel.release<DeskEvent>(move events)
+    s.pc.next=0
+    desk_tick(mut s,jobs,events)
+    let .Ok(link)=jobs.try_recv() else {assert false;return}
+    assert link.kind=="connect" && link.owner==6
+    desk_accept(mut s,DeskEvent {owner:6,kind:"stats",values:[1,2,1024,32768]})
+    desk_accept(mut s,DeskEvent {owner:5,kind:"compute",id:43,text:"checked"})
+    desk_accept(mut s,DeskEvent {owner:5,kind:"end",text:"Disconnected"})
+    desk_tick(mut s,jobs,events)
+    assert s.pc.active==6 && s.pc.online && !s.pc.scopes && !s.exchange.checked && jobs.len()==0
+}
+
+test "sleep and route recovery are distinct from a hard expiry or a refused incoming connection" {
+    let listening="mac_transport stage=identity_wait x stage=listening x "
+    let joining="${listening}stage=tcp_accepted x stage=signing_wait x "
+    let online="${joining}stage=tls_authenticated x "
+    assert desk_end("${listening}stage=lease_expired x")=="Session ended"
+    assert desk_end("${online}stage=lease_expired x")=="Session ended"
+    assert desk_end("${online}stage=route_rejected x")=="Home LAN unavailable"
+    assert desk_end("mac_transport stage=route_rejected x desk_error Error.Unapproved\n")=="Home LAN unavailable"
+    for log in ["${listening}stage=route_rejected x","${joining}stage=route_rejected x",
+        "${joining}stage=lease_expired x","${joining}stage=auth_failed x",
+        "${joining}stage=peer_pin_rejected x stage=lease_expired x",
+        "${online}stage=lease_expired x desk_error Error.Expired\n",
+        "${online}stage=peer_lost x desk_error Error.Rejected\n",
+        "${online}stage=route_rejected x desk_error Error.BadPin\n",
+        "desk_error Error.Unapproved\n","stage=peer_lost x","stage=lease_expired x",""] {
+        let s=Studio {project:initial(),pc:DeskPC {active:1,auto:true,paired:true,want:true}}
+        desk_finish(mut s,desk_end(log))
+        assert !s.pc.want && s.pc.retry==0 && s.pc.active==0
+    }
+    for reason in ["No PC answered","Link lost","Home LAN unavailable","Session ended"] {
+        let s=Studio {project:initial(),headless:true,pc:DeskPC {active:1,auto:true,paired:true,want:true}}
+        desk_finish(mut s,reason)
+        assert !s.pc.want && s.pc.retry==0
+        s.headless=false
+        s.pc.auto=false
+        s.pc.want=true
+        desk_finish(mut s,reason)
+        assert !s.pc.want && s.pc.retry==0
+    }
+}
+
+test "a stale idle link closes exactly once and awaits its own end before retrying" {
+    let jobs=std.sync.Channel.new<DeskCommand>(2)
+    let events=std.sync.Channel.new<DeskEvent>(2)
+    defer std.sync.Channel.release<DeskCommand>(move jobs)
+    defer std.sync.Channel.release<DeskEvent>(move events)
+    for fail_closed in [false,true] {
+        let s=pc_test_panel()
+        shared_control(mut s,"shared-enable",0)
+        s.pc=DeskPC {auto:true,paired:true,want:true,active:4,serial:4,online:true,scopes:true,job:1}
+        desk_tick(mut s,jobs,events)
+        assert s.pc.online && jobs.len()==0
+        s.pc.job=0
+        desk_tick(mut s,jobs,events)
+        desk_tick(mut s,jobs,events)
+        assert s.pc.active==4 && s.pc.closing && !s.pc.scopes && !s.pc.online && jobs.len()==1
+        let .Ok(stop)=jobs.try_recv() else {assert false;return}
+        assert stop.owner==4 && stop.kind=="close"
+        desk_accept(mut s,DeskEvent {owner:4,kind:"end",text:if fail_closed {"Authentication failed"} else {"Disconnected"}})
+        assert s.pc.active==0 && !s.pc.closing && s.pc.want!=fail_closed
+    }
+}
+
+test "disconnect, forget or disabling auto cancels a delayed retry across launch" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        for action in ["shared-pc-auto","shared-pc-disconnect","shared-pc-forget-now"] {
+            let s=pc_test_panel()
+            assert pc_save(true)
+            pc_load(mut s)
+            desk_finish(mut s,"No PC answered")
+            assert s.pc.want && s.pc.next!=0
+            if action=="shared-pc-forget-now" {pc_action(mut s,"shared-pc-forget",0)}
+            pc_action(mut s,action,0)
+            assert !s.pc.want && !s.pc.auto && pc_read()!=.Some(true)
+            let again=pc_test_panel()
+            pc_load(mut again)
+            assert !again.pc.want && !again.pc.auto
+        }
+    }
+}

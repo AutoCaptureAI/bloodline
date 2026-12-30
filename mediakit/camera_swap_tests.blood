@@ -1,0 +1,91 @@
+namespace mediakit
+
+priv fn swap_fixture() -> (Version,Job,str) {
+    let a="/Media/A.mov"
+    let b="/Media/B.mov"
+    let c="/Media/C.mov"
+    let bank:Vec<BankCamera>=[BankCamera {path:a.clone(),shift:3},BankCamera {path:b.clone(),shift:3},
+        BankCamera {path:c.clone(),shift: -2}]
+    let v=Version {rev:9,used:["src1"],info:MediaCut {revision:9,frames:48,rate:24,width:256,height:144,
+        banked:true,primary:a.clone(),cameras:[a.clone(),b.clone(),c.clone()],camera_offsets:[3,3,-2],
+        clips:[MediaClip {id:"A",path:a.clone(),frames:48}]}}
+    let j=Job {op:"camera-swap",seq:10,revision:9,frame:17,rate:24,scale:1,value:1,duration:3,bank:std.json.encode(bank)}
+    let raw=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"/Media/A.mov",
+        "bl_cam_v1_3_3_-2" : "/Media/C.mov","bl_cam_v1_3_1_3":"/Media/A.mov","bl_cam_v1_3_2_3":"/Media/B.mov"},
+        "clips":[{"id":"A","track":0,"at":0,"duration":48,"in":1,"src":"src1","gain_db":-3.875}],
+        "events":{"src1":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,"tags":["keep"],"meta":{"custom":"bl_cam_v1_3_1_3"}}]}}"#
+    (v,j,raw)
+}
+
+test "camera swap changes only two reserved names and Collect reads the original by src1" {
+    let (v,j,raw)=swap_fixture()
+    for pair in [[1u64,3],[2u64,1],[2u64,3]] {
+        let job=Job {value:pair[0],duration:pair[1],..j.clone()}
+        let order=bank_request(v,job)?
+        let next=swap_document(raw,v.info,job)?
+        let collected=MediaCut {}
+        assert read_ordered_bank(mut collected,std.json.Cursor.new(next).field("media")?)?
+        assert collected.primary==v.info.primary && next!=raw
+        verify_bank_order(collected,order)?
+        assert swap_document(next,collected,job)?==raw
+        assert next.contains("\"custom\":\"bl_cam_v1_3_1_3\"") && next.contains("-3.875")
+    }
+    let shifted=swap_document(raw,v.info,j)?
+    for invalid in [shifted.replace("\"src1\":\"/Media/A.mov\"","\"src1\":\"/Media/D.mov\""),
+        shifted.replace("_3_1_-2","_3_3_-2"),shifted.replace("_3_3_3","_3_3_03"),
+        shifted.replace("/Media/C.mov","/Media/a.mov"),shifted.replace("_3_3_3","_4_3_3")] {
+        let blank=MediaCut {}
+        let failed:Option<bool>=try read_ordered_bank(mut blank,std.json.Cursor.new(invalid).field("media")?)
+        assert failed.is_none()
+    }
+}
+
+test "camera swap refuses stale setup wire changes locks duplicate slots and unrelated payload" {
+    let (v,j,_)=swap_fixture()
+    for bad in [
+        Job {bank:"",..j.clone()},Job {bank:"[]",..j.clone()},Job {frame:48,..j.clone()},Job {revision:8,..j.clone()},
+        Job {seq:9,..j.clone()},Job {scale:2,..j.clone()},Job {rate:25,..j.clone()},Job {layer:1,..j.clone()},
+        Job {value:0,..j.clone()},Job {duration:0,..j.clone()},Job {value:3,..j.clone()},Job {duration:4,..j.clone()},
+        Job {value:std.u64.MAX,..j.clone()},Job {duration:std.u64.MAX,..j.clone()},Job {delta:1,..j.clone()},
+        Job {path:"/Media/C.mov",..j.clone()},Job {clip_id:"A",..j.clone()},Job {log_text:"x",..j.clone()},
+        Job {undo_cursor:1,..j.clone()},Job {slip_ids:["A"],..j.clone()},Job {ripple_hold:[2],..j.clone()},
+        Job {group_slide:true,..j.clone()},Job {route_picture:1,..j.clone()},Job {route_sound:1,..j.clone()},
+        Job {bank:j.bank.replace("B.mov","b.mov"),..j.clone()},Job {bank:j.bank.replace("B.mov","A.mov"),..j.clone()},
+        Job {bank:j.bank.replace("-2","-1"),..j.clone()},Job {bank:j.bank.replace("-2}","-2,\"extra\":1}"),..j.clone()},
+        Job {bank:std.json.encode(bank_request(v,j)?),..j.clone()}
+    ] {assert (try bank_request(v,bad)).is_err()}
+    v.info.position_locks=[0]
+    assert (try bank_request(v,j)).is_err()
+    v.info.position_locks.clear()
+    v.info.full_locks=[0]
+    assert (try bank_request(v,j)).is_err()
+    v.info.full_locks=[3]
+    assert bank_request(v,j)?.len()==3
+    v.info.banked=false
+    assert (try bank_request(v,j)).is_err()
+}
+
+test "reserved camera directory references cannot redirect clips or source logs" {
+    let (v,j,_)=swap_fixture()
+    v.info.logs=[SourceLog {key:"bl_cam_v1_3_1_3",take:"004"}]
+    // Equal shifts preserve the slot key but change its value.
+    assert (try bank_request(v,Job {duration:2,..j.clone()})).is_err()
+    assert (try bank_request(v,j)).is_err()
+    assert bank_request(v,Job {value:2,..j.clone()})?.len()==3
+    v.info.logs.clear()
+    v.used.push("bl_cam_v1_3_3_-2")
+    assert (try bank_request(v,j)).is_err()
+}
+
+test "camera banks require the original src1 anchor even when the first slot is a valid movie" {
+    let (v,j,raw)=swap_fixture()
+    let absent=raw.replace("\"src1\":\"/Media/A.mov\",","")
+    let missing:Option<SavedCut>=try saved_cut(absent,true)
+    assert missing.is_none()
+    let refs=std.json.Cursor.new(absent).field("media")?
+    let parsed=MediaCut {}
+    let result:Option<bool>=try read_ordered_bank(mut parsed,refs)
+    assert result.is_none()
+    v.info.primary=""
+    assert (try bank_request(v,j)).is_err()
+}

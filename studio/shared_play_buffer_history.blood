@@ -1,0 +1,50 @@
+namespace studio
+
+// MediaKit retires each old plan before signalling READY. Bind the admitted
+// pictures to its exact bytes while its checked stamp is still current.
+priv fn play_plan_hash(path:str,stamp:PilotStamp) -> Option<str> needs {std.sys.Fs} {
+    if stamp.changed==0 || stamp.len>1048576 || !pilot_same(stamp,path,1) {return .None}
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,1048576) else {return .None}
+    if bytes.len()!=stamp.len || !pilot_same(stamp,path,1) {return .None}
+    .Some(dispatch.digest(bytes.view_of()))
+}
+
+// READY already removed the ring from service. A trimmed Clarity edit
+// can keep it dormant at the old revision in its ordinary byte budget.
+// Only a byte-identical restored plan may rebind it to the new revision.
+priv fn restore_play_buffer(mut s:Studio,move old:FootageCache) needs {std.sys.Fs} {
+    if old.id==0 || old.blocked || old.request!=0 || old.edit.is_none() ||
+        old.plan_hash.len()!=64 || old.stamps.len()!=3 || old.items.is_empty() ||
+        old.width!=960 || old.height!=540 || old.rate!=24 || old.scale!=1 ||
+        old.bytes!=old.items.len()*PLAY_BYTES || old.session!=s.shared.session {return}
+    let v=s.media
+    let now=now_ms()
+    if !s.show_media || s.shared.paused || s.shared.suspended || s.shared.cancel ||
+        !maximum_ready(s.shared,now) || s.shared.load.ram_mib<4096 ||
+        !s.shared.load.power_known || s.shared.load.battery || !s.shared.footage.items.is_empty() ||
+        v.id!=old.id || v.cut.revision==0 || v.cut.revision==old.rev || v.pending!=0 ||
+        v.path!=old.document || v.cut.primary!=old.path || v.path==v.cut.primary ||
+        !v.err.is_empty() || !v.offline.is_empty() || v.links_stale ||
+        !project_directory(media_dir(v.id)) || !clarity_current(old.edit,old.document) ||
+        old.stamps[0].changed==0 || old.stamps[2].changed==0 ||
+        !pilot_same(old.stamps[0],old.path,0) || !pilot_same(old.stamps[2],FORECAST_RENDER,2) {return}
+    if !clarity_saved(v) {
+        if v.op!="trim-in" && v.op!="trim-out" && v.op!="split" && v.op!="remove" &&
+            v.op!="move" && v.op!="redo" && v.op!="undo" {return}
+        // footage_allowed refuses every altered saved document. Keep both
+        // the old revision and the cleared verification bit until an undo.
+        old.verified=false
+    } else {
+        if v.op!="undo" && v.op!="redo" {return}
+        let path=record_plan_path(v.id,v.cut.revision)
+        let .Some(stamp)=pilot_stamp(path,1) else {return}
+        let .Some(key)=play_plan_hash(path,stamp) else {return}
+        if key!=old.plan_hash {return}
+        old.stamps[1]=move stamp
+        old.rev=v.cut.revision
+        old.verified=true
+        if !footage_matches(old,v) {return}
+    }
+    s.shared.footage=move old
+    footage_maintenance(mut s.shared,now)
+}

@@ -1,0 +1,48 @@
+namespace mediakit
+
+priv fn metadata_fixture() -> Version {
+    let c=MediaClip {id:"lead",path:"/Private/roll,+ one.mp4",offset:43,frames:36,
+        source_frames:80,audio:true,gain:0}
+    let child=MediaClip {id:"nest2",path:"/Private/Edits/雪.json",at:3,offset:4,frames:9,
+        layer:1,nested:true,source_frames:15,audio:false,gain:0}
+    let bed=MediaClip {id:"-bed",path:"/Private/@room.wav",at:1,offset:2,frames:20,
+        layer:3,video:false,audio:true,gain:50}
+    Version {rev:4,names:["-bed","nest2","lead"],used:["-wav","child","src1"],sources:["src1","child","-wav","unused"],
+        info:MediaCut {revision:4,rate:30000,scale:1001,frames:36,clips:[move c,move child,move bed]}}
+}
+
+test "CSV joins source IDs by clip identity after sorting, with zero-based exclusive record and source out" {
+    let text=metadata_csv(metadata_fixture())?
+    let expected="clip_id,source_id,source_name,track,record_in,record_out,source_in,source_out,duration_frames,"
+    expected.push("source_duration_frames,fps_num,fps_den,video,has_audio,gain_percent,nested\r\n")
+    expected.push("\"lead\",\"src1\",\"roll,+ one.mp4\",0,0,36,43,79,36,80,30000,1001,true,true,0,false\r\n")
+    expected.push("\"nest2\",\"child\",\"雪.json\",1,3,12,4,13,9,15,30000,1001,true,false,,true\r\n")
+    expected.push("\"'-bed\",\"'-wav\",\"'@room.wav\",3,1,21,2,22,20,,30000,1001,false,true,50,false\r\n")
+    assert text==expected && !text.contains("Private") && !text.contains("unused")
+}
+
+test "CSV quotes RFC fields and neutralizes leading operators, whitespace and spreadsheet lookalikes" {
+    assert metadata_field("a,\"b\"\r\nc")=="\"a,\"\"b\"\"\r\nc\""
+    assert metadata_field("東京 01.wav")=="\"東京 01.wav\""
+    assert metadata_field("1,+1.mp4")=="\"1,+1.mp4\""
+    for value in ["=1+1","+23","-1","@A","  =2+2","\tD","\rD","\nD","＝2","＋3","－4","＠a","　@B","−1"] {
+        assert metadata_field(value)=="\"'$value\""
+    }
+}
+
+test "CSV refuses stale or ambiguous mappings, invalid timing and unsafe paths" {
+    for i in 0..10u64 {
+        let v=metadata_fixture()
+        if i==0 {v.rev=5}
+        if i==1 {v.used=[]}
+        if i==2 {v.names[0]="lead"}
+        if i==3 {v.info.clips[0].id="other"}
+        if i==4 {v.info.clips[0].path="/private/../outside.mov"}
+        if i==5 {v.info.clips[0].frames=37}
+        if i==6 {v.info.clips[0].offset=std.u64.MAX}
+        if i==7 {v.info.clips[0].gain=201}
+        if i==8 {v.names[0]="abc/def"}
+        if i==9 {v.used[0]="missing"}
+        assert (try metadata_csv(v)).is_err()
+    }
+}

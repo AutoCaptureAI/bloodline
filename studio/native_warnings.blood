@@ -1,0 +1,53 @@
+namespace studio
+
+priv const NATIVE_GUIDE:str="docs/mac-bloodshot.md"
+
+priv fn native_open_guide(n:NativeView,coverage:bool=false) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let path=if coverage {"docs/BLOODSHOT_FEATURES.tsv"} else {NATIVE_GUIDE}
+    if !project_directory("docs") {return false}
+    let .Ok(info)=try std.sys.Fs.lstat(path) else {return false}
+    if info.kind!=.File {return false}
+    let .Ok(doc)=try std.sys.Fs.resolve(path) else {return false}
+    spawn_local("/usr/bin/open",["-t",doc.clone()],".runtime/native-editor.log")
+}
+
+priv fn native_limit_action(mut s:Studio,action:str) needs {std.sys.Fs,std.sys.Process} {
+    let count=s.native.limits.len()
+    if count==0 || s.native.limit_index>=count {return}
+    let at=s.native.limit_index
+    if action=="native-limit-guide" {
+        if !native_open_guide(s.native) {notify(mut s,"See $NATIVE_GUIDE in the Bloodline folder.")}
+    } else if action=="native-limit-line" {
+        s.native.tab="source"
+        s.native.scroll=s.native.limits[at].line.saturating_sub(3)
+        s.native.column=0
+    } else if action=="native-limit-prev" {s.native.limit_index=(at+count-1)%count}
+    else if action=="native-limit-next" {s.native.limit_index=(at+1)%count}
+}
+
+priv fn native_warning(n:NativeView,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let count=n.limits.len()
+    if n.limit_index>=count {return}
+    let item=n.limits[n.limit_index]
+    let x=r.x+13.0
+    let y=r.y+18.0
+    let edge=r.x+r.w-12.0
+    fill(mut sh,r,0x29221A)
+    bar(mut sh,r.x,r.y+r.h-1.0,r.w,1.0,0x4B3B27)
+    symbol(mut sh,0xE7BA,x+7.0,y,13.0,GOLD)
+    let headline="Windows offload  ·  ${item.api}  ·  L${item.line}"
+    let title=rr(x+19.0,y-12.0,r.w-177.0,25.0)
+    let over=hit(mut m,title,"native-limit-line",0,"Show line ${item.line} in film.blood")
+    txt(mut sh,headline,x+23.0,y,title.w-5.0,12.5,if over {INK} else {GOLD},2)
+    if count>1 {
+        native_arrow(mut sh,mut m,edge-102.0,y,"native-limit-prev",0,0xE76B,"Previous Windows note")
+        txt(mut sh,"${n.limit_index+1} / $count",edge-88.0,y,63.0,11.5,GOLD,4,1)
+        native_arrow(mut sh,mut m,edge-11.0,y,"native-limit-next",0,0xE76C,"Next Windows note")
+    }
+    let doc=rr(edge-78.0,y+13.0,78.0,25.0)
+    let hot=hit(mut m,doc,"native-limit-guide",0,"Open $NATIVE_GUIDE")
+    fill(mut sh,doc,if hot {0x54412A} else {0x3D3021},5.0)
+    txt(mut sh,"Guide",doc.x+11.0,doc.y+12.0,44.0,11.5,GOLD,2)
+    symbol(mut sh,0xE8A7,doc.x+62.0,doc.y+12.0,11.0,GOLD)
+    txt(mut sh,"${item.effect} Check stills even after CLEAN.",x,y+24.0,r.w-108.0,11.5,0xE5D5BF)
+}

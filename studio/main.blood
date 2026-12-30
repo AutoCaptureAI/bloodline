@@ -1,0 +1,175 @@
+namespace studio
+
+// The title bar is outside the editor. Let AppKit fit the content view and
+// emit the same resize as a manual drag, keeping Metal and pointer units equal.
+priv fn startup_window(mut sh:ui.Window,mut w:f32,mut h:f32,mut events:[ui.engine.HostEvent]) -> bool
+    needs {ui.WindowHost,FolderHost} {
+    if sh.window_display() is .Some(display) {
+        let area=display.visible_rect()
+        if area.w>0.0 && area.h>0.0 {
+            w=std.num.clamp(area.w-44.0,1000.0,1480.0).to_u32().to_f32()
+            h=std.num.clamp(area.h-74.0,660.0,920.0).to_u32().to_f32()
+        }
+    }
+    set_caption(w,h)
+    let _=sh.set_min_size(1000.0,660.0)
+    let first=sh.poll(0,mut events)
+    for k in 0..first {
+        let ev=events[k]
+        if ev.kind==ui.engine.EV_QUIT {return false}
+        if ev.kind==ui.engine.EV_RESIZE && ev.a>0 && ev.b>0 {
+            w=ev.a.to_f32()/16.0
+            h=ev.b.to_f32()/16.0
+        }
+    }
+    true
+}
+
+priv fn refresh_targets(m:Mouse,w:f32,h:f32,kind:u32) -> bool {
+    (kind==ui.engine.EV_DOWN || kind==ui.engine.EV_SCROLL) && (m.view_w!=w || m.view_h!=h)
+}
+
+priv fn run_window(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channel<HotPacket>,
+    plans:std.sync.Channel<HotRequest>,frames:std.sync.Channel<HotPacket>,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+    commands:std.sync.Channel<u64>,events_link:std.sync.Channel<str>,
+    desk:std.sync.Channel<DeskCommand>,desk_events:std.sync.Channel<DeskEvent>) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,std.sys.Process,std.sys.Fs,ui.desktop.Host} {
+    let w:f32=1240.0
+    let h:f32=745.0
+    let sh=ui.Window.open(w,h,"Bloodline",.Dark,.Standard {})
+    if !sh.is_open() {alert_user("Could not open the studio window. Check your Metal graphics driver.");return 2}
+    defer sh.close()
+    defer stop_sound()
+    let events=Vec.filled<ui.engine.HostEvent>(128,ui.engine.HostEvent { kind:0,mods:0,a:0,b:0,t_ns:0 })
+    if !startup_window(mut sh,mut w,mut h,mut events) {return 0}
+    let drops=drop_start()
+    defer drop_stop(drops)
+    let s=init_studio(mut sh,false)
+    s.trace_mode="auto"
+    let m=Mouse {}
+    launch(mut s)
+    open_startup_media(mut s)
+    resume_preview(mut s)
+    s.exchange.folder=(preview_text(".runtime/compute-folder",4096) ?? "").trim()
+    if !s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+    shared_control(mut s,"shared-preset",2)
+    s.compute_page=1
+    if !DESK_ROOT.is_empty() && !DESK_IMAGE.is_empty() {pc_load(mut s)}
+    pc_check_renewal(mut s)
+    if helios_build() {
+        helios_open(mut s,!commands.is_closed() && !events_link.is_closed(),HELIOS_START,helios_wall_ms()/1000)
+        helios_tick(mut s,commands,events_link)
+        if !s.shared.helios.issued {commands.close()}
+    }
+    draw_studio(mut s,mut sh,mut m,w,h)
+    while s.running {
+        let playing=s.playing
+        // Keep the eight-frame reader queue moving even with the mouse idle.
+        let interval=monitor_wait(s,m,now_ms())
+        let count=sh.poll(interval,mut events)
+        for i in 0..count {
+            // A resize and the next click can arrive in a single poll.
+            if refresh_targets(m,w,h,events[i].kind) {draw_studio(mut s,mut sh,mut m,w,h)}
+            motion_event(mut m,events[i])
+            event(mut s,mut sh,mut m,events[i],mut w,mut h)
+            // An event can be followed by a blocking file picker. Signal a
+            // revoked owner immediately, before processing the next event.
+            if s.shared.helios.issued && !s.shared.helios.ended &&
+                (!s.running || !helios_owns(s.shared)) {commands.close()}
+        }
+        if !s.running {break}
+        if m.drag=="move-shot" {update_reorder(mut s,m)}
+        consume_drop(drops,mut s,mut m)
+        if s.media.browse {browse_movie(mut s)}
+        if s.exchange.dialog!=0 {exchange_dialog(mut s)}
+        watch_worker(mut s)
+        pump_hd(mut s,plans,frames)
+        pump_transport(mut s,requests,packets)
+        pump_ranges(mut s,m,jobs,returns)
+        helios_tick(mut s,commands,events_link)
+        tick(mut s,mut sh,m)
+        if s.shared.page && now_ms()>=s.pc_renewal_at {pc_check_renewal(mut s)}
+        media_tick(mut s,mut sh)
+        preparation_guard(mut s)
+        film_guard(mut s)
+        desk_tick(mut s,desk,desk_events)
+        exchange_tick(mut s)
+        quiet_tick(mut s)
+        take_tick(mut s)
+        preparation_tick(mut s)
+        pilot_tick(mut s,jobs)
+        forecast_tick(mut s,m,jobs)
+        multicam_tick(mut s,mut sh)
+        poll_native(mut s,mut sh)
+        plate_tick(mut s,mut sh)
+        if !foreground_media(s) {prepare_transport(mut s)}
+        if playing && !s.playing {stop_sound()}
+        if s.dirty {draw_studio(mut s,mut sh,mut m,w,h)}
+    }
+    // Stop the helper before cleanup can block on file I/O or a dialog.
+    commands.close()
+    desk.close()
+    quiet_stop(mut s,"")
+    take_end(mut s,"")
+    if s.exchange.ticket!=0 && s.exchange.link!=0 {
+        std.sys.Fs.remove(".runtime/compute-${s.exchange.ticket}.request") ?? ()
+    }
+    abandon_next(mut s)
+    media_close(mut s,mut sh)
+    if s.focus!="" && s.focus!="media-path" {finish_field(mut s,m.arg)}
+    if s.worker {let _=put_local(".runtime/worker.stop","${s.worker_session}")}
+    if !s.saved {
+        let recovered=put_local(".runtime/recovery.blood",project_source(s.project))
+        if !persist(mut s) {
+            alert_user(if recovered {"Save failed. A recovery copy is in .runtime/recovery.blood. Check the project name, permissions and project.previous before reopening."} else {"Could not write the project or its recovery file. Check available space and folder permissions."})
+        }
+    }
+    close_images(mut s,mut sh)
+    0
+}
+pub fn main() -> u8 {
+    provide {link.Offline,ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Host,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let args=std.os.args()
+        if args.len()>0 && args[0]=="--version" {
+            std.sys.Stdio.write_out("Bloodline 0.9.3 (37) · Alpha · The Emonad Foundation · Blood 0.0.23 · macOS MetalRT\n") ?? ()
+            return 0
+        }
+        if !enter_root() {
+            let error="Could not locate Bloodline assets. Keep the editor and its runtime folder together."
+            if args.is_empty() {alert_user(error)} else {std.sys.Stdio.eprintln(error)}
+            return 3
+        }
+        if args.len()>0 && args[0]=="--recover-project" {return recover_project(args)}
+        if args.len()>0 && args[0]=="--render-orbit-six" {
+            if args.len()!=2 || (args[1]!="local" && args[1]!="auto") {return 2}
+            provide {std.tasks.PoolTasks} {return orbit_review(args[1]=="auto")}
+        }
+        if args.len()==5 && args[0]=="--warm-playback" {
+            return warm_playback(std.num.parse_u64(args[1]) ?? 0,std.num.parse_u64(args[2]) ?? 0,
+                std.num.parse_u64(args[3]) ?? 0,std.num.parse_u64(args[4]) ?? std.u64.MAX)
+        }
+        if args.len()==3 && args[0]=="--prepare-playback" {
+            return build_transport(std.num.parse_u64(args[1]) ?? 0,std.num.parse_u64(args[2]) ?? 0)
+        }
+        if args.len()>0 && args[0]=="--screenshot" {
+            let mode=args.get(1) ?? "studio"
+            let path=args.get(2) ?? "Bloodline.png"
+            return capture_ui(mode,path,1360.0,846.0)
+        }
+        if args.len()==1 && (args[0]=="--desk-proof1" || args[0]=="--desk-proof2") {
+            if !DESK_QA {return 30}
+            provide {std.tasks.PoolTasks} {return desk_exercise(args[0]=="--desk-proof2")}
+        }
+        if args.len()==1 && (args[0]=="--compute-cut" || args[0]=="--compute-replay" || args[0]=="--compute-revisit" || args[0]=="--compute-batch") {
+            provide {std.tasks.PoolTasks} {return shared_proof(args[0])}
+        }
+        if args.len()==1 && args[0]=="--pc-panel" {return pc_panel_proof()}
+        if args.len()==1 && !DESK_QA && (args[0]=="--compute-film" || args[0]=="--compute-exchange") {return 30}
+        if args.len()==1 && args[0]=="--shared-deliver" {return rtx_delivery_proof()}
+        if args.len()==1 && (args[0]=="--compute-exchange" || args[0]=="--compute-film" || args[0]=="--compute-clock" || args[0]=="--shared-proof" || args[0]=="--shared-review" || args[0]=="--shared-faults" || args[0]=="--shared-playback" || args[0]=="--shared-footage" || args[0]=="--shared-analysis" || args[0]=="--shared-switch" || args[0]=="--shared-clarity" || args[0]=="--shared-ahead" || args[0]=="--shared-autolink") {
+            provide {std.tasks.PoolTasks} {return shared_proof(args[0])}
+        }
+        provide {std.tasks.PoolTasks} { run_transport_window() }
+    }
+}

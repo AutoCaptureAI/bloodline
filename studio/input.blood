@@ -1,0 +1,256 @@
+namespace studio
+
+pub fn scroll_by(mut s:Studio,m:Mouse,w:f32,h:f32,delta:i32) needs {SoundHost} {
+    if delta==0 || (s.show_media && !s.model_open) || m.drag!="" {return}
+    let up=delta>0
+    if s.model_open {
+        let visible=((std.num.min(530.0,h-188.0-std.num.clamp((h-604.0)*0.27,22.0,70.0))-173.0)/35.0).to_u64()
+        let limit=matching_models(s).len().saturating_sub(visible)
+        s.model_offset=if up {std.num.min(limit,s.model_offset).saturating_sub(3)} else {std.num.min(limit,s.model_offset+3)}
+        s.dirty=true
+        return
+    }
+    let mx=m.x
+    let left=layout_width(w)
+    let right=w-dock_width(w)
+    if m.y>=h-26.0-timeline_height(h) {
+        if s.scale>1 {
+            let span=view_range(s)
+            let step=std.num.max(1,span/8)
+            let last=total(s.project)-span
+            s.pan=if up {s.pan.saturating_sub(step)} else {std.num.min(last,s.pan+step)}
+        } else {
+            pause(mut s)
+            seek(mut s,if up {s.frame.saturating_sub(3)} else {s.frame+3})
+        }
+    } else if mx<left {
+        if s.panel=="director" {
+            director_scroll(mut s,m,up)
+        } else {
+            let count=if s.panel=="shots" {shots_count(s)} else {s.projects.len()}
+            s.list_offset=if up {s.list_offset.saturating_sub(1)} else {std.num.min(count.saturating_sub(1),s.list_offset+1)}
+        }
+    } else if mx>=right {
+        let limit=analysis_scroll_limit(s,h) ?? wrapped(s.report,((dock_width(w)-28.0)/6.9).to_u64()).len().saturating_sub(1)
+        s.report_offset=if up {s.report_offset.saturating_sub(4)} else {std.num.min(limit,s.report_offset+4)}
+    } else if s.library {
+        if s.lib_source.len()>0 {
+            s.lib_scroll=if up {s.lib_scroll.saturating_sub(4)} else {std.num.min(s.lib_source.len().saturating_sub(1),s.lib_scroll+4)}
+        } else {
+            s.lib_offset=if up {s.lib_offset.saturating_sub(3)} else {std.num.min(s.results.len().saturating_sub(1),s.lib_offset+3)}
+        }
+    }
+    s.dirty=true
+}
+
+pub fn key_event(mut s:Studio,mut sh:ui.Window,mut m:Mouse,ev:ui.engine.HostEvent)
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Process,SoundHost} {
+    let scalar=ev.kind==ui.engine.EV_TEXT
+    let key=if scalar {ev.b} else {ev.a}
+    if m.drag!="" {
+        if !scalar && key==27 {cancel_drag(mut s,mut m)}
+        return
+    }
+    let ctrl=(ev.mods & 1)!=0
+    let shift=(ev.mods & 2)!=0
+    let action=""
+    let arg:u64=0
+    // Holding Space should type spaces or toggle playback once. Only movement
+    // repeats on the timeline, never an export, cut removal, or director send.
+    if (ev.mods & ui.engine.MOD_REPEAT)!=0 {
+        if key==13 || key==27 || key==9 {return}
+        if s.focus=="" && key!=63234 && key!=63235 {return}
+    }
+    if s.show_media && !s.model_open && !s.settings_open && !s.show_native && s.focus=="" &&
+        canvas_key(mut s,key,scalar,ev.mods) {return}
+    if s.show_media && !s.model_open && !s.settings_open && !s.show_native && s.focus=="" &&
+        switch_key(mut s,mut sh,key,scalar,ev.mods) {return}
+    if s.show_media && !s.model_open && !s.settings_open && !s.show_native && s.focus=="" &&
+        shuttle_key(mut s,key,ev.mods,now_ms()) {return}
+    if s.show_media && !s.model_open && !s.settings_open && !s.show_native && media_prompt_key(mut s,mut sh,m,ev) {return}
+    if !scalar && key==27 {
+        if s.focus!="" {s.focus="";s.replace=false;s.cursor=TextCursor {}}
+        else if s.model_open {s.model_open=false}
+        else if s.settings_open {s.settings_open=false}
+        else if s.show_native {act(mut s,mut sh,mut m,"native-close",0,ui.Rect.zero())}
+        else if s.ease_open {s.ease_open=false}
+        else if s.library && !s.lib_source.is_empty() {s.lib_source.clear()}
+        else if s.library {s.library=false}
+        else if s.wide {s.wide=false}
+        else if s.show_media && s.media.multicam.open {
+            media_action(mut s,mut sh,if s.media.multicam.swap_mark!="" {"media-cam-cancel"} else {"media-cam-close"},0)
+        }
+        else if s.show_media && s.media.source_view.open {media_action(mut s,mut sh,"media-source-close",0)}
+        else if s.show_media && s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+        else if s.show_media && s.media.index_open {s.media.index_open=false}
+        else if s.show_media && s.media.deliver_open {s.media.deliver_open=false}
+        else if s.show_media && s.media.log_open && !s.media.precision && !s.media.index_open && !s.media.scopes.open && !s.media.deliver_open {s.media.log_open=false}
+        else if s.show_media && s.media.scopes.open {s.media.scopes.open=false}
+        else if s.show_media && s.media.precision && s.media.trim_clock.open {s.media.trim_clock=TrimClock {}}
+        else if s.show_media && s.media.precision {s.media.precision=false}
+        else if s.show_media {s.show_media=false;s.media.playing=false}
+        else {pause(mut s); s.picker=false}
+        s.dirty=true
+        return
+    }
+    if !scalar && ctrl && key==44 && !s.model_open {act(mut s,mut sh,mut m,"settings",0,ui.Rect.zero());return}
+    if s.settings_open || (s.show_native && s.focus=="" && !s.model_open) {return}
+    if !scalar && ctrl && key==110 && !s.model_open && !s.show_native && (ev.mods & 12)==0 {
+        act(mut s,mut sh,mut m,"new",0,ui.Rect.zero())
+        return
+    }
+    if !scalar && ctrl && key==111 && !s.model_open && !s.show_native && (ev.mods & 12)==0 {
+        if !s.show_media {act(mut s,mut sh,mut m,"media",0,ui.Rect.zero())}
+        media_action(mut s,mut sh,"media-browse",0)
+        return
+    }
+    if s.focus!="" {
+        if s.focus=="prompt" && director_key(mut s,sh,m,ev) {return}
+        if !scalar && s.focus=="library" && (key==63232 || key==63233 || key==13) {
+            library_action(mut s,sh,if key==63232 {"lib-up"} else if key==63233 {"lib-down"} else {"lib-open"},0)
+            s.dirty=true
+            return
+        }
+        if !scalar && (key==13 || key==9) {
+            if s.focus=="model-id" {
+                if key==13 {act(mut s,mut sh,mut m,"model-use",0,ui.Rect.zero())}
+                else {s.focus="";s.replace=false}
+            }
+            else if s.focus=="prompt" && key==13 {act(mut s,mut sh,mut m,"send",0,ui.Rect.zero())}
+            else if s.focus=="native-prompt" && key==13 {act(mut s,mut sh,mut m,"native-direct",0,ui.Rect.zero())}
+            else if s.focus=="media-path" {media_action(mut s,mut sh,"media-open",0)}
+            else {
+                let save_name=s.focus=="project-name"
+                finish_field(mut s,m.arg)
+                if save_name && s.project.name==s.input.trim() {let _=persist(mut s)}
+            }
+            if s.focus=="" {s.cursor=TextCursor {}}
+            s.dirty=true
+            return
+        }
+        let edit=edit_key(mut s,ev)
+        edit_clipboard(mut s,mut sh,edit)
+        return
+    }
+    if (ev.mods & 12)!=0 || s.model_open {return}
+    if s.show_media {
+        if !ctrl && s.media.source_view.open && (key==105 || key==111) {
+            media_action(mut s,mut sh,if key==105 {"media-source-in"} else {"media-source-out"},0)
+            return
+        }
+        if !ctrl && s.media.selects.open && (key==105 || key==111) {
+            media_action(mut s,mut sh,if key==105 {"media-select-in"} else {"media-select-out"},0)
+            return
+        }
+        if !ctrl && !shift && s.media.multicam.open && !s.media.playing {
+            if key==114 {media_action(mut s,mut sh,"media-cam-reorder",0);return}
+            if s.media.multicam.swap_mark!="" && key>=48 && key<=57 {
+                media_action(mut s,mut sh,"media-cam-target",if key==48 {8} else {(key-49).to_u64()})
+                return
+            }
+        }
+        if !ctrl && !shift && s.media.multicam.open && key>=49 && key<=52 {
+            let slot=(key-49).to_u64()
+            if slot<angle_count(s.media.multicam) {
+                media_action(mut s,mut sh,"media-cam-cut",angle_first(s.media.multicam)+slot)
+            }
+            return
+        }
+        if !ctrl && !shift && s.media.multicam.open && key==103 {
+            let next=match angle_capacity(s.media.multicam) {4=>2u64,2=>1u64,_=>4u64}
+            media_action(mut s,mut sh,"media-cam-grid",next)
+            return
+        }
+        if !ctrl && !shift && s.media.multicam.open && (key==91 || key==93) {
+            let page=std.num.min(s.media.multicam.page,7)
+            media_action(mut s,mut sh,"media-cam-page",if key==91 {page.saturating_sub(1)} else {page+1})
+            return
+        }
+        if s.media.precision && trim_clock_key(mut s,key,ctrl,shift) {return}
+        let media_key=media_shortcut(key,ctrl,shift)
+        if s.media.multicam.open {
+            match media_key {
+                "media-save"|"media-undo"|"media-redo"|"media-export"|"media-prev-clip"|"media-next-clip"|
+                "media-play"|"media-prev"|"media-next"|"media-head"|"media-tail"|"media-mute"|
+                "media-zoom-in"|"media-zoom-out"|"media-fit"=>()
+                _=>return
+            }
+        }
+        if media_key!="" {media_action(mut s,mut sh,media_key,0);s.dirty=true}
+        return
+    }
+    if ctrl {
+        action=match key {115=>"save",122=>if shift {"redo"} else {"undo"},121=>"redo",100=>"duplicate",101=>"export",107=>"library",110=>"new",_=>""}
+    } else {
+        action=match key {
+            32=>"play", 63234=>if shift {"prev"} else {"back"}, 63235=>if shift {"next"} else {"forward"}
+            63273=>"seek",63275=>{arg=total(s.project).saturating_sub(1);"seek"}
+            63272 | 127=>"delete", 115=>"split", 102=>"wide",109=>"mute",112=>"picker",110=>"toggle-snap"
+            105=>"trim_in",111=>"trim_out",61|43=>"zoom-in",45=>"zoom-out",47=>{s.panel="director";"prompt"}
+            _=>""
+        }
+    }
+    if action!="" {act(mut s,mut sh,mut m,action,arg,ui.Rect.zero())}
+}
+
+pub fn event(mut s:Studio,mut sh:ui.Window,mut m:Mouse,ev:ui.engine.HostEvent,mut w:f32,mut h:f32)
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Process,SoundHost} {
+    let kind=ev.kind
+    if kind==ui.engine.EV_BLUR && s.media.multicam.swap_mark!="" {
+        swap_cancel(mut s.media.multicam)
+        s.dirty=true
+    }
+    if kind==ui.engine.EV_BLUR && s.media.multicam.open && !s.media.multicam.live.decisions.is_empty() {
+        s.media.playing=false
+    }
+    if (kind==ui.engine.EV_BLUR || kind==ui.engine.EV_RESIZE) && (m.drag=="move-shot" || m.drag=="native-slide") {cancel_drag(mut s,mut m)}
+    if source_view_event(mut s,mut m,ev) {return}
+    if overview_event(mut s,mut m,ev) {return}
+    if s.show_media && !s.media.multicam.open && !s.model_open && !s.settings_open && !s.show_native && media_trim_event(mut s,mut m,ev) {return}
+    if kind==ui.engine.EV_SCROLL && !s.model_open {
+        if s.show_media && !s.settings_open && !s.show_native && media_prompt_scroll(mut s,m,w,h,ev.b) {return}
+        if s.settings_open || rail_wheel(mut s,m,ev) {return}
+        if s.show_native {native_scroll(mut s,m,ev.b>0,(ev.mods & 1)!=0,w);return}
+    }
+    if kind==ui.engine.EV_QUIT {s.running=false;return}
+    if kind==ui.engine.EV_RESIZE {
+        if m.drag=="media-scrub" {m.drag=""}
+        if ev.a>0 && ev.b>0 {w=ev.a.to_f32()/16.0;h=ev.b.to_f32()/16.0;s.dirty=true}
+    } else if kind==ui.engine.EV_MOVE || kind==ui.engine.EV_DOWN || kind==ui.engine.EV_UP {
+        m.free_drag=(ev.mods & 2)!=0
+        m.x=ev.a.to_f32()/16.0
+        m.y=ev.b.to_f32()/16.0
+        if kind==ui.engine.EV_MOVE {
+            if m.drag=="media-scrub" {let f=media_at(s,m);media_action(mut s,mut sh,"media-scrub",f)}
+            else if m.drag!="" {drag_to(mut s,m)}
+            else if s.picker && !s.poster.path.starts_with("verified/") && mouse_cell(m) is .Some(c) && c.action=="canvas" {s.color=s.poster.sample(c.r,m.x,m.y)}
+        } else if kind==ui.engine.EV_DOWN {
+            if m.drag!="" {return}
+            let focus=s.focus.clone()
+            if mouse_cell(m) is .Some(c) {
+                if c.action=="media-scrub" {
+                    if s.media.shuttle.active {return}
+                    if s.focus=="source-log-input" {finish_field(mut s,0);return}
+                    m.drag="media-scrub";m.area=c.r
+                    media_select(mut s.media,c.arg)
+                    let f=media_at(s,m)
+                    media_action(mut s,mut sh,"media-scrub",f)
+                } else {act(mut s,mut sh,mut m,solo_action(c.action,ev.mods),c.arg,c.r)}
+            } else {finish_field(mut s,m.arg)}
+            if focus!=s.focus || s.replace {s.cursor=TextCursor {}}
+        } else {release_drag(mut s,mut m)}
+        s.dirty=true
+    } else if kind==ui.engine.EV_SCROLL {scroll_by(mut s,m,w,h,ev.b)}
+    else if kind==ui.engine.EV_BLUR {shuttle_cancel(mut s);release_drag(mut s,mut m);s.cursor.editor.blur();s.dirty=true}
+    else if kind==ui.engine.EV_KEY || kind==ui.engine.EV_TEXT {key_event(mut s,mut sh,mut m,ev)}
+    else if kind==ui.engine.EV_COMMIT || kind==ui.engine.EV_PREEDIT {
+        if sh.event_input(ev,m.x,m.y) is .Some(input) && s.focus!="" {
+            if input is .Commit {text,composed} {insert_text(mut s,text,ev.t_ns,false,composed)}
+            else if input is .Preedit {text,cursor_start,cursor_end} {
+                prepare_editor(mut s)
+                s.cursor.editor.preedit(text,cursor_start.to_u64(),cursor_end.to_u64())
+                s.dirty=true
+            }
+        }
+    }
+}

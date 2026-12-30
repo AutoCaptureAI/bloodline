@@ -1,0 +1,61 @@
+namespace mediakit
+
+test "explicit camera slots take precedence over stale legacy IDs and object order" {
+    let raw=r#"{"bl_cam_v1_2_2_-4":"/m/B.mov","camref_8_9":"/m/C.mov","src1":"/m/A.mov","bl_cam_v1_2_1_0":"/m/A.mov","camref_9_9":"/m/B.mov"}"#
+    let info=MediaCut {}
+    read_camera_bank(mut info,std.json.Cursor.new(raw))?
+    assert info.banked && info.cameras.len()==2 && info.cameras[0]=="/m/A.mov" && info.cameras[1]=="/m/B.mov"
+    assert info.camera_offsets[0]==0 && info.camera_offsets[1]== -4
+    for bad in [raw.replace("_2_2_-4","_2_1_-4"),raw.replace("_2_2_-4","_3_2_-4"),
+        raw.replace("_2_2_-4","_2_2_-04"),raw.replace("_2_2_-4","_2_2_1000000001"),
+        raw.replace("_2_2_-4","_2_0_0"),raw.replace("_2_2_-4","_9_2_0"),
+        raw.replace("/m/B.mov","/m/a.mov"),raw.replace("/m/B.mov","http://host/B.mov"),
+        raw.replace("bl_cam_v1_2_1_0","unknown"),raw.replace("bl_cam_v1_2_2_-4","unknown")] {
+        let other=MediaCut {}
+        let rejected:Option<()>=try read_camera_bank(mut other,std.json.Cursor.new(bad))
+        assert rejected.is_none()
+    }
+}
+
+test "stamped camera decisions require the exact current source, slot and revision" {
+    let (v,j,_)=multicam_fixture()
+    v.info.primary=v.info.clips[0].path.clone()
+    let bank=r#"[{"path":"/Volumes/Media/A.mp4","shift":3},{"path":"/Volumes/Media/B.mov","shift":-10}]"#
+    let cut=Job {bank:bank.clone(),rate:30,scale:1,..j}
+    assert bank_request(v,cut)?.len()==2
+    for bad in [Job {bank:bank.replace("B.mov","b.mov"),..cut.clone()},
+        Job {bank:bank.replace("A.mp4","C.mp4"),..cut.clone()},
+        Job {bank:bank.replace("3}","3,\"x\":1}"),..cut.clone()},
+        Job {bank:bank.replace("3}","3,\"shift\":0}"),..cut.clone()},
+        Job {revision:0,..cut.clone()},Job {rate:0,..cut.clone()},Job {clip_id:"",..cut.clone()},
+        Job {op:"undo",..cut.clone()},Job {value:9,..cut.clone()}] {
+        assert (try bank_request(v,bad)).is_err()
+    }
+}
+
+test "angle changes keep original IDs on lead pictures and detached masters even if aliases share one file" {
+    let (v,j,raw)=multicam_fixture()
+    let alt=raw.replace(r#""src1":"/Volumes"#,r#""src1":"/Volumes/Media/A.mp4","distinct":"/Volumes"#)
+        .replace(r#""src":"src1""#,r#""src":"distinct""#)
+    let planned=angle_operations(v,j,v.info.clips[0],alt,80,1920,1080)?
+    let ops=std.json.Cursor.new(planned)
+    assert ops.index(3)?.field("clip")?.field("src")?.as_str()?=="distinct"
+    assert ops.index(4)?.field("clip")?.field("src")?.as_str()?=="distinct"
+    assert ops.index(5)?.field("clip")?.field("src")?.as_str()?.starts_with("camref_")
+    v.info.source_ids=["distinct","src1","bed"]
+    v.info.logs=[SourceLog {key:"distinct",take:"03"}]
+    let next=v.info.clone()
+    next.clips[0]=MediaClip {id:"anglepic_5_a",frames:20,offset:3,path:"/Volumes/Media/A.mp4"}
+    next.clips.push(MediaClip {id:"anglepic_5_b",frames:40,at:20,offset:10,path:"/Volumes/Media/B.mov"})
+    next.clips.push(MediaClip {id:"mastercam_5",layer:3,frames:60,offset:3,path:"/Volumes/Media/A.mp4",audio:true,video:false,gain:50})
+    next.source_ids.push("camref_2_-10")
+    next.source_ids.push("distinct")
+    verify_angle(v.info,next,j)?
+    for i in [0u64,1u64,4u64] {
+        let bad=next.clone()
+        bad.source_ids[i]="camref_1_3"
+        assert (try verify_angle(v.info,bad,j)).is_err()
+    }
+    next.logs[0].take="04"
+    assert (try verify_angle(v.info,next,j)).is_err()
+}

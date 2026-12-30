@@ -1,0 +1,229 @@
+namespace mediakit
+
+// Camera alignments are ordinary Bloodshot media IDs. The signed suffix is
+// source frame minus sequence frame, on the cut's clock. A new alignment
+// creates a new reference so clips already using that camera never move.
+priv fn camera_ref_key(key:str) -> Option<(u64,i64)> {
+    if !key.starts_with("camref_") {return .None}
+    let parts=key.split("_")
+    if parts.len()!=3 {return .None}
+    let serial=number(parts[1])
+    let delta=std.num.parse_i64(parts[2]) ?? 2_000_000_001
+    if serial==0 || serial>2_000_000_000 || delta< -1_000_000_000 || delta>1_000_000_000 {return .None}
+    if "$delta"!=parts[2] {return .None}
+    .Some((serial,delta))
+}
+
+priv fn read_camera_bank(mut info:MediaCut,refs:std.json.Cursor) fails {std.json.Bad,std.sys.IoError} {
+    info.primary=refs.str_or("src1",info.path)?
+    if read_ordered_bank(mut info,refs)? {return}
+    let versions:Vec<u64>=[]
+    if !info.primary.is_empty() {
+        let offset=0i64
+        for c in info.clips {
+            if c.layer==0 && std.text.eq_fold(info.primary,c.path) {
+                offset=c.offset.to_i64()-c.at.to_i64()
+                break
+            }
+        }
+        info.cameras.push(info.primary.clone())
+        info.camera_offsets.push(offset)
+        versions.push(0)
+    }
+    let sources=refs
+    while sources.next_field()? is .Some(field) {
+        let .Some(tag)=camera_ref_key(field.key_str()?) else {continue}
+        let path=field.value.as_str()?
+        if !local_media(path,false) {continue}
+        let pos=for i in 0..info.cameras.len() {
+            if std.text.eq_fold(info.cameras[i],path) {break i}
+        } else {info.cameras.len()}
+        if pos==info.cameras.len() {
+            info.cameras.push(path.clone())
+            info.camera_offsets.push(tag.1)
+            versions.push(tag.0)
+        } else if versions[pos]<tag.0 {
+            info.camera_offsets[pos]=tag.1
+            versions[pos]=tag.0
+        }
+    }
+}
+
+priv fn camera_source(mut ops:Vec<str>,refs:std.json.Cursor,path:str,delta:i64,mut serial:u64)
+    -> str fails {std.json.Bad,std.sys.IoError} {
+    let existing=""
+    let latest=0u64
+    let sources=refs
+    while sources.next_field()? is .Some(field) {
+        let key=field.key_str()?
+        let .Some(tag)=camera_ref_key(key) else {continue}
+        serial=std.num.max(serial,tag.0)
+        if tag.0>latest && field.value.as_str()?==path {
+            latest=tag.0
+            existing=if tag.1==delta {key.clone()} else {""}
+        }
+    }
+    if existing!="" {return existing}
+    if serial>=2_000_000_000 {fail std.sys.io(.Invalid,"Camera reference limit reached")}
+    serial+=1
+    let key="camref_${serial}_$delta"
+    let encoded=std.json.encode(path)
+    ops.push("{\"op\":\"media\",\"id\":\"$key\",\"path\":$encoded}")
+    key
+}
+
+priv fn master_layer(info:MediaCut,c:MediaClip) -> u64 fails {std.sys.IoError} {
+    for bed in info.clips {
+        if bed.layer==0 || bed.video || !bed.id.starts_with("mastercam_") {continue}
+        let clear=for row in info.clips {
+            if row.layer==bed.layer && (row.video || (row.at<c.at+c.frames && c.at<row.at+row.frames)) {break false}
+        } else {true}
+        if clear {return bed.layer}
+    }
+    let layer=level_after(info)
+    if layer>1_000_000_000 {fail std.sys.io(.Invalid,"No room for the original soundtrack")}
+    layer
+}
+
+priv fn angle_request(v:Version,j:Job) -> MediaClip fails {std.sys.IoError} {
+    let .Some(c)=selected(v.info,0,j.frame) else {fail std.sys.io(.Invalid,"Choose a frame on the picture track")}
+    if j.layer!=0 || (j.revision!=0 && j.revision!=v.rev) || (j.clip_id!="" && j.clip_id!=c.id) {
+        fail std.sys.io(.Invalid,"The picture changed. Select the camera again.")
+    }
+    if (j.rate!=0 || j.scale!=0) && (j.rate==0 || j.scale==0 || j.rate>1_000_000_000 ||
+        j.scale>1_000_000_000 || j.rate*v.info.scale!=v.info.rate*j.scale) {
+        fail std.sys.io(.Invalid,"The camera sync belongs to a different frame rate")
+    }
+    if j.seq>1_000_000_000 || j.value>1_000_000_000 || j.path.len()>4096 || !local_media(j.path,false) {
+        fail std.sys.io(.Invalid,"Choose a local movie and a valid camera frame")
+    }
+    if std.text.eq_fold(c.path,j.path) && c.offset+j.frame-c.at==j.value {
+        fail std.sys.io(.Invalid,"This camera is already on that frame")
+    }
+    c
+}
+
+priv fn angle_operations(v:Version,j:Job,c:MediaClip,raw:str,available:u64,w:u64,h:u64)
+    -> str fails {std.json.Bad,std.sys.IoError} {
+    let start=c.at
+    let old_in=c.offset
+    let head=j.frame-start
+    let tail=c.frames-head
+    if j.value>=available || tail>available-j.value {
+        fail std.sys.io(.Invalid,"Camera needs $tail frames from the chosen sync point. Choose an earlier source frame or shorten this shot.")
+    }
+    let doc=std.json.Cursor.new(raw)
+    let refs=doc.field("media")?
+    let rows=doc.field("clips")?
+    let row=loop {
+        let .Some(item)=rows.next_elem()? else {fail std.sys.io(.Invalid,"Picture missing from the selected cut")}
+        if item.field("id")?.as_str()?==c.id {break item}
+    }
+    let n=j.seq
+    while v.names.contains("anglepic_${n}_a") || v.names.contains("anglepic_${n}_b") || v.names.contains("mastercam_$n") {n+=1}
+    let ops:Vec<str>=[]
+    let serial=0u64
+    // Keep the exact source identity on the untouched lead and master.
+    // The camref records sync only. File equality cannot identify logs
+    // after sound separation or on projects with multiple source aliases.
+    let original=row.field("src")?.as_str()?
+    if !media_key(original) || refs.field(original)?.as_str()?!=c.path {
+        fail std.sys.io(.Invalid,"Refresh the original camera source")
+    }
+    let _=camera_source(mut ops,refs,c.path,c.offset.to_i64()-c.at.to_i64(),mut serial)?
+    let source=camera_source(mut ops,refs,j.path,j.value.to_i64()-j.frame.to_i64(),mut serial)?
+    let old_id=std.json.encode(c.id)
+    ops.push("{\"op\":\"remove\",\"id\":$old_id,\"ripple\":false}")
+    // Detach once for the full original span. Further switches see picture
+    // rows with audio:false and cannot duplicate or split the master.
+    if c.audio && row.bool_or("audio",true)? {
+        let layer=master_layer(v.info,c)?
+        let duration=c.frames
+        let gain=std.json.encode(row.f64_or("gain_db",0.0)?)
+        let bed="{\"op\":\"add\",\"clip\":{\"id\":\"mastercam_$n\",\"src\":\"$original\",\"track\":$layer,"
+        bed.push("\"at\":$start,\"in\":$old_in,\"duration\":$duration,\"video\":false,\"audio\":true,\"gain_db\":$gain}}")
+        ops.push(move bed)
+    }
+    if head>0 {
+        let prefix="{\"op\":\"add\",\"clip\":{\"id\":\"anglepic_${n}_a\",\"src\":\"$original\",\"track\":0,"
+        prefix.push("\"at\":$start,\"in\":$old_in,\"duration\":$head,\"audio\":false")
+        if row.get_field("rect")? is .Some(area) {
+            let rect=std.json.encode(area.decode<Vec<u64>>()?)
+            prefix.push(",\"rect\":$rect")
+        }
+        prefix.push("}}")
+        ops.push(move prefix)
+    }
+    let rect=std.json.encode(placement(v.info.width,v.info.height,w,h,4)?)
+    let picture="{\"op\":\"add\",\"clip\":{\"id\":\"anglepic_${n}_b\",\"src\":\"$source\",\"track\":0,"
+    picture.push("\"at\":${j.frame},\"in\":${j.value},\"duration\":$tail,\"audio\":false,\"rect\":$rect}}")
+    ops.push(move picture)
+    let body=std.text.join(ops,",")
+    "[$body]"
+}
+
+priv fn angle_apply(rt:Runtime,v:Version,j:Job) -> str
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    let c=angle_request(v,j)?
+    let path=j.path.clone()
+    let dims=dimensions(rt,path)?
+    let tmp=std.path.join(rt.dir,"camera-in-${j.seq}.json")
+    let result=invoke(rt,["init",path,"--rate","${v.info.rate}/${v.info.scale}",
+        "--size","${v.info.width}x${v.info.height}","-o",tmp.clone()])?
+    std.sys.Fs.remove(tmp) ?? ()
+    let available=std.json.Cursor.new(result).field("frames")?.as_u64()?
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(project(rt,v.rev),16_777_216)?
+    angle_operations(v,j,c,std.text.from_utf8_slice(bytes.view_of()) ?? "",available,dims.0,dims.1)?
+}
+
+priv fn verify_camera_source(before:MediaCut,after:MediaCut,old:u64,current:u64) fails {std.sys.IoError} {
+    if before.source_ids.is_empty() && after.source_ids.is_empty() && before.logs.is_empty() && after.logs.is_empty() {return}
+    if before.source_ids.len()!=before.clips.len() || after.source_ids.len()!=after.clips.len() ||
+        old>=before.source_ids.len() || current>=after.source_ids.len() || before.source_ids[old]!=after.source_ids[current] {
+        fail std.sys.io(.Invalid,"Camera edit changed a retained source ID")
+    }
+}
+
+priv fn verify_angle(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    let .Some(src)=selected(before,0,j.frame) else {fail std.sys.io(.Invalid,"Missing original angle")}
+    let .Some(dst)=selected(after,0,j.frame) else {fail std.sys.io(.Invalid,"Missing replacement angle")}
+    let index=precision_index(before,0,j.frame)?
+    if std.json.encode(before.logs)!=std.json.encode(after.logs) {fail std.sys.io(.Invalid,"Camera edit changed source logs")}
+    if before.frames!=after.frames || before.rate!=after.rate || before.scale!=after.scale ||
+        before.width!=after.width || before.height!=after.height || !dst.video || dst.audio ||
+        dst.at!=j.frame || dst.frames!=src.at+src.frames-j.frame || dst.offset!=j.value ||
+        dst.path!=j.path {
+        fail std.sys.io(.Invalid,"Unexpected timing or camera source after switching")
+    }
+    if j.frame>src.at {
+        let .Some(lead)=selected(after,0,src.at) else {fail std.sys.io(.Invalid,"Missing original picture")}
+        verify_camera_source(before,after,index,precision_index(after,0,src.at)?)?
+        if lead.at!=src.at || lead.offset!=src.offset || lead.frames!=j.frame-src.at ||
+            lead.path!=src.path || lead.audio {fail std.sys.io(.Invalid,"Unexpected change before the camera cut")}
+    }
+    let ids:Map<str,u64>=Map.new()
+    for i in 0..after.clips.len() {ids.insert(after.clips[i].id.clone(),i)}
+    for i in 0..before.clips.len() {
+        let old=before.clips[i]
+        if old.id==src.id {continue}
+        let pos=ids.get(old.id) ?? after.clips.len()
+        verify_camera_source(before,after,i,pos)?
+        if pos>=after.clips.len() || std.json.encode(old)!=std.json.encode(after.clips[pos]) {
+            fail std.sys.io(.Invalid,"Switching this camera would change another clip")
+        }
+    }
+    let count=before.clips.len()+if j.frame==src.at {0u64} else {1u64}
+    if after.clips.len()==count+1 && src.audio {
+        let bed=for i in 0..after.clips.len() {
+            let c=after.clips[i]
+            if !c.video && c.audio && c.id.starts_with("mastercam_") && c.at==src.at &&
+                c.path==src.path && c.offset==src.offset && c.frames==src.frames && c.gain==src.gain {
+                verify_camera_source(before,after,index,i)?
+                break true
+            }
+        } else {false}
+        if !bed {fail std.sys.io(.Invalid,"The original soundtrack was not preserved")}
+    } else if after.clips.len()!=count || (src.audio && src.gain>0) {
+        fail std.sys.io(.Invalid,"Unexpected audio layers after switching cameras")
+    }
+}

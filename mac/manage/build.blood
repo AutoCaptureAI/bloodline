@@ -1,0 +1,116 @@
+namespace manage
+
+priv const HOST_SHA:str="9faefe198757bbd8e0ffdda0791007f80a39c83c05e2df13725a5599d29a8e6b"
+
+priv fn pins(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    compiler_pin(c)?
+    let root=c.root
+    require(read("$root/.engine/scripts/BLOOD_SHA")?.trim()=="f3fc22cb0beab5bef698feaf274a7d472deb61af","Bloodshot compiler pin")?
+    let version=execute(c,root,"$root/.tools/blood/bin/blood",["--version"],true)?
+    require(version.starts_with("blood 0.0.23 "),"Blood compiler pin")?
+    require(digest_file("$root/.engine/target/bloodline",134217728)?==HOST_SHA,"Bloodshot host pin")?
+}
+
+priv fn units(src:str,dest:str,names:Vec<str>) needs {std.sys.Fs} fails {std.sys.IoError} {
+    require(std.sys.Fs.lstat(src)?.kind==.Dir,src)?
+    directory(dest)?
+    for name in names {write("$dest/$name.blood",read("$src/$name.blood")?)?}
+}
+
+priv fn dispatch_units(root:str,dest:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    units("$root/dispatch",dest,["package","request","result","lease","snapshot","channel"])?
+}
+
+priv fn deps(c:Context) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let root=c.root
+    let pkg="$root/studio/pkg"
+    directory(pkg)?
+    dispatch_units(root,"$pkg/dispatch")?
+    units("$root/nodecheck","$pkg/nodecheck",["catalog"])?
+    units("$root/mac/shared/catalog","$pkg/nodecheck",["admission","package"])?
+    units("$root/mac/link","$pkg/link",["host","session"])?
+    let manifest=read("$root/mac/link/package.blood")?
+    require(manifest.contains("entry: \"link.main\"") && !manifest.contains("c_sources"),"Unexpected offline link manifest")?
+    write("$pkg/link/package.blood",manifest.replace("entry: \"link.main\"","caps: [.Clock]"))?
+}
+
+priv fn offline(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let base="${c.root}/mac/link"
+    directory("$base/pkg")?
+    dispatch_units(c.root,"$base/pkg/dispatch")?
+    directory("$base/target")?
+    compiler(c,"mac/link",["test","channel_tests.blood","--engine","native"])?
+    compiler(c,"mac/link",["check"])?
+    compiler(c,"mac/link",["lint"])?
+    compiler(c,"mac/link",["build","link.main","-o","target/status"])?
+    run(c,"$base/target/status",[])?
+}
+
+priv fn product(c:Context,dir:str,entry:str,name:str) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let dest="${c.root}/$name"
+    if !absent(dest)? {regular(dest)?}
+    // Apple's linker embeds the basename in the ad-hoc signature. Build
+    // under a new directory so the binary keeps its final identity.
+    let stage="$dest.next"
+    let leaf=dest[parent(dest).len()+1..dest.len()].clone()
+    std.sys.Fs.create_dir_mode(stage,448)?
+    let tmp="$stage/$leaf"
+    compiler(c,dir,["build",entry.clone(),"-o",tmp.clone()])?
+    regular(tmp)?
+    if name==".engine/target/bloodline" {
+        require(digest_file(tmp,134217728)?==HOST_SHA,"Bloodshot host pin")?
+    }
+    std.sys.Fs.rename(tmp,dest)?
+    std.sys.Fs.remove(stage)?
+}
+
+priv fn build(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    pins(c)?
+    deps(c)?
+    let root=c.root
+    directory("$root/dist")?
+    directory("$root/.runtime")?
+    adapters(c)?
+    product(c,"setup","setup.native_jobs.main","dist/native")?
+    product(c,"mediakit","mediakit.main","dist/mediakit")?
+    product(c,"worker","worker.main","dist/worker")?
+    product(c,"studio","studio.agent.main","dist/agent")?
+    product(c,"studio","studio.main","Bloodline")?
+    run(c,"$root/Bloodline",["--version"])?
+}
+
+priv fn coordinator(c:Context) needs {std.sys.Fs,std.sys.Process,std.sys.Clock} fails {std.sys.IoError} {
+    let dir="mac/combined/build-${std.sys.Clock.now()}"
+    let root=c.root
+    let tmp="$root/$dir"
+    std.sys.Fs.create_dir_mode(tmp,448)?
+    units("$root/nodecheck",tmp,["package","protocol","catalog"])?
+    units("$root/mac/combined",tmp,["coordinator"])?
+    compiler(c,dir,["test","--engine","native"])?
+    product(c,dir,"nodecheck.main","mac/combined/coordinate")?
+    let requests=execute(c,root,"$root/mac/combined/coordinate",["--requests"],true)?
+    write("$root/mac/combined/requests.jsonl",requests)?
+    for unit in ["package","protocol","catalog","coordinator"] {std.sys.Fs.remove("$tmp/$unit.blood")?}
+    std.sys.Fs.remove(tmp)?
+}
+
+priv fn adapters(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root=c.root
+    let bin="$root/mac/manage-tools"
+    regular(bin)?
+    for dir in ["plate-helper","plate-range","mocap","tools"] {
+        require(std.sys.Fs.lstat("$root/mac/$dir")?.kind==.Dir,dir)?
+    }
+    product(c,"mac/plate-helper/src","localplate.main","mac/plate-helper/plan")?
+    product(c,"mac/plate-range/src","localrange.main","mac/plate-range/plan")?
+    product(c,"mac/mocap/src","mocap.main","mac/mocap/capture")?
+    product(c,"mac/tools/src","toolinspect.main","mac/tools/inspect")?
+    for name in ["bs","blender-plate","plate-range/render","connect-chatgpt.command"] {
+        let dest="$root/mac/$name"
+        if !absent(dest)? {regular(dest)?}
+        let tmp="$dest.next"
+        require(absent(tmp)?,tmp)?
+        run(c,"/bin/cp",["-c",bin.clone(),tmp.clone()])?
+        std.sys.Fs.rename(tmp,dest)?
+    }
+}

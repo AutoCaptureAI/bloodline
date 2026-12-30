@@ -1,0 +1,111 @@
+namespace setup
+
+// Build a known film in isolation. Put all media on the project drive to
+// exercise exFAT. No file under native/ or projects/ participates.
+priv fn plate_run(exe:str, cwd:str, mode:str, move arguments:Vec<str>) -> (str,str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Problem,std.sys.IoError} {
+    let cmd=std.sys.command(exe)
+    cmd.cwd=cwd.clone()
+    cmd.args=move arguments
+    for arg in ["--fps","24","--size","480x270","--scale","1","--shutter-samples","1"] {cmd.args.push(arg.clone())}
+    let env=compiler_env(true)?
+    env.push("BLOODSHOT_GPU_INFO=1")
+    env.push("BLOODSHOT_TRACE=$mode")
+    env.push("BLOODSHOT_SPP=8")
+    cmd.env=.Some(move env)
+    cmd.timeout_ns=240_000_000_000
+    let done=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output} => fail Problem {detail:"Windows plate check ($mode): ${output.stderr}"}
+        _ => ?
+    }
+    (done.stdout.clone(),done.stderr.clone())
+}
+
+priv fn plate_pixels(engine:str,base:str) -> [f32;4]
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {Problem,std.sys.IoError} {
+    let raw="$base.float"
+    let _=native(engine,"win/bin/ffmpeg.exe",[
+        "-v","error","-nostdin","-n","-i","$base.exr","-frames:v","1",
+        // Keep decoded HALF words. The F16 to F32 scaler clips highlights.
+        "-pix_fmt","gbrapf16le","-f","rawvideo",raw.clone()
+    ])?
+    let data=std.sys.Fs.read(raw)?
+    let size=480u64*270
+    require(data.len()==size*8,"Bad EXR length $base")?
+    let pixel:[f32;4]=[0.0f32;4]
+    for c in 0..4 {
+        let off=(size*c+135*480+240)*2
+        pixel[c]=std.f16.from_bits(std.bytes.load_u16_le(data.view_of(),off)).to_f32()
+        require(std.f32.is_finite(pixel[c]),"Non-finite EXR value in $base")?
+    }
+    pixel
+}
+
+priv fn plate_values(green:[f32;4],black:[f32;4],through:[f32;4],boost:[f32;4]) -> bool {
+    green[0]>0.5 && green[1]<0.1 && green[2]<0.1 && black[0]==0.0 && black[1]==0.0 && black[2]==0.0 &&
+    through[1]>1.0 && through[2]<0.1 && through[0]<0.1 && boost[0]==green[0]*2.0 &&
+    green[3]==1.0 && black[3]==1.0 && through[3]==1.0 && boost[3]==1.0
+}
+
+test "linear plate checks detect clamping, blank mattes and broken exposure gain" {
+    let green:[f32;4]=[0.64,0.04,0.02,1.0]
+    let black:[f32;4]=[0.0,0.0,0.0,1.0]
+    let blue:[f32;4]=[0.06,1.6,0.03,1.0]
+    let boost:[f32;4]=[1.28,0.08,0.04,1.0]
+    assert plate_values(green,black,blue,boost)
+    assert !plate_values(green,green,blue,boost)
+    assert !plate_values(green,black,black,boost)
+    assert !plate_values(green,black,blue,green)
+}
+
+priv fn windows_check() needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env} fails {Problem,std.sys.IoError} {
+    let local=local_build()?
+    let stage=std.r#test.TempDir.new_in(local,"windows-proof")?
+    defer std.r#test.TempDir.close_quiet(move stage)
+    let picture=std.r#test.TempDir.new_in(std.sys.Fs.resolve(".tools")?,"exr-proof")?
+    defer std.r#test.TempDir.close_quiet(move picture)
+    let engine=std.sys.Fs.resolve(".engine")?
+    let source=read("compatibility/windows/bloodline_plate_proof.blood")?
+    source.push("\n")
+    source.push(read("compatibility/windows/bloodline_cryo_probe.blood")?)
+    source.push("\n")
+    source.push(read("compatibility/windows/bloodline_coupled_probe.blood")?)
+    source.push("\n")
+    source.push(read("compatibility/windows/bloodline_steam_probe.blood")?)
+    let exe=native_workspace(stage.path(),source)?
+    let cwd=picture.path()
+    cryo_check(exe,cwd)?
+    coupled_check(exe,cwd)?
+    steam_check(exe,cwd)?
+    let report=plate_run(exe,cwd,"cpu",["--lint","--json"])?
+    require(report.0.contains("\"clean\":true"),"Plate fixture failed verification: ${report.0}")?
+    let _=plate_run(exe,cwd,"cpu",["--stills","source","--at","f5,f8","--negative"])?
+    place("$cwd/source/f5.exr","$cwd/plate-01.exr")?
+    place("$cwd/source/f8.exr","$cwd/plate-02.exr")?
+    for mode in ["cpu","wgpu"] {
+        let result=plate_run(exe,cwd,mode,["--stills",mode.clone(),"--at","f7,f5,f6,f1,f2,f0,f3","--negative"])?
+        let receipt=if mode=="cpu" {"trace: CPU (requested)"} else {"trace: wgpu 480x270, 8 spp,"}
+        require(result.1.split(receipt).len()==4,"Missing $mode receipts: ${result.1}")?
+        if mode=="wgpu" {
+            let hardware=false
+            for row in result.1.lines() {
+                if row.starts_with("compute: Vulkan ") && row.contains("type=") && !row.ends_with(" CPU") {
+                    hardware=true
+                    log(row.trim())
+                }
+            }
+            require(hardware,"Hardware Vulkan tracing unconfirmed")?
+        }
+        let dest="$cwd/$mode"
+        require(checksum("$dest/f0.exr")?==checksum("$cwd/plate-01.exr")? &&
+            checksum("$dest/f1.exr")?==checksum("$cwd/plate-02.exr")? &&
+            checksum("$dest/f3.exr")?==checksum("$cwd/plate-02.exr")?,
+            "$mode changed a linear EXR plate")?
+        let green=plate_pixels(engine,"$dest/f5")?
+        let black=plate_pixels(engine,"$dest/f6")?
+        let through=plate_pixels(engine,"$dest/f7")?
+        let boost=plate_pixels(engine,"$dest/f2")?
+        require(plate_values(green,black,through,boost),"$mode holdout failed G=${green[0]} K=${black[0]} B=${through[1]} gain=${boost[0]}")?
+        log("$mode verified EXR sequences, shuffled seeks, exposure, solid holdouts and HDR plate replacement.")
+    }
+}

@@ -1,0 +1,159 @@
+namespace mediakit
+
+// The selected shot and its separate sound start at source 20. A slide
+// preserves their in/out. The right clip always maps source f to record f.
+priv fn slide_clock_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","tone":"Cues.wav"},"clips":[
+        {"id":"A","src":"src1","track":0,"at":0,"in":2,"duration":16,"audio":false},
+        {"id":"B","src":"src1","track":0,"at":16,"in":20,"duration":36,"audio":false},
+        {"id":"C","src":"src1","track":0,"at":52,"in":52,"duration":20,"audio":false},
+        {"id":"D","src":"tone","track":4,"at":0,"in":2,"duration":16,"video":false,"audio":true},
+        {"id":"E","src":"tone","track":4,"at":16,"in":20,"duration":36,"video":false,"audio":true},
+        {"id":"F","src":"tone","track":4,"at":52,"in":52,"duration":20,"video":false,"audio":true}
+    ]}"#
+}
+
+priv fn slide_source_tick(frame:u64,start:u64) -> u64 {
+    if frame<start {frame+2} else if frame<start+36 {frame-start+20} else {frame}
+}
+
+// Measure the five bright pixels at y=72. Use B in the BGRA plate and
+// decoded grey in the delivered movie. No renderer color hash is assumed.
+priv fn slide_clock_tick(data:[u8],frame:u64,channels:u64) -> u64 fails {std.sys.IoError} {
+    let first=256u64
+    let count=0u64
+    for x in 0..256u64 {
+        if data[((frame*144+72)*256+x)*channels]>195 {
+            if count==0 {first=x}
+            if first+count!=x {fail std.sys.io(.Invalid,"Discontinuous clock tick")}
+            count+=1
+        }
+    }
+    if count!=5 || first<16 || (first-16)%3!=0 {fail std.sys.io(.Invalid,"Missing or malformed clock tick")}
+    (first-16)/3
+}
+
+priv fn slide_delivery(rt:Runtime,movie:str,start:u64,linked:bool,frames:Vec<u64>,ticks:Vec<u64>)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let gray=std.path.join(rt.dir,"clock.gray")
+    let audio=std.path.join(rt.dir,"clock.pcm")
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-filter_threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","gray","-threads","1","-fps_mode","passthrough","-f","rawvideo",gray.clone(),
+        "-map","0:a:0","-acodec","pcm_s16le","-f","s16le",audio.clone()]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Decode failed · ${output.stderr}")
+        _=>?
+    }
+    let image=std.sys.Fs.read_regular_bounded_nofollow(gray,72*256*144)?
+    let sound=std.sys.Fs.read_regular_bounded_nofollow(audio,144000*4)?
+    if image.len()!=72*256*144 || sound.len()!=144000*4 {fail std.sys.io(.Invalid,"Unexpected decoded duration")}
+    for frame in 0..72u64 {
+        let got=slide_clock_tick(image.view_of(),frame,1)?
+        if got!=slide_source_tick(frame,start) {fail std.sys.io(.Invalid,"Wrong source f$got at record f$frame")}
+        for i in 0..frames.len() {
+            if frame==frames[i] && ticks[i]!=got {fail std.sys.io(.Invalid,"Preview disagrees at f$frame")}
+        }
+    }
+    let first=if linked {start+4} else {20u64}
+    for cue in [first,first+24] {
+        let sample=cue*2000
+        for channel in 0..2u64 {
+            let hit=for i in sample-2000..sample+2000 {
+                let v=std.bytes.load_i16_le(sound.view_of(),i*4+channel*2)
+                if v>327 || v< -327 {break i}
+            } else {sample+2000}
+            if hit+32<sample || hit>sample+32 {fail std.sys.io(.Invalid,"Wrong onset for cue at f$cue")}
+            std.sys.Stdio.eprintln("Cue f$cue · channel $channel · sample $hit · expected $sample")
+        }
+    }
+    std.sys.Stdio.eprintln("$movie · 72/72 source ticks, 4/4 preview ticks, 144000 stereo samples per channel")
+}
+
+test "Native slide previews in both directions match the saved, reopened edit and exported picture and sound" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_SLIDE_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("slide-export.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir("exports")?
+        std.sys.Fs.write_atomic("clock.json",slide_clock_fixture())?
+        let id=900u64
+        for delta in [1i64, -1] {
+            let start=(16i64+delta).to_u64()
+            let end=start+36
+            let frames:Vec<u64>=[start-1,start,end-1,end]
+            for linked in [true,false] {
+                id+=1
+                std.sys.Fs.create_dir(".runtime/media-$id")?
+                let rt=runtime(id)?
+                let source=std.path.join(rt.dir,"source")
+                std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+                std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"slide")?
+                let cut=Cut {}
+                change(rt,mut cut,Job {seq:1,op:"open"},false)?
+                let before=cut.current.info.clone()
+                let original=cut.current.hash.clone()
+                let prior=std.sys.Fs.read_text(".runtime/media-proof-last.json") ?? ""
+                assert before.frames==72 && before.clips.len()==6 && before.audio
+                let job=Job {seq:2,op:"slide-preview",revision:1,frame:28,clip_id:"B",delta,
+                    rate:24,scale:1,value:if linked {4} else {0}}
+                let review=slip_review(cut.current,job)?
+                slip_monitor(rt,cut.current,job)?
+                assert cut.past.is_empty() && cut.future.is_empty() && cut.current.hash==original
+                assert !std.sys.Fs.exists(project(rt,2))? && !std.sys.Fs.exists(std.path.join(rt.dir,"slip-preview-2"))?
+                assert (std.sys.Fs.read_text(".runtime/media-proof-last.json") ?? "")==prior
+                let ticks:Vec<u64>=[]
+                for i in 0..4u64 {
+                    assert review.frames[i]==.Some(frames[i])
+                    let raw=std.sys.Fs.read_regular_bounded_nofollow(slip_plate(rt,i),256*144*4)?
+                    assert raw.len()==256*144*4
+                    let tick=slide_clock_tick(raw.view_of(),0,4)?
+                    assert tick==slide_source_tick(frames[i],start)
+                    ticks.push(tick)
+                }
+                std.sys.Stdio.eprintln("Slide $delta linked=$linked · record ${std.json.encode(frames)} · preview source ${std.json.encode(ticks)}")
+                let edit=Job {seq:3,op:"slide",..job.clone()}
+                change(rt,mut cut,std.json.decode<Job>(std.json.encode(edit))?,false)?
+                let revised=cut.current.hash.clone()
+                let after=cut.current.info.clone()
+                assert revised!=original && after.frames==72 && after.undo && !after.redo && after.frame==start+12
+                let expected=before.clips.clone()
+                for base in [0u64,3] {
+                    if base==3 && !linked {continue}
+                    expected[base].frames=start
+                    expected[base+1].at=start
+                    expected[base+2].at=end
+                    expected[base+2].offset=end
+                    expected[base+2].frames=72-end
+                }
+                assert std.json.encode(after.clips)==std.json.encode(expected)
+                let stale=Job {seq:4,..job.clone()}
+                assert (try slip_review(cut.current,stale)).is_err()
+                change(rt,mut cut,Job {seq:5,op:"undo",revision:3,frame:after.frame},false)?
+                assert cut.current.hash==original && cut.current.info.redo && !cut.current.info.undo
+                change(rt,mut cut,Job {seq:6,op:"redo",revision:5,frame:28},false)?
+                assert cut.current.hash==revised && !cut.current.info.redo
+                let saved=export_cut(rt,cut,Job {seq:7,op:"save",revision:6,frame:after.frame},false)?
+                std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+                let reopened=Cut {}
+                change(rt,mut reopened,Job {seq:8,op:"open"},false)?
+                assert reopened.current.hash==revised && reopened.current.info.frame==after.frame
+                assert reopened.current.info.undo && std.json.encode(reopened.current.info.clips)==std.json.encode(expected)
+                let movie=export_cut(rt,reopened,Job {seq:9,op:"export",revision:8},false)?
+                slide_delivery(rt,movie,start,linked,frames,ticks)?
+                change(rt,mut reopened,Job {seq:10,op:"undo",revision:8,frame:after.frame},false)?
+                assert reopened.current.hash==original && !reopened.current.info.undo
+                std.sys.Stdio.eprintln("PASS · stale preview rejected, undo/redo, save, reopen and restored history")
+            }
+        }
+        assert portable_read("clock.json")?==slide_clock_fixture()
+    }
+}

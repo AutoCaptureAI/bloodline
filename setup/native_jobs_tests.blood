@@ -1,0 +1,272 @@
+namespace setup.native_jobs
+
+test "local comparison verifies the whole take then renders only the inclusive silent range" {
+    let take=selection("render",["@range=30-32","@delivery=1920x1080@60","sweep=50"])?
+    assert film_args("verify","",take)==["--fps","60","--size","1920x1080","--scale","1","--lint","--json","--set","sweep=50"]
+    assert film_args("render","take.mp4",take)==["--fps","60","--size","1920x1080","--scale","1","--render",
+        "../take.mp4","--backend","avfoundation","--no-audio","--from","f30","--to","f33","--set","sweep=50"]
+    for bad in ["0-240","3-2","-1-2","--set","12-012","0-90000","18446744073709551615-1"] {
+        assert (try selection("render",["@delivery=1920x1080@60","@range=$bad"])).is_err()
+    }
+    assert (try selection("verify",["@range=0-1"])).is_err()
+    assert (try selection("render",["@range=0-1"])).is_err()
+    assert (try selection("render",["@delivery=1920x1080@60","@range=0-1","@range=0-1"])).is_err()
+    assert selection("render",["@delivery=1920x1080@60","@range=239-239"])?.span.is_some()
+}
+
+priv fn allowed(slug: str, copy: str) -> bool needs {std.sys.Fs} {
+    let result: Option<()> = try check_build(slug,copy)
+    result.is_some()
+}
+
+test "native job binds reviewed bytes and executable stat, including case and line endings" {
+    provide {std.sys.MemFs} {
+        let copy = "namespace bloodshot.custom_film\r\n// Reviewed source\r\n"
+        std.sys.Fs.make_dir_all("native/Local_1")?
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text("native/Local_1/film.blood",copy)?
+        std.sys.write_text("native/Local_1/film","placeholder")?
+        assert !allowed("Local_1",copy)
+        approve("Local_1",copy)?
+        check_build("Local_1",copy)?
+        assert text(".runtime/native-Local_1.built", SOURCE_LIMIT) == copy
+        assert text(".runtime/native-Local_1.stamp", 128) == stamp("Local_1")?
+        assert !allowed("local_1",copy)
+        assert !allowed("Local_1",copy.replace("\r",""))
+        std.sys.write_text("native/Local_1/film.blood","$copy\n")?
+        let stale: Option<()> = try approve("Local_1",copy)
+        assert stale.is_none()
+        assert !allowed("Local_1","$copy\n")
+        std.sys.write_text("native/Local_1/film.blood",copy)?
+        std.sys.write_text("native/Local_1/film","different file")?
+        assert !allowed("Local_1",copy)
+    }
+}
+
+test "native job rejects bad tickets, paths, actions and stale reviews without invoking tools" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Env.Test,std.sys.Stdio.Capture} {
+        for id in ["","001","0","-1","../99","8.source","1/2"] {assert !ticket(id)}
+        assert ticket("88")
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.make_dir_all("native/Shot")?
+        std.sys.write_text("native/Shot/film.blood","namespace bloodshot.custom_film\n")?
+        for slug in ["../Shot","CON","--help","Shot","Shot/../Shot"] {
+            std.sys.write_text(".runtime/88.source","stale")?
+            assert dispatch(["88",slug.clone(),"build","cpu"]) == 1
+            assert !std.sys.Fs.exists(".runtime/88.source")?
+            assert text(".runtime/88.reply",512).starts_with("ERROR ")
+        }
+        assert dispatch(["88","Shot","run","cpu"]) == 1
+        assert dispatch(["88","Shot","build","gpu"]) == 1
+        assert dispatch(["88"]) == 1
+        assert dispatch(["../88","Shot","verify","auto"]) == 2
+        assert unused(".runtime/88.native.png")
+        assert !unused(".runtime/88.reply")
+        assert !std.sys.Fs.exists(".runtime/native-Shot.stamp")?
+    }
+}
+
+test "native job requires positive frame count, CLEAN and zero findings" {
+    assert clean(r#"{"clean":true,"frames":72,"findings":{"total":0}}"#)? == 72
+    for raw in ["",r#"{"clean":true}"#,r#"{"clean":true,"frames":0,"findings":{"total":0}}"#,
+        r#"{"clean":false,"frames":42,"findings":{"total":0}}"#,
+        r#"{"clean":true,"frames":42,"findings":{"total":1}}"#] {
+        assert (clean(raw) ?? 0) == 0
+    }
+    assert summary("one\ntwo\rthree\tfour") == "one two three four"
+}
+
+test "native job excludes credentials and inherited trace overrides from child environment" {
+    provide {std.sys.Env.Test} {
+        std.sys.Env.Test.set("BLOODSHOT_TRACE","forced")
+        std.sys.Env.Test.set("OPENAI_API_KEY","mock-key")
+        std.sys.Env.Test.set("PATH","host")
+        let env = environment("engine","auto")
+        assert env.contains("PATH=host")
+        assert env.contains("BLOODSHOT_ROOT=engine") && env.contains("BLOODSHOT_GPU_INFO=1")
+        assert env.contains("BLOODSHOT_TRACE=auto")
+        assert !env.contains("BLOODSHOT_TRACE=forced")
+        assert !env.contains("OPENAI_API_KEY=mock-key")
+    }
+}
+
+priv const CONTROL_FIXTURE: str = r##"{"params":[
+    {"name":"sweep","type":"float","min":-75.0,"max":75.0,"value":39.0},
+    {"name":"steps","type":"integer","min":-3,"max":6,"value":2},
+    {"name":"flash","type":"time","min":1,"max":4000,"value":650},
+    {"name":"fog","type":"bool","value":true},
+    {"name":"ink","type":"color","value":"#ffeeaa"},
+    {"name":"orbit.pos","type":"vec3","min":-2.0,"max":2.0,"value":[0,1,-1]},
+    {"name":"scene","type":"choice","choices":["Blue Sky","Dawn"],"value":"Dawn"},
+    {"name":"file","type":"text","min":0,"max":48,"value":"local"}
+],"source":{"frames":96}}"##
+
+test "native controls reject arbitrary arguments, oversized values, repeat controls and frame misuse" {
+    for pair in ["--set","--render=test","=0","X=","X=--render=test","%TEMP%=1","X=../file",
+        "2x=3","X=1\n2","X=   ","X= a","X=a ","X=\"quoted\"","X=a;rm","X=a&b","X=a|b",
+        "X=filename:file","X=Δ","@frame=00","@frame=-1","@frame=+1","@frame=4294967296"] {
+        assert (try selection("still",[pair.clone()])) is .Err(_)
+    }
+    assert (try selection("params",["x=1"])) is .Err(_)
+    assert (try selection("build",["x=1"])) is .Err(_)
+    assert (try selection("render",["@frame=12"])) is .Err(_)
+    assert (try selection("verify",["@frame=0"])) is .Err(_)
+    assert (try selection("still",["@frame=0","@frame=1"])) is .Err(_)
+    assert (try selection("verify",["x=1","x=2"])) is .Err(_)
+    let edits: Vec<str> = []
+    let name = ""
+    let value = ""
+    for i in 0..64 {edits.push("p$i=1"); name.push("x"); value.push("123")}
+    assert selection("still",edits)?.sets.len() == 64
+    assert valid_name(name) && valid_value(value)
+    assert !valid_name("${name}Z") && !valid_value("${value}1")
+    edits.push("x=1")
+    assert (try selection("still",edits)) is .Err(_)
+}
+
+test "native edits enforce actual bounds, types, enum membership, colors, vectors and cue times" {
+    let chosen = selection("verify",["sweep=-75.0","steps=6","flash=4000ms","fog=false","ink=#aDbC10fF",
+        "orbit.pos=[-1, 2, 0.1]","scene=Blue Sky"])?
+    assert controls(CONTROL_FIXTURE,chosen)? == 8
+    assert controls(CONTROL_FIXTURE,selection("still",["sweep=75","steps=-3","orbit.pos=0,-2,1","ink=#001122","flash=1ms"])?)? == 8
+    for bad in ["sweep=75.01","sweep=NaN","sweep=inf","sweep=-1e999","steps=2.5","steps=7","steps=-4",
+        "steps=18446744073709551616","flash=-1ms","flash=+1ms","flash=1","flash=0ms","flash=4001ms",
+        "fog=1","scene=dawn","scene=Blue","ink=ffaabb","ink=#123","ink=#fedcBz","orbit.pos=[1,0,2",
+        "orbit.pos=1,1","orbit.pos=0,,1","orbit.pos=1,2,3","orbit.pos=1,0,0,1","orbit.pos=2,NaN,0",
+        "file=foo","unknown=1","swee=1","sweep.foo=1"] {
+        let selected = selection("verify",[bad.clone()])?
+        let result: Option<u64> = try controls(CONTROL_FIXTURE,selected)
+        assert result.is_none()
+    }
+}
+
+test "native parameter discovery rejects invalid contracts and accepts films with no controls" {
+    assert controls(r#"{"params":[]}"#,Selection {})? == 0
+    for invalid in ["", "{}",r#"{"params":true}"#,r#"{"params":[null]}"#,r#"{"params":[]}{}"#,
+        r#"{"params":[{"name":"x","type":"bool"},{"name":"x","type":"text"}]}"#] {
+        let result: Option<u64> = try controls(invalid,Selection {})
+        assert result.is_none()
+    }
+}
+
+test "native verification and media use identical discrete overrides and keep frame selection out of lint" {
+    let selected = selection("still",["sweep=-32","@frame=53","scene=Blue Sky"])?
+    assert film_args("params","",Selection {}) == ["--fps","24","--size","1280x720","--scale","1","--params","--json"]
+    assert film_args("verify","",selected) == ["--fps","24","--size","1280x720","--scale","1","--lint","--json",
+        "--set","sweep=-32","--set","scene=Blue Sky"]
+    assert film_args("still","frame.png",selected) == ["--fps","24","--size","1280x720","--scale","1",
+        "--still","../frame.png","--at","f53","--set","sweep=-32","--set","scene=Blue Sky"]
+    assert film_args("render","movie.mp4",selection("render",selected.sets)?) == [
+        "--fps","24","--size","1280x720","--scale","1","--render","../movie.mp4","--backend","avfoundation",
+        "--set","sweep=-32","--set","scene=Blue Sky"]
+    assert film_args("still","frame.png",Selection {}).contains("f0")
+}
+
+test "negative export adds linear output only by request and keeps frame and controls" {
+    let take=selection("negative",["glow=3.2","@frame=72"])?
+    assert film_args("negative",".runtime/88-native-still",take)==[
+        "--fps","24","--size","1280x720","--scale","1","--stills","../.runtime/88-native-still",
+        "--negative","--at","f72","--set","glow=3.2"]
+    assert !film_args("still","frame.png",take).contains("--negative")
+    assert (try selection("negative",["@frame=01"])) is .Err(_)
+    assert (try selection("negative",["@frame=1","@frame=2"])) is .Err(_)
+    assert (try selection("negative",["--negative"])) is .Err(_)
+}
+
+test "negative export never publishes incomplete, unexpected or colliding stills" {
+    provide {std.sys.MemFs} {
+        let stage=".runtime/88-native-still"
+        let dest="exports/88-native"
+        std.sys.Fs.make_dir_all(stage)?
+        std.sys.Fs.make_dir_all("exports")?
+        std.sys.write_text("$stage/f72.png","display")?
+        let missing:Option<()>=try publish_snapshot(stage,dest,72,true)
+        assert missing.is_none()
+        std.sys.write_text("$stage/f72.exr","linear")?
+        let extra:Option<()>=try publish_snapshot(stage,dest,72,false)
+        assert extra.is_none()
+        let wrong:Option<()>=try publish_snapshot(stage,dest,73,true)
+        assert wrong.is_none()
+        assert !std.sys.Fs.exists(dest)?
+        std.sys.Fs.make_dir_all(dest)?
+        std.sys.write_text("$dest/f72.exr","old")?
+        let used:Option<()>=try publish_snapshot(stage,dest,72,true)
+        assert used.is_none()
+        assert text("$dest/f72.exr",32)=="old" && text("$stage/f72.exr",32)=="linear"
+    }
+}
+
+test "SFZ adapter stages only matching package files and preserves the pins" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("mac/runtime/sfz/pinned")?
+        std.sys.Fs.make_dir_all("stage/pkg/audio/sample")?
+        for file in ["sfz.blood","voice.blood"] {
+            std.sys.write_text("mac/runtime/sfz/pinned/$file","pinned")?
+            std.sys.write_text("mac/runtime/sfz/$file","extended")?
+            std.sys.write_text("stage/pkg/audio/sample/$file","pinned")?
+        }
+        stage_sampler("stage")?
+        assert text("stage/pkg/audio/sample/voice.blood",100)=="extended"
+        assert text("mac/runtime/sfz/pinned/voice.blood",100)=="pinned"
+        std.sys.write_text("stage/pkg/audio/sample/sfz.blood","different")?
+        let rejected:Option<()>=try stage_sampler("stage")
+        assert rejected.is_none() && text("stage/pkg/audio/sample/sfz.blood",100)=="different"
+    }
+}
+
+test "experimental geometry staging refuses unknown shader revisions" {
+    provide {std.sys.MemFs} {
+        let dst="tmp/src/mac/shaders/pathtrace_ser.metal.inc"
+        std.sys.Fs.make_dir_all("tmp/src/mac/shaders")?
+        std.sys.Fs.make_dir_all("mac/runtime/geometry")?
+        std.sys.write_text("mac/runtime/geometry/pinned.inc","base")?
+        std.sys.write_text("mac/runtime/geometry/candidate.inc","test")?
+        std.sys.write_text(dst,"unknown")?
+        let bad:Option<()> = try stage_geometry("tmp")
+        assert !bad.is_some()
+        assert text(dst,128)=="unknown"
+        std.sys.write_text(dst,"base")?
+        stage_geometry("tmp")?
+        assert text(dst,128)=="test"
+    }
+}
+
+test "native delivery keeps lint, export and output inspection on the same take" {
+    let take=selection("render",["glow=2.0","@delivery=1920x1080@60","sweep=-22"])?
+    assert take.sets==["glow=2.0","sweep=-22"]
+    assert film_args("verify","",take)==["--fps","60","--size","1920x1080","--scale","1","--lint","--json",
+        "--set","glow=2.0","--set","sweep=-22"]
+    assert film_args("render","take.mp4",take)==["--fps","60","--size","1920x1080","--scale","1",
+        "--render","../take.mp4","--backend","avfoundation","--set","glow=2.0","--set","sweep=-22"]
+    assert movie_fields(take.delivery ?? MovieFormat {},240)=="1920,1080,60/1,240"
+    assert movie_fields(MovieFormat {},96)=="1280,720,24/1,96"
+    for spec in ["16x16@1","1080x1920@25","3840x2160@60","7680x4320@240"] {
+        assert selection("render",["@delivery=$spec"])?.delivery.is_some()
+    }
+}
+
+test "native delivery rejects repeated, unsupported and malformed formats before launching any child" {
+    let arg="@delivery=1920x1080@60"
+    assert (try selection("render",[arg.clone(),arg.clone()])).is_err()
+    for op in ["verify","params","build","still","negative","pick"] {
+        assert (try selection(op,[arg.clone()])).is_err()
+    }
+    for fmt in ["","16x16","640x480@","640x480@0","640x480@1.5","640x480@241","640x480@24@60",
+        "640x480@60 --set x=1","640x480@060","0640x480@60","640x0@60","16x14@60","7682x16@60",
+        "16x7682@60","1919x1080@60","1920x1079@60","x@","--render=movie","18446744073709551616x2@1"] {
+        assert (try selection("render",["@delivery=$fmt"])).is_err()
+    }
+}
+
+test "stock sampler needs no local adapter and a partial adapter is refused" {
+    provide {std.sys.MemFs} {
+        let file="stage/pkg/audio/sample/sfz.blood"
+        std.sys.Fs.make_dir_all("stage/pkg/audio/sample")?
+        std.sys.write_text(file,"upstream")?
+        stage_sampler("stage")?
+        assert text(file,100)=="upstream"
+        std.sys.Fs.make_dir_all("mac/runtime/sfz")?
+        let rejected:Option<()>=try stage_sampler("stage")
+        assert rejected.is_none() && text(file,100)=="upstream"
+    }
+}

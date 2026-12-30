@@ -1,0 +1,99 @@
+namespace setup
+
+// Every archive and both source trees have an immutable ID. Network access
+// belongs to the explicit fetch/all commands. The normal build stays offline.
+priv const FFMPEG: str = "ffmpeg-n8.1.4-49-gaa9f7a5289-win64-gpl-shared-8.1"
+priv const WGPU: str = "wgpu-windows-x86_64-msvc-release"
+priv const DEPS: str = ".tools/host"
+
+priv fn checkout(repo: str, tag: str, revision: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let path = if repo == "blood" { ".tools/src" } else { ".engine" }
+    if !std.sys.Fs.exists(path)? {
+        log("Cloning anomalyco/$repo $tag")
+        let _ = in_folder(".", "git.exe", [
+            "clone", "-c", "core.autocrlf=false", "--depth=1", "--branch", tag.clone(),
+            "https://github.com/anomalyco/$repo.git", path.clone()
+        ])?
+    }
+    pin(path, revision)?
+}
+
+priv fn download(url: str, path: str, sha256: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        log("Downloading $path")
+        let part = "$path.partial"
+        require(!std.sys.Fs.exists(part)?, "Inspect partial download at $part before retrying")?
+        let _ = in_folder(".", "curl.exe", [
+            "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+            "--retry", "3", "--output", part.clone(), url.clone()
+        ])?
+        require(checksum(part)? == sha256, "SHA-256 mismatch in $part")?
+        std.sys.Fs.rename(part, path)?
+    } else {
+        check_file(path)?
+        require(checksum(path)? == sha256, "SHA-256 mismatch in $path")?
+    }
+}
+
+priv fn extract(url: str, sha256: str, dest: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let archive = if dest == "zlib-1.4" { "zlib.tar.gz" } else { "$dest.zip" }
+    download(url, "$DEPS/$archive", sha256)?
+    if !std.sys.Fs.exists("$DEPS/$dest")? {
+        let _ = in_folder(DEPS, "tar.exe", ["-xmf", archive.clone()])?
+    }
+}
+
+priv fn build_zlib()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if file("$DEPS/zlib/lib/zlib.lib") && file("$DEPS/zlib/include/zlib.h") { return }
+    log("Building zlib for MSVC")
+    let prefix = std.sys.Fs.resolve(DEPS)?.replace("\\", "/")
+    let _ = in_folder(DEPS, "cmake.exe", [
+        "-S", "zlib-1.4", "-B", "zbuild", "-G", "Ninja",
+        "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_LINKER=lld-link",
+        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_INSTALL_PREFIX=$prefix/zlib",
+        "-DZLIB_BUILD_TESTING=OFF", "-DZLIB_BUILD_SHARED=OFF"
+    ])?
+    let _ = in_folder(DEPS, "cmake.exe", ["--build", "zbuild"])?
+    let _ = in_folder(DEPS, "cmake.exe", ["--install", "zbuild"])?
+    std.sys.Fs.write("$DEPS/zlib/lib/zlib.lib", std.sys.Fs.read("$DEPS/zlib/lib/libzs.lib")?)?
+}
+
+priv fn fetch()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    checkout("blood", "v0.0.23", BLOOD)?
+    checkout("bloodshot", "v0.1.1", SHOT)?
+    stage_engine()?
+    stage_studio()?
+    dir(DEPS)?
+    dir("$HOST/downloads")?
+    download("https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/$WGPU.zip",
+        "$HOST/downloads/$WGPU-v29.0.1.1.zip",
+        "7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132")?
+    extract("https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+        "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584", "zlib-1.4")?
+    build_zlib()?
+    extract("https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-25-12-42/$FFMPEG.zip",
+        "a1bf83253cc0b667fc224fadab51fb42cfd075c643587a6b971b0bf67e05b224", FFMPEG)?
+    check_file("$DEPS/$FFMPEG/lib/avcodec.lib")?
+    log("Preparing the Bloodshot Windows host")
+    // A pinned Git HEAD alone does not protect against a modified checkout.
+    let script = ".engine/scripts/windows-setup.ps1"
+    check_file(script)?
+    require(checksum(script)? == "903d20a24195db5d89f9dfdd47bd3523889e229c2aa9a26eb526d194a013b9e3",
+        "The upstream Windows setup script differs from Bloodshot 0.1.1. Check edits and line endings.")?
+    // Use the pinned upstream script with its optional probe omitted. The
+    // probe's directory variable collides with a loop variable on Windows.
+    let out = in_folder(".engine", "powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-File", "scripts/windows-setup.ps1",
+        "-BloodSource", "../$COMPILER", "-StdStore", "../.tools/blood/share/blood/std-store",
+        "-FfmpegRoot", "../$DEPS/$FFMPEG", "-ZlibRoot", "../$DEPS/zlib", "-SkipVerify"
+    ])?
+    log(out)
+    check_file("$HOST/env.ps1")?
+    check_file("$HOST/bin/ffmpeg.exe")?
+    check_file("$HOST/bin/wgpu_native.dll")?
+}

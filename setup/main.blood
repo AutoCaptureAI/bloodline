@@ -1,0 +1,160 @@
+namespace setup
+
+priv fn usage() needs { std.sys.Stdio } {
+    log("Bloodline setup for Windows x64. Run from the repository root.")
+    log("  all      Fetch dependencies and build the studio and engine")
+    log("  fetch    Download pinned dependencies and prepare the native host")
+    log("  shaders  Add verified glslc and notices for optional portable GPU stamps")
+    log("  stage    Copy vendored package trees from local source checkouts")
+    log("  build    Offline build of engine and editor")
+    log("  engine   Rebuild the film executable in the existing Windows host")
+    log("  trace    Build the film in an isolated Windows tracer workspace and keep it for inspection")
+    log("  native <slug>   Compile native/<slug>/film.blood to film.exe without running it")
+    log("                  Only build code you have reviewed and trust. Native films are unsandboxed.")
+    log("  gpu      Compare CPU and GPU tracing and check the GPU output twice")
+    log("  tools    Build the additional upstream project and QA executables")
+    log("  editor   Rebuild the app, agent, media tools, worker and library")
+    log("  icon <Bloodline.exe>   Embed assets/bloodline.ico in an existing editor binary")
+    log("  worker   Rebuild only the background renderer")
+    log("  compositor  Build a private project renderer for Media checks")
+    log("  optics [mac.json]  Compare eight linear exposures on CPU and Vulkan, optionally against a Mac reference")
+    log("  windows  Render the Windows Native Film test on CPU and Vulkan, verify EXR and holdout")
+    log("  test     Check all app packages and run their local test files")
+    log("  smoke    Verify a real shot, repeated stills and decoded output")
+    log("  integration   Run the additional native engine tests after tools")
+    log("  doctor   Verify local toolchain revisions and runtime files")
+    log("  portable   Package and test a private copy under dist/Bloodline")
+}
+
+priv fn runtime_files() -> Vec<str> {
+    [
+        "Bloodline.exe", "dist/worker.exe", "dist/agent.exe", "dist/native.exe", "dist/library.exe", "dist/mediakit.exe",
+        ".engine/target/project.exe", ".engine/target/project_render.exe", ".engine/target/project_varispeed.exe",
+        ".engine/target/measure.exe", ".engine/target/qa.exe", ".engine/target/track_points.exe",
+        ".engine/target/probe.exe", ".engine/target/tool-catalog.exe", ".engine/target/bloodline.exe",
+        "$HOST/bin/wgpu_native.dll", "$HOST/bin/ffmpeg.exe", "$HOST/bin/ffprobe.exe",
+        "$HOST/bin/avcodec-62.dll", "$HOST/bin/avdevice-62.dll", "$HOST/bin/avfilter-11.dll",
+        "$HOST/bin/avformat-62.dll", "$HOST/bin/swscale-9.dll", "$HOST/bin/avutil-60.dll",
+        "$HOST/bin/swresample-6.dll", "assets/library.tsv", "assets/default.wav",
+        "assets/bloodline.png", "assets/bloodline-small.png", "assets/bloodline.ico", "assets/wordmark.png",
+        "assets/abstract.png", "assets/hero.png", "assets/orbit.png", "assets/relay.png", "assets/summit.png", "assets/relic.png", "assets/stage.png",
+        "assets/optic.png", "assets/pulse.png", "assets/interface.png", "assets/type.png", "assets/signature.png", "assets/emo.png",
+        "assets/film/emo-mark.svg", "assets/film/launch.png", "assets/film/inner.png", "assets/film/narration.wav",
+        "assets/film/helix.png","assets/film/exploded.png","assets/film/focus.png","assets/film/dim.png",
+        "assets/film/game0.png","assets/film/game1.png","assets/film/game2.png","assets/film/game3.png","assets/film/game4.png",
+        "assets/film/mark.png", "assets/film/ivory.png", "assets/film/scarlet.png",
+        "assets/film/director.png", "assets/film/stage.png", "assets/film/timeline.png", "assets/film/media.png", "assets/film/overview.png",
+        "assets/film/roll0.png", "assets/film/roll1.png", "assets/film/roll2.png",
+        "assets/film/roll3.png", "assets/film/roll4.png", "assets/film/roll5.png",
+        "assets/film/premiere/bridge.png",
+        "assets/film/premiere/chrome.png", "assets/film/premiere/dim.png", "assets/film/premiere/exploded.png",
+        "assets/film/premiere/export.png", "assets/film/premiere/film0.png", "assets/film/premiere/film1.png",
+        "assets/film/premiere/film2.png", "assets/film/premiere/film3.png", "assets/film/premiere/film4.png",
+        "assets/film/premiere/film5.png", "assets/film/premiere/film6.png", "assets/film/premiere/film7.png",
+        "assets/film/premiere/film8.png", "assets/film/premiere/film9.png", "assets/film/premiere/film10.png",
+        "assets/film/premiere/film11.png", "assets/film/premiere/focus.png", "assets/film/premiere/helix.png",
+        "assets/film/premiere/ignition.png", "assets/film/premiere/ink0.png", "assets/film/premiere/ink1.png",
+        "assets/film/premiere/ink2.png", "assets/film/premiere/ink3.png", "assets/film/premiere/inner.png",
+        "assets/film/premiere/iris.png", "assets/film/premiere/lamps.png", "assets/film/premiere/lit.png",
+        "assets/film/premiere/outer.png", "assets/film/premiere/track.png", "assets/film/premiere/typein.png",
+        "assets/strips/0-0.png", "assets/strips/0-1.png", "assets/strips/0-2.png",
+        "assets/strips/0-3.png", "assets/strips/0-4.png", "assets/strips/0-5.png",
+        "assets/strips/1-0.png", "assets/strips/1-1.png", "assets/strips/1-2.png", "assets/strips/1-3.png",
+        "assets/strips/2-0.png", "assets/strips/2-1.png"
+    ]
+}
+
+priv fn doctor()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
+    pin(".tools/src", BLOOD)?
+    pin(".engine", SHOT)?
+    let _ = compiler_env(true)?
+    let required = runtime_files()
+    required.push(".engine/skills/bloodshot/SKILL.md")
+    required.push(".tools/blood/share/blood/skill/SKILL.md")
+    let missing: u64 = 0
+    for path in required {
+        if !file(path) {
+            log("Missing $path")
+            missing += 1
+        }
+    }
+    require(missing == 0, "$missing runtime files missing")?
+    if shaders_present()? { log("Optional Windows glslc and notices verified.") }
+    log(in_folder(".", std.sys.Fs.resolve("dist/library.exe")?, ["--check"])?)
+    log("Source checks and runtime inventory passed.")
+}
+
+priv fn dispatch(command: str, slug: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, ResourceHost } fails { Problem, std.sys.IoError } {
+    if command == "native" { check_native_slug(slug)? }
+    check_file("setup/package.blood")?
+    check_file("studio/package.blood")?
+    check_file(COMPILER)?
+    let version = in_folder(".", std.sys.Fs.resolve(COMPILER)?, ["--version"])?
+    require(version.starts_with("blood 0.0.23 "), "Expected Blood 0.0.23, found $version")?
+    log(version)
+    match command {
+        "all" | "build" => {
+            if command == "all" { fetch()? }
+            build_engine()?
+            build_tools()?
+            build_editor()?
+            doctor()?
+        }
+        "fetch" => fetch()?
+        "shaders" => install_shaders()?
+        "stage" => {
+            stage_engine()?
+            stage_studio()?
+        }
+        "engine" => build_engine()?
+        "native" => build_native(slug)?
+        "gpu" => gpu_check()?
+        "windows" => windows_check()?
+        "optics" => optics(slug)?
+        "compositor" => log("Project renderer ${build_project_target()?}")
+        "trace" => {
+            let target = build_trace(true)?
+            log("Local film executable $target")
+        }
+        "tools" => build_tools()?
+        "editor" => build_editor()?
+        "worker" => {
+            dir("dist")?
+            binary("worker", "worker.main", "worker")?
+        }
+        "test" => run_tests()?
+        "smoke" => smoke(".")?
+        "portable" => portable()?
+        "integration" => compile("tests/engine", ["test", "--engine", "native", "--show-output"], false)?
+        "doctor" => doctor()?
+        _ => fail Problem { detail: "Unknown action $command. Run setup --help." }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ResourceHost } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "help" {
+            usage()
+            return 0
+        }
+        let expected: u64 = if args[0] == "icon" || args[0] == "native" || (args[0]=="optics" && args.len()==2) { 2 } else { 1 }
+        if args.len() != expected {
+            usage()
+            return 2
+        }
+        try {
+            if args[0] == "icon" {
+                publish_editor(args[1], args[1])?
+            } else {
+                dispatch(args[0], if args[0] == "native" { args[1].clone() } else { "" })?
+            }
+            0
+        } catch {
+            Problem { detail } => { log("Setup failed. $detail"); 1 }
+            std.sys.IoError { path, kind } => { log("I/O failure at $path ($kind). See docs/setup.md."); 1 }
+        }
+    }
+}

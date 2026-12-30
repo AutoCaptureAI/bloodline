@@ -1,0 +1,55 @@
+namespace studio
+
+// Called after the shuttle proof's undo in the same isolated Skyline session.
+// Drive real host events using the rendered hit region, never the seek helpers
+// under test. Compare to ordinary scrubs of the same revision.
+priv fn overview_proof(mut s:Studio,mut sh:ui.Window,mut m:Mouse) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if s.media.frames!=96 || s.media.director.open || s.focus!="" {return false}
+    let revision=s.media.cut.revision
+    let clips=std.json.encode(s.media.cut.clips)
+    let layer=s.media.layer
+    let frames=[23u64,76,58]
+    let hashes:Vec<str>=[]
+    for frame in frames {
+        if !proof_step(mut s,mut sh,"media-scrub",frame) {return false}
+        hashes.push(std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)))
+    }
+    if hashes[0]==hashes[1] || hashes[1]==hashes[2] {return false}
+    let w=1440.0f32
+    let h=900.0f32
+    let key=ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:61,b:0,mods:0,t_ns:0}
+    event(mut s,mut sh,mut m,key,mut w,mut h)
+    if media_span(s.media)!=48 || overview_height(s.media)!=28.0 {return false}
+    media_action(mut s,mut sh,"media-director",0)
+    command_draft(mut s,"Go to frame 63")
+    if s.focus!="media-prompt" {return false}
+    draw_studio(mut s,mut sh,mut m,w,h)
+    let rail=ui.Rect.zero()
+    for c in m.cells {
+        if c.action==overview_stamp(s.media) {rail=c.r;break}
+    }
+    if rail.w<96.0 || rail.h<20.0 {return false}
+    let kinds=[ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP]
+    for i in 0..frames.len() {
+        let frame=frames[i]
+        let x=rail.x+rail.w*(frame.to_f32()+0.5)/96.0
+        let y=rail.y+rail.h*0.5
+        let ev=ui.engine.HostEvent {kind:kinds[i],a:(x*16.0).to_i32(),b:(y*16.0).to_i32(),..key}
+        event(mut s,mut sh,mut m,ev,mut w,mut h)
+        let first=std.num.min(48,frame.saturating_sub(24))
+        if s.focus!="" || s.media.frame!=frame || s.media.first!=first || (m.drag=="")!=(i==2) ||
+            !shuttle_wait(mut s,mut sh,frame) || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[i] ||
+            s.media.cut.revision!=revision || media_span(s.media)!=48 || s.media.layer!=layer ||
+            std.json.encode(s.media.cut.clips)!=clips || s.media.director.prompt!="Go to frame 63" {return false}
+        std.sys.Stdio.eprintln("Overview f$frame · detail f$first–${first+47} · matches scrub ${hashes[i]}")
+        draw_studio(mut s,mut sh,mut m,w,h)
+    }
+    media_action(mut s,mut sh,"media-director",0)
+    draw_studio(mut s,mut sh,mut m,w,h)
+    if !sh.screenshot(".runtime/overview.png") {return false}
+    event(mut s,mut sh,mut m,ui.engine.HostEvent {a:48,..key},mut w,mut h)
+    if overview_height(s.media)!=0.0 || s.media.frame!=58 || s.media.first!=0 {return false}
+    std.sys.Stdio.eprintln("Overview · host zoom, drag both directions, draft retained, keyboard fit")
+    true
+}

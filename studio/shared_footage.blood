@@ -1,0 +1,239 @@
+namespace studio
+
+// A separate Mac-only ring. Reuse exactly what the local media worker
+// returned for this revision. No seek commands or media paths leave Studio.
+priv struct FootageFrame {
+    at:u64
+    revisited:bool=false,frequent:bool=false,prefetched:bool=false
+    rgba:Vec<u8>
+}
+priv struct FootageCache {
+    timeline_checked:bool=false
+    plan_hash:str=""
+    direct_frames:u64=0,direct:ImportClock=ImportClock {}
+    scenes:SceneBank=SceneBank {}
+    session:u64=0,id:u64=0,rev:u64=0,width:u64=0,height:u64=0
+    rate:u64=0,scale:u64=0,bytes:u64=0,hits:u64=0
+    path:str="", stamps:Vec<PilotStamp>=[]
+    document:str="",edit:Option<PilotStamp>=.None,verified:bool=false
+    items:Vec<FootageFrame>=[]
+    blocked:bool=false,request:u64=0,requested_frame:u64=0
+}
+
+priv fn record_plan_path(id:u64,rev:u64) -> str {"${media_dir(id)}/plan-$rev.json"}
+
+// The cached monitor belongs only to the accepted Record cut. Source,
+// two-up previews and Program each have a different presentation clock.
+// After a source seek the first Record picture must warm the real decoder.
+priv fn shared_record(s:Studio) -> bool {
+    let v=s.media
+    s.show_media && v.id!=0 && v.cut.revision!=0 && v.pending==0 && !v.opening_startup &&
+        !v.links_stale && v.err.is_empty() && v.offline.is_empty() && v.queued.is_none() &&
+        (!v.busy || v.op=="seek") && v.next_record==0 && !v.prime_record && !v.source_cold &&
+        !v.source_view.open && !v.multicam.open && !v.cut.banked && v.switch_commit.is_none() &&
+        !v.trim.active && !v.trim_clock.open && !v.shuttle.active && !v.shuttle.review &&
+        !v.director.pending && !v.director.review && !s.media_job.submitting &&
+        s.media_job.proposal.is_none() && !v.slip_view.valid && !v.deliver_open && !v.shape.open
+}
+
+priv fn footage_allowed(s:Studio) -> bool {
+    let v=s.media
+    let lane=s.shared
+    if !lane.enabled || lane.paused || lane.suspended || lane.mode=="Windows Only" ||
+        v.busy || !shared_record(s) ||
+        lane.load.ram_mib<2048 || lane.load.thermal>=2 {return false}
+    let cut=v.cut
+    if lane.preset=="Maximum" && timeline_shape(v) {return v.frame<cut.frames}
+    if !v.path.starts_with("/Users/") || v.path.contains("/../") ||
+        (v.path!=cut.primary && !clarity_saved(v)) ||
+        cut.clips.is_empty() || cut.clips.len()>128 || cut.cameras.len()>1 ||
+        (cut.cameras.len()==1 && cut.cameras[0]!=cut.primary) ||
+        cut.pixels_w==0 || cut.pixels_w>960 || cut.pixels_h==0 || cut.pixels_h>540 ||
+        cut.rate==0 || cut.scale==0 || v.frame>=cut.frames {return false}
+    for c in cut.clips {
+        if c.nested || c.layer!=0 || c.path!=cut.primary {return false}
+    }
+    true
+}
+
+priv fn footage_matches(cache:FootageCache,v:Media) -> bool needs {std.sys.Fs} {
+    (cache.direct_frames==0 || import_current(cache,v)) &&
+        !cache.blocked && cache.id==v.id && cache.rev==v.cut.revision && cache.path==v.cut.primary &&
+        ((cache.edit.is_none() && (cache.path==v.path ||
+            (cache.direct_frames!=0 && timeline_fresh(cache.direct.timeline)))) ||
+            (cache.edit.is_some() && cache.document==v.path && clarity_current(cache.edit,cache.document))) &&
+        cache.rate==v.cut.rate && cache.scale==v.cut.scale && cache.width==v.cut.pixels_w &&
+        cache.height==v.cut.pixels_h && cache.stamps.len()==3 &&
+        pilot_same(cache.stamps[0],cache.path,0) &&
+        pilot_same(cache.stamps[1],record_plan_path(v.id,v.cut.revision),1) &&
+        pilot_same(cache.stamps[2],".engine/target/project_render",2)
+}
+
+priv fn block_footage(mut s:Studio) {
+    s.shared.footage=FootageCache {session:s.shared.session,id:s.media.id,blocked:true}
+    s.shared.reason="Footage changed · reopen source"
+}
+
+// Foreground and idle callers check their own eligibility and pressure
+// first. Opening the ring never claims an outstanding decoder reply.
+priv fn ensure_footage(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if s.shared.footage.blocked || s.media.id==0 || s.media.cut.revision==0 {return false}
+    let v=s.media
+    if s.shared.footage.id==0 {
+        let .Some(source)=pilot_stamp(v.cut.primary,0) else {return false}
+        let document=""
+        let edit:Option<PilotStamp>=.None
+        let timeline=TimelineSources {}
+        if s.shared.preset=="Maximum" && timeline_shape(v) {
+            let .Some(bound)=timeline_bind(v) else {return false}
+            timeline=move bound
+        } else if v.path!=v.cut.primary {
+            let .Some(stamp)=clarity_attach(v,source) else {return false}
+            document=v.path.clone()
+            edit=.Some(move stamp)
+        }
+        let .Some(plan)=pilot_stamp(record_plan_path(v.id,v.cut.revision),1) else {return false}
+        let .Some(render)=pilot_stamp(".engine/target/project_render",2) else {return false}
+        s.shared.footage=FootageCache {session:s.shared.session,id:v.id,rev:v.cut.revision,path:v.cut.primary.clone(),
+            document:move document,edit:move edit,
+            rate:v.cut.rate,scale:v.cut.scale,width:v.cut.pixels_w,height:v.cut.pixels_h,
+            stamps:[move source,move plan,move render]}
+        if s.shared.preset=="Maximum" && import_stamped(s.shared.footage.stamps) &&
+            (import_shape(v) || !timeline.files.is_empty()) {
+            s.shared.footage.direct_frames=v.frames
+            s.shared.footage.direct=ImportClock {timeline:move timeline,width:v.cut.width,height:v.cut.height,rate:v.cut.rate,scale:v.cut.scale,
+                starts:v.cut.starts.clone(),offsets:v.cut.offsets.clone()}
+            // Check a small, local, already compiled plan once. The ordinary
+            // seek ring can then serve returns even when GPU pressure has
+            // suspended all background rendering. Larger plans stay async.
+            let c=s.shared.footage
+            if !c.direct.timeline.files.is_empty() && c.stamps[1].len<=131072 {
+                let text=preview_text(record_plan_path(c.id,c.rev),131072) ?? ""
+                let q=ForecastJob {length:v.frames,path:c.path.clone(),w:c.width,h:c.height,
+                    stamps:c.stamps.clone(),direct:c.direct.clone()}
+                s.shared.footage.timeline_checked=forecast_manifest(text,q)
+            }
+        }
+    }
+    if s.shared.footage.session!=s.shared.session || !footage_matches(s.shared.footage,s.media) {
+        block_footage(mut s)
+        return false
+    }
+    true
+}
+
+// On a miss, remember which *next* mailbox reply we may insert. A pending
+// cut, undo, replaced decoder or file invalidates the complete ring.
+priv fn reuse_footage(mut s:Studio,mut sh:ui.Window) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    footage_maintenance(mut s.shared,now_ms())
+    if !footage_allowed(s) || !ensure_footage(mut s) {return false}
+    // Admit even foreground seek replies only after we have checked
+    // this revision's compiled manifest for untracked picture dependencies.
+    if !s.shared.footage.direct.timeline.files.is_empty() && !s.shared.footage.timeline_checked {return false}
+    let v=s.media
+    for index in 0..s.shared.footage.items.len() {
+        let pic=s.shared.footage.items[index]
+        if pic.at!=v.frame {continue}
+        let img=image.Image {w:v.cut.pixels_w.to_u32(),h:v.cut.pixels_h.to_u32(),pixels:pic.rgba.clone()}
+        let n=v.frame
+        let tag="local-preview/${v.id}/${v.cut.revision}/$n"
+        if !display_frame(mut s.media.monitor,mut sh,tag,move img,.None,false) {return false}
+        record_presented(mut s.media,n,now_ms())
+        // A discarded response for a superseded seek can leave a pending
+        // insertion token. A foreground hit has no decoder work outstanding.
+        s.shared.footage.request=0
+        s.shared.footage.hits+=1
+        touch_footage(mut s.shared.footage.items[index])
+        s.dirty=true
+        return true
+    }
+    s.shared.footage.request=v.seq+1
+    s.shared.footage.requested_frame=v.frame
+    false
+}
+
+priv fn remember_footage(mut s:Studio,n:u64) needs {std.sys.Fs} {
+    let t=now_ms()
+    footage_maintenance(mut s.shared,t)
+    let cache=s.shared.footage
+    if cache.request==0 || cache.request!=s.media.seq || cache.requested_frame!=n ||
+        s.media.op!="seek" || !footage_allowed(s) {return}
+    if !footage_matches(cache,s.media) {block_footage(mut s);return}
+    let length=cache.width*cache.height*4
+    s.shared.footage.request=0
+    if length==0 || s.media.monitor.pixels.len()!=length {return}
+    let slots=footage_slots(s.shared,length,t)
+    if slots>=4 && s.shared.footage.items.len()==slots {
+        let cuts:Vec<u64>=[]
+        let focus=record_focus(s,slots,n,t)
+        if s.shared.footage.verified && focus.is_some() {
+            cuts=scene_order(n,s.shared.forecast.reverse,2)
+        }
+        if cut_at_risk(s.shared.footage,s.shared.pilot.cuts,focus) && pilot_visible(s) &&
+            pilot_current(s.shared.pilot.request) {cuts=s.shared.pilot.cuts.clone()}
+        yield_cold_frame(mut s.shared.footage,cuts,focus)
+    }
+    retain_recent(mut s.shared.footage,slots.saturating_sub(1),length)
+    if slots==0 {return}
+    s.shared.footage.items.push(FootageFrame {at:n,rgba:s.media.monitor.pixels.clone()})
+    s.shared.footage.bytes+=length
+}
+
+// Only a successful Record presentation earns a second chance. Repeated
+// hits saturate at two turns and cannot permanently pin a past selection.
+priv fn touch_footage(mut pic:FootageFrame) {
+    pic.prefetched=false
+    pic.frequent=pic.revisited
+    pic.revisited=true
+}
+
+priv fn resident_priority(pic:FootageFrame,focus:Option<u64>) -> u64 {
+    if focus is .Some(n) {
+        if pic.frequent {return 3}
+        // A fine seek often steps around the landing point or reverses.
+        // This preference applies to this insertion only, never to a scan
+        // elsewhere or to a future session. No speculative decode.
+        if pic.at.saturating_sub(n)<=2 && n.saturating_sub(pic.at)<=2 {return 2}
+    }
+    if pic.revisited {1} else {0}
+}
+
+// Stop at the first ordinary cold frame. If the whole ring is warm, use
+// the oldest frame in the lowest priority class. Each examined descriptor
+// loses one chance, including skipped neighbors. Verified cuts stay first.
+priv fn yield_cold_frame(mut cache:FootageCache,cuts:Vec<u64>,focus:Option<u64>=.None) {
+    let n=cache.items.len()
+    if n<4 || cuts.len()>2 {return}
+    let turn=0u64
+    let best=4u64
+    for pos in 0..n {
+        let at=cache.items[pos].at
+        let anchor=(cuts.len()>0 && cuts[0]==at) || (cuts.len()==2 && cuts[1]==at)
+        let score=resident_priority(cache.items[pos],focus)
+        if !anchor && score<best {
+            turn=pos
+            best=score
+            if best==0 {break}
+        }
+        cache.items[pos].revisited=score==3
+        cache.items[pos].frequent=false
+    }
+    // Rotate once in linear time instead of shifting the vector for every
+    // protected entry. Swaps move small descriptors, never pixel buffers.
+    if turn==0 {return}
+    reverse_residents(mut cache,0,turn)
+    reverse_residents(mut cache,turn,n)
+    reverse_residents(mut cache,0,n)
+}
+
+// No index I/O for ordinary eviction. A cold frame before either cut
+// ends the rotation. This hint can only skip a preference. File and
+// revision checks are still mandatory before actually protecting a cut.
+priv fn cut_at_risk(cache:FootageCache,cuts:Vec<u64>,focus:Option<u64>=.None) -> bool {
+    if cuts.is_empty() || cuts.len()>2 {return false}
+    for pic in cache.items {
+        if pic.at==cuts[0] || (cuts.len()==2 && pic.at==cuts[1]) {return true}
+        if resident_priority(pic,focus)==0 {break}
+    }
+    false
+}

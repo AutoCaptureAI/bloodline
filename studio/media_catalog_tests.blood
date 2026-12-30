@@ -1,0 +1,80 @@
+namespace studio
+
+test "the complete command list round trips through Local and the edit validator" {
+    let s=catalog_fixture()
+    let rows=media_catalog(s.media,"")
+    assert rows.len()==186
+    assert media_catalog(s.media,"*").len()==rows.len() && media_catalog(s.media," ALL ").len()==rows.len()
+    let names=Set.new<str>()
+    let ops=Set.new<str>()
+    let values=Set.new<str>()
+    let disabled=false
+    for row in rows {
+        assert names.insert(row.phrase.lower()) && !row.section.is_empty()
+        assert !row.phrase.contains("/") && !row.reason.contains("x.mov")
+        let .Some(p)=cut_local(row.phrase,s.media) else {assert false;return}
+        assert cut_contract(p) && row.reason==cut_warning(s.media,p)
+        if row.reason!="" {disabled=true} else {assert !disabled}
+        let _=ops.insert(p.op.clone())
+        let _=values.insert("${p.op}:${p.value}")
+    }
+    assert disabled && rows[0].reason==""
+    assert ops.contains("canvas-fit") && ops.contains("canvas-fill")
+    assert values.contains("camera-roll:4") && values.contains("camera-roll:-4")
+    for op in ["summary","camera-cut","camera-audio","camera-grid","camera-swap","source-frame","source-view","seek","layer","split","remove","trim-in","trim-out","ripple-in","ripple-out","group-size","route","route-clear","track-lock","match-use",
+        "solo-slip","solo-slide","solo-roll","zoom","shuttle","selects","smart-insert","mark-insert","mark-overwrite","mark-above","record-insert","record-overwrite","source-log","source-find",
+        "ripple-hold","ripple-follow","roll","slip","slide","reorder","move","nudge","undo","redo","mute",
+        "gain","detach-audio","align-audio","sync-audio","long-shots","short-shots","find-media","previous-cut","prune"] {
+        assert ops.contains(op)
+    }
+    for i in 1..10u64 {assert values.contains("deliver:$i")}
+    for i in 0..8u64 {assert values.contains("scope:$i")}
+    for i in 0..7u64 {assert values.contains("index:$i")}
+    for i in 0..5u64 {assert values.contains("position:$i")}
+    for i in 0..4u64 {assert values.contains("display-clock:$i")}
+    assert values.contains("audio-link:3") && values.contains("audio-link:0")
+}
+
+test "command filters match sections and phrases without applying requests or exposing file names" {
+    let s=precision_session()
+    s.media.director=MediaPrompt {open:true,prompt:"/export",answer:"Previous answer"}
+    let before=std.json.encode(s.media.cut)
+    let delivery=media_catalog(s.media,"  DeLIVer ")
+    assert delivery.len()==9 && delivery[0].section=="Deliver"
+    let found=media_catalog(s.media,"Export")
+    assert found.len()==7 && found[0].phrase=="Export PNG"
+    assert found[6].phrase=="Export WAV" && found[6].reason.contains("no sequence sound")
+    for row in found {assert row.phrase.lower().contains("export")}
+    let roll=media_catalog(s.media,"roll +2")
+    assert roll.len()==1 && roll[0].phrase=="Roll +2" && roll[0].reason==""
+    assert media_catalog(s.media,"sLiP").len()==4
+    assert media_catalog(s.media,"Index").len()==9 && media_catalog(s.media,"Scopes").len()==8
+    for query in ["x.mov","/x.mov","split here and export","slip +900","hold layer 4","next duplicate"] {
+        assert media_catalog(s.media,query).is_empty()
+    }
+    assert media_catalog(Media {},"").is_empty()
+    assert s.media.director.prompt=="/export" && s.media.director.answer=="Previous answer"
+    assert !s.media.director.review && !s.media.director.pending && s.media.queued.is_none()
+    assert s.media.seq==9 && s.media.frame==15 && s.media.layer==0 && std.json.encode(s.media.cut)==before
+}
+
+test "command availability follows the selection, hold state, rate and current edit" {
+    let s=precision_session()
+    s.media.cut.clips.push(MediaClip {id:"overlay",layer:81,at:10,frames:10,video:true})
+    media_ready(mut s.media)
+    media_select(mut s.media,81)
+    let hold=media_catalog(s.media,"hold layer")
+    assert hold.len()==1 && hold[0].phrase=="Hold layer 81" && hold[0].reason==""
+    assert media_catalog(s.media,"link audio layer")[0].phrase=="Link audio layer 3"
+    change_ripple_hold(mut s.media,81,true)
+    assert media_catalog(s.media,"hold layer")[0].reason!=""
+    assert media_catalog(s.media,"follow layer")[0].reason==""
+    assert media_catalog(s.media,"drop-frame")[0].reason!=""
+    s.media.cut.rate=30000
+    assert media_catalog(s.media,"drop-frame")[0].reason==""
+    assert media_catalog(s.media,"roll +2")[0].reason!=""
+    s.media.layer=0
+    assert media_catalog(s.media,"roll +2")[0].reason==""
+    s.media.op="save"
+    assert media_catalog(s.media,"roll +2")[0].reason!=""
+}

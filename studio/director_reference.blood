@@ -1,0 +1,92 @@
+namespace studio
+
+priv const DIRECTOR_GUIDES:str="first-film iteration direction acting graphics camera geometry materials lighting simulation liquid footage sound grade rendering qa engine"
+
+priv fn director_help()->str {
+    "/film [brief] · stage a new Native Film\n/revise [brief] · revise the selected film\nTry “Make a new film about a clockwork sunrise” with a connected Director. Review the draft before building.\n/find glass · browse\n/explain Scene3D.cryo_jet · local notes\n/use Mesh3D.sphere | Make a glass planet · stage a draft\nUse instrument LABEL · audition a note\n/bs · tools\n/bs run probe --json · review a local operation\n/bs plan [brief] · ask the selected model for an operation to review\nUse in/ for files in exports and out/ for new results.\n/bs stats · current cut\n/bs guide camera · read local guides\n/bs cli · all command families and Terminal examples\n/bs list, /bs probe, /bs schema, /bs diagnostics\n/bs catalog motion blur · search\n/bs baku · Blender plates\n/bs mocap · motion capture\nSelected film · /bs build, /bs params, /bs verify, /bs still, /bs render\n/bs render 1920x1080 60 · set size and frame rate\n$REVIEW_HELP · four local frames. Last field optional.\n/bs review · reopen a comparison.\n/bs helios 30-32 · review a silent 1080p60 range before sending"
+}
+
+priv fn director_stats(s:Studio)->str {
+    let n=total(s.project)
+    let shots=s.project.shots.len()
+    let text="Studio timeline · $shots shots · $n frames at 24 fps"
+    if shots==0 {return text}
+    let i=index_of(s)
+    let shot=s.project.shots[i]
+    let a=start_frame(s.project,i)
+    text.push("\nPlayhead f${s.frame} · ${tc(s.frame)}\nShot ${i+1} · f$a to f${a+shot.frames} (end exclusive)\n${shot.keys.len()} keys · ${shot.stage.parts.len()} parts · ${shot.stage.lamps.len()} lights")
+    move text
+}
+
+priv fn director_guide(query:str)->str needs {std.sys.Fs} {
+    let hint="Read a local guide with /bs guide camera or /bs guide camera 2\n$DIRECTOR_GUIDES"
+    let args=query.split(" ")
+    if args.is_empty() || args.len()>2 || !DIRECTOR_GUIDES.split(" ").contains(args[0]) {return hint}
+    let topic=args[0]
+    let page=if args.len()==1 {1u64} else {std.num.parse_u64(args[1]) ?? 0}
+    if page==0 || page>64 {return hint}
+    let missing="Guide unavailable in this installation. Try /find $topic."
+    let root=".native-engine/skills/bloodshot/references"
+    for folder in [".native-engine",".native-engine/skills",".native-engine/skills/bloodshot",root.clone()] {
+        if !project_directory(folder) {return missing}
+    }
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow("$root/$topic.md",65536) else {return missing}
+    let text=data.to_str() ?? ""
+    if text.trim()=="" {return missing}
+    // Keep each response small enough to browse in chat. Split on a line
+    // when possible, preserving all bytes of longer Unicode paragraphs.
+    let start=0u64
+    for p in 1..=page {
+        if start>=text.len() {return "No such page. Start with /bs guide $topic."}
+        let end=text.floor_char_boundary(std.num.min(start+1600,text.len()))
+        if end<text.len() {
+            let last=text[start..end].rfind("\n") ?? 0
+            if last>=1000 {end=start+last+1}
+        }
+        if p==page {
+            let next=if end<text.len() {"\nNext · /bs guide $topic ${p+1}"} else {""}
+            return "Local guide · $topic · page $page\n${text[start..end]}$next"
+        }
+        start=end
+    }
+    hint
+}
+
+// Expose the installed schema and film options as searchable descriptions.
+// An index entry is never used to construct or execute a terminal command.
+priv fn director_index(mut s:Studio,topic:str,query:str)->str needs {std.sys.Fs} {
+    if s.lib.is_empty() {library_load(mut s)}
+    let category=if topic=="options" {"Film options"} else {"Project schema"}
+    let q=query.replace("_"," ").replace("."," / ")
+    let hits:Vec<str>=[]
+    for e in s.lib {
+        if e.kind!="command" || e.category!=category || e.label.len()>96 {continue}
+        let label=std.text.ascii_lower_str(e.label)
+        if label==q && !q.is_empty() {
+            let info=e.summary
+            return "$category · ${e.label}\n${info[0..info.floor_char_boundary(std.num.min(1200u64,info.len()))]}"
+        }
+        if (q=="" && !label.contains(" / ")) || (q!="" && label.contains(q)) {
+            if hits.len()<60 {hits.push(e.label.clone())}
+        }
+    }
+    let example=if topic=="options" {"--shutter-deg"} else {"key_edit.address"}
+    let names=if hits.is_empty() {"No local matches."} else {std.text.join(hits," · ")}
+    "$category · try /bs cli $topic $example\n$names"
+}
+
+priv fn director_reference(mut s:Studio,line:str,media:bool=false)->bool needs {std.sys.Fs} {
+    let reply=if line=="/bs help" || line=="/bloodshot" {director_help()}
+        else if line=="/bs stats" {director_stats(s)}
+        else if line=="/bs guide" || line.starts_with("/bs guide ") {director_guide(line[9..].trim())}
+        else if line=="/bs cli" || line.starts_with("/bs cli ") {
+            let key=line[7..].trim()
+            if key=="options" || key.starts_with("options ") {director_index(mut s,"options",key[7..].trim())}
+            else if key=="schema" || key.starts_with("schema ") {director_index(mut s,"schema",key[6..].trim())}
+            else {director_cli(key)}
+        } else {return false}
+    if media {direction_feedback(mut s,reply,false);return true}
+    catalog_clear(mut s)
+    say(mut s,"Bloodshot",reply)
+    true
+}

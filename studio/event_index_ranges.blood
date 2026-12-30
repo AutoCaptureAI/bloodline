@@ -1,0 +1,140 @@
+namespace studio
+
+@derive(Copy)
+priv struct IndexRange {
+    clip:u64
+    at:u64
+    frames:u64
+}
+
+pub struct EventIndex {
+    session:u64=0
+    revision:u64=0
+    filter:u64=0
+    rows:Vec<IndexRange>=[]
+}
+
+@derive(Copy)
+priv struct SourceInterval {
+    source:u64
+    begin:u64
+    end:u64
+    clip:u64
+}
+
+// In source order, every frame shared with an earlier interval is covered
+// by the furthest earlier end. Merge touching shared sections before mapping
+// them back to every occurrence, including the first use of those frames.
+priv fn repeated_ranges(cut:MediaCut) -> Vec<IndexRange> {
+    let ids:Map<str,u64>=Map.new()
+    let spans:Vec<SourceInterval>=[]
+    for i in 0..cut.clips.len() {
+        let c=cut.clips[i]
+        if c.layer!=0 || !c.video || c.path.is_empty() || c.frames==0 {continue}
+        let source=ids.lookup(c.path) ?? ids.len()
+        if source==ids.len() {ids.insert(c.path.clone(),source)}
+        spans.push(SourceInterval {source,begin:c.offset,end:c.offset+c.frames,clip:i})
+    }
+    spans.sort_by(|a:SourceInterval,b:SourceInterval| -> Ordering {
+        if a.source<b.source {.Less} else if a.source>b.source {.Greater}
+        else if a.begin<b.begin {.Less} else if a.begin>b.begin {.Greater} else {.Equal}
+    })
+    let shared:Vec<SourceInterval>=[]
+    let file=0u64
+    let furthest=0u64
+    for span in spans {
+        if file!=span.source {file=span.source;furthest=0}
+        if span.begin<furthest {
+            let stop=std.num.min(furthest,span.end)
+            let last=shared.len().saturating_sub(1)
+            if !shared.is_empty() && shared[last].source==file && shared[last].end>=span.begin {
+                shared[last].end=std.num.max(shared[last].end,stop)
+            } else {
+                shared.push(SourceInterval {end:stop,..span})
+            }
+        }
+        furthest=std.num.max(furthest,span.end)
+    }
+    let rows:Vec<IndexRange>=[]
+    let first=0u64
+    for span in spans {
+        while first<shared.len() && (shared[first].source<span.source ||
+            (shared[first].source==span.source && shared[first].end<=span.begin)) {first+=1}
+        for j in first..shared.len() {
+            let d=shared[j]
+            if d.source!=span.source || d.begin>=span.end {break}
+            let start=std.num.max(span.begin,d.begin)
+            let stop=std.num.min(span.end,d.end)
+            rows.push(IndexRange {clip:span.clip,at:cut.clips[span.clip].at+(start-span.begin),frames:stop-start})
+        }
+    }
+    rows.sort_by_key(|row:IndexRange| -> u64 {row.at})
+    move rows
+}
+
+priv fn indexed_match(cut:MediaCut,i:u64,filter:u64,long_seconds:u64,short_ms:u64) -> bool {
+    if i>=cut.clips.len() {return false}
+    let c=cut.clips[i]
+    if filter==0 {return true}
+    if filter==1 {return c.video}
+    if filter==2 {return c.audio && c.gain>0}
+    if c.layer!=0 || !c.video || cut.scale==0 || cut.rate==0 {return false}
+    if filter==3 {
+        if i==0 {return false}
+        let last=cut.clips[i-1]
+        return last.layer==0 && last.at+last.frames==c.at && last.path==c.path &&
+            last.offset+last.frames!=c.offset
+    }
+    if filter==4 {return c.frames*cut.scale>=long_seconds*cut.rate}
+    // Compare whole frame ticks with the ceiling of the threshold. This
+    // avoids multiplying a billion-frame timeline by another factor of 1000.
+    if filter==5 {return c.frames*cut.scale<(short_ms*cut.rate+999)/1000}
+    if filter==6 {
+        for row in repeated_ranges(cut) {if row.clip==i {return true}}
+    }
+    false
+}
+
+priv fn event_matches(cut:MediaCut,i:u64,filter:u64) -> bool {
+    indexed_match(cut,i,filter,10,500)
+}
+
+priv fn refresh_event_index(mut v:Media) {
+    let previous=v.index_cache
+    if previous.session!=v.id || previous.filter!=v.index_filter {v.index_start=0}
+    let cache=EventIndex {session:v.id,revision:v.cut.revision,filter:v.index_filter}
+    if v.index_open {
+        if v.index_filter==6 {cache.rows=repeated_ranges(v.cut)}
+        else {
+            for i in 0..v.cut.clips.len() {
+                if indexed_match(v.cut,i,v.index_filter,v.long_seconds,v.short_ms) {
+                    let c=v.cut.clips[i]
+                    cache.rows.push(IndexRange {clip:i,at:c.at,frames:c.frames})
+                }
+            }
+        }
+    }
+    v.index_cache=move cache
+}
+
+priv fn index_current(v:Media) -> bool {
+    v.index_open && v.index_cache.revision==v.cut.revision && v.index_cache.session==v.id &&
+        v.index_cache.filter==v.index_filter
+}
+
+priv fn next_event(v:Media,filter:u64) -> Option<u64> {
+    if filter==6 {
+        if index_current(v) && v.index_filter==6 {
+            for row in v.index_cache.rows {if row.at>v.frame {return .Some(row.at)}}
+        } else {
+            for row in repeated_ranges(v.cut) {if row.at>v.frame {return .Some(row.at)}}
+        }
+        return .None
+    }
+    let next=std.u64.MAX
+    for i in 0..v.cut.clips.len() {
+        let at=v.cut.clips[i].at
+        if at>v.frame && at<next && indexed_match(v.cut,i,filter,v.long_seconds,v.short_ms) {next=at}
+    }
+    if next==std.u64.MAX {.None} else {.Some(next)}
+}

@@ -1,0 +1,177 @@
+namespace mediakit
+
+priv fn selected(cut: MediaCut, layer: u64, frame: u64) -> Option<MediaClip> {
+    for clip in cut.clips {
+        if clip.layer == layer && clip.at <= frame && frame < clip.at+clip.frames { return .Some(clip.clone()) }
+    }
+    .None
+}
+
+priv fn level_after(cut: MediaCut) -> u64 {
+    let level: u64 = 1
+    for clip in cut.clips { level = std.num.max(level,clip.layer+1) }
+    level
+}
+
+priv fn even(n: u64) -> u64 { n-n%2 }
+
+/// Preserve the incoming display aspect ratio and use the even pixel grid
+/// required by Bloodshot's project renderer and H.264 delivery.
+priv fn placement(w: u64,h: u64,sw: u64,sh: u64,where_: u64) -> Vec<u64> fails { std.sys.IoError } {
+    if where_ > 4 || sw == 0 || sh == 0 || w < 2 || h < 2 {
+        fail std.sys.io(.Invalid,"Unsupported source dimensions or position")
+    }
+    let fraction = if where_ == 4 {1.0} else {0.34}
+    let k = fraction * std.num.min(w.to_f64()/sw.to_f64(),h.to_f64()/sh.to_f64())
+    let width = std.num.min(even(w),std.num.max(2,even((sw.to_f64()*k+1.0).to_u64())))
+    let height = std.num.min(even(h),std.num.max(2,even((sh.to_f64()*k+1.0).to_u64())))
+    let pad = even(std.num.min(w,h)/24)
+    let x = if where_ == 4 {even((w-width)/2)}
+        else if where_ == 1 || where_ == 2 {pad} else {even((w-width).saturating_sub(pad))}
+    let y = if where_ == 4 {even((h-height)/2)}
+        else if where_ == 0 || where_ == 1 {pad} else {even((h-height).saturating_sub(pad))}
+    [x,y,width,height]
+}
+
+// The UI's position 4 also covers oversized insets. Only an exact
+// canvas match qualifies for the direct layered ProRes path.
+priv fn canvas_fill(row:std.json.Cursor,w:u64,h:u64) -> bool fails {std.json.Bad} {
+    let .Some(rect)=row.opt_field("rect")? else {return true}
+    rect.index(0)?.as_u64()?==0 && rect.index(1)?.as_u64()?==0 &&
+        rect.index(2)?.as_u64()?==w && rect.index(3)?.as_u64()?==h
+}
+
+priv fn position_of(row: std.json.Cursor,w: u64,h: u64) -> u64 fails {std.json.Bad} {
+    let .Some(rect) = row.opt_field("rect")? else { return 4 }
+    let x=rect.index(0)?.as_u64()?
+    let y=rect.index(1)?.as_u64()?
+    if rect.index(2)?.as_u64()?>w/2 || rect.index(3)?.as_u64()?>h/2 {return 4}
+    if y<h/2 {if x<w/2 {1} else {0}} else if x<w/2 {2} else {3}
+}
+
+priv fn dimensions(rt:Runtime,path:str) -> (u64,u64)
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    if linked_path(path) {
+        let child=linked_child(path)?
+        return (child.width,child.height)
+    }
+    if !local_media(path,false) || !std.sys.Fs.exists(path)? {
+        fail std.sys.io(.Invalid,"Choose a local MP4, MOV, M4V or MKV movie")
+    }
+    let probe = invoke(rt,["probe",path.clone()])?
+    let first = std.json.Cursor.new(probe).field("sources")?.index(0)?
+    if !first.field("video")?.as_bool()? {fail std.sys.io(.Invalid,"No video stream found")}
+    let size=first.field("display_size")?
+    (size.index(0)?.as_u64()?,size.index(1)?.as_u64()?)
+}
+
+priv fn edit_position(rt:Runtime,info:MediaCut,clip:MediaClip,value:u64) -> str
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    if clip.layer==0 || !clip.video {fail std.sys.io(.Invalid,"Choose a picture overlay")}
+    let dims=dimensions(rt,clip.path)?
+    let rect=placement(info.width,info.height,dims.0,dims.1,value)?
+    "[{\"op\":\"set\",\"id\":${std.json.encode(clip.id)},\"fields\":{\"rect\":${std.json.encode(rect)}}}]"
+}
+
+/// Ask the native engine how many whole frames a source contributes at this
+/// particular timeline rate, including fractional rates and VFR material.
+priv fn insert_ops(rt:Runtime,v:Version,job:Job,layer:u64,at:u64) -> str
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    let info = v.info
+    let path = job.path.trim()
+    let next = job.seq
+    while occupied(v,next) {next+=1}
+    let src = "movie$next"
+    let id = if job.op=="nest" {"nest$next"} else {"shot$next"}
+    if job.op=="nest" {
+        return nest_ops(rt,path,src,id,at,info.rate,info.scale,info.width,info.height)?
+    }
+    if job.op=="bed" {
+        return bed_ops(rt,path,src,id,layer,at,info.frames,info.rate,info.scale)?
+    }
+    if job.op=="comp" {return comp_ops(rt,info,path,src,id,layer,at,job.value)?}
+    let dims=dimensions(rt,path)?
+    let temp=std.path.join(rt.dir,"import-${job.seq}.json")
+    let report=invoke(rt,["init",path.clone(),"--rate","${info.rate}/${info.scale}",
+        "--size","${info.width}x${info.height}","-o",temp])?
+    let frames=std.json.Cursor.new(report).field("frames")?.as_u64()?
+    let duration=if layer==0 {frames} else {std.num.min(frames,info.frames.saturating_sub(at))}
+    if duration==0 {fail std.sys.io(.Invalid,"Source is shorter than one project frame")}
+    let pos=if layer==0 {4u64} else {job.value}
+    let rect=placement(info.width,info.height,dims.0,dims.1,pos)?
+    let out="[{\"op\":\"media\",\"id\":\"$src\",\"path\":${std.json.encode(path)}},"
+    out.push("{\"op\":\"add\",\"clip\":{\"id\":\"$id\",\"src\":\"$src\",\"track\":$layer,")
+    out.push("\"at\":$at,\"in\":0,\"duration\":$duration,\"rect\":${std.json.encode(rect)}}}]")
+    move out
+}
+
+priv fn read_clip(row:std.json.Cursor, sources:std.json.Cursor, w:u64, h:u64, rate:u64, scale:u64) -> MediaClip
+    fails {std.json.Bad} {
+    let src = sources.field(row.field("src")?.as_str()?)?
+    let child = src.str_or("comp","")?
+    let path = if child=="" {src.field("path")?.as_str()?} else {child.clone()}
+    let audio = child=="" && src.bool_or("audio",false)?
+    let id=row.field("id")?.as_str()?
+    // A live child has already been checked against the parent's exact rate.
+    let source_frames=if child!="" {src.field("frames")?.as_u64()?}
+        else {source_capacity(src.str_or("seconds","")?,rate,scale)}
+    MediaClip {
+        id:id.clone(), path:move path, source_frames
+        layer: row.field("track")?.as_u64()?, at:row.field("at")?.as_u64()?
+        frames: row.field("duration")?.as_u64()?, offset:row.field("in")?.as_u64()?
+        audio, video:src.bool_or("video",false)? && row.bool_or("video",true)?
+        nested:child!="" || id.starts_with("nest"), gain:if audio {read_gain(row)?} else {0}
+        position:position_of(row,w,h)?, canvas_fill:canvas_fill(row,w,h)?
+    }
+}
+
+priv fn occupied(v:Version, n:u64) -> bool {
+    for name in v.names {
+        if name=="shot$n" || name=="nest$n" || name.starts_with("nest${n}_") {return true}
+    }
+    for key in v.sources {
+        if key=="movie$n" || key.starts_with("movie${n}_") ||
+            key=="bl_picture_movie$n" || key.starts_with("bl_picture_movie${n}_") {return true}
+    }
+    false
+}
+
+/// Native JSON preserves insertion order. Sort its clip metadata independently
+/// so splits, appends and imported sequences all resolve to one timeline order.
+priv fn order_clips(mut clips:Vec<MediaClip>) {
+    for i in 1..clips.len() {
+        let p=i
+        while p>0 {
+            let a=clips[p-1]
+            let b=clips[p]
+            if a.layer<b.layer || (a.layer==b.layer && a.at<=b.at) {break}
+            let tmp=a.clone()
+            clips[p-1]=b.clone()
+            clips[p]=move tmp
+            p-=1
+        }
+    }
+}
+
+priv fn pack_timeline(mut info:MediaCut) fails {std.sys.IoError} {
+    if info.clips.is_empty() {fail std.sys.io(.Invalid,"Empty timeline")}
+    order_clips(mut info.clips)
+    let pos:u64=0
+    let track:u64=0
+    let end:u64=0
+    for clip in info.clips {
+        if track!=clip.layer {track=clip.layer;end=0}
+        if clip.at<end || clip.frames==0 || clip.at>info.frames || clip.frames>info.frames-clip.at {
+            fail std.sys.io(.Invalid,"Invalid or overlapping clips on one layer")
+        }
+        end=clip.at+clip.frames
+        if clip.layer==0 {
+            if clip.at!=pos || !clip.video {fail std.sys.io(.Invalid,"Expected continuous picture on the base track")}
+            info.starts.push(clip.at)
+            info.offsets.push(clip.offset)
+            pos=end
+        }
+        if clip.audio && clip.gain>0 {info.audio=true}
+    }
+    if pos!=info.frames {fail std.sys.io(.Invalid,"Trim the upper layers before shortening the base track")}
+}

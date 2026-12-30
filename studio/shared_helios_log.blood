@@ -1,0 +1,112 @@
+namespace studio
+
+// Only a complete line from the pinned adapter advances the supervisor.
+// The digest identifies a quarantined candidate, never a publishable export.
+@derive(Copy)
+priv struct HeliosLog {
+    listening:bool=false,accepted:bool=false,authenticated:bool=false
+    waiting:u64=0,rendering:u64=0,checking:u64=0,hits:u64=0
+    closed:bool=false,held:bool=false,candidate:bool=false
+}
+
+priv fn helios_digest(s:str) -> bool {
+    pilot_digest(s) && s!="0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn helios_log(raw:str) -> Option<HeliosLog> {
+    let p=HeliosLog {}
+    if !raw.is_empty() && !raw.ends_with("\n") {return .None}
+    for line in raw.lines() {
+        if line.starts_with("mac_transport stage=listening ") {
+            if p.listening || p.authenticated {return .None}
+            p.listening=true
+        } else if line.starts_with("mac_transport stage=tcp_accepted ") {
+            if p.accepted || p.authenticated {return .None}
+            p.accepted=true
+        } else if line.starts_with("mac_transport stage=tls_authenticated ") {
+            if p.authenticated {return .None}
+            p.authenticated=true
+        } else if line.starts_with("C10 waiting ") {
+            if !p.authenticated || p.closed || p.waiting>=5 || p.checking!=p.hits ||
+                p.waiting!=p.rendering+p.hits || line!="C10 waiting ${p.waiting+1}" {return .None}
+            p.waiting+=1
+        } else if line.starts_with("C10 rendering ") {
+            if !p.authenticated || p.closed || p.rendering>=3 || p.waiting!=p.rendering+1 ||
+                line!="C10 rendering ${p.rendering+1}" {return .None}
+            p.rendering+=1
+        } else if line.starts_with("C10 cache request ") {
+            if p.closed || p.rendering!=3 || p.checking!=p.hits || p.hits>=2 || p.waiting!=p.hits+4 ||
+                line!="C10 cache request ${p.hits+4}" {return .None}
+            p.checking+=1
+        } else if line.starts_with("C10 hit sealed ") {
+            if p.closed || p.checking!=p.hits+1 || p.hits>=2 ||
+                line!="C10 hit sealed ${p.hits+4}" {return .None}
+            p.hits+=1
+        } else if line.starts_with("mac_transport stage=failed") || line.starts_with("refused ") ||
+            line.starts_with("mac_transport stage=shutdown_failed ") {return .None}
+        else if line.starts_with("mac_transport stage=shutdown_complete ") {
+            if !p.authenticated || p.closed {return .None}
+            p.closed=true
+        } else if line.starts_with("C10 held for review ") {
+            if !p.closed || p.held {return .None}
+            p.held=true
+        } else if line.starts_with("candidate_sha256=") {
+            let fields=line.split("=")
+            if !p.held || p.candidate || fields.len()!=2 || !helios_digest(fields[1]) {return .None}
+            p.candidate=true
+        }
+    }
+    .Some(p)
+}
+
+priv fn helios_progress(p:HeliosLog,sent:bool) -> str {
+    if p.closed {"Checking shutdown"}
+    else if p.checking!=p.hits {"Helios · checking RAM ${p.checking} of 2"}
+    else if p.hits>0 {"Helios · ${p.hits} verified RAM hits"}
+    else if p.rendering>0 {"Helios · NVENC ${p.rendering} of 3"}
+    else if sent {"Helios · review requested"}
+    else if p.authenticated && p.waiting==0 {"Helios · staging source"}
+    else if p.authenticated {HELIOS_READY}
+    else if p.accepted {"Authenticating Helios"}
+    else if p.listening {"Waiting for Helios"}
+    else {"Starting helper"}
+}
+
+priv fn helios_complete(raw:str,sent:bool) -> bool {
+    let .Some(p)=helios_log(raw) else {return false}
+    sent && p.authenticated && p.rendering==3 && p.hits==2 && p.closed && p.held && p.candidate
+}
+
+priv fn helios_missing(path:str) -> bool needs {std.sys.Fs} {
+    let _=std.sys.Fs.lstat(path) catch {std.sys.IoError {kind,..}=>return kind==.NotFound}
+    false
+}
+
+// Reserve this attempt even if the helper fails to launch. A second copy
+// cannot replace an existing receipt, replay a marker or trigger a retry.
+priv fn helios_reserve(path:str) -> Option<std.sys.Stat> needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.CreateNew) else {return .None}
+    let stamp:Option<std.sys.Stat>=try std.sys.Fs.stat_fd(fd)
+    if (try std.sys.Fs.close(move fd)).is_err() {return .None}
+    stamp
+}
+
+priv fn helios_same_log(path:str,stamp:std.sys.Stat) -> bool needs {std.sys.Fs} {
+    let .Ok(f)=try std.sys.Fs.lstat(path) else {return false}
+    f.kind==.File && f.dev==stamp.dev && f.inode==stamp.inode && f.inode_hi==stamp.inode_hi &&
+        f.nlink==1 && f.len<=65536
+}
+
+// No arbitrary paths, parameters or job data cross the child boundary.
+// The adapter takes only the one fixed, privately staged Clarity group.
+priv fn helios_marker(root:str,k:u64=1) -> bool needs {std.sys.Fs} {
+    if k==0 || k>5 {return false}
+    let .Ok(actual)=try std.sys.Fs.resolve(root) else {return false}
+    if actual!=root || !project_directory(root) {return false}
+    let dest=if k==1 {"$root/review"} else {"$root/review-$k"}
+    for i in 1..6u64 {
+        let path=if i==1 {"$root/review"} else {"$root/review-$i"}
+        if (i<k && !project_directory(path)) || (i>=k && !helios_missing(path)) {return false}
+    }
+    (try std.sys.Fs.create_dir(dest)).is_ok() && project_directory(dest)
+}

@@ -1,0 +1,114 @@
+namespace studio
+
+// The selected five frames from the second clip replace a target spanning
+// two shots. Match the exact monitor before and after crossing each edge.
+priv fn marked_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Three point edits",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" || s.project.name!="Bloodline Premiere" {return 3}
+    let mouse=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(read_local(".runtime/skyline-cut").trim()) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=96 || s.media.cut.clips.len()!=4 {return 4}
+    let base=std.json.encode(s.media.cut.clips)
+    let witnesses:Vec<str>=[]
+    let originals:Vec<Vec<u8>>=[]
+    let different=0u64
+    for f in [61u64,31,35,62,67] {
+        if !proof_step(mut s,mut sh,"media-scrub",f) {return 5}
+        originals.push(s.media.monitor.pixels.clone())
+        witnesses.push(std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)))
+    }
+    let actions=["media-select-insert","media-select-overwrite","media-select-above"]
+    let phrases=["Record insert","Record overwrite","Place on top"]
+    let labels=["exact","overwrite","above"]
+    for i in 0..3u64 {
+        let name=labels[i]
+        let total=if i==0 {101u64} else {96u64}
+        if s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+        if !proof_step(mut s,mut sh,"media-layer",0) {return 6}
+        media_action(mut s,mut sh,"media-selects",0)
+        for f in [31u64,35,62] {
+            if !proof_step(mut s,mut sh,"media-scrub",f) {return 7}
+            if f!=62 {media_action(mut s,mut sh,if f==31 {"media-select-in"} else {"media-select-out"},0)}
+        }
+        if i==0 {
+            media_action(mut s,mut sh,"media-select-record",10)
+            if !proof_step(mut s,mut sh,"media-scrub",66) {return 21}
+            media_action(mut s,mut sh,"media-select-record",11)
+            if !proof_step(mut s,mut sh,"media-select-record",12) || s.media.frame!=62 {return 22}
+            if record_target(s.media,5)!=.Some(62) {return 23}
+            draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+            if !sh.screenshot(".runtime/marked-actions.png") {return 8}
+        }
+        if !proof_step(mut s,mut sh,actions[i]) || s.media.frames!=total || s.media.frame!=62 {return 9}
+        media_action(mut s,mut sh,"media-selects",0)
+        if s.media.layer!=(if i==2 {2u64} else {0u64}) {return 10}
+        let manual=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        let structure=std.json.encode(s.media.cut.starts)
+        if !proof_step(mut s,mut sh,"media-undo") || base!=std.json.encode(s.media.cut.clips) {return 11}
+        for phrase in ["Select layer 0","Go to frame 31","Mark In","Go to frame 35","Mark Out","Go to frame 62"] {
+            if !select_command(mut s,mut sh,phrase,false) {return 12}
+        }
+        if i!=2 {
+            for phrase in ["Set record In","Go to frame 66","Set record Out","Go to record In","Go to record Out",
+                "Clear record marks","Go to frame 62","Set record In","Go to frame 12"] {
+                if !select_command(mut s,mut sh,phrase,false) {return 24}
+            }
+            if i==1 {
+                for phrase in ["Go to frame 66","Set record Out","Go to frame 12"] {
+                    if !select_command(mut s,mut sh,phrase,false) {return 25}
+                }
+            }
+            if selects_current(s.media).is_none() || record_target(s.media,5)!=.Some(62) || s.media.frame!=12 {return 26}
+        }
+        if !select_command(mut s,mut sh,phrases[i],true) || s.media.frames!=total || s.media.frame!=62 ||
+            structure!=std.json.encode(s.media.cut.starts) ||
+            manual!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 13}
+        let edited=std.json.encode(s.media.cut.clips)
+        media_action(mut s,mut sh,"media-director",0)
+        draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+        if !sh.screenshot(".runtime/$name.png") {return 14}
+        let frames=[61u64,62,66,67]
+        for k in 0..4u64 {
+            if !proof_step(mut s,mut sh,"media-scrub",frames[k]) {return 15}
+            let index=if i!=0 && k==3 {4u64} else {k}
+            let actual=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+            if actual!=witnesses[index] {
+                std.sys.Stdio.eprintln("$name monitor differs at f${frames[k]} · $actual · expected ${witnesses[index]}")
+                different+=1
+                let a=originals[index]
+                let b=s.media.monitor.pixels
+                if a.len()!=b.len() {return 16}
+                let drift=0u64
+                let max=0u64
+                let count=0u64
+                for byte in 0..a.len() {
+                    let left=a[byte].to_u64()
+                    let right=b[byte].to_u64()
+                    let d=if left>right {left-right} else {right-left}
+                    if d>0 {drift+=d;count+=1;max=std.num.max(max,d)}
+                }
+                std.sys.Stdio.eprintln("Monitor · $count differing of ${a.len()} bytes · max $max · absolute sum $drift")
+            }
+        }
+        if !select_command(mut s,mut sh,"Save cut",true) || !put_local(".runtime/$name-cut",s.media.saved) {return 17}
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+        if !proof_step(mut s,mut sh,"media-open") || edited!=std.json.encode(s.media.cut.clips) {return 18}
+        let output=if i==2 {"Export MP4"} else {"Export ProRes"}
+        if !select_command(mut s,mut sh,output,true) || !put_local(".runtime/$name-movie",s.media.saved) {return 19}
+        if !select_command(mut s,mut sh,"Undo",true) || base!=std.json.encode(s.media.cut.clips) {return 20}
+        if i!=2 && s.media.frame!=12 {return 27}
+        if different>0 {return 16}
+        std.sys.Stdio.eprintln("PASS $name · manual + Local · f61/62/66/67 monitor · $total frames · reopen, export and undo")
+    }
+    0
+}

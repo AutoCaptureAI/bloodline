@@ -1,0 +1,111 @@
+namespace dispatch
+
+/// One exact capability offer. Only used *after* the endpoint independently
+/// verifies TLS identity, expiry, usage, possession, revocation and user pins.
+/// Values are budgets, never trusted evidence of actual resource availability.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct Hello {
+    pub client:str
+    pub peer:str
+    pub session:str
+    pub build:str
+    pub dependencies:str
+    pub width:u64=640
+    pub max_frames:u64=24
+    pub threads:u64=4
+    pub memory_mib:u64=2048
+    pub vram_mib:u64=2048
+    pub disk_mib:u64=512
+    pub wall_ms:u64=30000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Challenge {
+    version:u64,kind:str,offer:Hello,contract:str,engine:str,film_sha256:str
+    base_sha256:str,assets_sha256:str,profile:Profile,backend:str
+}
+
+priv fn fits(h:Hello) -> bool {
+    valid_hash(h.client) && valid_hash(h.peer) && valid_hash(h.session) &&
+    h.client!=h.peer && h.peer!=h.session && h.client!=h.session &&
+    valid_hash(h.build) && valid_hash(h.dependencies) && h.build!=h.dependencies &&
+    (h.width==640 || h.width==1280) && h.max_frames>0 && h.max_frames<=24 &&
+    h.threads>0 && h.threads<=24 && h.memory_mib>=512 && h.memory_mib<=16384 &&
+    h.vram_mib>=512 && h.vram_mib<=8192 && h.disk_mib>=128 && h.disk_mib<=2048 &&
+    h.wall_ms>=100 && h.wall_ms<=120000
+}
+
+priv fn challenge(h:Hello,kind:str) -> Option<str> {
+    if !fits(h) {return .None}
+    .Some(std.json.encode(Challenge {version:2,kind:kind.clone(),offer:h.clone(),
+        contract:"premiere-preview",engine:ENGINE,film_sha256:FILM,base_sha256:BASE,
+        assets_sha256:ASSETS,profile:profile(h.width),backend:"wgpu-vulkan"}))
+}
+
+/// 32 random bytes from the platform encoded as lowercase hex in session.
+pub fn hello(h:Hello) -> Option<str> {challenge(h,"hello")}
+
+/// Echo exactly or terminate. A peer cannot silently reduce image quality.
+pub fn ready(h:Hello) -> Option<str> {challenge(h,"ready")}
+
+/// Windows side. Compare against local pins, permitted budgets, actual builds
+/// and authenticated peer data before replying. Do not accept arbitrary offers.
+pub fn read_hello(raw:str) -> Option<Hello> {
+    if !plain(raw,4096) {return .None}
+    let .Ok(message)=try std.json.decode<Challenge>(raw) else {return .None}
+    let .Some(expected)=hello(message.offer) else {return .None}
+    if expected!=raw {return .None}
+    .Some(message.offer.clone())
+}
+
+/// Checks the negotiated fields only. Still require independent evidence of
+/// quality parity and actual backend before authorizing or publishing work.
+pub fn allowed(h:Hello,raw:str) -> bool {
+    if !fits(h) {return false}
+    let .Some(t)=ticket(raw) else {return false}
+    t.session==h.session && t.peer==h.peer && t.build==h.build &&
+    t.dependencies==h.dependencies && t.width==h.width && t.count<=h.max_frames &&
+    t.backend=="wgpu-vulkan"
+}
+
+pub fn ticket(raw:str) -> Option<Ticket> {
+    let .Some(r)=parse(raw) else {return .None}
+    .Some(r.ticket.clone())
+}
+
+@derive(std.Json)
+priv struct Status {
+    version:u64,kind:str,request_sha256:str
+}
+
+/// Regenerate and compare exact bytes to the locally expected response.
+/// No free-form remote message ever reaches an argument, UI action or path.
+pub fn control(raw:str,kind:str) -> Option<str> {
+    if kind!="accepted" && kind!="cancel" && kind!="cancelled" &&
+        kind!="rejected" && kind!="failed" && kind!="end" {return .None}
+    if !validate(raw) {return .None}
+    .Some(std.json.encode(Status {version:2,kind:kind.clone(),request_sha256:digest(raw)}))
+}
+
+/// Length counted in bytes of canonical UTF-8 following this four-byte header.
+/// The receiving side must validate the control independently after decoding.
+pub fn frame(raw:str) -> Option<Vec<u8>> {
+    if !plain(raw,8192) {return .None}
+    if raw.len()>4096 && !raw.starts_with(r#"{"version":2,"kind":"complete","#) {return .None}
+    let b=std.bytes.Bytes.with_capacity(raw.len()+4)
+    b.push_u32_be(raw.len().to_u32())
+    b.push_str(raw)
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+/// Reject oversized length before allocating or invoking read_exact. Bulk
+/// pictures follow a complete receipt, with no peer-selected chunk sizes.
+pub fn payload_size(header:[u8],result:bool=false) -> Option<u64> {
+    if header.len()!=4 {return .None}
+    let n=0u64
+    for i in 0..4u64 {n=n*256+header[i].to_u64()}
+    if n==0 || n>8192 || (!result && n>4096) {return .None}
+    .Some(n)
+}

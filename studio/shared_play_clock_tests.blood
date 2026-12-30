@@ -1,0 +1,62 @@
+namespace studio
+
+priv fn playing_fixture() -> Studio {
+    let s=clarity_fixture()
+    s.media.playing=true
+    s.media.sound.muted=true
+    s.media.started=1000
+    s.media.base=1620
+    s.media.frame=1620
+    s.media.seen=1620
+    s.shared=maximum_lane(1000)
+    s.shared.load.power_known=true
+    s.shared.footage=FootageCache {id:s.media.id,rev:1,session:s.shared.session,items:[FootageFrame {at:1621,rgba:[1u8]}]}
+    move s
+}
+
+test "resident next-frame wake follows rational 24fps transport without drift or spinning" {
+    let s=playing_fixture()
+    let m=Mouse {}
+    for frame in 0..96u64 {
+        let boundary=(1000*(frame+1)+23)/24
+        let due=1000+boundary
+        s.shared.sample_at=due+500
+        s.media.frame=1620+frame
+        s.media.seen=s.media.frame
+        s.shared.footage.items[0].at=s.media.frame+1
+        assert stock_wait(s,m,due-1)==7 && monitor_wait(s,m,due-12)==7
+        for left in 1..8u64 {assert monitor_wait(s,m,due-left)==left}
+        assert monitor_wait(s,m,due)==1 && monitor_wait(s,m,due+2)==1
+        assert (boundary-1)*24/1000==frame && boundary*24/1000==frame+1
+    }
+}
+
+test "cache wake never mutates audio and falls back on preparing, stale, miss, pressure or pause" {
+    for fault in 0..17u64 {
+        let s=playing_fixture()
+        let m=Mouse {}
+        s.media.sound.muted=false
+        s.media.sound.mix="ready"
+        s.media.sound.active=true
+        assert monitor_wait(s,m,1041)==1
+        if fault==0 {s.media.sound.mix="preparing"}
+        if fault==1 {s.media.sound.mix="cold"}
+        if fault==2 {s.shared.footage.rev+=1}
+        if fault==3 {s.shared.footage.session+=1}
+        if fault==4 {s.shared.footage.blocked=true}
+        if fault==5 {s.shared.footage.items.clear()}
+        if fault==6 {s.shared.load.battery=true}
+        if fault==7 {s.shared.load.thermal=1}
+        if fault==8 {s.shared.paused=true}
+        if fault==9 {s.shared.enabled=false}
+        if fault==10 {s.shared.suspended=true}
+        if fault==11 {s.media.source_view.open=true}
+        if fault==12 {s.media.prime_record=true}
+        if fault==13 {s.media.cut.scale=1001}
+        if fault==14 {s.media.need=true}
+        if fault==15 {s.media.busy=true}
+        if fault==16 {s.shared.revoked=true}
+        assert monitor_wait(s,m,1041)==stock_wait(s,m,1041)
+        assert s.media.sound.active && !s.media.sound.muted && s.media.frame==1620
+    }
+}

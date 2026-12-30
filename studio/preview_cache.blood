@@ -1,0 +1,172 @@
+namespace studio
+
+// Closed paths only. No receipt or manifest field is a filename.
+priv const PREVIEW_INDEX: str = ".runtime/preview.manifest"
+priv const PREVIEW_RECEIPT: str = ".runtime/.receipts/preview"
+priv const PREVIEW_INDEX_LIMIT: u64 = 2097152
+
+@derive(std.Json)
+priv struct PreviewStamp { slot:u64, len:u64, time:i64, inode:u64 }
+
+@derive(std.Json)
+priv struct PreviewReceipt { id:u64, files:Vec<PreviewStamp> }
+
+priv fn preview_stamp(path:str, slot:u64) -> Option<PreviewStamp> needs {std.sys.Fs} {
+    let info=std.sys.Fs.lstat(path) catch {std.sys.IoError {..} => return .None}
+    if !(info.kind is .File) || info.len==0 {return .None}
+    .Some(PreviewStamp {slot, len:info.len, time:info.modified.ns, inode:info.inode})
+}
+
+priv fn preview_text(path:str, limit:u64) -> Option<str> needs {std.sys.Fs} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,limit) catch {std.sys.IoError {..} => return .None}
+    let text=bytes.to_str() catch {std.Malformed {..} => return .None}
+    .Some(move text)
+}
+
+
+priv fn preview_inputs(mode:str="cpu",worker:str=ACTIVE_WORKER,film:str=ACTIVE_FILM) -> Option<str> needs {std.sys.Fs} {
+    for dir in [".engine", ".engine/target", "dist", "assets", "assets/film"] {
+        if !project_directory(dir) {return .None}
+    }
+    let names:Vec<str> = []
+    let assets=std.sys.Fs.list("assets/film") catch {std.sys.IoError {..} => return .None}
+    if assets.len()>512 {return .None}
+    for item in assets {
+        if item.name=="premiere" {
+            if !project_directory("assets/film/premiere") {return .None}
+            let plates=std.sys.Fs.list("assets/film/premiere") catch {std.sys.IoError {..} => return .None}
+            if assets.len()+plates.len()>513 {return .None}
+            for plate in plates {
+                if !(plate.kind is .File) {return .None}
+                names.push("premiere/${plate.name}")
+            }
+            continue
+        }
+        if !(item.kind is .File) {return .None}
+        names.push(item.name.clone())
+    }
+    names.sort()
+    let stamps:Vec<PreviewStamp> = [
+        preview_stamp(film,0)?,
+        preview_stamp(worker,1)?
+    ]
+    for i in 0..names.len() {
+        let name=names[i]
+        stamps.push(preview_stamp("assets/film/$name",i+2)?)
+    }
+    let files=std.json.encode(names)
+    let metadata=std.json.encode(stamps)
+    // Preserve the original CPU manifest. A driver runtime installation or
+    // replacement must also invalidate an Auto preview made with a fallback.
+    if mode=="cpu" {return .Some("$files $metadata")}
+    if mode!="auto" {return .None}
+    .Some("$files $metadata auto MetalRT")
+}
+
+priv fn preview_device(inputs:str,mode:str,id:u64,traced:bool) -> Option<str> needs {std.sys.Fs} {
+    let proof=trace_proof(id)
+    if proof.is_empty() && (std.sys.Fs.exists(".runtime/$id.device") ?? true) {return .None}
+    if mode=="cpu" {
+        if proof.starts_with("GPU") {return .None}
+        return .Some(inputs.clone())
+    }
+    if mode!="auto" || (traced && proof.is_empty()) {return .None}
+    let evidence=std.json.encode(proof)
+    .Some("$inputs $evidence")
+}
+
+// Rebuild the worker receipt rather than trusting filenames or slot counts
+// in it. Match canonical bytes and the active receipt after the final stat.
+priv fn preview_proof(id:u64, frames:u64,width:u64,lease:str=PREVIEW_RECEIPT) -> Option<str> needs {std.sys.Fs} {
+    if (width!=640 && width!=1280) || id==0 || frames==0 || frames>1800 {return .None}
+    let base=".runtime/$id"
+    if !project_directory(".runtime") || !project_directory(".runtime/.receipts") ||
+        !project_directory(base) {return .None}
+    let audio=preview_stamp("$base.wav",2)?
+    if audio.len!=44+frames*8000 {return .None}
+    let files:Vec<PreviewStamp> = [move audio]
+    if std.sys.Fs.exists("$base.device") ?? true {
+        files.push(preview_stamp("$base.device",7)?)
+    }
+    for i in 0..frames {
+        let frame=preview_stamp("$base/$i.bgra",100+i)?
+        if frame.len!=width*(width*9/16)*4 {return .None}
+        files.push(move frame)
+    }
+    let expected=std.json.encode(PreviewReceipt {id,files})
+    if preview_text(lease,262144)? != expected {return .None}
+    .Some(move expected)
+}
+
+priv fn save_preview_index(p:Project,id:u64,before:str,peaks:Vec<f32>,mode:str="cpu",width:u64=640) -> bool needs {std.sys.Fs} {
+    if before.is_empty() || !valid_project(p) {return false}
+    let .Some(current)=preview_inputs(mode) else {return false}
+    if current!=before {return false}
+    let .Some(inputs)=preview_device(current,mode,id,contains_3d(p)) else {return false}
+    let .Some(receipt)=preview_proof(id,total(p),width) else {return false}
+    let pcm:Vec<u64> = []
+    if peaks.len()==total(p) {
+        for v in peaks {pcm.push((std.num.clamp(v,0.0,1.0)*32768.0+0.5).to_u64())}
+    }
+    let project=std.json.encode(p)
+    let waveform_data=std.json.encode(pcm)
+    let index="Bloodline preview 2 $width\n$id\n$project\n$inputs\n$receipt\n$waveform_data"
+    index.len()<=PREVIEW_INDEX_LIMIT && put_local(PREVIEW_INDEX,index)
+}
+
+/// Headless conform callers pass the exact project used to submit the preview.
+pub fn remember_preview(project:Project,id:u64,mode:str="cpu",width:u64=640) -> bool needs {std.sys.Fs} {
+    let .Some(inputs)=preview_inputs(mode) else {return false}
+    if id==0 || !project_directory(".runtime") {return false}
+    save_preview_index(project,id,inputs,waveform(".runtime/$id.wav"),mode,width)
+}
+
+pub fn restore_preview(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if restore_from_worker(mut s,ACTIVE_WORKER) {return true}
+    // An installed sibling release may have prepared this same Draft take
+    // at a higher sample count. Compare the full original receipt, including
+    // that specific worker, without changing any of the current build's stamps.
+    let name="worker"
+    let standard="dist/$name"
+    let original="bloodline"
+    let film=".engine/target/$original"
+    if ACTIVE_FILM!=film && restore_from_worker(mut s,"dist/worker-windows.exe",film) {return true}
+    if s.preview_width!=640 || ACTIVE_WORKER==standard {return false}
+    restore_from_worker(mut s,standard,film)
+}
+
+priv fn restore_from_worker(mut s:Studio,worker:str,film:str=ACTIVE_FILM) -> bool needs {std.sys.Fs} {
+    if s.batch.id!=0 || s.preview_id!=0 || !s.worker || s.project.shots.is_empty() ||
+        !project_directory(".runtime") {return false}
+    let .Some(index)=preview_text(PREVIEW_INDEX,PREVIEW_INDEX_LIMIT) else {return false}
+    let lines=std.text.splitn(index,"\n",6)
+    if lines.len()!=6 || lines[0]!="Bloodline preview 2 ${s.preview_width}" || lines[1].len()>20 {return false}
+    let id=std.num.parse_u64(lines[1]) ?? 0
+    if id==0 || "$id"!=lines[1] || lines[2]!=std.json.encode(s.project) {return false}
+    let .Some(current)=preview_inputs(s.trace_mode,worker,film) else {return false}
+    let .Some(inputs)=preview_device(current,s.trace_mode,id,contains_3d(s.project)) else {return false}
+    if inputs!=lines[3] || lines[5].len()>16384 {return false}
+    let pcm=std.json.decode<Vec<u64>>(lines[5]) catch {std.json.Bad {..} => return false}
+    let frames=total(s.project)
+    if !pcm.is_empty() && pcm.len()!=frames {return false}
+    let peaks:Vec<f32> = []
+    for v in pcm {
+        if v>32768 {return false}
+        peaks.push(v.to_f32()/32768.0)
+    }
+    let .Some(receipt)=preview_proof(id,frames,s.preview_width) else {return false}
+    if receipt!=lines[4] {return false}
+    // Publish only after every check. Leave verification and still jobs alone.
+    s.patch=PreviewPatch {}
+    s.preview_id=id
+    s.preview_first=0
+    s.preview_count=0
+    if !peaks.is_empty() {s.peaks=move peaks}
+    s.strip_slot=0
+    s.strip_preview=id
+    s.cached_frames=0
+    s.frame_error=""
+    s.need_frame=true
+    s.dirty=true
+    true
+}

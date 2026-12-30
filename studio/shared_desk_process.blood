@@ -1,0 +1,229 @@
+namespace studio
+
+// Only local commands enter the queue. The helper gets dimensions and a
+// bounded RGBA plane over stdin. No paths, projects or audio cross the wire.
+pub struct DeskCommand {
+    owner:u64,kind:str
+    automatic:bool=false
+    id:u64=0,revision:u64=0,frame:u64=0,generation:u64=0
+    w:u64=0,h:u64=0,pixels:Vec<u8>=[]
+}
+pub struct DeskEvent {
+    owner:u64,kind:str,text:str=""
+    id:u64=0,revision:u64=0,frame:u64=0,generation:u64=0
+    values:Vec<u64>=[]
+}
+
+priv fn desk_message(events:std.sync.Channel<DeskEvent>,id:u64,kind:str,text:str) -> bool {
+    events.try_send(DeskEvent {owner:id,kind:kind.clone(),text:text.clone()}) is .Ok
+}
+priv fn desk_synthetic(owner:u64) -> DeskCommand {
+    // Black, white, red and one transparent pixel. Opaque Y = 0+255+54.
+    DeskCommand {owner,kind:"test",w:2,h:2,pixels:[0,0,0,255,255,255,255,255,255,0,0,255,20,40,60,0]}
+}
+priv fn desk_reply(id:u64,line:str,cmd:DeskCommand) -> Option<DeskEvent> {
+    if id==0 || cmd.owner!=id || line.len()>320 || !line.ends_with("\n") {return .None}
+    let text=line.trim()
+    if "$text\n"!=line {return .None}
+    let parts=text.split(",")
+    let stats=cmd.kind=="poll"
+    if (stats && (parts.len()!=5 || parts[0]!="STATS")) ||
+        (!stats && (parts.len()!=10 || parts[0]!="LEVELS" || (cmd.kind!="test" && cmd.kind!="frame"))) {return .None}
+    let a:Vec<u64>=[]
+    for i in 1..parts.len() {
+        let n=std.num.parse_u64(parts[i]) ?? 1000000000u64
+        if n>=1000000000 || "$n"!=parts[i] {return .None}
+        a.push(n)
+    }
+    if stats {
+        if a[0]>101 || a[1]>101 || a[2]>a[3] || a[3]<1024 || a[3]>1048576 {return .None}
+        return .Some(DeskEvent {owner:id,kind:"stats",values:move a})
+    }
+    if cmd.w==0 || cmd.h==0 || cmd.w>960 || cmd.h>540 || a[0]>cmd.w*cmd.h ||
+       a[1]>a[0]*255 || a[2]+a[3]>a[0] || a[4]>a[0] || a[5]>a[0] ||
+       a[6]>a[7] || a[7]>255 || a[8]>1 || a[1]<a[6]*a[0] || a[1]>a[7]*a[0] {return .None}
+    if cmd.kind=="test" && (a[0]!=3 || a[1]!=309 || a[2]!=1 || a[3]!=1 ||
+       a[4]!=2 || a[5]!=2 || a[6]!=0 || a[7]!=255) {return .None}
+    .Some(DeskEvent {owner:id,kind:cmd.kind.clone(),id:cmd.id,revision:cmd.revision,frame:cmd.frame,
+        generation:cmd.generation,values:move a})
+}
+priv fn desk_record(log:str) -> str needs {std.sys.Fs} {
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(log,32768) else {return ""}
+    data.to_str() ?? ""
+}
+priv fn desk_end(log:str) -> str {
+    if log.contains("stage=auth_failed ") || log.contains("stage=peer_pin_rejected ") {return "Authentication failed"}
+    if log.contains("desk_error Error.Expired") {return "Session expired"}
+    if log.contains("desk_error Error.BadPin") {return "Check pairing identity"}
+    if log.contains("desk_error Error.Disabled") {return "PC helper disabled"}
+    if log.contains("desk_error Error.Rejected") {return "PC result rejected"}
+    let accepted=log.contains("stage=tcp_accepted ")
+    let verified=log.contains("stage=tls_authenticated ")
+    let listening=log.contains("stage=listening ")
+    if log.contains("stage=peer_route_rejected ") || log.contains("stage=duplicate_peer_check ") {
+        return "Authentication failed"
+    }
+    if log.contains("stage=route_rejected ") {
+        // Only the local route gate before identity lookup, or loss of a
+        // verified path. A wrong incoming address also emits route_rejected.
+        if (!listening && !accepted && !log.contains("stage=identity_wait ")) ||
+            (verified && !log.contains("desk_error Error.Unapproved")) {return "Home LAN unavailable"}
+        return "Check home Wi-Fi"
+    }
+    if log.contains("desk_error Error.Unapproved") {return "Check home Wi-Fi"}
+    if log.contains("stage=lease_expired ") {
+        // Sleep invalidates the transport lease. A fresh helper rechecks
+        // both certificates, the validity window and the local interface.
+        if verified || (listening && !accepted) {return "Session ended"}
+        return "Session expired"
+    }
+    // macOS can retain the address briefly after an orderly close. Only
+    // pre-listen EADDRINUSE is eligible. Never share or take over a port.
+    if log.contains("stage=setup_failed ") && !log.contains("stage=listening ") &&
+        !log.contains("stage=tcp_accepted ") && log.contains("Listener refused, state 3 domain 1 code 48.\n") {
+        return "PC port busy"
+    }
+    if log.contains("stage=idle_timeout ") && listening && !accepted {return "No PC answered"}
+    if log.contains("stage=peer_lost ") && verified {return "Link lost"}
+    if accepted && !verified {return "Check Keychain or pairing"}
+    "Connection ended"
+}
+priv fn desk_line(mut child:std.sys.IoChild,until:u64,queue:std.sync.Channel<DeskCommand>,
+    reports:std.sync.Channel<DeskEvent>,owner:u64,log:str,initial:bool,closing:bool,compute:bool=false) -> Option<str>
+    needs {std.sys.Fs} {
+    let buf=std.bytes.Bytes.new()
+    let last=""
+    let next=0u64
+    while now_ms()<until && buf.len()<320 {
+        if !closing && (queue.is_closed() || reports.is_closed() || ((initial || compute) && queue.len()!=0)) {return .None}
+        if initial && now_ms()>=next {
+            next=now_ms()+120
+            let record=desk_record(log)
+            let hint=if record.contains("stage=tls_authenticated ") {"Verifying PC"}
+                else if record.contains("stage=tcp_accepted ") {"Keychain · Allow once"}
+                else if record.contains("stage=listening ") {"Waiting for Helios"} else {"Starting secure link"}
+            if hint!=last {
+                last=hint.clone()
+                if !desk_message(reports,owner,"state",hint) {return .None}
+            }
+        }
+        let n=child.read_stdout_within(mut buf,40000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            std.sys.IoError {..}=>return .None
+        }
+        if n==0 || buf.len()>320 {return .None}
+        if buf.view_of()[buf.len()-1]==10 {
+            let .Ok(t)=try buf.to_str() else {return .None}
+            return .Some(move t)
+        }
+    }
+    .None
+}
+
+priv fn desk_run(owner:u64,queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>,quiet:bool,automatic:bool)
+    -> str needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    let root=std.sys.Fs.resolve(".") ?? ""
+    if DESK_ROOT.is_empty() || DESK_IMAGE.is_empty() {return "PC helper disabled"}
+    if root!=DESK_ROOT || owner==0 || !project_directory(".runtime") {return "Check app location"}
+    let path="$root/dist/Bloodline Helios Link"
+    let log=".runtime/desk-$owner-${now_ms()}.log"
+    if (std.sys.Fs.resolve(path) ?? "")!=path || !helios_missing(log) {return "Missing PC helper"}
+    let .Some(image)=pilot_stamp(path,1) else {return "Missing PC helper"}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(path,8000000) else {return "Missing PC helper"}
+    if DESK_IMAGE.is_empty() || dispatch.digest(data.view_of())!=DESK_IMAGE {return "PC helper changed"}
+    let cmd=std.sys.command(path)
+    cmd.cwd=root.clone()
+    cmd.args=["--desk"]
+    let env:Vec<str>=["HOME=$root/../.state/home","BLOOD_THREADS=3",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin","TMPDIR=$root/../.state/tmp/"]
+    if quiet {env.push("BLOODLINE_NO_PROMPTS=1")}
+    cmd.env=.Some(move env)
+    if automatic && pc_read()!=.Some(true) {return "Check Auto connect"}
+    let .Some(mark)=helios_reserve(log) else {return "Cannot record PC status"}
+    if queue.is_closed() || reports.is_closed() || queue.len()!=0 || !pilot_same(image,path,1) ||
+        !helios_same_log(log,mark) {return "Cancelled"}
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,
+        stderr:.File {path:log.clone(),append:true},own_group:true,reset_sigpipe:true}) catch {
+            std.sys.IoError {..}=>return "Could not launch helper"}
+    let ok=desk_pump(mut child,owner,queue,reports,log)
+    if !ok {
+        std.sys.IoChild.abort(move child)
+        let record=desk_record(log)
+        let reason=desk_end(record)
+        // Retain all connection and rejection evidence. Empty waits would
+        // otherwise add hundreds of new log files per day with the PC off.
+        if automatic && (reason=="No PC answered" || reason=="Home LAN unavailable") &&
+            !record.contains("stage=tcp_accepted ") && helios_same_log(log,mark) {
+            std.sys.Fs.remove(log) ?? ()
+        }
+        return reason
+    }
+    let .Ok(exit)=try std.sys.IoChild.close_exit(move child) else {return "Connection ended"}
+    if exit!=(std.sys.Exit.Code {code:0u8}) {return "Connection ended"}
+    "Disconnected"
+}
+
+priv fn desk_pump(mut child:std.sys.IoChild,owner:u64,queue:std.sync.Channel<DeskCommand>,
+    reports:std.sync.Channel<DeskEvent>,log:str) -> bool needs {std.sys.Clock,std.sys.Fs} {
+    if (try child.write_all("Desk1-PC")) is .Err {return false}
+    let .Some(first)=desk_line(mut child,now_ms()+194000,queue,reports,owner,log,true,false) else {return false}
+    let .Some(stats)=desk_reply(owner,first,DeskCommand {owner,kind:"poll"}) else {return false}
+    if reports.try_send(move stats) is .Err {return false}
+    let next=now_ms()+2000
+    loop {
+        let task=DeskCommand {owner,kind:"poll"}
+        if queue.is_closed() || reports.is_closed() {task.kind="close"}
+        else if queue.try_recv() is .Ok(job) {
+            if job.owner!=owner {return false}
+            task=move job
+        } else if now_ms()<next {
+            std.sys.Clock.sleep(std.time.Duration {ns:20000000})
+            continue
+        }
+        let closing=task.kind=="close"
+        if task.kind=="compute" {
+            if task.id==0 || task.owner!=owner || !task.pixels.is_empty() || queue.len()!=0 {return false}
+            let ticket=std.bytes.Bytes.new()
+            ticket.push_u32_be(0)
+            ticket.push_u32_be(2)
+            ticket.push_u64_be(task.id)
+            if (try child.write_all(ticket.view_of())) is .Err {return false}
+            let .Some(answer)=desk_line(mut child,now_ms()+1180000,queue,reports,owner,log,false,false,true) else {return false}
+            let .Some(done)=compute_ack(owner,task.id,answer) else {return false}
+            if reports.try_send(move done) is .Err {return false}
+            next=0
+            continue
+        }
+        if !closing && task.kind!="poll" {
+            if (task.kind!="test" && task.kind!="frame") || task.w==0 || task.h==0 || task.w>960 || task.h>540 ||
+                task.pixels.len()!=4*task.w*task.h {return false}
+        }
+        let header=std.bytes.Bytes.new()
+        header.push_u32_be(task.w.to_u32())
+        header.push_u32_be(if closing {1u32} else {task.h.to_u32()})
+        if (try child.write_all(header.view_of())) is .Err {return false}
+        if !task.pixels.is_empty() && (try child.write_all(task.pixels.view_of())) is .Err {return false}
+        let .Some(raw)=desk_line(mut child,now_ms()+12500,queue,reports,owner,log,false,closing) else {return false}
+        if closing {return raw=="CLOSED\n"}
+        let .Some(event)=desk_reply(owner,raw,task) else {return false}
+        if reports.try_send(move event) is .Err {return false}
+        if task.kind=="poll" {next=now_ms()+2000}
+    }
+}
+
+priv fn compute_ack(owner:u64,id:u64,line:str) -> Option<DeskEvent> {
+    if owner==0 || id==0 || (line!="JOB,$id,1\n" && line!="JOB,$id,0\n") {return .None}
+    .Some(DeskEvent {owner,id,kind:"compute",text:if line=="JOB,$id,1\n" {"checked"} else {"refused"}})
+}
+
+priv fn desk_worker(caller:u64,queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>,quiet:bool=false)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    defer reports.close()
+    if std.perf.thread_id()==caller {return}
+    while !queue.is_closed() {
+        let .Ok(job)=try queue.recv() else {return}
+        if job.kind!="connect" || job.owner==0 {continue}
+        let result=desk_run(job.owner,queue,reports,quiet,job.automatic)
+        if !desk_message(reports,job.owner,"end",result) {return}
+    }
+}

@@ -1,0 +1,148 @@
+namespace setup
+
+// Compare linear radiance before any display grade. Compare each shot
+// independently so a black or clipped exposure cannot hide in an average.
+@derive(std.Json)
+priv struct OpticalReadings {
+    source:str
+    platform:u8
+    pixels:Vec<f32>
+}
+
+priv fn optical_source() -> (str,str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let text=read("compatibility/windows/bloodline_reference_probe.blood")?
+    text.push("\n")
+    text.push(read("compatibility/windows/bloodline_cryo_probe.blood")?)
+    text=text.replace("\r\n","\n")
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str(SHOT)
+    bytes.push_str(text)
+    let hash=std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    require(text.split("@FILM_HASH@").len()==2,"Missing optical fixture identifier")?
+    (text.replace("@FILM_HASH@",hash),move hash)
+}
+
+priv fn optical_read(raw:str,hash:str) -> OpticalReadings fails {Problem} {
+    require(raw.len()<=1_048_576,"Optical reference exceeds 1 MiB")?
+    let result=std.json.decode<OpticalReadings>(raw) catch {
+        std.json.Bad {..} => fail Problem {detail:"Expected the JSON output of the optical fixture"}
+    }
+    require(result.source==hash,"These readings came from a different version of the test film")?
+    require(result.pixels.len()==24576,"Expected eight 32 × 32 RGB exposures")?
+    for x in result.pixels {require(std.f32.is_finite(x) && x>=0.0,"Invalid linear radiance")?}
+    move result
+}
+
+priv fn optical_delta(a:[f32],b:[f32],index:u64) -> (f32,f32) fails {Problem} {
+    require(index<8 && a.len()==24576 && b.len()==24576,"Missing optical exposure")?
+    let avg=0.0f32
+    let worst=0.0f32
+    let start=index*3072
+    for i in start..start+3072 {
+        let d=std.f32.abs(a[i]-b[i])
+        require(std.f32.is_finite(d),"Non-finite difference")?
+        avg+=d
+        worst=std.num.max(worst,d)
+    }
+    (avg/3072.0,worst)
+}
+
+priv fn optical_controls(a:[f32]) fails {Problem} {
+    require(a.len()==24576,"Missing optical controls")?
+    let center=3u64*(16*32+16)
+    require(a[center]>1.0 && a[3072+center]==0.0,"HDR source or holdout missing")?
+    require(a[6144+center]>0.5,"Solid slab blocked the source")?
+    for i in [2u64,4u64,5u64,6u64] {
+        let sum=0.0f32
+        for k in 0..3072 {sum+=std.f32.abs(a[i*3072+k]-a[(i+1)*3072+k])}
+        require(sum>0.1,"Optical exposures $i and ${i+1} look identical")?
+    }
+}
+
+priv fn optical_report(a:[f32],b:[f32],strict:bool) needs {std.sys.Stdio} fails {Problem} {
+    let shots=["HDR emitter","Holdout","Clear glass","Rough glass","Cold jet","Frost","Peeling frost","Motion"]
+    let ok=true
+    for i in 0..8 {
+        let d=optical_delta(a,b,i)?
+        log("${shots[i]} · mean ${d.0} · peak ${d.1}")
+        if strict {
+            // Glass uses stochastic transport. The other six probes have
+            // tight per-channel tolerances on the Windows reference host.
+            let glass=i==2 || i==3
+            let avg=if glass {0.0005f32} else {0.00005f32}
+            let peak=if glass {0.10f32} else {0.01f32}
+            if d.0>avg || d.1>peak {ok=false}
+        }
+    }
+    require(ok,"GPU exposures diverged from the Windows CPU reference")?
+}
+
+priv fn optics(reference:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env}
+    fails {Problem,std.sys.IoError} {
+    let (src,hash)=optical_source()?
+    let external:Vec<f32>=[]
+    if !reference.is_empty() {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(reference,1_048_576)?
+        let r=optical_read(data.to_str() ?? "",hash)?
+        require(r.platform==1,"This is not a macOS reference")?
+        optical_controls(r.pixels)?
+        external=r.pixels.clone()
+    }
+    let stage=std.r#test.TempDir.new_in(local_build()?,"optical-proof")?
+    defer std.r#test.TempDir.close_quiet(move stage)
+    let exe=native_workspace(stage.path(),src)?
+    let cpu:Vec<f32>=[]
+    for mode in ["cpu","wgpu"] {
+        let cmd=std.sys.command(exe)
+        cmd.cwd=stage.path().clone()
+        let env=compiler_env(true)?
+        env.push("BLOODSHOT_GPU_INFO=1")
+        env.push("BLOODSHOT_TRACE=$mode")
+        cmd.env=.Some(move env)
+        cmd.timeout_ns=180_000_000_000
+        let result=std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero {output} => fail Problem {detail:"$mode optics failed: ${output.stderr}"}
+            _ => ?
+        }
+        let hw=false
+        let count=0u64
+        for line in result.stderr.lines() {
+            let msg=line.trim()
+            if msg.starts_with("compute: Vulkan ") && msg.contains("type=") && !msg.ends_with(" CPU") {hw=true}
+            if !msg.starts_with("trace: ") {continue}
+            if mode=="cpu" {require(msg=="trace: CPU (requested)","CPU receipt missing")?}
+            else {require(msg.starts_with("trace: wgpu 32x32,"),"Unconfirmed GPU dispatch: $msg")?}
+            count+=1
+        }
+        require(count==8 && (mode=="cpu" || hw),"Expected eight $mode tracing receipts: ${result.stderr}")?
+        let data=optical_read(result.stdout,hash)?
+        require(data.platform==2,"Expected the Windows host")?
+        optical_controls(data.pixels)?
+        if mode=="cpu" {cpu=data.pixels.clone();continue}
+        log("Windows CPU and Vulkan · absolute RGB differences")
+        optical_report(cpu,data.pixels,true)?
+        if !external.is_empty() {
+            log("Mac reference and Windows Vulkan · measurements only")
+            optical_report(external,data.pixels,false)?
+        }
+        let target=".runtime/optics/$hash"
+        dir(target)?
+        std.sys.Fs.write_atomic("$target/optics.blood",src)?
+        std.sys.Fs.write_atomic("$target/windows.json",result.stdout)?
+        log("Checked 24,576 linear samples. Saved the standalone film and Windows GPU readings in $target")
+    }
+}
+
+test "optical fixtures reject missing data and different source revisions" {
+    let a=Vec.filled<f32>(24576,0.0)
+    assert (try optical_controls(a)).is_err()
+    assert (try optical_delta(a,a,8)).is_err()
+    let b=a.clone()
+    b[24575]=0.25f32
+    assert optical_delta(a,b,0)?.1==0.0
+    assert optical_delta(a,b,7)?.1==0.25
+    let raw=std.json.encode(OpticalReadings {source:"different",platform:1,pixels:move b})
+    assert (try optical_read(raw,"expected")).is_err()
+    assert (try optical_read("{}","")).is_err()
+    assert optical_read(raw,"different")?.pixels.len()==24576
+}

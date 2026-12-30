@@ -1,0 +1,32 @@
+/// CPU conformance source for Media. One white tick per frame moves three
+/// pixels. Each second has a distinct field and the sound starts at f24.
+namespace bloodshot.timecode_fixture
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let bytes=std.bytes.Bytes.with_capacity(256*144*3*72)
+        for frame in 0..72u64 {
+            for y in 0..144u64 {
+                for x in 0..256u64 {
+                    let front=16+frame*3
+                    let tick=x>=front && x<front+5 && y>=24 && y<120
+                    let on=x<front && y>=116 && y<120
+                    bytes.push_byte(if tick || on {235} else if frame<24 {168} else {26})
+                    bytes.push_byte(if tick || on {235} else if frame>=24 && frame<48 {128} else {40})
+                    bytes.push_byte(if tick || on {235} else if frame>=48 {174} else {49})
+                }
+            }
+        }
+        let track=audio.sfx.Track.new(bloodshot.ms(3000),48000u32)
+        track.add_harmonic_tick(1.0,880.0,0.0,-10.0)
+        track.add_harmonic_tick(2.0,440.0,0.0,-14.0)
+        try {
+            std.sys.Fs.write("target/clock.rgb",std.bytes.Bytes.into_vec(move bytes))?
+            bloodshot.write_wav_i16("target/clock.wav",track.master_clean(-21.5,-2.5))?
+            0u8
+        } catch {
+            std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1u8}
+            bloodshot.Error {detail,..}=>{std.sys.Stdio.eprintln(detail);2u8}
+        }
+    }
+}

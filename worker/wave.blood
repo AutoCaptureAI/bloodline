@@ -1,0 +1,64 @@
+namespace worker
+
+/// Both Bloodshot PCM paths, including a muted project, write standard 44-byte
+/// RIFF headers with 2,000 stereo samples per picture frame. Check the duration
+/// and layout without reading the entire soundtrack into the worker's memory.
+priv fn valid_pcm(header: [u8], bytes: u64, frames: u64) -> bool {
+    if header.len() < 44 || frames == 0 || frames > 86400 || bytes != 44 + 8000 * frames { return false }
+    std.bytes.load_u32_le(header, 0) == 0x46464952 &&
+        std.bytes.load_u32_le(header, 4).to_u64() + 8 == bytes &&
+        std.bytes.load_u32_le(header, 8) == 0x45564157 &&
+        std.bytes.load_u32_le(header, 12) == 0x20746D66 &&
+        std.bytes.load_u32_le(header, 16) == 16 &&
+        std.bytes.load_u16_le(header, 20) == 1 &&
+        std.bytes.load_u16_le(header, 22) == 2 &&
+        std.bytes.load_u32_le(header, 24) == 48000 &&
+        std.bytes.load_u32_le(header, 28) == 192000 &&
+        std.bytes.load_u16_le(header, 32) == 4 &&
+        std.bytes.load_u16_le(header, 34) == 16 &&
+        std.bytes.load_u32_le(header, 36) == 0x61746164 &&
+        std.bytes.load_u32_le(header, 40).to_u64() + 44 == bytes
+}
+
+priv fn validate_wave(path: str, frames: u64) needs { std.sys.Fs } fails { std.sys.IoError, Issue } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len < 44 { fail problem("Incomplete Bloodshot soundtrack") }
+    let header = std.sys.Fs.read_exact_at(fd, 0, 44)?
+    if !valid_pcm(header.view_of(), stat.len, frames) {
+        fail problem("Expected $frames frames of 48 kHz stereo PCM from Bloodshot")
+    }
+}
+
+/// This mix powers waveform display while the picture preview is still unbaked.
+/// It has its own lease, so editing never evicts an active preview's sound.
+priv fn record_wave(id: u64) needs { std.sys.Fs } {
+    let receipt = Receipt { id, files: [] }
+    collect(mut receipt, 2)
+    replace_receipt(".runtime/.receipts/wave", receipt)
+}
+
+priv fn wave(
+    engine: Engine, mut s: Session, j: Job, total: u64
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    let prefix = base(j.id)
+    let stage = "$prefix.wip.wav"
+    let final = "$prefix.wav"
+    available(final)?
+    available(stage)?
+    mark_active(j, total)?
+    defer remove_file(ACTIVE)
+    report(j, "Mixing $total frames")
+    errdefer remove_file(stage)
+    let result = run_film(engine, mut s, j, "../$stage")?
+    require_success(result)?
+    validate_wave(stage, total)?
+    check_cancel(mut s, j)?
+    available(final)?
+    std.sys.Fs.rename(stage, final)?
+    record_wave(j.id)
+    let summary="Soundtrack · $total frames · 48 kHz stereo"
+    if j.overview && wave_report(j.id,total) is .Some(hash) {summary.push(" peaks=$hash")}
+    summary
+}

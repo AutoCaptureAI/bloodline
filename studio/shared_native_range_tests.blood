@@ -1,0 +1,126 @@
+namespace studio
+
+test "a user can review a local native range without a paired worker or a registered film" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),show_native:true,trace_mode:"auto"}
+        std.sys.Fs.make_dir_all("native/Local")?
+        std.sys.Fs.write_atomic("native/Local/film.blood","local")?
+        std.sys.Fs.write_atomic("native/Local/film","binary")?
+        s.native=NativeView {slug:"Local",source:"local",built:true,clean:true,clean_source:"local",clean_values:"[]",
+            trusted_binary:.Some(std.sys.Fs.lstat("native/Local/film")?),trusted_source:"local"}
+        assert film_direct(mut s,"/bs helios 100-102")
+        assert s.native.range_open && !s.native.range_peer && s.native.range_text=="100-102"
+        film_action(mut s,"native-range-send")
+        assert s.exchange.ticket==0 && s.native.job.id==0
+        film_action(mut s,"native-range-close")
+        assert !s.native.range_open
+    }
+}
+
+test "a Director range command stages a review only, never dispatches a job" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),attach_frame:true}
+        assert !film_direct(mut s,"/bs render")
+        assert film_direct(mut s,"/bs helios") && !s.show_native
+        assert film_direct(mut s,"/bs helios 1-3 --upload") && !s.show_native
+        assert tool_direct(mut s,"/bs helios 30-32")
+        assert s.show_native && !s.attach_frame && !s.native.range_open && s.exchange.ticket==0
+    }
+}
+
+test "Helios frame entry is inclusive and leaves the Director draft untouched" {
+    let s=Studio {project:initial(),input:"editing notes",focus:"native-range-field",replace:true}
+    s.native.range_text="0-239"
+    insert_text(mut s,"30-32",1,false,false)
+    assert s.input=="editing notes" && field_text(s)=="30-32" && s.native.range_text=="30-32"
+    let .Some(f)=film_span(field_text(s),240) else {assert false;return}
+    assert f.first==30 && f.count==3
+    assert film_span("239-239",240).is_some() && film_span("0-239",240).is_some()
+    assert film_span("89760-89999",90000).is_some()
+    for bad in ["","0","-1","0..1","0-","1-0","0-240","2-240","1-1-1","1-01","00-1",
+                "18446744073709551615-1","1-18446744073709551616","20-30 --no-audio"] {
+        assert film_span(bad,240).is_none()
+    }
+    assert film_span("0-240",90000).is_none()
+    assert film_span("0-0",90001).is_none()
+}
+
+test "film recipes include actual source, approved resources and the verified default take" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("native/Shot/assets")?
+        let code="film\r\n"
+        std.sys.Fs.write_atomic("native/Shot/film.blood",code)?
+        std.sys.Fs.write_atomic("native/Shot/film","pinned")?
+        let bin=std.sys.Fs.lstat("native/Shot/film")?
+        let n=NativeView {slug:"Shot",built:true,source:code.clone(),trusted_source:code.clone(),
+            trusted_binary:.Some(bin),clean:true,clean_source:code.clone(),clean_values:"[]"}
+        let a=dispatch.digest("first")
+        let b=dispatch.digest("second")
+        let src=dispatch.digest("film\n")
+        let recipe=FilmRecipe {source:src.clone(),frames:360,assets:[
+            FilmAsset {name:"a.png",hash:a.clone()},FilmAsset {name:"b.png",hash:b.clone()}]}
+        assert approved_film("Shot").is_none() && film_key(n,recipe).is_none()
+        std.sys.Fs.write_atomic("native/Shot/assets/a.png","first")?
+        std.sys.Fs.write_atomic("native/Shot/assets/b.png","second")?
+        let assets=dispatch.digest("a.png|$a\nb.png|$b\n")
+        let key=dispatch.digest("bloodline-native-v1|$src|$assets|defaults|1920x1080|60|360|silent")
+        assert film_key(n,recipe)==.Some(key.clone())
+        for i in 0..9u64 {
+            let r=recipe.clone()
+            let v=n.clone()
+            if i==0 {v.clean=false}
+            if i==1 {v.geometry_candidate=true}
+            if i==2 {v.trusted_binary=.None}
+            if i==3 {v.clean_values="other"}
+            if i==4 {v.trusted_source="other"}
+            if i==5 {r.assets[0].name="../a.png"}
+            if i==6 {r.assets[0].name="b.png"}
+            if i==7 {r.source=a.clone()}
+            if i==8 {v.job.id=1}
+            assert film_key(v,r).is_none()
+        }
+        std.sys.Fs.write_atomic("native/Shot/assets/a.png","stale")?
+        assert film_key(n,recipe).is_none()
+        std.sys.Fs.write_atomic("native/Shot/assets/a.png","first")?
+        std.sys.Fs.write_atomic("native/Shot/film.blood","film modified")?
+        assert film_key(n,recipe).is_none()
+        let .Some(stock)=approved_film("FirstLight") else {assert false;return}
+        assert dispatch.digest("bloodline-native-v1|${stock.source}|none|defaults|1920x1080|60|${stock.frames}|silent")==
+            "75b0c09d6f088a7758d166256e0bdd3bfd072af1c5e9fa7e1ca4e2b6f39e16f2"
+    }
+}
+
+test "an invalidated take, late result or replaced link cannot publish a native movie" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        s.preparation=CutPreparation {}
+        s.native=NativeView {slug:"FirstLight",built:true,clean:true,clean_values:"[]",movie:"exports/old.mp4"}
+        s.exchange=Exchange {link:44,ticket:27,sent:true,issued:1,stamp:"hash",
+            film:FilmRange {slug:"FirstLight",first:30,count:3,session:s.shared.session}}
+        assert film_current(s)
+        std.sys.Fs.make_dir_all(".runtime/peer-27")?
+        for i in 0..12u64 {
+            std.sys.Fs.write_atomic(".runtime/compute-27.request","pending")?
+            std.sys.Fs.write_atomic(".runtime/peer-27/verified.mp4","stale")?
+            let v=s.clone()
+            if i==0 {v.shared.session+=1}
+            if i==1 {v.pc.active+=1}
+            if i==2 {v.shared.mode="Mac Only"}
+            if i==3 {v.shared.revoked=true}
+            if i==4 {v.shared.paused=true}
+            if i==5 {v.native.slug="New"}
+            if i==6 {v.native.clean=false}
+            if i==7 {v.native.clean_values="changed"}
+            if i==8 {v.trace_mode="cpu"}
+            if i==9 {v.exchange.refused=true}
+            if i==10 {v.exchange.waiting=true}
+            if i==11 {
+                let reply=ExchangeReply {state:"ready",name:"native-27.mp4",stamp:"hash",cuts:[],encoder:"NVIDIA-wgpu"}
+                film_accept(mut v,reply,27,50)
+            }
+            film_guard(mut v)
+            assert v.exchange.ticket==0 && v.exchange.output.is_empty() && v.native.movie=="exports/old.mp4"
+            assert !std.sys.Fs.exists(".runtime/peer-27/verified.mp4")? && !std.sys.Fs.exists(".runtime/compute-27.request")?
+        }
+    }
+}

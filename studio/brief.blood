@@ -1,0 +1,20 @@
+namespace studio
+
+// Prepare a draft only. Explicit Send and per-turn frame sharing remain separate.
+priv fn prepare_brief(mut s:Studio) {
+    if s.prompt!="" || s.ai.id!=0 {return}
+    if s.project.shots.is_empty() {
+        s.prompt=if s.remote {
+            "Create a complete 10-second film in three editable shots. Open on a glass object in cold light, follow a pulse of color, then reveal the title \"First Light\". Keep the total at 240 frames."
+        } else {
+            "Add an Optic 3D shot for 4s; Add a 3D light trails shot for 3s; Add a kinetic title \"First Light\" for 3s"
+        }
+    } else if s.remote {
+        s.prompt="Review this shot without changing anything. Check framing, title readability and continuity with adjacent shots. Give two precise edits I can request next."
+    } else {return}
+    s.focus="prompt"
+    s.prompt_scroll=0
+    s.cursor=TextCursor {}
+    s.replace=false
+    s.dirty=true
+}

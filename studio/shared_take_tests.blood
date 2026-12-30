@@ -1,0 +1,65 @@
+namespace studio
+
+test "a portable take binds the active verified build, selected settings and normalized source" {
+    provide {std.sys.MemFs} {
+        let root=take_root("Shot",77)
+        std.sys.Fs.make_dir_all("native/Shot")?
+        std.sys.Fs.make_dir_all("$root/engine")?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.make_dir_all("assets")?
+        let src="// bloodline-asset assets/a.png\r\n"
+        let canonical=src.replace("\r\n","\n")
+        std.sys.Fs.write_atomic("native/Shot/film.blood",src)?
+        std.sys.Fs.write_atomic("native/Shot/film","pinned")?
+        std.sys.Fs.write_atomic("$root/film.blood",canonical)?
+        std.sys.Fs.write_atomic("assets/a.png","sky")?
+        std.sys.Fs.write_atomic("$root/assets/a.png","sky")?
+        let .Some(st)=pilot_stamp("assets/a.png",0) else {assert false;return}
+        let binary=std.sys.Fs.lstat("native/Shot/film")?
+        let n=NativeView {slug:"Shot",source:src.clone(),trusted_source:src.clone(),built:true,
+            trusted_binary:.Some(binary),clean:true,clean_source:src.clone(),clean_values:"[]"}
+        let task=TakePreparation {id:77,slug:"Shot",binary:dispatch.digest("pinned"),image:n.trusted_binary,values:"[]"}
+        let hash=dispatch.digest(canonical)
+        let png=dispatch.digest("sky")
+        let art=dispatch.digest("assets/a.png|$png\n")
+        let key=dispatch.digest("bloodline-native-v2|$hash|$art|defaults|1920x1080|60|360|silent")
+        let m=TakeManifest {version:2,slug:"Shot",source:hash.clone(),frames:360,sets:[],
+            assets:[TakeAsset {name:"assets/a.png",hash:png.clone()}],key:key.clone()}
+        let receipt=TakeReceipt {take:m.clone(),binary:task.binary.clone(),stamps:[exchange_stamp("assets/a.png",st)]}
+        for i in 0..7u64 {
+            let bad=receipt.clone()
+            if i==0 {bad.binary=key.clone()}
+            if i==1 {bad.take.source=key.clone()}
+            if i==2 {bad.take.key=hash.clone()}
+            if i==3 {bad.take.sets=["opacity=1"]}
+            if i==4 {bad.take.frames=359}
+            if i==5 {bad.stamps[0]="stale"}
+            if i==6 {bad.take.assets[0].name="assets/../a.png"}
+            std.sys.Fs.write_atomic("$root/take.json",std.json.encode(bad.take))?
+            assert take_receipt(n,task,bad,root).is_none()
+        }
+        std.sys.Fs.write_atomic("$root/take.json",std.json.encode(m))?
+        let .Some(a)=take_receipt(n,task,receipt,root) else {assert false;return}
+        n.take=move a
+        let .Some(recipe)=selected_recipe(n) else {assert false;return}
+        assert recipe.frames==360 && recipe.take==77 && film_key(n,recipe)==.Some(key.clone())
+        std.sys.Fs.write_atomic("$root/assets/a.png","swapped")?
+        assert !take_present(n) && film_key(n,recipe).is_none()
+        native_clear_check(mut n)
+        assert n.take.id==0 && selected_recipe(n).is_none()
+    }
+}
+
+test "portable worker progress uses absolute frame numbers and never extends the requested interval" {
+    let q=QuietJob {frames:360,first:298,count:5}
+    let r=QuietProgress {phase:"peer",first:300,count:3,round:1,mac:2}
+    assert quiet_progress_valid(q,r)
+    r.first=60
+    assert !quiet_progress_valid(q,r)
+    r.first=301
+    assert !quiet_progress_valid(q,r)
+    r=QuietProgress {phase:"ready",mac:2,pc:3}
+    assert quiet_progress_valid(q,r)
+    q.frames=302
+    assert !quiet_progress_valid(q,r)
+}

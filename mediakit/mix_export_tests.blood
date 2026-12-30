@@ -1,0 +1,109 @@
+namespace mediakit
+
+test "WAV mix checks duration and rounds the rational clock once at the end" {
+    let whole=mix_length(MediaCut {rate:24,frames:72})?
+    assert whole.samples==144000 && whole.wav==144000
+    let padded=mix_length(MediaCut {rate:30000,scale:1001,frames:82})?
+    assert padded.samples==131331 && padded.wav==131332
+    let unpadded=mix_length(MediaCut {rate:30000,scale:1001,frames:81})?
+    assert unpadded.samples==129730 && unpadded.wav==129730
+    // 96,000/4,001 fps gives 2000.5 samples per frame.
+    let tie_down=mix_length(MediaCut {rate:96000,scale:4001,frames:13})?
+    let tie_up=mix_length(MediaCut {rate:96000,scale:4001,frames:15})?
+    assert tie_down.samples==26006 && tie_down.wav==26007
+    assert tie_up.samples==30008 && tie_up.wav==30008
+    assert mix_length(MediaCut {rate:25,frames:10})?.samples==19200
+    assert mix_length(MediaCut {rate:25,frames:45000})?.wav==86400000
+    for cut in [MediaCut {rate:25,frames:9},MediaCut {rate:25,frames:45001},MediaCut {rate:0,frames:50},
+        MediaCut {rate:24,frames:1_000_000_000,scale:1_000_000_000},MediaCut {rate:24,frames:18446744073709551615}] {
+        let result:Option<MixLength>=try mix_length(cut)
+        assert result.is_none()
+    }
+}
+
+test "WAV mix ignores suggested gains and rejects applied gain, limiting, stale cuts and mismatched clocks" {
+    let v=Version {rev:8,hash:"current",info:MediaCut {revision:8,rate:24,frames:72}}
+    let length=mix_length(v.info)?
+    let raw=r#"{"ok":true,"revision":"current","stage":"pre_encode","range":[0,72],"samples":144000,"ceiling_dbtp":0,"integrated_lufs":-21.507,"true_peak_dbtp":-2.936,"status":"ok","gain_db":2.92}"#
+    let input=mix_meter(raw,v,length)?
+    assert input.level== -21.507 && input.peak== -2.936
+    for bad in [raw.replace("current","stale"),raw.replace("0,72","1,72"),raw.replace("0,72","0,71"),
+        raw.replace("144000","143999"),raw.replace("-2.936","0.001"),raw.replace("pre_encode","post_encode"),
+        raw.replace(":\"ok\"",":\"no_audio\""),raw.replace(":\"ok\""," :\"below_gate\""),
+        raw.replace(":\"ok\""," :\"silence\""),raw.replace(":\"ok\""," :\"too_short\"")] {
+        let result:Option<MixMeter>=try mix_meter(bad,v,length)
+        assert result.is_none()
+    }
+    let master=r#"{"ok":true,"revision":"current","stage":"pre_encode","range":[0,72],"samples":144000,"ceiling_dbtp":0,"integrated_lufs":-21.507,"true_peak_dbtp":-2.935776,"status":"ok","target_lufs":-21.507,"gain_db":0.0,"limiter_db":null,"input_lufs":-21.507,"input_dbtp":-2.936,"wav_samples":144000,"master_out":"mix.wav","ops":[{"op":"guard","revision":"current"}],"sha256":"digest"}"#
+    assert mix_receipt(master,v,length,input,"mix.wav")?=="digest"
+    for bad in [master.replace("\"gain_db\":0.0","\"gain_db\":0.000001"),master.replace("null","-0.03"),
+        master.replace("mix.wav","wrong.wav"),master.replace("guard","set"),master.replace("current\"}","old\"}"),
+        master.replace("144000,\"master","144001,\"master"),master.replace("-2.936","-2.937"),
+        master.replace("integrated_lufs\":-21.507","integrated_lufs\":-21.4"),master.replace("-21.507","-16.0")] {
+        let result:Option<str>=try mix_receipt(bad,v,length,input,"mix.wav")
+        assert result.is_none()
+    }
+}
+
+priv fn mix_bytes(channels:u16=2,bits:u16=24,rate:u32=48000,last:u16=0) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(48)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(288000)
+    b.push_u16_le(6)
+    b.push_u16_le(bits)
+    b.push_str("data")
+    b.push_u32_le(12)
+    b.push_u32_le(12)
+    b.push_u16_le(35)
+    b.push_u32_le(0)
+    b.push_u16_le(last)
+    move b
+}
+
+test "WAV mix validates RIFF length and PCM layout before decoding" {
+    let bytes=mix_bytes()
+    assert mix_header(bytes.view_of(),56,2)
+    for n in 0..44u64 {assert !mix_header(bytes.view_of()[0..n],56,2)}
+    assert !mix_header(bytes.view_of(),55,2)
+    assert !mix_header(bytes.view_of(),56,3)
+    for bad in [mix_bytes(1),mix_bytes(2,16),mix_bytes(2,24,44100)] {
+        assert !mix_header(bad.view_of(),56,2)
+    }
+}
+
+test "WAV mix verifies every byte and fractional padding even if size and layout agree" {
+    provide {std.sys.MemFs} {
+        let good=mix_bytes()
+        let digest=std.enc.hex_32(std.crypto.sha256(good.view_of()))
+        let padded=MixLength {samples:1,wav:2}
+        std.sys.Fs.write_atomic("mix.wav",good.view_of())?
+        verify_mix("mix.wav",padded,digest)?
+        let changed=mix_bytes(2,24,48000,1)
+        let updated=std.enc.hex_32(std.crypto.sha256(changed.view_of()))
+        std.sys.Fs.write_atomic("mix.wav",changed.view_of())?
+        let dirty:Option<()>=try verify_mix("mix.wav",padded,updated)
+        assert dirty.is_none()
+        let stale:Option<()>=try verify_mix("mix.wav",MixLength {samples:2,wav:2},digest)
+        assert stale.is_none()
+        verify_mix("mix.wav",MixLength {samples:2,wav:2},updated)?
+    }
+}
+
+test "WAV mix snapshots each distinct audio file across both host passes" {
+    provide {std.sys.MemFs} {
+        let cut=MediaCut {clips:[MediaClip {path:"A.mov",audio:true},MediaClip {path:"B.wav",audio:true},
+            MediaClip {path:"A.mov",audio:true},MediaClip {path:"C.mov",audio:false}]}
+        std.sys.Fs.write_atomic("A.mov","A")?
+        std.sys.Fs.write_atomic("B.wav","B")?
+        let before=mix_sources(cut)?
+        assert before.len()==2 && before==mix_sources(cut)?
+        std.sys.Fs.write_atomic("B.wav","X")?
+        assert before!=mix_sources(cut)?
+    }
+}

@@ -1,0 +1,68 @@
+namespace mediakit
+
+priv fn smart_fixture() -> Version fails {std.sys.IoError} {
+    let c=MediaCut {revision:7,rate:24,scale:1,width:256,height:144,frames:30,clips:[
+        MediaClip {id:"a",path:"/a.mov",source_frames:72,frames:10}
+        MediaClip {id:"b",path:"/b.mov",source_frames:72,at:10,offset:20,frames:10}
+        MediaClip {id:"c",path:"/c.mov",source_frames:72,at:20,frames:10}
+        MediaClip {id:"rec",path:"/a.wav",source_frames:72,layer:2,at:10,offset:30,frames:10,audio:true,video:false,gain:80}
+        MediaClip {id:"smart_copy_8_0",path:"/x.wav",source_frames:72,layer:4,offset:3,frames:30,video:false,audio:true}
+        MediaClip {id:"smart_tail_8_4",path:"/y.mov",source_frames:72,layer:5,at:19,frames:5,position:2}
+    ]}
+    pack_timeline(mut c)?
+    Version {rev:7,info:move c}
+}
+
+priv fn smart_job(frame:u64=15) -> Job {
+    Job {seq:8,op:"smart-insert",revision:7,rate:24,scale:1,frame,clip_id:"b",delta:12,duration:3,value:2}
+}
+
+test "Smart Insert picks the earlier equidistant cut and honors exact, outside and end boundaries" {
+    let v=smart_fixture()?
+    let frames=[0u64,5,6,10,14,15,16,20,25,26,29]
+    let points=[0u64,0,10,10,10,10,20,20,20,30,30]
+    for i in 0..frames.len() {
+        let j=smart_job(frames[i])
+        let result=smart_insert(v,j)?
+        assert result.1==points[i] && result.0.contains("\"op\":\"duplicate\"")
+        let plan=smart_plan(v.info,j)?
+        let after=MediaCut {frame:plan.focus,frames:plan.frames,clips:plan.clips.clone(),..v.info.clone()}
+        verify_smart_insert(v.info,after,j)?
+        let .Some(pic)=selected(after,0,points[i]) else {assert false;return}
+        let .Some(wav)=selected(after,2,points[i]) else {assert false;return}
+        assert pic.id=="smart_copy_8_0_1" && pic.offset==22 && pic.frames==3 && pic.path=="/b.mov"
+        assert wav.offset==32 && wav.frames==3 && wav.gain==80 && wav.audio && !wav.video
+        assert selected(after,4,points[i]).is_none()
+        if points[i]==20 {
+            let .Some(tail)=selected(after,4,23) else {assert false;return}
+            assert tail.id=="smart_tail_8_4_1" && tail.offset==23 && tail.frames==10
+            let .Some(overlay)=selected(after,5,23) else {assert false;return}
+            assert overlay.position==2 && overlay.offset==1 && overlay.frames==4
+        }
+        after.clips[0].offset+=1
+        assert (try verify_smart_insert(v.info,after,j)).is_err()
+    }
+}
+
+test "Smart Insert rejects mismatched marks, stale jobs and invalid recorder links without retargeting" {
+    let v=smart_fixture()?
+    let j=smart_job()
+    let invalid=[
+        Job {revision:6,..j.clone()},Job {seq:7,..j.clone()},Job {rate:25,..j.clone()},
+        Job {clip_id:"a",..j.clone()},Job {duration:9,..j.clone()},Job {duration:0,..j.clone()},
+        Job {delta: -1,..j.clone()},Job {layer:2,..j.clone()},Job {value:4,..j.clone()},
+        Job {value:7,..j.clone()},Job {frame:30,..j.clone()},Job {path:"/unexpected.mov",..j.clone()},
+        Job {ripple_hold:[4],..j.clone()},Job {slip_ids:["b"],..j.clone()}
+    ]
+    for job in invalid {assert (try smart_insert(v,job)).is_err()}
+    let single=smart_plan(v.info,Job {value:0,delta:19,duration:1,..j.clone()})?
+    assert single.frames==31 && single.clips[1].offset==29 && single.clips[1].frames==1
+    v.info.clips[3].frames=9
+    assert (try smart_insert(v,j)).is_err()
+    v.info.clips[3].frames=10
+    v.info.clips[1].nested=true
+    assert (try smart_insert(v,j)).is_err()
+    v.info.clips[1].nested=false
+    v.info.clips[1].source_frames=23
+    assert (try smart_insert(v,j)).is_err()
+}

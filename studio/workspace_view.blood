@@ -1,0 +1,248 @@
+namespace studio
+
+pub fn layout_width(w:f32) -> f32 {std.num.clamp(w*0.204,235.0,344.0)}
+pub fn dock_width(w:f32) -> f32 {std.num.clamp(w*0.213,258.0,356.0)}
+pub fn timeline_height(h:f32) -> f32 {std.num.clamp(h*0.274,194.0,303.0)}
+pub fn draw_studio(mut s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32,h:f32) needs {ui.WindowHost} {
+    m.view_w=w
+    m.view_h=h
+    sync_range_tiles(mut s,mut sh)
+    scene_sync(mut s,mut sh)
+    if s.shown_rev==0 && !s.poster.id.is_none() {s.poster.close(mut sh)}
+    animate(s,mut m)
+    m.cells.clear()
+    begin_paint(mut sh,w,h)
+    nav(s,mut sh,mut m,w)
+    let th=timeline_height(h)
+    let top=52.0
+    let bh=h-26.0-top
+    let left=layout_width(w)
+    let right=dock_width(w)
+    if s.settings_open {
+        m.cells.clear()
+        draw_preferences(s,mut sh,mut m,rr(0.0,top,w,bh))
+    } else if s.model_open {
+        model_screen(s,mut sh,mut m,rr(0.0,top,w,bh))
+    } else if s.show_native {
+        m.cells.clear()
+        // Native source review owns input. Only its own toggle remains
+        // available in the title bar, alongside the ordinary Back button.
+        let _=hit(mut m,native_nav_rect(w),"native-close",0,"Close Native Film")
+        draw_native(s,mut sh,mut m,rr(0.0,top,w,bh))
+    } else if s.show_media {
+        draw_media(s,mut sh,mut m,rr(0.0,top,w,bh))
+    } else if s.wide || m.motion.wide.pos>0.001 {
+        let k=1.0-m.motion.wide.pos
+        draw_view(s,mut sh,mut m,rr(left*k,top,w-(left+right)*k,bh-th*k))
+    } else {
+        let main_h=bh-th
+        if s.follow_shot && s.panel=="shots" && !s.bank.active && !s.project.shots.is_empty() {
+            let visible=std.num.max(1,((main_h-159.0)/66.0).to_u64())
+            let i=index_of(s)
+            let last=s.project.shots.len().saturating_sub(visible)
+            if i<s.list_offset || i>=s.list_offset+visible {
+                s.list_offset=std.num.min(last,i.saturating_sub(visible/2))
+            }
+            s.follow_shot=false
+        }
+        left_dock(s,mut sh,mut m,rr(0.0,top,left,main_h))
+        right_dock(s,mut sh,mut m,rr(w-right,top,right,main_h))
+        let area=rr(left,top,w-right-left,main_h)
+        if s.library {draw_library(s,mut sh,mut m,area)}
+        else {draw_view(s,mut sh,mut m,area)}
+        draw_timeline(s,mut sh,mut m,rr(0.0,top+main_h,w,th))
+    }
+    footer(s,mut sh,mut m,w,h)
+    if !s.headless {pointer(mut sh,m)}
+    present(mut sh,s.headless)
+    s.dirty=false
+}
+priv const STARTUP_PREFERENCE:str = ".runtime/startup-project"
+priv const STARTUP_MEDIA:str = ".runtime/startup-media"
+
+// A saved Media cut is independent of Studio's last project and Media recovery.
+// Let the normal worker validate the cut and its sources before displaying it.
+priv fn startup_media_path() -> str needs {std.sys.Fs} {
+    let file=(preview_text(STARTUP_MEDIA,4096) ?? "").trim()
+    if !recovery_drive_path(file) || !file.lower().ends_with(".json") {return ""}
+    move file
+}
+
+priv fn open_startup_media(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if !s.start_media || s.startup_cut=="" {return}
+    let file=s.startup_cut.clone()
+    if !(std.sys.Fs.exists(file) ?? false) {
+        notify(mut s,"Startup cut unavailable · Opened Studio")
+        return
+    }
+    media_import(mut s,file)
+    if s.media.pending>0 {
+        s.media.opening_startup=true
+        s.show_media=true
+    }
+}
+
+// Opening the showcase must not mark it as the last saved work. Selecting
+// Resume last later still takes the artist back to their own project.
+priv fn startup_project(mut s:Studio) needs {std.sys.Fs} {
+    s.projects=list_projects()
+    let mode=(preview_text(STARTUP_PREFERENCE,32) ?? "").trim()
+    s.startup_cut=startup_media_path()
+    s.start_media=mode=="media" && s.startup_cut!=""
+    s.resume_last=mode=="last"
+    let last=(preview_text(".runtime/current",128) ?? "").trim()
+    let premiere=if s.projects.contains("Bloodline Premiere") {"Bloodline Premiere"} else {"Into the Quiet"}
+    let first=if s.resume_last {last.clone()} else {premiere.clone()}
+    let second=if s.resume_last {premiere.clone()} else {last.clone()}
+    for name in [first,second,"Bloodline Launch"] {
+        if load_project(name) is .Some(p) {
+            s.project=p.clone()
+            s.frame=0
+            s.panel=if s.project.shots.is_empty() {"director"} else {"shots"}
+            return
+        }
+    }
+    if !s.projects.contains(s.project.name) {let _=persist(mut s)}
+    else if load_project(s.project.name) is .Some(p) {s.project=p.clone()}
+}
+
+priv fn select_startup(mut s:Studio,which:u64) needs {std.sys.Fs} {
+    if which>2 || (which==2 && s.startup_cut=="") {return}
+    let mode=if which==2 {"media"} else if which==1 {"last"} else {"premiere"}
+    if !put_local(STARTUP_PREFERENCE,mode) {
+        notify(mut s,"Could not save startup preference")
+        return
+    }
+    s.resume_last=which==1
+    s.start_media=which==2
+    let target=if s.start_media {media_name(s.startup_cut)} else if s.resume_last {"the last saved Studio project"} else {"the sample project"}
+    notify(mut s,"Open $target on launch")
+}
+
+priv fn toggle_resume_last(mut s:Studio) needs {std.sys.Fs} {
+    let next=if s.resume_last {0u64} else {1u64}
+    select_startup(mut s,next)
+}
+
+pub fn init_studio(mut sh:ui.Window,headless:bool) -> Studio needs {std.sys.Fs,std.sys.Clock,ui.WindowHost} {
+    let _=sh.font(16,"assets/lucide/font/lucide.ttf",0)
+    let p=initial()
+    let s=Studio {project:move p,headless,serial:std.time.wall_ns().to_u64()/1000}
+    let _=s.emblem.load(mut sh,"assets/bloodline.png")
+    let _=s.small_emblem.load(mut sh,"assets/bloodline-small.png")
+    let _=s.wordmark.load(mut sh,"assets/wordmark.png")
+    if !headless {
+        startup_project(mut s)
+        restore_provider(mut s)
+        s.preview_width=startup_preview_width()
+        s.reduced_motion=motion_preference()
+        s.prefetch=(preview_text(PREFETCH_PREF,16) ?? "").trim()!="manual"
+        s.director_minutes=wait_preference()
+    }
+    s.render_fps=default_render_fps(s.project)
+    align_time(mut s)
+    if traced_frame(s) {s.refine_at=now_ms()+300}
+    if s.project.shots.is_empty() {recheck(mut s)}
+    if std.json.encode(s.project)==std.json.encode(initial()) && s.frame==48 {
+        if s.poster.load(mut sh,"assets/hero.png") {
+            s.shown_frame=48
+            s.shown_rev=1
+            s.need_frame=false
+        }
+        s.peaks=waveform("assets/default.wav")
+    }
+    for i in 0..SCENE_COUNT {
+        let thumb=Display {}
+        let _=thumb.load(mut sh,"assets/${scene_at(i)}.png")
+        s.thumbs.push(move thumb)
+    }
+    s.strip_sources=initial().shots.clone()
+    for i in 0..3u64 {
+        for j in 0..(6-i*2) {
+            let img=Display {}
+            let _=img.load(mut sh,"assets/strips/$i-$j.png")
+            s.strips.push(move img)
+        }
+    }
+    s
+}
+pub fn close_images(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost} {
+    scene_close(mut s,mut sh)
+    for d in mut s.range_strips {d.close(mut sh)}
+    s.plate.image.close(mut sh)
+    s.native.poster.close(mut sh)
+    s.native.review_display.close(mut sh)
+    s.emblem.close(mut sh)
+    s.small_emblem.close(mut sh)
+    s.wordmark.close(mut sh)
+    s.poster.close(mut sh)
+    for d in mut s.thumbs {d.close(mut sh)}
+    for d in mut s.strips {d.close(mut sh)}
+}
+pub fn capture_ui(which:str, file:str,width:f32,height:f32) -> u8 needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Env,SoundHost} {
+    let sh=ui.Window.open(width,height,"Bloodline",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    let m=Mouse {}
+    if which=="premiere" {
+        let .Some(p)=load_project("Bloodline Premiere") else {return 4}
+        switch_project(mut s,p)
+        s.panel="shots"
+        s.saved=true
+        s.worker=true
+        s.preview_width=startup_preview_width()
+        s.trace_mode="auto"
+        s.render_fps=default_render_fps(s.project)
+        if !restore_preview(mut s) {return 5}
+        seek(mut s,std.num.min(96,total(s.project)-1))
+        poll_picture(mut s,mut sh,m)
+        if s.shown_rev!=s.revision || s.shown_frame!=s.frame {return 6}
+        for _ in 0..s.project.shots.len()*6 {update_strip(mut s,mut sh,s.preview_width)}
+    }
+    if which=="empty" || which=="empty-projects" {
+        switch_project(mut s,Project {name:"Untitled 1"})
+        s.saved=true
+        if which=="empty-projects" {s.panel="projects";s.focus="project-name";s.input=s.project.name.clone();s.replace=true}
+    }
+    if which=="library" || which=="api-search" {
+        s.library=true
+        if which=="api-search" {s.query="Scene3D.cryo_jet"}
+        library_load(mut s)
+    }
+    if which=="api-draft" {
+        native_refresh(mut s,"FirstLight")
+        s.show_native=true
+        s.native.feature="Scene3D.cryo_jet"
+        s.input="Add a plume of cold vapor when the lens opens."
+    }
+    if which=="director-review" {
+        native_refresh(mut s,"FirstLight")
+        s.show_native=true
+        creative_review(mut s.native,["frames","in/demo.mp4","--at","0,24,48","--out","out/sheet.png","--json"])
+    }
+    if which=="stage" || which.starts_with("stage-") {
+        switch_project(mut s,Project {name:"Stage",shots:[Shot {name:"Mobile",scene:"stage",stage:default_stage(),sun_x:50.0,sun_y:50.0,drift:50.0}]})
+        s.saved=true
+        s.panel="director"
+        s.stage_open=which!="stage"
+        s.stage_page=match which {"stage-transform"=>1,"stage-world"=>2,"stage-lights"=>3,_=>0}
+        if which=="stage-lights" {s.project.shots[0].stage.lamps=lights_rig(0)}
+        if s.poster.load(mut sh,"assets/stage.png") {s.shown_rev=s.revision;s.shown_frame=0}
+    }
+    if which=="shots" {s.panel="shots";s.right="export"}
+    if which=="wide" {s.wide=true}
+    if which=="media" {s.show_media=true}
+    if which=="models" {s.model_open=true}
+    if which=="settings" {s.settings_open=true}
+    if which=="native" || which=="baku" || which=="tools" || which=="capture" {
+        native_refresh(mut s)
+        s.show_native=true
+        if which!="native" {s.native.tab=which.clone()}
+    }
+    if which=="curves" {s.ease_open=true;s.ease_param=0}
+    draw_studio(mut s,mut sh,mut m,width,height)
+    let success=sh.screenshot(file)
+    close_images(mut s,mut sh)
+    if success {0} else {3}
+}

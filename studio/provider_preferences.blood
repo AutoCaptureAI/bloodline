@@ -1,0 +1,53 @@
+namespace studio
+
+/// The picker remembers one route and the last explicit model ID. This state
+/// belongs to the installation. It never enters a project or a model prompt.
+pub struct ProviderPreference {
+    recent:str = ""
+    saved:bool = false
+    warning:str = ""
+}
+
+priv const MODEL_PREF_PATH:str = ".runtime/director-model"
+
+priv fn director_route(id:str) -> bool {
+    id=="offline" || provider_login_supported(id) || model_id_valid(id)
+}
+
+// Only two literal IDs can cross this boundary. Reject extra lines, URLs,
+// a corrupt version, and keys unrelated to the selected custom route.
+priv fn read_route(mut s:Studio,raw:str) -> bool {
+    let parts=raw.split("\n")
+    if parts.len()!=3 || parts[0]!="v1" || !director_route(parts[1]) {return false}
+    let recent=if parts[2]=="-" {""} else {parts[2].clone()}
+    if !recent.is_empty() && !model_id_valid(recent) {return false}
+    if model_id_valid(parts[1]) && recent!=parts[1] {return false}
+    s.provider=parts[1].clone()
+    s.remote=s.provider!="offline"
+    s.model_pref=ProviderPreference {recent:move recent,saved:true}
+    true
+}
+
+pub fn restore_provider(mut s:Studio) needs {std.sys.Fs} {
+    if s.headless {return}
+    s.provider="offline"
+    s.remote=false
+    s.model_pref=ProviderPreference {}
+    if !project_directory(".runtime") || !(std.sys.Fs.exists(MODEL_PREF_PATH) ?? false) {return}
+    let data=preview_text(MODEL_PREF_PATH,400) ?? ""
+    if !read_route(mut s,data) {
+        s.model_pref.warning="Could not read the saved model. Local commands are active."
+    }
+}
+
+priv fn remember_provider(mut s:Studio) needs {std.sys.Fs} {
+    if s.headless || !director_route(s.provider) {return}
+    if model_id_valid(s.provider) {s.model_pref.recent=s.provider.clone()}
+    let last=if model_id_valid(s.model_pref.recent) {s.model_pref.recent.clone()} else {"-"}
+    if !(std.sys.Fs.exists(".runtime") ?? true) {std.sys.Fs.make_dir_all(".runtime") ?? ()}
+    let data="v1\n${s.provider}\n$last"
+    s.model_pref.saved=project_directory(".runtime") && put_local(MODEL_PREF_PATH,data)
+    if s.model_pref.saved {s.model_pref.warning="";return}
+    s.model_pref.warning="Session only. Could not save the model in .runtime."
+    notify(mut s,"Model changed for this session. Check write access to .runtime.")
+}

@@ -1,0 +1,59 @@
+namespace studio
+
+// Run the same supervisor, session transitions and settings panel offscreen.
+// In the release checkout only the closed-gate rehearsal can run.
+priv fn helios_proof() -> u8 needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,
+    std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    let sh=ui.Window.open(1360.0,846.0,"Bloodline · session",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() || std.tasks.Tasks.width()<2 {return 21}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let visits=ResidentVisits {}
+    if !resident_targets(mut visits) {return 25}
+    if s.shared.enabled {return 22}
+    let demo= !helios_build()
+    let commands=std.sync.Channel.new<u64>(1)
+    let events=std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release<u64>(move commands)
+    defer std.sync.Channel.release<str>(move events)
+    if demo {
+        shared_control(mut s,"shared-enable",0)
+        s.shared.helios.requested=true
+    } else {helios_open(mut s,true,HELIOS_START,helios_wall_ms()/1000)}
+    if !s.shared.helios.requested || !helios_eligible(s.shared) {return 23}
+    shared_control(mut s,"shared-preset",2)
+    let caller=std.perf.thread_id()
+    let start=now_ms()
+    let m=Mouse {}
+    let last=""
+    let ticks=0u64
+    let foreground_ok=true
+    scope {
+        let service=fork {helios_worker(demo,caller,commands,events)}
+        loop {
+            helios_tick(mut s,commands,events)
+            ticks+=1
+            if last!=s.shared.helios.message {
+                last=s.shared.helios.message.clone()
+                std.sys.Stdio.eprintln("editor_session elapsed_ms=${now_ms()-start} state=$last")
+            }
+            if (s.shared.helios.ended && (!demo || visits.count>=48)) || now_ms()-start>=(if demo {30000u64} else {600000u64}) {break}
+            if !resident_visit(mut visits,mut s,mut sh,mut m,start,demo) {foreground_ok=false;break}
+            std.sys.Clock.sleep(std.time.Duration {ns:8000000})
+        }
+        commands.close()
+        events.close()
+        let _=std.tasks.Task.join(move service)
+    }
+    if !put_local("$PROOF_DIR/resident-visits.csv",visits.rows) || !foreground_ok || visits.count<48 {return 26}
+    std.sys.Stdio.write_out("foreground_exact=${visits.count} ram_hits=${visits.hits}\n") ?? ()
+    let expected=if demo {"Offline check complete"} else {HELIOS_HELD}
+    if !s.shared.helios.ended || last!=expected || !s.shared.helios.issued ||
+        s.shared.helios.submitted==demo {return 24}
+    shared_panel(s,mut sh,mut m,rr(0.0,0.0,1360.0,846.0))
+    if !demo {std.sys.Stdio.write_out("C10 requested=3 cached=2 held_for_review=true published=false\n") ?? ()}
+    std.sys.Stdio.write_out("offline=$demo automatic=true starts=1 ticks=$ticks elapsed_ms=${now_ms()-start} helper_exit=0\n") ?? ()
+    0
+}

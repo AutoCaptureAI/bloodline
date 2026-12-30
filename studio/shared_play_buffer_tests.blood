@@ -1,0 +1,160 @@
+namespace studio
+
+priv fn play_buffer_fixture() -> Studio {
+    let s=playing_fixture()
+    s.media.playing=false
+    let stamp=PilotStamp {slot:3,len:100,time:2,changed:3,inode:1,dev:2,inode_hi:0}
+    s.shared.footage.edit=.Some(move stamp)
+    s.shared.footage.verified=true
+    move s
+}
+
+test "four-second playback window skips anchors, never evicts, and stops at EOF and half budget" {
+    let s=play_buffer_fixture()
+    s.shared.footage.items.push(FootageFrame {at:1641,rgba:[1u8]})
+    let c=move s.shared.footage
+    assert play_buffer(c,1620,4,4).is_empty() && play_buffer(c,1620,4,7)==[1622u64]
+    assert play_buffer(c,2253,4,256)==[2254u64,2255] && play_buffer(c,2255,4,256).is_empty()
+    assert play_buffer(c,0,5,256).is_empty() && play_buffer(c,0,0,256).is_empty()
+    for i in 0..24u64 {
+        let batch=play_buffer(c,1620,4,258)
+        assert batch.len()==if i==23 {2u64} else {4u64}
+        for n in batch {
+            assert !forecast_contains(c,n) && n>1620 && n<=1716
+            c.items.push(FootageFrame {at:n,rgba:[1u8]})
+        }
+    }
+    assert c.items.len()==96 && play_buffer(c,1620,4,258).is_empty()
+    for offset in 1..97u64 {assert forecast_contains(c,1620+offset)}
+}
+
+test "play buffer yields to live media, audio, interactive work, verification and session changes" {
+    for fault in 0..15u64 {
+        let s=play_buffer_fixture()
+        let m=Mouse {}
+        assert play_buffer_ready(s,m,1010)
+        if fault==0 {s.media.playing=true}
+        if fault==1 {s.media.sound.active=true}
+        if fault==2 {s.media.sound.mix="preparing"}
+        if fault==3 {s.shared.footage.verified=false}
+        if fault==4 {s.shared.footage.edit=.None}
+        if fault==5 {s.shared.footage.session+=1}
+        if fault==6 {s.media.cut.revision+=1}
+        if fault==7 {s.media.id+=1}
+        if fault==8 {s.media.seen+=1}
+        if fault==9 {s.media.busy=true}
+        if fault==10 {s.media.need=true}
+        if fault==11 {s.scenes.open=true}
+        if fault==12 {m.motion.until=1042}
+        if fault==13 {m.drag="scrub"}
+        if fault==14 {s.media.cut.clips[1].frames-=1}
+        assert !play_buffer_ready(s,m,1010)
+    }
+}
+
+test "Clarity runway stops at a gap, invalidation or end of film" {
+    let c=FootageCache {verified:true,items:[FootageFrame {at:2255,rgba:[]},FootageFrame {at:2253,rgba:[]}]}
+    assert buffer_depth(c,2252)==1 && buffer_depth(c,2254)==1 && buffer_depth(c,2255)==0
+    c.items.push(FootageFrame {at:2254,rgba:[]})
+    assert buffer_depth(c,2252)==3
+    c.blocked=true
+    assert buffer_depth(c,2252)==0
+}
+
+test "long playback batches require verified forward positions and a strictly bounded forecast" {
+    let s=play_buffer_fixture()
+    let stamp=s.shared.footage.edit.clone()
+    let .Some(x)=stamp else {assert false;return}
+    let q=ForecastJob {media:1,revision:1,origin:1620,length:2256,w:960,h:540,
+        path:s.media.cut.primary.clone(),edit:s.shared.footage.edit.clone(),verified:true,
+        stamps:[x.clone(),x.clone(),x.clone()],positions:play_buffer(s.shared.footage,1620,24,258,true),runway:true}
+    assert q.positions.len()==24 && q.positions[0]==1622 && q.positions[23]==1645
+    assert forecast_shape(q)
+    for bad in 0..10u64 {
+        let change=q.clone()
+        if bad==0 {change.runway=false}
+        if bad==1 {change.verified=false}
+        if bad==2 {change.edit=.None}
+        if bad==3 {change.length=2600}
+        if bad==4 {change.positions[0]=1619}
+        if bad==5 {change.positions[1]=1622}
+        if bad==6 {change.positions.swap(2,3)}
+        if bad==7 {change.positions[23]=1717}
+        if bad==8 {change.positions.push(1646)}
+        if bad==9 {change.w=640}
+        assert !forecast_shape(change)
+    }
+    assert play_buffer(s.shared.footage,1620,25,258,true).is_empty()
+    assert play_buffer(s.shared.footage,1620,24,10,true).len()==4
+}
+
+test "playback respects AC, idle thresholds, byte headroom and cancellation when receipts are pending" {
+    let s=play_buffer_fixture()
+    let t=1000u64
+    s.shared.load.threads=12
+    s.shared.load.disk_mib=2500
+    s.shared.load.cpu_percent=38
+    s.shared.load.ram_mib=4224
+    assert play_capacity(s.shared,t)==24 && forecast_capacity(s.shared,PLAY_BYTES,t)==4
+    s.shared.load.ram_mib=4223
+    assert play_capacity(s.shared,t)==4
+    s.shared.load.ram_mib=4095
+    assert play_capacity(s.shared,t)==0
+    s.shared.load.ram_mib=5000
+    s.shared.load.battery=true
+    assert play_capacity(s.shared,t)==0
+    s.shared.load.battery=false
+    s.shared.bytes=1024*SHARED_MIB-12*PLAY_BYTES
+    assert play_capacity(s.shared,t)==3
+    s.shared.cancel=true
+    assert play_capacity(s.shared,t)==0
+}
+
+test "in-flight extended play buffer yields when transport starts or pressure changes" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        for fault in 0..8u64 {
+            let s=play_buffer_fixture()
+            s.shared.sample_at=now_ms()+700
+            s.shared.load.ram_mib=5200
+            s.shared.load.disk_mib=5000
+            s.shared.load.threads=12
+            s.shared.load.cpu_percent=33
+            let positions=play_buffer(s.shared.footage,1620,24,258,true)
+            s.shared.forecast=Forecast {media:s.media.id,revision:s.media.cut.revision,origin:1620,
+                session:s.shared.session,sequence:s.media.seq,token:7,after:now_ms(),asked:true,
+                plan:ForecastJob {runway:true,positions:move positions}}
+            assert forecast_can_run(s,Mouse {}) && play_capacity(s.shared,now_ms())==24
+            if fault==0 {s.media.playing=true}
+            if fault==1 {s.media.sound.active=true}
+            if fault==2 {s.media.sound.mix="preparing"}
+            if fault==3 {s.shared.load.ram_mib=4120}
+            if fault==4 {s.shared.load.thermal=1}
+            if fault==5 {s.scenes.open=true}
+            if fault==6 {s.media.cut.revision+=1}
+            if fault==7 {s.media.seq+=1}
+            forecast_tick(mut s,Mouse {},jobs)
+            assert s.shared.forecast.token==0 && s.shared.cancel && s.shared.forecast.pictures.is_empty()
+            assert s.shared.footage.items.len()==1 && jobs.len()==0
+        }
+        jobs.close()
+    }
+}
+
+test "play plan binding rejects missing timestamps, stale bytes, replaced paths and oversized plans" {
+    provide {std.sys.MemFs} {
+        let path="plan.json"
+        std.sys.Fs.write_atomic(path,"bytes")?
+        let .Some(stamp)=pilot_stamp(path,1) else {assert false;return}
+        let altered=stamp.clone()
+        altered.changed=0
+        assert play_plan_hash(path,altered).is_none()
+        altered.changed=2
+        altered.len=1048577
+        assert play_plan_hash(path,altered).is_none()
+        if stamp.changed!=0 {assert play_plan_hash(path,stamp)==.Some(dispatch.digest("bytes"))}
+        std.sys.Fs.write_atomic(path,"other")?
+        assert play_plan_hash(path,stamp).is_none()
+    }
+}

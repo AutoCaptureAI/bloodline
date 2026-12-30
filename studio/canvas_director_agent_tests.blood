@@ -1,0 +1,24 @@
+namespace studio.agent
+
+test "agent accepts only explicit eligible resized copy proposals at the current frame" {
+    let (c,_,_)=media_input("$MEDIA_EXAMPLE\nFit a copy to 1080x1920")?
+    let fit=r#"{"op":"canvas-fit","frame":36,"layer":1080,"value":1920,"message":"Create a copy."}"#
+    let fill=fit.replace("canvas-fit","canvas-fill").replace("1920","1080")
+    assert (try media_reply_json(c,fit,false)).is_err()
+    c.can_copy_canvas=true
+    assert !valid_context(c) && (try media_reply_json(c,fit,false)).is_err()
+    c.clips[1].video=false
+    c.clips[1].audio=true
+    assert valid_context(c) && media_reply_json(c,fit,false)?==fit && media_reply_json(c,fill,false)?==fill
+    assert (try media_reply_json(c,fit,true)).is_err()
+    for bad in [fit.replace("1080","1"),fit.replace("1080","1081"),fit.replace("1920","1921"),
+        fit.replace("1920","7682"),fit.replace("1920","-16"),fit.replace("36","35"),
+        fit.replace("1080","800").replace("1920","450"),fit.replace("\"op\"","\"path\":\"x\",\"op\"")] {
+        assert (try media_reply_json(c,bad,false)).is_err()
+    }
+    c.layer=1
+    assert !valid_context(c)
+    c.layer=0
+    c.clips[0].linked=true
+    assert !valid_context(c)
+}

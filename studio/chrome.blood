@@ -1,0 +1,322 @@
+namespace studio
+
+pub fn icon_btn(mut sh:ui.Window,mut m:Mouse,cx:f32,cy:f32,code:u32,act:str,tip:str,on:bool=false) {
+    let r=rr(cx-14.0,cy-14.0,28.0,28.0)
+    let hover=hit(mut m,r,act,0,tip)
+    let (k,p)=control_response(m,r,act,0,hover)
+    let lift=if m.motion.instant {0.0} else {0.65*k-1.2*p}
+    if k>0.0 || p>0.0 || on {
+        let off=if m.motion.instant {0.0} else if on {p} else {2.5*(1.0-k)+p}
+        let bg=if on {blend(0x43282C,0x62323A,k)} else {blend(0x1B1C22,0x383B47,k)}
+        let edge=if on {0x64373Bu32} else {blend(bg,0x505461,k)}
+        fill(mut sh,rr(r.x+off,r.y+off,28.0-2.0*off,28.0-2.0*off),blend(bg,0x15171C,0.39*p),7.0,edge)
+    }
+    symbol(mut sh,code,cx,cy-lift,14.0,if on {0xFF796F} else if k==0.0 {SOFT} else {blend(SOFT,INK,k)})
+}
+
+pub fn button(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,label:str,act:str,arg:u64=0,active:bool=false,hint:str="") {
+    let hover=hit(mut m,r,act,arg,hint)
+    let (k,p)=control_response(m,r,act,arg,hover)
+    if k==0.0 && p==0.0 {
+        fill(mut sh,r,if active {ACCENT} else {FIELD},6.5,if active {0xFF786E} else {LINE})
+        txt(mut sh,label,r.x+3.0,r.y+r.h*0.5,r.w-6.0,12.0,if active {0x190F10} else {INK},2,1)
+        return
+    }
+    let inset=if m.motion.instant {0.0} else {1.1*p}
+    let lift=if m.motion.instant {0.0} else {0.85*k-1.3*p}
+    let face=rr(r.x+inset,r.y+inset-lift,r.w-2.0*inset,r.h-2.0*inset)
+    let base=if active {blend(ACCENT,0xFF786D,k)} else {blend(FIELD,HOVER,k)}
+    let down=if active {0xEA463Fu32} else {0x1B1D24u32}
+    let rim=if active {blend(0xFF786E,0xFFA494,k)} else {blend(LINE,0x585A68,k)}
+    fill(mut sh,face,blend(base,down,p),6.5,rim)
+    txt(mut sh,label,r.x+3.0,r.y+r.h*0.5-lift,r.w-6.0,12.0,if active {0x190F10} else {INK},2,1)
+}
+
+pub fn tab(mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32,title:str,act:str,on:bool) {
+    let r=rr(x,y-18.0,w,36.0)
+    let h=hit(mut m,r,act)
+    let (k,p)=control_response(m,r,act,0,h)
+    let index:f32=match act {"shots"|"report"=>1.0,"projects"|"scopes"=>2.0,"export"=>3.0,_=>0.0}
+    let pos=if act=="shots" || act=="projects" || act=="director" {m.motion.left.pos} else {m.motion.right.pos}
+    let amount=1.0-std.num.min(1.0,std.f32.abs(index-pos))
+    if k>0.0 || p>0.0 {
+        bar(mut sh,x+6.0,y-12.0,w-12.0,24.0,blend(PANEL,HOVER,0.52*k+0.3*p),6.0)
+    }
+    let center=y+if m.motion.instant {0.0} else {p*0.8}
+    txt(mut sh,title,x,center,w,if w<79.0 {11.5} else {13.0},blend(SUB,INK,std.num.max(k,amount)),2,1)
+    if on {
+        let extension=std.num.min(7.0,std.f32.abs(pos-index)*13.0)
+        let px=x+13.0+(pos-index)*w-extension
+        bar(mut sh,px,y+17.0,w-26.0+2.0*extension,2.0,ACCENT,1.0)
+    }
+}
+
+priv fn native_nav_rect(w:f32) -> ui.Rect {
+    if w<1040.0 {return rr(598.0,12.0,28.0,28.0)}
+    rr(if w>=1190.0 {w*0.5+139.0} else {597.0},10.0,113.0,32.0)
+}
+priv fn native_nav(s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32) {
+    let action=if s.show_native {"native-close"} else {"native-open"}
+    let tip=if s.show_native {"Close Native Film"} else {"Native Film  ·  Review and run Bloodshot source"}
+    let r=native_nav_rect(w)
+    if w<1040.0 {
+        icon_btn(mut sh,mut m,r.x+14.0,26.0,0xE943,action,tip,s.show_native)
+        return
+    }
+    let x=r.x
+    let hot=hit(mut m,r,action,0,tip)
+    let (k,p)=control_response(m,r,action,0,hot)
+    let lift=if m.motion.instant {0.0} else {0.6*k-1.1*p}
+    let bg=if s.show_native {0x3F252Bu32} else {blend(0x202129,0x323541,k)}
+    let edge=if s.show_native {0x894046u32} else {blend(0x393B46,0x636676,k)}
+    fill(mut sh,rr(x,10.0-lift,113.0,32.0),blend(bg,BASE,p*0.31),8.0,edge)
+    symbol(mut sh,0xE943,x+18.0,25.0-lift,14.0,if s.show_native {0xFF8177} else {blend(SOFT,INK,k)})
+    txt(mut sh,"Native Film",x+32.0,25.0-lift,78.0,12.5,if s.show_native {INK} else {blend(SOFT,INK,k)},2)
+}
+
+pub fn nav(s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32) {
+    fade_panel(mut sh,rr(0.0,0.0,w,52.0),0x201F26,0x14151B)
+    let _=s.emblem.draw(mut sh,rr(11.0,9.0,36.0,36.0))
+    if !s.wordmark.id.is_none() {let _=s.wordmark.draw(mut sh,rr(51.0,17.0,86.0,17.0))}
+    else {txt(mut sh,"Bloodline",50.0,25.0,94.0,18.0,INK,3)}
+    bar(mut sh,148.0,15.0,1.0,22.0,LINE)
+    let over=hit(mut m,rr(163.0,9.0,199.0,34.0),"projects",0,"Open or create a project")
+    let (open_k,open_p)=control_response(m,rr(163.0,9.0,199.0,34.0),"projects",0,over)
+    if open_k>0.0 || s.panel=="projects" {
+        let k=if s.panel=="projects" {1.0} else {open_k}
+        bar(mut sh,162.0,9.0,199.0,34.0,blend(0x1B1B21,HOVER,k-0.38*open_p),7.0)
+    }
+    symbol(mut sh,0xE8B7,179.0,25.0,15.0,SOFT)
+    let title=if s.show_media && s.media.path.lower().ends_with(".json") {
+        let name=media_name(s.media.path)
+        name[0..name.len()-5].clone()
+    } else if s.saved {s.project.name.clone()} else {"${s.project.name}  •"}
+    txt(mut sh,title,196.0,25.0,135.0,13.0,INK,2)
+    symbol(mut sh,0xE70D,344.0,25.0,10.0,SUB)
+    icon_btn(mut sh,mut m,386.0,26.0,0xE74E,"save",if s.show_media {"Save cut   Cmd+S"} else {"Save project   Cmd+S"})
+    icon_btn(mut sh,mut m,424.0,26.0,0xE7A7,"undo","Undo   Cmd+Z")
+    icon_btn(mut sh,mut m,454.0,26.0,0xE7A6,"redo","Redo   Cmd+Shift+Z")
+    if w>=1190.0 {
+        let center=w*0.5
+        let r=rr(center-129.0,10.0,258.0,32.0)
+        fill(mut sh,r,BASE,9.0,LINE)
+        if !s.show_native {surface(mut sh,rr(r.x+3.0+84.0*m.motion.mode.pos,13.0,84.0,26.0),0x31323A,6.0,0x454651)}
+        for n in 0..3u64 {
+            let b=rr(r.x+3.0+84.0*n.to_f32(),13.0,84.0,26.0)
+            let action=if n==0 {"monitor"} else if n==1 {"library"} else {"media"}
+            let hovered=hit(mut m,b,action)
+            let (k,p)=control_response(m,b,action,0,hovered)
+            let active=if s.show_native {0.0} else {1.0-std.num.min(1.0,std.f32.abs(m.motion.mode.pos-n.to_f32()))}
+            let fg=blend(SOFT,INK,std.num.max(active,k))
+            let cy=if m.motion.instant {25.0} else {25.0+p-0.45*k}
+            if active==0.0 && k>0.0 {fill(mut sh,b,blend(BASE,0x262731,k-0.24*p),6.0)}
+            symbol(mut sh,if n==0 {0xE714} else if n==1 {0xE8F1} else {0xE8B2},b.x+17.0,cy,13.0,blend(fg,0xFF7C6F,active))
+            txt(mut sh,if n==0 {"Studio"} else if n==1 {"Library"} else {"Media"},b.x+31.0,cy,53.0,12.5,fg,2)
+        }
+    } else {
+        icon_btn(mut sh,mut m,501.0,26.0,0xE714,"monitor","Return to studio",!s.library && !s.show_media && !s.show_native)
+        icon_btn(mut sh,mut m,538.0,26.0,0xE8F1,"library","Bloodshot library",s.library && !s.show_native)
+        icon_btn(mut sh,mut m,575.0,26.0,0xE8B2,"media","Media editor · Local footage",s.show_media && !s.show_native)
+    }
+    native_nav(s,mut sh,mut m,w)
+    let color=if s.project.shots.is_empty() {SUB} else if s.verdict=="CLEAN" {OKAY} else if s.verdict=="Review" {ACCENT} else {GOLD}
+    icon_btn(mut sh,mut m,w-294.0,26.0,0xE713,"settings","Studio settings    Cmd+,",s.settings_open)
+    let vb=rr(w-263.0,11.0,116.0,30.0)
+    let vh=hit(mut m,vb,"report",0,"Studio project verification")
+    let tint=if s.show_media {SUB} else {color}
+    let (vk,vp)=control_response(m,vb,"report",0,vh)
+    let cue=if m.motion.instant {0.0} else {1.0-eased(m.motion.last,m.motion.verdict_since,280)}
+    fill(mut sh,vb,blend(PANEL,tint,0.068+vk*0.112+cue*0.12-vp*0.04),8.0,blend(PANEL,tint,0.23+0.15*cue))
+    if s.show_media {
+        symbol(mut sh,0xE8B2,vb.x+18.0,25.0,13.0,SOFT)
+        txt(mut sh,if s.media.busy {"Processing"} else {"Media cut"},vb.x+32.0,25.0,81.0,11.5,SOFT,2)
+    } else {
+        symbol(mut sh,if s.verdict=="CLEAN" {0xE73E} else {0xE9D9},vb.x+18.0,25.0,13.0,color)
+        txt(mut sh,s.verdict,vb.x+32.0,25.0,81.0,11.5,color,2)
+    }
+    if s.media.busy || (s.verdict=="Checking" && !s.show_media) {
+        sweep(mut sh,vb.x+8.0,vb.y+28.0,vb.w-16.0,GOLD,if s.reduced_motion {0} else {m.motion.last})
+    }
+    let r=rr(w-132.0,10.0,114.0,32.0)
+    if !s.show_media && s.project.shots.is_empty() {
+        fill(mut sh,r,FIELD,8.0,LINE)
+        symbol(mut sh,0xE898,r.x+24.0,25.0,14.0,FAINT)
+        txt(mut sh,"Export",r.x+39.0,25.0,60.0,13.0,FAINT,3)
+        symbol(mut sh,0xE70D,r.x+95.0,25.0,10.0,FAINT)
+        bar(mut sh,0.0,51.0,w,1.0,LINE)
+        return
+    }
+    let hot=hit(mut m,r,"export",0,if s.show_media {"Export H.264 MP4   Cmd+E"} else {"Render and delivery options"})
+    let (ek,ep)=control_response(m,r,"export",0,hot)
+    let lift=if m.motion.instant {0.0} else {ek*0.8-ep*1.5}
+    let inset=if m.motion.instant {0.0} else {ep}
+    let face=rr(r.x+inset,r.y-lift+inset,r.w-2.0*inset,r.h-2.0*inset)
+    surface(mut sh,face,blend(blend(ACCENT,0xFF786C,ek),0xE8443F,ep),8.0,blend(0xFF7C72,0xFFADA1,ek),0.20+0.12*ek-0.14*ep)
+    let inset_x=if s.show_media {6.0f32} else {0.0}
+    symbol(mut sh,0xE898,r.x+24.0+inset_x,25.0-lift,14.0,0x251112)
+    txt(mut sh,"Export",r.x+39.0+inset_x,25.0-lift,60.0,13.0,0x251112,3)
+    if !s.show_media {symbol(mut sh,0xE70D,r.x+95.0,25.0-lift,10.0,0x251112)}
+    bar(mut sh,0.0,51.0,w,1.0,LINE)
+}
+pub fn draw_view(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if s.project.shots.is_empty() {empty_monitor(s,mut sh,mut m,r);return}
+    let right=r.x+r.w
+    let shot=s.project.shots[index_of(s)]
+    let trace=traced_shot(shot)
+    let polishing=s.still.kind=="refine" && s.still.rev==s.revision && s.still.frame==s.frame
+    let waiting=s.shown_rev!=s.revision || s.shown_frame!=s.frame
+    fill(mut sh,r,0x090A0D)
+    bar(mut sh,r.x,r.y,r.w,37.0,0x121318)
+    let cue=shot_cue(m)
+    symbol(mut sh,0xE7F4,r.x+20.0,r.y+18.0,14.0,blend(SUB,ACCENT,cue))
+    txt(mut sh,shot.name,r.x+38.0,r.y+18.0,r.w-365.0,13.0,INK,2)
+    let quality=if s.preview_width==1280 {"720p"} else {"360p"}
+    button(mut sh,mut m,rr(right-317.0,r.y+7.0,52.0,23.0),quality,"settings",0,false,"Playback quality  ·  Open settings")
+    let sampled=s.picker && s.color!="" && !waiting
+    let label=if sampled {s.color.clone()} else if s.poster.path.starts_with("verified/") {s.frame_trace.clone()} else if trace {trace_caption(s)} else {"16:9 · 24 fps"}
+    if trace && !sampled {
+        let tip=if !waiting && s.trace_id>0 && s.frame_trace!="" {s.frame_trace.clone()} else {"Choose a 3D device in Export"}
+        let _=hit(mut m,rr(right-258.0,r.y+4.0,117.0,28.0),"export",0,tip)
+    }
+    txt(mut sh,label,right-258.0,r.y+18.0,117.0,11.5,if trace {GOLD} else {SOFT},4,2)
+    // The playback label below the image carries progress. Keep the
+    // picture edge stationary during scrubbing and refinement.
+    icon_btn(mut sh,mut m,right-112.0,r.y+18.0,0xE80A,"guides","Show composition guides",s.guides)
+    icon_btn(mut sh,mut m,right-82.0,r.y+18.0,0xEF3C,"picker","Sample a pixel and copy its color",s.picker)
+    icon_btn(mut sh,mut m,right-52.0,r.y+18.0,0xE722,"snapshot","Save a matched PNG still")
+    icon_btn(mut sh,mut m,right-22.0,r.y+18.0,0xE740,"wide","Focus monitor   F",s.wide)
+    let b=rr(r.x+12.0,r.y+44.0,r.w-24.0,r.h-96.0)
+    if s.shown_rev==0 || s.poster.id.is_none() {
+        let caption=if s.frame_error!="" {"Frame unavailable"} else if trace {"Tracing geometry and lighting…"} else {"Preparing your frame…"}
+        txt(mut sh,caption,b.x,b.y+b.h/2.0,b.w,15.0,SOFT,1,1)
+    } else {
+        let film=s.poster.fit(b)
+        surface(mut sh,rr(film.x-1.0,film.y-1.0,film.w+2.0,film.h+2.0),0x101116,2.0,0x272A33,0.6)
+        let area=s.poster.draw(mut sh,b)
+        if s.guides || m.drag=="canvas" {composition(mut sh,area,m)}
+        if !waiting {let _=hit(mut m,area,"canvas",0,if s.picker {"Click to copy pixel color"} else {"Drag to position the focal point"})}
+    }
+    let y=r.y+r.h-23.0
+    let c=r.x+r.w*0.5
+    fade_panel(mut sh,rr(r.x,y-22.0,r.w,45.0),0x1A1B21,0x111218)
+    txt(mut sh,tc(s.frame),r.x+15.0,y,78.0,14.0,INK,4)
+    if r.w>535.0 {txt(mut sh,"/  ${tc(total(s.project))}",r.x+90.0,y,94.0,11.5,SUB,4)}
+    icon_btn(mut sh,mut m,c-75.0,y,0xE892,"prev","Previous shot")
+    icon_btn(mut sh,mut m,c-41.0,y,0xE76B,"back","Previous frame   ←")
+    let play=rr(c-16.0,y-16.0,32.0,32.0)
+    let ph=hit(mut m,play,"play",0,"Play or pause   Space")
+    let (play_k,press)=control_response(m,play,"play",0,ph)
+    let rad=if m.motion.instant {16.0} else {16.0+play_k*1.6-press*2.3}
+    surface(mut sh,rr(c-rad,y-rad,2.0*rad,2.0*rad),blend(INK,ACCENT,play_k),rad,blend(0xFFFFFF,0xFF9B8E,play_k))
+    if s.playing || s.auto_play {
+        bar(mut sh,c-5.0,y-6.0,3.5,12.0,BASE,0.8)
+        bar(mut sh,c+1.5,y-6.0,3.5,12.0,BASE,0.8)
+    } else {tri(mut sh,c-4.0,y-6.0,c+6.0,y,c-4.0,y+6.0,BASE)}
+    icon_btn(mut sh,mut m,c+41.0,y,0xE76C,"forward","Next frame   →")
+    icon_btn(mut sh,mut m,c+75.0,y,0xE893,"next","Next shot")
+    icon_btn(mut sh,mut m,right-27.0,y,0xE8EE,"loop","Loop playback",s.looped)
+    if r.w>620.0 && !s.peaks.is_empty() {level_meter(s,mut sh,right-181.0,y)}
+    let mode=if m.drag=="scrub" {if waiting {"Seeking"} else {"Scrub"}}
+        else if s.stream.live {"Playing"} else if s.auto_play {"Buffering"} else if waiting {if trace {"Tracing…"} else {"Updating"}}
+        else if polishing {"Refining…"} else if trace && (s.fine_cache.get(s.frame) ?? "")==s.poster.path {"Fine · 24 spp"}
+        else if preview_covers(s,s.frame) {if s.playing {"Preview"} else {"Cached"}} else if trace {"Draft"} else {"Fit"}
+    if s.frame_error!="" || !s.worker && !s.headless {
+        button(mut sh,mut m,rr(right-119.0,y-12.0,70.0,24.0),"Retry","retry-frame")
+    } else {txt(mut sh,mode,right-124.0,y,74.0,11.0,if waiting {GOLD} else {SUB},1,2)}
+}
+priv fn composition(mut sh:ui.Window,area:ui.Rect,m:Mouse) {
+    for i in 1..3u64 {
+        let x=area.x+area.w*i.to_f32()/3.0
+        let y=area.y+area.h*i.to_f32()/3.0
+        sh.core.fb.strokes.push(ui.engine.stroke_inst(x,area.y,x,area.y+area.h*0.5,x,area.y+area.h,0.5,area.h,0.0,1.0,0.0,0.0,255,ui.engine.STROKE_LINE,0,rgb(INK),0.4,0))
+        sh.core.fb.strokes.push(ui.engine.stroke_inst(area.x,y,area.x+area.w*0.5,y,area.x+area.w,y,0.5,area.w,0.0,1.0,0.0,0.0,255,ui.engine.STROKE_LINE,0,rgb(INK),0.4,0))
+    }
+    if m.drag=="canvas" && inside(area,m.x,m.y) {
+        tl_line(mut sh,m.x-9.0,m.y,m.x+9.0,m.y,1.8,INK)
+        tl_line(mut sh,m.x,m.y-9.0,m.x,m.y+9.0,1.8,INK)
+    }
+}
+// Display only contiguous Record pictures, using the accepted playback
+// clock. The Clarity badge requires its own checked saved document.
+priv fn record_buffer_caption(s:Studio) -> str {
+    let lane=s.shared
+    let v=s.media
+    let c=lane.footage
+    if !lane.enabled || lane.preset!="Maximum" || lane.paused || lane.suspended ||
+        lane.revoked || lane.unavailable || lane.simulation || lane.mode=="Windows Only" ||
+        c.blocked || c.session!=lane.session || c.id!=v.id || c.rev!=v.cut.revision ||
+        v.frame>=v.frames || v.need || v.busy || v.seen!=v.frame || s.scenes.open ||
+        !shared_record(s) || c.request!=0 {return ""}
+    let saved=c.verified && c.edit.is_some() && c.direct_frames==0 &&
+        c.document==v.path && c.path==v.cut.primary && clarity_saved(v)
+    if !saved && !import_current(c,v) {return ""}
+    let kind=if saved {"Clarity"} else {"Import"}
+    let n=buffer_depth(c,v.frame)
+    let ms=n*v.cut.scale*1000/v.cut.rate
+    let duration=if ms<1000 {"$ms ms"} else {"${ms/1000}.${ms/100%10}${ms/10%10}${ms%10} s"}
+    "  ·  $kind  ·  $duration ahead"
+}
+
+pub fn footer(s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32,h:f32) {
+    bar(mut sh,0.0,h-26.0,w,26.0,0x15161B)
+    bar(mut sh,0.0,h-26.0,w,1.0,LINE)
+    let cy=h-13.0
+    bar(mut sh,15.0,cy-3.0,6.0,6.0,if s.worker {OKAY} else {GOLD},3.0)
+    txt(mut sh,"Bloodshot  0.1.1",29.0,cy,117.0,11.0,SOFT,1)
+    bar(mut sh,136.0,cy-6.0,1.0,12.0,LINE)
+    let caption=if s.batch.id>0 {s.progress.clone()} else {s.status.clone()}
+    if s.shared.enabled && s.batch.id==0 && (s.status_at==0 || m.motion.last>s.status_at+2300) {
+        let label=if s.shared.active.id>0 {"Preparing"} else if s.shared.paused {"Paused"}
+            else if s.shared.failed || s.shared.suspended || (s.shared.mode=="Windows Only" && !s.shared.simulation) {"Waiting"} else {"Ready"}
+        let node=if s.shared.simulation {"Offline test"} else if s.shared.mode=="Windows Only" {"Windows Only"} else {"Mac"}
+        caption="$node  ·  $label  ·  ${s.shared.frames} cached  ·  ${s.shared.reason}"
+        if s.show_media && s.shared.footage.id==s.media.id && s.media.id!=0 {
+            let cache=s.shared.footage
+            let state=if s.shared.forecast.token!=0 {"Preparing"} else if cache.blocked {"Source changed"} else {label.clone()}
+            caption="$node  ·  ${s.shared.preset}  ·  $state  ·  ${cache.items.len()} frames in RAM  ·  ${cache.hits} hits"
+            caption.push(record_buffer_caption(s))
+        }
+        if s.shared.helios.issued && !s.shared.helios.ended {
+            caption="${s.shared.helios.message}  ·  Editing on Mac"
+        }
+    }
+    if s.quiet.id!=0 && s.batch.id==0 && !s.show_native {
+        let q=s.quiet
+        let count=q.progress.hits+q.progress.mac+q.progress.pc
+        if count>0 && q.count>0 {quiet_meter(q,mut sh,0.0,h-27.0,w,2.0)}
+        if s.status_at==0 || m.motion.last>s.status_at+2300 {
+            caption="Native Film  ·  $count / ${q.count}  ·  ${q.status}"
+        }
+        let _=hit(mut m,rr(w-315.0,h-25.0,82.0,24.0),"native-open",0,"View the background render")
+        txt(mut sh,"View render",w-315.0,cy,82.0,11.5,SKY,2)
+    }
+    if mouse_cell(m) is .Some(c) && !c.hint.is_empty() && s.batch.id==0 && (s.status_at==0 || m.motion.last>s.status_at+2300) {caption=c.hint.clone()}
+    if s.batch.id>0 {
+        if s.batch.kind=="preview" && s.cached_frames>0 && !s.project.shots.is_empty() {
+            let fraction=s.cached_frames.to_f32()/pending_frames(s).to_f32()
+            if s.batch.window>0 {caption="${tc(s.batch.frame)} – ${tc(s.batch.frame+s.batch.window)}   $caption"}
+            bar(mut sh,0.0,h-27.0,w*fraction,2.0,ACCENT)
+            let pct=(fraction*100.0).to_u64()
+            if whole_preview(s) {
+                let ready=tc(s.cached_frames)
+                let length=tc(total(s.project))
+                let state=if s.stream.live {"Playing"} else if s.auto_play {"Buffering"} else {"Preparing"}
+                let quality=if s.preview_width==1280 {"720p"} else {"360p"}
+                caption="$state   ·   $ready / $length ready   ·   $quality"
+            }
+            caption.push("   /   $pct%")
+        } else {sweep(mut sh,0.0,h-26.0,w,ACCENT,if s.reduced_motion {0} else {m.motion.last})}
+        let _=hit(mut m,rr(w-315.0,h-25.0,90.0,24.0),"cancel")
+        txt(mut sh,"Cancel job",w-315.0,cy,90.0,11.5,ACCENT,2)
+    }
+    txt(mut sh,caption,152.0,cy,w-480.0,11.5,if s.batch.id>0 {GOLD} else {SOFT},1)
+    let info=if s.show_media {"Media  /  ${s.media.frames} frames"} else {"Rev ${s.revision}  /  ${total(s.project)} frames  /  48 kHz"}
+    txt(mut sh,info,w-232.0,cy,217.0,10.5,SUB,4,2)
+}
+priv fn sweep(mut sh:ui.Window,x:f32,y:f32,w:f32,color:u32,t:u64) {
+    if t==0 {bar(mut sh,x,y,w,2.0,color,1.0);return}
+    let k=(t%1400).to_f32()/700.0
+    let u=if k>1.0 {2.0-k} else {k}
+    let v=u*u*(3.0-2.0*u)
+    bar(mut sh,x+0.78*w*v,y,0.22*w,2.0,color,1.0)
+}

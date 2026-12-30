@@ -1,0 +1,177 @@
+namespace studio
+
+// Source positions are bound to one base edit. Label its original file
+// frames, while the record side always displays sequence frame numbers.
+priv fn source_view_at(v:Media,m:Mouse) -> Option<u64> {
+    if !source_current(v) || m.area.w<=1.0 {return .None}
+    let c=v.cut.clips[v.source_view.clip]
+    if c.frames==0 || c.at>=v.frames || c.frames>v.frames-c.at {return .None}
+    .Some(c.at+overview_frame(c.frames,m.area,m.x))
+}
+
+priv fn source_drag_stamp(v:Media) -> str {
+    "media-source-scrub/${v.id}/${v.cut.revision}/${v.source_view.clip}"
+}
+
+priv fn source_view_event(mut s:Studio,mut m:Mouse,ev:ui.engine.HostEvent) -> bool needs {std.sys.Fs} {
+    let kind=ev.kind
+    let dragging=m.drag.starts_with("media-source-scrub/")
+    if !dragging && (kind!=ui.engine.EV_DOWN || m.drag!="" || !s.show_media ||
+        !s.media.source_view.open || s.model_open || s.settings_open || s.show_native) {return false}
+    let allowed=s.show_media && !s.model_open && !s.settings_open && !s.show_native &&
+        source_current(s.media) && !s.media.links_stale && !s.media.trim.active && !s.media.shuttle.active &&
+        !s.media.multicam.open && !s.media.browse && !s.media.director.pending && !s.media.director.review &&
+        !s.media_job.submitting && !s.media.playing && !s.media.need && s.media.pending==0 && s.media.queued.is_none() &&
+        (!s.media.busy || s.media.op=="source-view")
+    if dragging {
+        let lost=kind==ui.engine.EV_BLUR || kind==ui.engine.EV_RESIZE || kind==ui.engine.EV_QUIT
+        if !allowed || lost || (kind==ui.engine.EV_KEY && ev.a==27) || m.drag!=source_drag_stamp(s.media) {
+            m.drag=""
+            s.dirty=true
+            return !lost
+        }
+        if kind!=ui.engine.EV_MOVE && kind!=ui.engine.EV_UP {return true}
+    }
+    m.x=ev.a.to_f32()/16.0
+    m.y=ev.b.to_f32()/16.0
+    if !dragging {
+        let .Some(cell)=mouse_cell(m) else {return false}
+        if cell.action!="media-source-scrub" {return false}
+        if !allowed || cell.arg!=s.media.source_view.clip || cell.r.w<=1.0 {return true}
+        if s.focus!="" {
+            if s.focus.starts_with("select-") {selects_finish(mut s,s.focus.clone())}
+            else if s.focus=="media-path" || s.focus=="media-prompt" {media_prompt_blur(mut s)}
+            else {return true}
+            s.focus=""
+            s.replace=false
+            s.cursor=TextCursor {}
+        }
+        m.area=cell.r
+        m.drag=source_drag_stamp(s.media)
+    }
+    if source_view_at(s.media,m) is .Some(f) && f!=s.media.source_view.frame {source_seek(mut s,f)}
+    if kind==ui.engine.EV_UP {m.drag=""}
+    s.dirty=true
+    true
+}
+
+priv fn source_view_position(c:MediaClip,frame:u64) -> u64 {
+    c.offset+std.num.min(frame.saturating_sub(c.at),c.frames.saturating_sub(1))
+}
+
+// Translate only for display. Selects, record comparisons and worker jobs
+// retain their common zero-based timeline coordinates.
+priv fn source_mark_label(v:Media,marks:SelectMarks,first:bool) -> Option<u64> {
+    let f=if first {marks.start} else {marks.end}
+    if !source_current(v) || !selects_active(v) || marks.clip!=v.source_view.clip {return f}
+    .Some(source_view_position(v.cut.clips[marks.clip],f?))
+}
+
+// Reserve independent header and transport space. Native images are
+// composited over the window's shapes, never underneath the controls.
+priv fn source_view_rail(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,source:bool) {
+    let c=v.cut.clips[v.source_view.clip]
+    let first=if source {c.at} else {v.first}
+    let span=if source {c.frames} else {media_span(v)}
+    let frame=if source {v.source_view.frame} else {v.frame}
+    let color=if source {SKY} else {OKAY}
+    let area=rr(r.x+11.0,r.y,r.w-22.0,r.h)
+    if span==0 || area.w<6.0 {return}
+    let hot=if source {
+        hit(mut m,area,"media-source-scrub",v.source_view.clip,"Scrub the source clip · Record stays fixed")
+    } else {hit(mut m,area,"media-scrub",v.layer,"Scrub the visible timeline · Source stays fixed")}
+    let y=area.y+area.h*0.5
+    bar(mut sh,area.x,y-2.0,area.w,4.0,if hot {FAINT} else {0x373C49},2.0)
+    let marks=v.selects.marks
+    let show=if source {selects_active(v) && marks.clip==v.source_view.clip && !handles_full(v)}
+        else {record_active(v)}
+    if show {
+        let a=if source {marks.start} else {v.record.start}
+        let z=if source {marks.end} else {v.record.end}
+        if a is .Some(left) && z is .Some(right) && left<=right && left<first+span && right>=first {
+            let x0=overview_x(area,span,left.saturating_sub(first))
+            let x1=overview_x(area,span,std.num.min(right,first+span-1)+1-first)
+            bar(mut sh,x0,y-2.0,std.num.max(1.0,x1-x0),4.0,color,1.0)
+        }
+        for side in 0..2u64 {
+            let .Some(f)=if side==0 {a} else {z} else {continue}
+            if f<first || f>=first+span {continue}
+            let x=overview_x(area,span,f-first+side)
+            bar(mut sh,x-1.0,y-6.0,2.0,12.0,if side==1 && source {GOLD} else {color})
+        }
+    }
+    if frame>=first && frame-first<span {
+        let x=overview_x(area,span,frame-first)
+        bar(mut sh,x-1.0,y-7.0,2.0,14.0,INK)
+        bar(mut sh,x-3.0,y-7.0,6.0,4.0,INK,1.0)
+    }
+}
+
+priv fn source_view_buttons(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let c=v.cut.clips[v.source_view.clip]
+    let w=std.num.min(29.0,(r.w-110.0)/4.0)
+    let side=(r.w-4.0*w-16.0)*0.5
+    for right in [false,true] {
+        let edge=if right {r.x+r.w-w} else {r.x}
+        let step=if right {edge-w} else {edge+w}
+        let endpoint=if right {c.at+c.frames-1} else {c.at}
+        let glyph=if right {0xE893u32} else {0xE892u32}
+        let tip=if right {"Last source frame"} else {"First source frame"}
+        selects_icon(mut sh,mut m,rr(edge,r.y,w,r.h),glyph,"media-source-seek",endpoint,tip)
+        let action=if right {"media-source-next"} else {"media-source-prev"}
+        selects_icon(mut sh,mut m,rr(step,r.y,w,r.h),if right {0xE76C} else {0xE76B},action,0,
+            if right {"Next source frame"} else {"Previous source frame"})
+        let x=r.x+2.0*w+5.0+if right {side+6.0} else {0.0}
+        let key=if right {"Out"} else {"In"}
+        let mark=if right {"media-source-out"} else {"media-source-in"}
+        let word=if right {"O"} else {"I"}
+        let point=if right {v.selects.marks.end} else {v.selects.marks.start}
+        let title=if selects_active(v) && !handles_full(v) && v.selects.marks.clip==v.source_view.clip &&
+            point is .Some(f) && side>=85.0 {"$key f${source_view_position(c,f)}"} else {key.clone()}
+        button(mut sh,mut m,rr(x,r.y,side,r.h),title,mark,0,false,"Mark source $key   $word")
+    }
+}
+
+priv fn draw_source_view(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if !source_current(v) || r.w<456.0 || r.h<124.0 {
+        if !v.monitor.id.is_none() {let _=v.monitor.draw(mut sh,rr(r.x,r.y+28.0,r.w,r.h-28.0))}
+        button(mut sh,mut m,rr(r.x,r.y,106.0,24.0),"Close source","media-source-close")
+        return
+    }
+    let c=v.cut.clips[v.source_view.clip]
+    let w=(r.w-10.0)*0.5
+    for source in [true,false] {
+        let x=if source {r.x} else {r.x+w+10.0}
+        let panel=rr(x,r.y,w,r.h)
+        let color=if source {SKY} else {OKAY}
+        let y=r.y+16.0
+        fill(mut sh,panel,0x17191F,7.0,LINE)
+        bar(mut sh,x+11.0,y-5.0,3.0,10.0,color,1.0)
+        txt(mut sh,if source {"Source"} else {"Record"},x+21.0,y,58.0,12.5,color,3)
+        let label=if source {media_name(c.path)} else {"Timeline"}
+        let end=x+w-if source {35.0} else {11.0}
+        let frame=if source {source_view_position(c,v.source_view.frame)} else {v.frame}
+        let tag="f$frame"
+        let field=std.num.max(46.0,tag.len().to_f32()*7.7)
+        if end-x-field>=148.0 {txt(mut sh,label,x+82.0,y,end-x-field-90.0,11.8,SOFT,2)}
+        txt(mut sh,tag,end-field,y,field,12.0,INK,4,2)
+        if source {
+            selects_icon(mut sh,mut m,rr(x+w-30.0,r.y+3.0,26.0,26.0),0xE711,"media-source-close",0,"Close source   Esc")
+        }
+        let area=rr(x+2.0,r.y+31.0,w-4.0,r.h-90.0)
+        fill(mut sh,area,0x090A0D)
+        let image=if source {v.source_view.monitor} else {v.monitor}
+        let available=if source {v.source_view.ready && v.source_view.seen==v.source_view.frame} else {true}
+        if available && !image.id.is_none() {let _=image.draw(mut sh,area)}
+        else {txt(mut sh,"Decoding frame…",area.x,area.y+area.h*0.5,area.w,12.0,SOFT,2,1)}
+        let bottom=r.y+r.h
+        source_view_rail(v,mut sh,mut m,rr(x,bottom-59.0,w,23.0),source)
+        let row=rr(x+8.0,bottom-34.0,w-16.0,27.0)
+        if source {source_view_buttons(v,mut sh,mut m,row)}
+        else if v.selects.open && !v.director.open {record_panel(v,mut sh,mut m,row)}
+        else {
+            txt(mut sh,edit_clock(v.cut,v.frame,v.clock_mode),row.x+4.0,row.y+13.5,row.w-88.0,12.0,SOFT,4)
+            button(mut sh,mut m,rr(row.x+row.w-78.0,row.y,78.0,row.h),"Selects","media-selects",0,false,"Open the record mark controls")
+        }
+    }
+}

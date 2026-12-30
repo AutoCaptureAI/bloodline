@@ -1,0 +1,77 @@
+namespace studio
+
+test "library ignores bad local paths and opens source at the advertised line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.make_dir_all(".native-engine/src")?
+        std.sys.write_text("assets/library.tsv",
+            "Stage\tvalid\tfunction\tpub fn valid()\tPaint a line\t.native-engine/src/api.blood\t2\nStage\tbad\ttype\tbad\tbad\t.native-engine/src/../../other.blood\t1\nmalformed\n")?
+        std.sys.write_text(".native-engine/src/api.blood","namespace scene\npub fn valid() {}\n")?
+        let s=Studio {project: Project {}}
+        library_load(mut s)
+        assert s.lib.len()==1
+        assert s.results.len()==1
+        lib_source_text(mut s,58)
+        assert s.lib_line==1
+        assert s.lib_source[s.lib_line]=="2\tpub fn valid() {}"
+        s.query="no matches"
+        library_search(mut s)
+        assert s.results.is_empty() && s.lib_source.is_empty()
+    }
+}
+
+test "library prioritizes names and filters by section" {
+    let s=Studio {project:Project {}}
+    s.lib.push(Entry {category:"Docs", label:"My camera", kind:"guide", signature:"Camera", summary:"Move",path:".native-engine/docs/camera.md",line:"1"})
+    s.lib.push(Entry {category:"Lens", label:"Camera", kind:"type", signature:"pub struct Camera", summary:"Move a camera",path:".native-engine/src/camera.blood",line:"2"})
+    s.query="CAMERA"
+    library_search(mut s)
+    assert s.results.len()==2 && s.results[0]==1
+    s.query="#guides camera move"
+    library_search(mut s)
+    assert s.results.len()==1 && s.results[0]==0
+    s.query="#tools camera"
+    library_search(mut s)
+    assert s.results.is_empty()
+}
+
+test "library wrapping does not split UTF-8 characters" {
+    let pieces=lib_wrap("日本語猫",7)
+    assert pieces.len()==2
+    assert pieces[0]=="日本" && pieces[1]=="語猫"
+}
+
+test "editing a bundled example creates an independent untrusted film" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial()}
+        let path=".native-engine/src/examples/flagship/celadon.blood"
+        let original="namespace bloodshot.celadon\npub fn main() -> u8 {0}\n"
+        std.sys.Fs.make_dir_all(".native-engine/src/examples/flagship")?
+        std.sys.Fs.make_dir_all("native/Celadon1")?
+        std.sys.write_text("native/Celadon1/film.blood","existing")?
+        std.sys.write_text(path,original)?
+        example_film(mut s,".native-engine/src/examples/flagship/other.blood")
+        assert !s.show_native
+        example_film(mut s,path)
+        assert s.show_native && s.native.slug=="Celadon2" && !s.native.built
+        assert s.native.source.starts_with("namespace bloodshot.custom_film\n")
+        assert std.sys.Fs.read_text(path)?==original
+        assert std.sys.Fs.read_text("native/Celadon1/film.blood")?=="existing"
+    }
+}
+
+test "Mac tool guide is readable without opening general project documents" {
+    assert lib_safe_path("docs/mac-tools.md")
+    assert !lib_safe_path("docs/user.md")
+    assert !lib_safe_path("docs/../docs/mac-tools.md")
+    assert !lib_safe_path("docs/mac-tools.md.blood")
+}
+
+test "Library instrument source accepts only local SFZ files under installed collections" {
+    assert lib_safe_path("mac/runtime/instruments/vpo3/standard-Woodwinds.sfz")
+    assert lib_safe_path("mac/runtime/instruments/vsco2-ce/BassoonSus.sfz")
+    for file in ["../outside.sfz","sub/file.sfz","maps.blood","file.sfz.md","C:\\patch.sfz"] {
+        assert !lib_safe_path("mac/runtime/instruments/vpo3/$file")
+    }
+    assert !lib_safe_path("mac/runtime/instruments/unregistered/test.sfz")
+}

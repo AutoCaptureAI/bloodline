@@ -1,0 +1,174 @@
+namespace mediakit
+
+/// Keep the native Bloodshot decoder and render graph alive across seeks. A reply is
+/// published only after the requested frame has completely replaced the BGRA plate.
+priv fn seek(mut child: std.sys.IoChild, rt: Runtime, info: MediaCut, n: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if n >= info.frames { fail std.sys.io(.Invalid, "Frame out of range") }
+    child.write_all("$n ${info.pixels_w} ${info.pixels_h}\n")?
+    let buffer = std.bytes.Bytes.new()
+    let expected = "ok $n\n"
+    while buffer.len() < expected.len() {
+        if child.read_stdout_within(mut buffer, 30_000_000_000)? == 0 {
+            fail std.sys.io(.Invalid, "Preview decoder stopped")
+        }
+    }
+    if !std.bytes.eq(buffer.view_of(), expected) { fail std.sys.io(.Invalid, "Frame rejected by decoder") }
+    let pixels = std.sys.Fs.stat(std.path.join(rt.dir, "frame.bgra"))?
+    if pixels.len != info.pixels_w * info.pixels_h * 4 { fail std.sys.io(.Invalid, "Incomplete preview frame") }
+}
+
+priv fn layered(info: MediaCut, frame: u64) -> bool {
+    for clip in info.clips {
+        if clip.layer > 0 && clip.video && clip.at <= frame && frame < clip.at + clip.frames { return true }
+    }
+    false
+}
+
+/// Probe once per editor session. Original Windows decoders discard the
+/// base picture under overlays. Those builds retain their still fallback.
+priv fn supports_layers(rt:Runtime) -> bool needs {std.sys.Process} {
+    let cmd=command(rt,"project_render",["--bloodline-capabilities"])
+    cmd.timeout_ns=3_000_000_000
+    let result:Option<std.sys.Output>=try std.sys.Process.run(cmd)
+    let .Some(output)=result else {return false}
+    output.stdout.trim()=="bloodline.canvas/1 layers comp"
+}
+
+priv fn plate(rt: Runtime, info: MediaCut, job: Job)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let dest = std.path.join(rt.dir,"preview-${job.seq}.png")
+    let _ = invoke(rt,["still",project(rt,info.revision),"--at","f${job.frame}","-o",dest.clone()])?
+    let data = std.sys.Fs.read_regular_bounded(dest,67_108_864)?
+    if data.len() == 0 { fail std.sys.io(.Invalid,"Empty composite frame") }
+    std.sys.Fs.write_atomic(std.path.join(rt.dir,"plate.png"),data.view_of())?
+    std.sys.Fs.remove(dest) ?? ()
+}
+
+priv fn preview(rt: Runtime, version: Version, mut job: Job, layers: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let info = version.info
+    verify_links(version.links)?
+    let cmd = command(rt, "project_render", [std.path.join(rt.dir, "plan-${version.rev}.json"), "--preview"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    while job.op == "seek" && job.bank=="" && !routed(job) && job.ripple_hold.is_empty() && job.slip_ids.is_empty() {
+        if job.revision!=version.rev {fail std.sys.io(.Invalid,"Stale preview request")}
+        verify_links(version.links)?
+        // The pinned Mac project renderer builds its preview from the whole
+        // manifest, including overlays. Its CLI predates the Windows capability
+        // probe. A separate still would use a different decode and color path.
+        if !layers && std.os.target_os()!=1u8 && layered(info,job.frame) {
+            plate(rt,info,job)?
+            reply(rt, job, "PLATE ${job.frame}")?
+        } else {
+            seek(mut child, rt, info, job.frame)?
+            verify_links(version.links)?
+            reply(rt, job, "FRAME ${job.frame}")?
+        }
+        let next = request(rt, job.seq)
+        job = move next
+    }
+}
+
+priv fn run(id: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let rt = runtime(id)?
+    let layers = supports_layers(rt)
+    let review=ReviewRecord {}
+    let cut = Cut {}
+    let job = request(rt, 0)
+    while job.seq > 0 {
+        if job.op=="open" || (review.seq>0 && review_epoch(rt)!=review.epoch) {review=ReviewRecord {}}
+        if job.op!="camera-roll" && cut.switch_review.commit!="" {cut.switch_review=SwitchApproval {}}
+        if job.op=="source-view" {
+            try {
+                if source_preview(rt,cut.current,mut job)? {continue}
+            } catch {
+                std.sys.IoError {path,..}=>reply(rt,job,"ERROR $path")?
+                std.json.Bad {..}=>reply(rt,job,"ERROR Invalid source monitor plan")?
+            }
+        } else if job.op == "seek" && job.bank=="" && !routed(job) && job.ripple_hold.is_empty() && job.slip_ids.is_empty() {
+            try {
+                preview(rt, cut.current, mut job, layers)?
+                continue
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("Preview error · $path")
+                    let reason = if path.starts_with("Linked cut changed") {path.clone()} else {"Preview failed · $path"}
+                    reply(rt, job, "ERROR $reason")?
+                }
+            }
+        } else {
+            let status = try {
+                validate_ripple_use(job)?
+                validate_group_use(job)?
+                validate_route(job)?
+                validate_camera_payload(job)?
+                if job.op!="open" && job.revision!=cut.current.rev {
+                    fail std.sys.io(.Invalid,"The cut changed. Select the clip again.")
+                }
+                if job.op=="clear-review" {
+                    review=ReviewRecord {}
+                    "CLEARED"
+                } else if trim_preview_op(job.op)!="" {
+                    review_trim(rt,mut cut,job)?
+                    "SLIP"
+                } else if job.op=="rtx-review" {
+                    "SAVED ${rtx_deliver(rt,cut.current,job)?}"
+                } else if job.op=="collect" {
+                    "SAVED ${collect_cut(rt,cut,job)?}"
+                } else if canvas_export_op(job.op) || job.op == "export" || job.op=="crf0" || job.op=="master" || job.op=="metadata" || job.op=="mix" ||
+                    job.op == "save" || job.op == "still" || job.op=="edl" {
+                    "SAVED ${issue_export(rt, cut, job, layers,mut review)?}"
+                } else {
+                    change(rt, mut cut, job, layers)?
+                    "READY"
+                }
+            } catch {
+                std.sys.IoError { path, .. } => "ERROR $path"
+                std.json.Bad { .. } => if job.op=="save" {"ERROR Cannot verify this cut. Open Versions under Deliver to restore a saved edit."} else {"ERROR Unexpected reply from Bloodshot"}
+            }
+            reply(rt, job, status)?
+        }
+        let next = request(rt, job.seq)
+        job = move next
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() && number(args[0])!=0 && !session_directory(number(args[0])) {
+            std.sys.Stdio.eprintln("Cannot use a linked or missing Media session")
+            return 1
+        }
+        if args.len() == 3 && args[1] == "multicam" && number(args[0]) != 0 && number(args[2]) != 0 {
+            return camera_monitor(number(args[0]),number(args[2]))
+        }
+        if args.len() == 3 && args[1] == "monitor" && number(args[0]) != 0 && number(args[2]) != 0 {
+            return build_monitor(number(args[0]),number(args[2]))
+        }
+        if args.len()==5 && args[1]=="monitor" && number(args[0])!=0 && number(args[2])!=0 &&
+            (args[3]=="0" || number(args[3])!=0) && number(args[4])!=0 {
+            return build_monitor(number(args[0]),number(args[2]),number(args[3]),number(args[4]))
+        }
+        if args.len() != 1 || number(args[0]) == 0 {
+            std.sys.Stdio.eprintln("Usage · mediakit <session number> from the Bloodline directory")
+            return 2
+        }
+        let id = number(args[0])
+        try {
+            run(id)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln(path)
+                if session_directory(id) {std.sys.Fs.write_atomic(".runtime/media-$id/error", path) ?? ()}
+                1
+            }
+        }
+    }
+}

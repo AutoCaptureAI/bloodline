@@ -1,0 +1,32 @@
+namespace studio
+
+// For camera-swap only, layer and value are one-based camera numbers.
+// Neither is a track selector or a source path.
+priv fn swap_director_local(v:Media,text:str) -> Option<CutProposal> {
+    let words=text.split(" ")
+    if words.len()!=5 || words[0]!="swap" || words[1]!="cameras" || words[3]!="and" ||
+        words[2].len()!=1 || words[4].len()!=1 {return .None}
+    let .Some(a)=cut_uint(words[2]) else {return .None}
+    let .Some(b)=cut_uint(words[4]) else {return .None}
+    let p=CutProposal {op:"camera-swap",frame:v.frame,layer:a,value:b.to_i64()}
+    if !cut_contract(p) {return .None}
+    .Some(move p)
+}
+
+priv fn swap_director_warning(v:Media,p:CutProposal) -> str {
+    if p.op!="camera-swap" || !cut_contract(p) || p.frame!=v.frame || v.layer!=0 ||
+        v.multicam.open || v.links_stale {
+        return "Choose two different cameras on the current base picture"
+    }
+    swap_warning(v,p.layer,p.value.to_u64())
+}
+
+priv fn swap_director_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let issue=swap_director_warning(s.media,p)
+    if issue!="" {return move issue}
+    let .Some(job)=swap_job(s.media,p.layer,p.value.to_u64()) else {
+        return "Review the current camera order before swapping"
+    }
+    media_send(mut s,job)
+    if s.media.busy {""} else {"Camera swap was not submitted"}
+}

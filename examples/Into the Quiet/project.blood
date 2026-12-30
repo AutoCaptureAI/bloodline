@@ -1,0 +1,83 @@
+namespace studio
+
+// Bloodline 1 · 24 fps
+pub fn cut() -> Project {
+    Project {
+        name: "Into the Quiet",
+        shots: [
+            Shot {
+                name: "The Crossing",
+                scene: "summit",
+                frames: 144,
+                offset: 0,
+                span: 144,
+                title: "",
+                palette: "ember",
+                light: 78.0,
+                haze: 42.0,
+                zoom: 100.0,
+                drift: 35.0,
+                sun_x: 66.0,
+                sun_y: 39.0,
+                size: 100.0,
+                volume: 45.0,
+                actor: true,
+                muted: false,
+                hidden: false,
+                keys: [
+                    Automation { frame: 0, param: 0, value: 68.0 },
+                    Automation { frame: 48, param: 0, value: 78.0 },
+                    Automation { frame: 143, param: 0, value: 84.0 },
+                ],
+            },
+            Shot {
+                name: "Pale Orbit",
+                scene: "orbit",
+                frames: 96,
+                offset: 0,
+                span: 96,
+                title: "",
+                palette: "ice",
+                light: 63.0,
+                haze: 24.0,
+                zoom: 100.0,
+                drift: 30.0,
+                sun_x: 42.0,
+                sun_y: 47.0,
+                size: 114.0,
+                volume: 45.0,
+                actor: true,
+                muted: false,
+                hidden: false,
+                keys: [
+                    Automation { frame: 0, param: 1, value: 20.0 },
+                    Automation { frame: 95, param: 1, value: 32.0 },
+                ],
+            },
+            Shot {
+                name: "Afterglow",
+                scene: "abstract",
+                frames: 48,
+                offset: 0,
+                span: 48,
+                title: "",
+                palette: "rose",
+                light: 81.0,
+                haze: 56.0,
+                zoom: 100.0,
+                drift: 61.0,
+                sun_x: 50.0,
+                sun_y: 50.0,
+                size: 100.0,
+                volume: 45.0,
+                actor: true,
+                muted: false,
+                hidden: false,
+                keys: [
+                    Automation { frame: 0, param: 3, value: 51.0 },
+                    Automation { frame: 47, param: 3, value: 69.0 },
+                ],
+            },
+        ]
+    }
+}

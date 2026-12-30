@@ -1,0 +1,11 @@
+Package {
+    name: "setup"
+    entry: "setup.main"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    ffi: .Some { value: Ffi {
+        symbols: ["BeginUpdateResourceW", "UpdateResourceW", "EndUpdateResourceW", "GetLastError"]
+        windows: Link { libs: ["kernel32"] }
+    } }
+    caps: [.Fs, .Env, .Process, .Stdio, .Clock]
+}

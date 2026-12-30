@@ -1,0 +1,97 @@
+namespace studio
+
+test "an active ordinary preview owns its future frames before the first output" {
+    let s=Studio {project:studio.premiere.premiere_cut(),preview_width:640,revision:8,
+        frame:1500,trace_mode:"auto",shared:PreviewLane {enabled:true,rev:8,width:640,preset:"Maximum"}}
+    assert next_missing(s).1==24
+    s.batch=TaskInfo {id:9,kind:"preview",window:10,frame:1506,rev:8}
+    assert s.cached_frames==0 && next_missing(s).1==6
+    s.batch.window=0
+    assert next_missing(s).1==0
+    s.batch.rev=7
+    assert next_missing(s).1==24
+}
+
+test "shared input change retires every preview unit and fences the pending session" {
+    let s=fault_fixture()
+    let old=s.shared.session
+    s.shared.cache.push(cached_unit(1500,24))
+    s.shared.bytes=24*921600
+    s.shared.frames=24
+    s.shared.footage=FootageCache {id:12,bytes:64}
+    finish_range(mut s,RangePacket {invalidate:true})
+    assert s.shared.session!=old && s.shared.active.id==0 && s.shared.cancel
+    assert s.shared.failed && s.shared.bytes==0 && s.shared.frames==0 && s.shared.cache.is_empty()
+    assert s.shared.footage.id==0 && s.shared.footage.bytes==0
+    assert s.need_frame && s.dirty
+}
+
+test "a queued reply cannot outlive a pin, capability, approved hash list or deadline" {
+    let pair=link.Pair {approved:true,verified_both:true,revoked:false,local:"10.0.0.1",
+        remote:"10.0.0.2",port:4444,client:"a",peer:"b",client_der:[],peer_der:[]}
+    let limits=dispatch.Hello {client:"a",peer:"b",session:"",build:"offline",dependencies:"pinned"}
+    let peer=PreviewPeer {identity:move pair,authenticated:true,limits:move limits,authorized_until:5000,
+        load:SharedLoad {sampled_ms:2000},first:1500,snapshot_hash:"cut",hashes:["known"]}
+    let job=RangeTask {target:.Some(peer.clone()),first:1500,count:1,width:640}
+    for change in 0..10u64 {
+        let lane=PreviewLane {peer:.Some(peer.clone())}
+        assert peer_current(lane,job,2001)
+        let copy=peer.clone()
+        if change==0 {copy.authenticated=false}
+        if change==1 {copy.identity.revoked=true}
+        if change==2 {copy.identity.peer="substitute"}
+        if change==3 {copy.hashes[0]="changed"}
+        if change==4 {copy.limits.build="another"}
+        if change==5 {copy.limits.dependencies="different"}
+        if change==6 {copy.snapshot_hash="new"}
+        if change==7 {copy.identity.port=123}
+        if change==8 {copy.authorized_until=6000}
+        if change==9 {lane.revoked=true}
+        lane.peer=.Some(move copy)
+        assert !peer_current(lane,job,2001)
+    }
+    assert !peer_current(PreviewLane {peer:.Some(peer.clone())},job,5000)
+    assert !peer_current(PreviewLane {},job,2001)
+}
+
+test "local footage retains the exact source clock and rejects layers, links and stale plans" {
+    provide {std.sys.MemFs} {
+        let path="/Users/test/single.mov"
+        std.sys.Fs.make_dir_all("/Users/test")?
+        std.sys.Fs.make_dir_all(".runtime/media-1")?
+        std.sys.Fs.make_dir_all(".engine/target")?
+        std.sys.Fs.write_atomic(path,"movie")?
+        std.sys.Fs.write_atomic(".runtime/media-1/plan-14.json","plan")?
+        std.sys.Fs.write_atomic(".engine/target/project_render","engine")?
+        let c=MediaCut {primary:path.clone(),revision:14,rate:30000,scale:1001,
+            pixels_w:640,pixels_h:360,frames:30,clips:[MediaClip {path:path.clone(),frames:30}]}
+        let s=Studio {project:initial(),show_media:true,media:Media {id:1,path:path.clone(),cut:move c}}
+        s.shared=PreviewLane {enabled:true,load:SharedLoad {ram_mib:4096}}
+        let .Some(src)=pilot_stamp(path,0) else {assert false;return}
+        let .Some(plan)=pilot_stamp(".runtime/media-1/plan-14.json",1) else {assert false;return}
+        let .Some(decoder)=pilot_stamp(".engine/target/project_render",2) else {assert false;return}
+        let cache=FootageCache {id:1,rev:14,path:path.clone(),width:640,height:360,rate:30000,scale:1001,
+            stamps:[move src,move plan,move decoder]}
+        assert footage_allowed(s) && footage_matches(cache,s.media)
+        s.media.cut.scale=1000
+        assert !footage_matches(cache,s.media)
+        s.media.cut.scale=1001
+        s.media.cut.clips[0].layer=1
+        assert !footage_allowed(s)
+        s.media.cut.clips[0].layer=0
+        s.media.cut.clips[0].nested=true
+        assert !footage_allowed(s)
+        s.media.cut.clips[0].nested=false
+        s.shared.mode="Windows Only"
+        assert !footage_allowed(s)
+        s.shared.mode="Auto"
+        assert footage_allowed(s)
+        std.sys.Fs.write_atomic(".runtime/media-1/plan-15.json","uncommitted plan")?
+        assert footage_matches(cache,s.media)
+        s.media.cut.revision=15
+        assert !footage_matches(cache,s.media)
+        s.media.cut.revision=14
+        std.sys.Fs.write_atomic(".runtime/media-1/plan-14.json","another plan")?
+        assert !footage_matches(cache,s.media)
+    }
+}

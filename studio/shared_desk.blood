@@ -1,0 +1,275 @@
+namespace studio
+
+pub struct DeskPC {
+    measured:u64=0
+    job:u64=0
+    busy:bool=false,closing:bool=false
+    paired:bool=false,auto:bool=false,want:bool=false,online:bool=false,checking:bool=false
+    page:bool=false,confirm:bool=false,scopes:bool=false,check:bool=false
+    status:str="Offline",result:str="",cpu:u64=101,gpu:u64=101,ram:u64=0,total:u64=0
+    serial:u64=0,active:u64=0,seen:u64=0,attempt:u64=0,next:u64=0,retry:u64=0
+    port_wait:u64=0
+    sample:u64=0,frame:u64=0,source:u64=0,revision:u64=0
+}
+
+// Keep the UI responsive while the owned worker waits on TLS, GPU counters
+// and frame analysis. Each reconnect receives a new owner and a new nonce.
+priv fn desk_clear(mut s:Studio) {
+    s.pc.job=0
+    s.pc.scopes=false
+    s.pc.online=false
+    s.pc.check=false
+    s.pc.checking=false
+    s.pc.busy=false
+    s.pc.sample=0
+    s.pc.seen=0
+    s.pc.measured=0
+    s.pc.result=""
+    s.pc.ram=0
+    s.pc.total=0
+    s.pc.cpu=101
+    s.pc.gpu=101
+    s.media.scopes.helio=""
+    s.media.scopes.full=[]
+}
+// Wait indefinitely for the paired PC, never for a failed trust check.
+// A busy local port gets its own short grace period after a restart.
+priv fn desk_finish(mut s:Studio,status:str) {
+    let port=status=="PC port busy"
+    let retry=s.pc.want && s.pc.auto && s.pc.paired && !s.headless &&
+        (status=="No PC answered" || status=="Link lost" || status=="Home LAN unavailable" ||
+         status=="Session ended" || (port && s.pc.port_wait<2))
+    desk_clear(mut s)
+    s.pc.active=0
+    s.pc.closing=false
+    s.pc.status=status.clone()
+    if retry {
+        s.pc.retry=std.num.min(s.pc.retry,4u64)+1
+        if port {
+            s.pc.port_wait+=1
+            s.pc.next=now_ms()+10000*s.pc.port_wait
+            s.pc.status="Waiting for Mac port"
+        } else {
+            s.pc.port_wait=0
+            let away=status=="Home LAN unavailable"
+            let delay=if away {30000u64} else {3000*s.pc.retry}
+            s.pc.next=now_ms()+delay
+            s.pc.status=if away {"Waiting for home LAN"} else {"Waiting to reconnect"}
+        }
+    } else {s.pc.want=false}
+    s.dirty=true
+}
+priv fn desk_can_sample(s:Studio) -> bool {
+    s.pc.want && s.pc.paired && s.pc.scopes && s.pc.online && s.shared.enabled &&
+    !s.shared.paused && !s.shared.revoked && !s.shared.simulation && s.shared.mode!="Mac Only" &&
+    s.show_media && !s.media.playing && !s.media.busy && !s.media.need && s.media.scopes.open &&
+    monitor_available(s.media) && s.media.monitor.w>0 && s.media.monitor.h>0 &&
+    s.media.monitor.w<=960 && s.media.monitor.h<=540 &&
+    s.media.monitor.pixels.len()==4*s.media.monitor.w*s.media.monitor.h
+}
+priv fn desk_accept(mut s:Studio,e:DeskEvent) {
+    if s.pc.active==0 || e.owner!=s.pc.active {return}
+    if e.kind=="end" {
+        // Only the idle watchdog closes a live helper while still wanted.
+        // Never turn an error during shutdown into a successful closure.
+        let ended=if !s.pc.want {"Disconnected"}
+            else if s.pc.closing && e.text=="Disconnected" {"Session ended"} else {e.text.clone()}
+        desk_finish(mut s,ended)
+        return
+    }
+    if !s.pc.want || !s.pc.paired || s.pc.closing {return}
+    if e.kind=="compute" && e.id!=0 && e.id==s.pc.job {
+        s.pc.job=0
+        s.pc.seen=now_ms()
+        s.pc.status="Connected"
+        if e.id==s.exchange.ticket.saturating_add(s.exchange.issued.saturating_sub(1)) && s.exchange.link==e.owner {
+            s.exchange.refused=e.text!="checked"
+            s.exchange.checked= !s.exchange.refused
+            s.exchange.status=if s.exchange.refused {"Helios declined the job"} else {"Checking returned files…"}
+        }
+        s.dirty=true
+        return
+    }
+    let a=e.values
+    if e.kind=="state" && !s.pc.online {s.pc.status=e.text.clone()}
+    if e.kind=="stats" && a.len()==4 {
+        if !s.pc.online && !s.headless {notify(mut s,"Helios 18 connected")}
+        if s.pc.job==0 {s.pc.status="Connected"}
+        s.pc.retry=0
+        s.pc.port_wait=0
+        s.pc.next=0
+        s.pc.online=true
+        s.pc.seen=now_ms()
+        s.pc.measured=s.pc.seen
+        s.pc.cpu=a[0]
+        s.pc.gpu=a[1]
+        s.pc.ram=a[2]
+        s.pc.total=a[3]
+    }
+    if e.kind=="test" && s.pc.checking && a.len()==9 {
+        s.pc.checking=false
+        s.pc.result=if a[8]==1 {"Check passed · Helios RAM hit"} else {"Check passed · Helios processed 4 pixels"}
+    }
+    if e.kind=="frame" && s.pc.busy && a.len()==9 {
+        s.pc.busy=false
+        if desk_can_sample(s) && e.id==s.media.id && e.revision==s.media.cut.revision &&
+            e.frame==s.media.seen && e.generation==s.media.monitor.generation && s.pc.sample==e.generation &&
+            e.frame==s.pc.frame && e.id==s.pc.source && e.revision==s.pc.revision {
+            let y=if a[0]>0 {stage_decimal(a[1].to_f64()/a[0].to_f64())} else {"—"}
+            let via=if a[8]==1 {"RAM"} else {"PC"}
+            s.media.scopes.helio=if a[0]==0 {"Helios · no opaque pixels"} else {"Helios $via · full Y′ ${a[6]}–${a[7]} · avg $y"}
+            s.media.scopes.full=a.clone()
+            s.pc.result="f${e.frame} · $via · ${a[0]} pixels · Y′ avg $y"
+            s.pc.seen=now_ms()
+        }
+    }
+    if s.settings_open || e.kind!="stats" {s.dirty=true}
+}
+
+priv fn desk_tick(mut s:Studio,queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>) {
+    for _ in 0..12u64 {
+        let .Ok(e)=reports.try_recv() else {break}
+        desk_accept(mut s,e)
+    }
+    let now=now_ms()
+    if !desk_can_sample(s) {
+        s.pc.sample=0
+        s.pc.source=0
+        if !s.media.scopes.helio.is_empty() {s.media.scopes.helio="";s.media.scopes.full=[];s.dirty=true}
+    }
+    if !s.pc.paired || !s.pc.want || !s.shared.enabled || s.shared.revoked || s.shared.simulation {
+        if s.pc.active!=0 && !s.pc.closing {
+            if queue.try_send(DeskCommand {owner:s.pc.active,kind:"close"}) is .Ok {s.pc.closing=true}
+            s.pc.want=false
+        }
+        return
+    }
+    if queue.is_closed() || reports.is_closed() {
+        desk_finish(mut s,"PC helper unavailable")
+        return
+    }
+    if s.pc.active==0 {
+        if now<s.pc.next {return}
+        s.pc.serial+=1
+        if queue.try_send(DeskCommand {owner:s.pc.serial,kind:"connect",automatic:s.pc.auto && !s.headless}) is .Err {return}
+        s.pc.active=s.pc.serial
+        s.pc.closing=false
+        s.pc.status="Starting secure link"
+        s.dirty=true
+        return
+    }
+    if !s.pc.online || s.pc.closing {return}
+    if s.pc.job!=0 {return}
+    if now.saturating_sub(s.pc.seen)>15000 {
+        if queue.try_send(DeskCommand {owner:s.pc.active,kind:"close"}) is .Err {return}
+        s.pc.closing=true
+        s.pc.want=s.pc.auto && !s.headless
+        desk_clear(mut s)
+        s.pc.status="Connection timed out"
+        s.dirty=true
+        return
+    }
+    if s.pc.busy || s.pc.checking {return}
+    if s.exchange.waiting && s.exchange.ticket!=0 && s.exchange.link==s.pc.active && !s.exchange.refused {
+        // A native range is a single order. Only timeline batches may
+        // advance their sequence under the same exchange ticket.
+        if !s.exchange.film.slug.is_empty() && (s.exchange.sent || s.exchange.issued!=0) {return}
+        if s.preparation.ticket==s.exchange.ticket && !preparation_same(s) {return}
+        // The edit can change while a PC check or a frame occupies the link.
+        if !exchange_current(s) {return}
+        if s.exchange.ticket==s.quiet.ticket && !quiet_can_send(s,now) {return}
+        let job=s.exchange.ticket.saturating_add(s.exchange.issued)
+        if queue.try_send(DeskCommand {owner:s.pc.active,id:job,kind:"compute"}) is .Ok {
+            s.pc.job=job
+            s.pc.status="Working"
+            s.exchange.waiting=false
+            s.exchange.sent=true
+            s.exchange.checked=false
+            s.exchange.issued+=1
+            s.dirty=true
+        }
+        return
+    }
+    if s.pc.check {
+        if queue.try_send(desk_synthetic(s.pc.active)) is .Ok {
+            s.pc.check=false
+            s.pc.checking=true
+            s.pc.result="Checking Helios…"
+            s.dirty=true
+        }
+        return
+    }
+    if !desk_can_sample(s) || s.settings_open {return}
+    let d=s.media.monitor
+    if s.pc.source!=s.media.id || s.pc.frame!=s.media.seen || s.pc.revision!=s.media.cut.revision ||
+        s.pc.sample!=d.generation || (s.pc.attempt==0 && s.media.scopes.helio.is_empty()) {
+        s.pc.frame=s.media.seen
+        s.pc.source=s.media.id
+        s.pc.revision=s.media.cut.revision
+        s.pc.sample=d.generation
+        s.pc.attempt=now+280
+        s.media.scopes.helio=""
+        s.media.scopes.full=[]
+        return
+    }
+    if s.pc.attempt==0 || now<s.pc.attempt {return}
+    let request=DeskCommand {owner:s.pc.active,kind:"frame",id:s.pc.source,revision:s.pc.revision,
+        generation:s.pc.sample,frame:s.pc.frame,w:d.w,h:d.h,pixels:d.pixels.clone()}
+    if queue.try_send(move request) is .Ok {s.pc.busy=true;s.pc.attempt=0}
+}
+
+test "only a matching worker response passes the synthetic PC check" {
+    let job=desk_synthetic(1)
+    let ok="LEVELS,3,309,1,1,2,2,0,255,0\n"
+    assert desk_reply(1,ok,job).is_some()
+    assert desk_reply(2,ok,job).is_none()
+    assert desk_reply(1,"LEVELS,3,308,1,1,2,2,0,255,0\n",job).is_none()
+    assert desk_reply(1,"LEVELS,3,309,1,1,2,2,0,255,0\nX\n",job).is_none()
+    assert desk_reply(1,"STATS,5,8,2000,32000\n",job).is_none()
+}
+test "new session and disconnect reject early and late hardware reports" {
+    let s=Studio {project:initial(),pc:DeskPC {want:true,paired:true,active:9}}
+    desk_accept(mut s,DeskEvent {owner:8,kind:"stats",values:[1,2,5000,32420]})
+    assert !s.pc.online
+    s.pc.want=false
+    desk_accept(mut s,DeskEvent {owner:9,kind:"stats",values:[1,2,5000,32420]})
+    assert !s.pc.online
+}
+test "authentication failures never trigger automatic reconnect" {
+    let s=Studio {project:initial(),pc:DeskPC {want:true,paired:true,auto:true,active:3}}
+    desk_finish(mut s,"Authentication failed")
+    assert !s.pc.want && s.pc.retry==0 && s.pc.active==0 && !s.pc.scopes
+}
+
+
+test "an immediate reopen may wait for the old port only twice before listening" {
+    let record="mac_transport stage=setup_failed utc_ns=1798417169041367000\nListener refused, state 3 domain 1 code 48.\ndesk_error Error.Unavailable\n"
+    let why=desk_end(record)
+    assert why=="PC port busy"
+    assert desk_end("stage=listening $record")!=why
+    assert desk_end("stage=tcp_accepted $record")!=why
+    assert desk_end("stage=setup_failed Listener refused, state 3 domain 1 code 49.\n")!=why
+    let s=Studio {project:initial(),pc:DeskPC {want:true,paired:true,auto:true,active:1}}
+    for i in 1..3u64 {
+        let time=now_ms()
+        desk_finish(mut s,why)
+        assert s.pc.want && s.pc.retry==i && s.pc.next>=time+10000*i && s.pc.active==0
+        assert s.pc.status=="Waiting for Mac port" && !s.pc.online
+    }
+    desk_finish(mut s,why)
+    assert !s.pc.want && s.pc.retry==2 && s.pc.status==why
+    let manual=Studio {project:initial(),pc:DeskPC {want:true,paired:true,active:1}}
+    desk_finish(mut manual,why)
+    assert !manual.pc.want && manual.pc.retry==0
+}
+
+test "expired, rejected or unauthorized sessions never use a reconnection slot" {
+    assert desk_end("desk_error Error.BadPin\n")=="Check pairing identity"
+    assert desk_end("desk_error Error.Unapproved\n")=="Check home Wi-Fi"
+    assert desk_end("desk_error Error.Disabled\n")=="PC helper disabled"
+    assert desk_end("desk_error Error.Expired\n")=="Session expired"
+    let log="stage=tls_authenticated x stage=peer_lost x desk_error Error.Rejected\n"
+    let s=Studio {project:initial(),pc:DeskPC {want:true,paired:true,auto:true,active:2,online:true,scopes:true}}
+    desk_finish(mut s,desk_end(log))
+    assert !s.pc.want && !s.pc.scopes && s.pc.retry==0 && s.pc.status=="PC result rejected"
+}

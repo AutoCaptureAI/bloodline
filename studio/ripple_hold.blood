@@ -1,0 +1,47 @@
+namespace studio
+
+// Exclusions belong to this open session and apply only to explicit ripple.
+// Preserve the layer number, never a page index or the current selection.
+priv fn retain_ripple_holds(mut v:Media) {
+    let keep:Vec<u64>=[]
+    for n in v.ripple_hold {
+        if v.layers.contains(n) {keep.push(n)}
+    }
+    v.ripple_hold=move keep
+}
+
+priv fn change_ripple_hold(mut v:Media,n:u64,hold:bool) {
+    let next:Vec<u64>=[]
+    for k in v.ripple_hold {if k!=n {next.push(k)}}
+    if hold {next.push(n)}
+    next.sort()
+    v.ripple_hold=move next
+}
+
+priv fn toggle_ripple_hold(mut s:Studio,arg:u64) needs {std.sys.Fs} {
+    let n=if arg==0 {s.media.layer} else {arg}
+    if n==0 {notify(mut s,"Select an audio or overlay layer to hold in place");return}
+    let op=if s.media.ripple_hold.contains(n) {"ripple-follow"} else {"ripple-hold"}
+    let p=CutProposal {op:move op,value:n.to_i64(),frame:s.media.frame,layer:s.media.layer}
+    let reason=cut_apply(mut s,p)
+    if reason!="" {notify(mut s,reason)}
+    else {notify(mut s,tool_description(p))}
+}
+
+priv fn ripple_title(v:Media) -> str {
+    if v.ripple_hold.is_empty() {return "Ripple all tracks"}
+    let ids:Vec<str>=[]
+    for n in v.ripple_hold {ids.push("L$n")}
+    "Ripple · hold ${std.text.join(ids,", ")}"
+}
+
+priv fn ripple_end_warning(v:Media,removed:u64) -> str {
+    if v.ripple_hold.is_empty() {return ""}
+    let end=v.frames.saturating_sub(removed)
+    for clip in v.cut.clips {
+        if clip.at+clip.frames>end && v.ripple_hold.contains(clip.layer) {
+            return "Held layer ${clip.layer} extends past the new end. Shorten it or let it follow."
+        }
+    }
+    ""
+}

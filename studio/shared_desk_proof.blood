@@ -1,0 +1,257 @@
+namespace studio
+
+// Explicit D1 proof flags only. No command line paths, addresses, frame
+// numbers or helper arguments. Normal launches never consume the receipt.
+priv const DESK_PROOF_FRAME:str="f0afccc90edb6066ecbce055045a41b5425b99fd610462f67b3ddbdee6f57b9e"
+
+priv fn desk_ticket() -> Option<str> needs {std.sys.Fs} {
+    let t=pilot_stamp(PC_PREF,0)?
+    if t.changed==0 || pc_read()!=.Some(true) || !pilot_same(t,PC_PREF,0) {return .None}
+    .Some("D1 $PC_HOME_ID ${t.dev} ${t.inode} ${t.inode_hi} ${t.len} ${t.time} ${t.changed}\n")
+}
+
+priv fn desk_reopen() -> bool needs {std.sys.Fs} {
+    let .Some(saved)=desk_ticket() else {return false}
+    preview_text("$PROOF_DIR/desk1-auto.txt",512)==.Some(saved)
+}
+
+priv fn desk_press(mut s:Studio,mut sh:ui.Window,action:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Process} {
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    let rect=for c in m.cells {if c.action==action && c.arg==0 {break c.r}} else {return false}
+    m.x=rect.x+rect.w*0.5
+    m.y=rect.y+rect.h*0.5
+    let .Some(hit)=mouse_cell(m) else {return false}
+    if hit.action!=action || hit.arg!=0 {return false}
+    act(mut s,mut sh,mut m,action,0,rect)
+    true
+}
+
+priv fn desk_capture(mut s:Studio,mut sh:ui.Window,name:str) -> bool needs {ui.WindowHost} {
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    sh.screenshot("$PROOF_DIR/$name.png")
+}
+
+// Authorize a single known paused Record image, even if an unrelated project
+// or path is present elsewhere on disk. Verify the whole movie before pc_load.
+priv fn desk_movie(source:PilotStamp) -> bool needs {std.sys.Fs} {
+    if source.len!=CLARITY_BYTES || source.changed==0 || clarity_open_source().is_none() {return false}
+    let .Ok(fd)=try std.sys.Fs.open(CLARITY_MOVIE,.ReadNonBlockNoFollow) else {return false}
+    defer std.sys.Fs.close_quiet(move fd)
+    let unused=std.sync.Channel.new<RangeTask>(1)
+    defer std.sync.Channel.release<RangeTask>(move unused)
+    clarity_digest(fd,source,unused,now_ms())==.Some(CLARITY_MOVIE_HASH) && pilot_same(source,CLARITY_MOVIE,0)
+}
+
+priv fn desk_picture(s:Studio,source:PilotStamp,edit:PilotStamp) -> bool needs {std.sys.Fs} {
+    let v=s.media
+    s.shared.enabled && s.shared.preset=="Maximum" && s.shared.mode=="Auto" && shared_record(s) &&
+        monitor_available(v) && !v.busy && !v.need && !v.playing && !v.sound.active &&
+        v.frame==516 && v.seen==516 && v.monitor.w==960 && v.monitor.h==540 &&
+        v.monitor.pixels.len()==2073600 && clarity_attach(v,source)==.Some(edit.clone()) &&
+        dispatch.digest(v.monitor.pixels.view_of())==DESK_PROOF_FRAME
+}
+
+priv fn desk_compare(s:Studio) -> bool needs {std.sys.Stdio} {
+    let v=s.media
+    let r=v.scopes
+    if !r.open || r.session!=v.id || r.revision!=v.cut.revision || r.frame!=516 ||
+        r.helio.is_empty() || r.full.len()!=9 || r.full[8]>1 || s.pc.busy ||
+        s.pc.sample!=v.monitor.generation || s.pc.source!=v.id ||
+        s.pc.revision!=v.cut.revision || s.pc.frame!=516 {return false}
+    // Compare all opaque pixels, never the decimated display histogram.
+    let a=scope_read(v.monitor)
+    if a.opaque!=518400 || a.totals.len()!=4 || a.bins.len()!=1024 {return false}
+    let expected:Vec<u64>=[a.opaque,a.totals[0],a.dark,a.bright,a.low,a.high,
+        scope_rank(a,0,1),scope_rank(a,0,a.opaque)]
+    for i in 0..8u64 {
+        if r.full[i]!=expected[i] {
+            std.sys.Stdio.eprintln("D1 mismatch field=$i local=${expected[i]} remote=${r.full[i]}")
+            return false
+        }
+    }
+    std.sys.Stdio.eprintln("D1 f516 rgba=$DESK_PROOF_FRAME opaque=${a.opaque} sumY=${expected[1]} dark=${a.dark} bright=${a.bright} low=${a.low} high=${a.high} minY=${expected[6]} maxY=${expected[7]} ram_hit=${r.full[8]}")
+    true
+}
+
+priv fn desk_measurements(p:DeskPC) -> bool {
+    p.online && p.active!=0 && p.seen!=0 && p.cpu<=100 && p.gpu<=100 &&
+        p.total>=1024 && p.total<=1048576 && p.ram<=p.total
+}
+
+priv fn desk_await(mut s:Studio,queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>,
+    start:u64,stage:str,source:Option<PilotStamp>=.None,edit:Option<PilotStamp>=.None) -> bool
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let owner=s.pc.active
+    let status=""
+    let report=start
+    while now_ms().saturating_sub(start)<115000 {
+        if !s.headless || !s.pc.want || !s.pc.auto || !s.pc.paired || s.pc.retry!=0 ||
+            queue.is_closed() || reports.is_closed() {return false}
+        if stage=="frame" {
+            let .Some(src)=source else {return false}
+            let .Some(doc)=edit else {return false}
+            if !desk_can_sample(s) || s.settings_open || s.media.scopes.frame!=516 ||
+                s.media.scopes.session!=s.media.id || s.media.scopes.revision!=s.media.cut.revision ||
+                !pilot_same(src,CLARITY_MOVIE,0) || !pilot_same(doc,CLARITY_EDIT,3) {return false}
+            // No editor events run in this loop. Recheck the pin immediately
+            // before a debounced send, and admit at most one outstanding job.
+            if !s.pc.busy && s.pc.attempt!=0 && s.pc.attempt<=now_ms()+20 &&
+                (!desk_reopen() || !desk_picture(s,src,doc)) {return false}
+        } else if s.pc.scopes {return false}
+        desk_tick(mut s,queue,reports)
+        let now=now_ms()
+        if status!=s.pc.status || now>=report {
+            status=s.pc.status.clone()
+            report=now+3000
+            std.sys.Stdio.eprintln("D1 $stage ms=${now.saturating_sub(start)} owner=${s.pc.active} status=$status")
+        }
+        if owner==0 {owner=s.pc.active}
+        if s.pc.retry!=0 || !s.pc.want || owner!=s.pc.active || s.pc.serial>1 ||
+            now.saturating_sub(start)>=115000 {return false}
+        if stage=="stats" && !s.pc.online {
+            std.sys.Clock.sleep(std.time.Duration {ns:10000000})
+            continue
+        }
+        if !desk_measurements(s.pc) {return false}
+        if stage=="stats" {
+            std.sys.Stdio.eprintln("D1 validated cpu=${s.pc.cpu} gpu=${s.pc.gpu} ram_mib=${s.pc.ram} total_mib=${s.pc.total}")
+            return true
+        }
+        if stage=="check" && !s.pc.check && !s.pc.checking {
+            return s.pc.result.starts_with("Check passed")
+        }
+        if stage=="frame" && !s.media.scopes.helio.is_empty() {return true}
+        std.sys.Clock.sleep(std.time.Duration {ns:10000000})
+    }
+    false
+}
+
+// Only the owner of the service closes and joins its channels. On dismissal
+// ask the normal coordinator to stop, including when the deadline has passed.
+priv fn desk_drain(mut s:Studio,queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>,
+    start:u64) -> bool needs {std.sys.Clock} {
+    if s.pc.want {return false}
+    loop {
+        desk_tick(mut s,queue,reports)
+        if s.pc.active==0 {return !s.pc.online && !s.pc.busy && !s.pc.checking}
+        if now_ms().saturating_sub(start)>=120000 || reports.is_closed() {return false}
+        std.sys.Clock.sleep(std.time.Duration {ns:10000000})
+    }
+}
+
+priv fn desk_steps(mut s:Studio,mut sh:ui.Window,second:bool,
+    queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>,start:u64) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    if !s.headless || s.pc.paired || s.pc.auto || s.pc.active!=0 || s.pc.want || s.pc.scopes ||
+        s.shared.enabled || s.shared.simulation || s.shared.helios.issued {return 9}
+    let tag=if second {"desk2"} else {"desk1"}
+    let source=pilot_stamp(CLARITY_MOVIE,0)
+    let edit=pilot_stamp(CLARITY_EDIT,3)
+    if second {
+        let .Some(src)=source else {return 10}
+        let .Some(doc)=edit else {return 10}
+        s.show_media=true
+        if !clarity_shortcut(s) || !desk_movie(src) || !proof_step(mut s,mut sh,"media-clarity-max") ||
+            !proof_step(mut s,mut sh,"media-scrub",516) || !desk_picture(s,src,doc) ||
+            s.media.scopes.open || !desk_reopen() {return 11}
+        std.sys.Stdio.eprintln("D1 Clarity source and paused f516 verified ms=${now_ms().saturating_sub(start)}")
+        // Use exactly the persisted app-open path on a fresh Studio. Keep
+        // headless true on every worker pump, so a failed link cannot retry.
+        s.headless=false
+        pc_load(mut s)
+        s.headless=true
+        s.settings_open=true
+        s.shared.page=true
+    } else {
+        s.settings_open=true
+        s.shared.page=true
+        if !pc_missing() || !desk_press(mut s,mut sh,"shared-pc-add") || !s.pc.page ||
+            !desk_capture(mut s,mut sh,"desk1-add") {return 12}
+        if !pc_missing() || !desk_press(mut s,mut sh,"shared-pc-remember") || !s.pc.paired ||
+            s.pc.want || s.pc.auto || pc_read()!=.Some(false) ||
+            !desk_capture(mut s,mut sh,"desk1-remembered") {return 13}
+        if !desk_press(mut s,mut sh,"shared-pc-auto") {return 14}
+    }
+    if !s.pc.want || !s.pc.auto || !s.pc.paired || s.pc.online || s.pc.scopes ||
+        !s.shared.enabled || s.pc.active!=0 || pc_read()!=.Some(true) {return 15}
+    std.sys.Stdio.eprintln("D1 $tag auto requested ms=${now_ms().saturating_sub(start)}")
+    if !desk_await(mut s,queue,reports,start,"stats") {return 16}
+    s.shared.load=shared_local_load()
+    if !desk_capture(mut s,mut sh,"$tag-connected") ||
+        !desk_press(mut s,mut sh,"shared-pc-check") || !s.pc.check || !s.pc.result.is_empty() {return 17}
+    if !desk_await(mut s,queue,reports,start,"check") {return 18}
+    std.sys.Stdio.eprintln("D1 $tag ${s.pc.result} ms=${now_ms().saturating_sub(start)}")
+    if !desk_capture(mut s,mut sh,"$tag-checked") {return 19}
+    if !second {
+        let .Some(ticket)=desk_ticket() else {return 20}
+        if !put_local("$PROOF_DIR/desk1-auto.txt",ticket) || !desk_reopen() {return 21}
+        // Preserve the successful auto preference. The outer app shutdown
+        // closes the channels and joins the helper, exactly as on window exit.
+        return 0
+    }
+    let .Some(src)=source else {return 22}
+    let .Some(doc)=edit else {return 22}
+    if !desk_reopen() || !desk_picture(s,src,doc) || s.pc.scopes ||
+        !desk_press(mut s,mut sh,"shared-pc-scopes") || !s.pc.scopes ||
+        !desk_capture(mut s,mut sh,"desk2-enabled") {return 23}
+    s.settings_open=false
+    s.shared.page=false
+    media_action(mut s,mut sh,"media-scopes",0)
+    if !desk_picture(s,src,doc) || !s.media.scopes.helio.is_empty() ||
+        !s.media.scopes.full.is_empty() || !desk_await(mut s,queue,reports,start,"frame",source,edit) {return 24}
+    if !desk_picture(s,src,doc) || !desk_compare(s) ||
+        !desk_capture(mut s,mut sh,"desk2-scopes") {return 25}
+    media_action(mut s,mut sh,"media-scopes",0)
+    s.settings_open=true
+    s.shared.page=true
+    if s.media.scopes.open || !desk_reopen() || !desk_press(mut s,mut sh,"shared-pc-disconnect") ||
+        s.pc.want || s.pc.auto || s.pc.scopes || pc_read()!=.Some(false) {return 26}
+    if !desk_drain(mut s,queue,reports,start) || !s.media.scopes.helio.is_empty() ||
+        !s.media.scopes.full.is_empty() || !desk_capture(mut s,mut sh,"desk2-disconnected") {return 27}
+    if !desk_press(mut s,mut sh,"shared-pc-forget") || !s.pc.confirm ||
+        !desk_press(mut s,mut sh,"shared-pc-forget-now") || !pc_missing() ||
+        s.pc.paired || s.pc.want || s.pc.auto || s.pc.online || s.pc.active!=0 ||
+        !desk_capture(mut s,mut sh,"desk2-forgotten") {return 28}
+    0
+}
+
+priv fn desk_proof(second:bool,queue:std.sync.Channel<DeskCommand>,reports:std.sync.Channel<DeskEvent>) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let start=now_ms()
+    std.sys.Stdio.eprintln("D1 start reopen=$second")
+    // Reject an unrelated preference before acquiring any responsibility
+    // for it. Never replace a normal user's pairing to set up this proof.
+    if helios_build() || !project_directory(".runtime") ||
+        (second && !desk_reopen()) || (!second && !pc_missing()) {
+        std.sys.Stdio.eprintln("D1 precondition failed, preference untouched")
+        return 2
+    }
+    let sh=ui.Window.open(1360.0,846.0,"Bloodline PC verification",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {
+        if second && !pc_unremember() {return 8}
+        return 3
+    }
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let code=4u8
+    if (try std.sys.Fs.make_dir_all(PROOF_DIR)) is .Ok && !queue.is_closed() && !reports.is_closed() {
+        code=desk_steps(mut s,mut sh,second,queue,reports,start)
+    }
+    if code==0 && now_ms().saturating_sub(start)>=120000 {code=29}
+    if code!=0 {
+        std.sys.Stdio.eprintln("D1 failure code=$code status=${s.pc.status} ms=${now_ms().saturating_sub(start)}")
+        pc_release(mut s,true)
+        let gone=pc_unremember()
+        let closed=desk_drain(mut s,queue,reports,start)
+        std.sys.Stdio.eprintln("D1 cleanup forgotten=$gone closed=$closed")
+        if !gone || !closed {return 8}
+        return code
+    }
+    std.sys.Stdio.write_out("D1 verified reopen=$second saved_auto=${!second} ms=${now_ms().saturating_sub(start)}\n") ?? ()
+    0
+}

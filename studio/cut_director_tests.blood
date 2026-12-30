@@ -1,0 +1,128 @@
+namespace studio
+
+priv fn directed_cut() -> Studio {
+    let s=media_edit_fixture()
+    s.media.cut.rate=24
+    s.media.cut.scale=1
+    s.media.cut.width=1920
+    s.media.cut.height=1080
+    s.media.cut.undo=true
+    s.media.cut.redo=true
+    for i in 0..s.media.cut.clips.len() {
+        s.media.cut.clips[i].path="D:\\secret\\take.mp4"
+        s.media.cut.clips[i].id="hidden_id_$i"
+    }
+    s.media.cut.clips[1].audio=true
+    s.media.busy=true
+    s.media.op="seek"
+    s
+}
+
+test "cut director sends only a bounded anonymous window around the selected clip" {
+    let s=directed_cut()
+    s.media.cut.clips[3].path="D:\\secret\\linked.json"
+    s.media.cut.clips[3].nested=true
+    let raw=cut_context(s.media)
+    assert raw.len()<16384 && !raw.contains("secret") && !raw.contains("hidden") && !raw.contains(".mp4")
+    let context=std.json.decode<CutContext>(raw)?
+    assert context.clip_count==5 && context.clips.len()==5 && context.frame==70 && context.layer==7
+    assert context.clips[2].linked && context.layer_count==3
+    assert cut_summary(s.media).contains("5 clips") && cut_summary(s.media).contains("f50–99")
+    s.media.cut.clips.clear()
+    for i in 0..200u64 {s.media.cut.clips.push(MediaClip {at:i,video:true,frames:1})}
+    s.media.layer=0
+    s.media.frame=110
+    let more=std.json.decode<CutContext>(cut_context(s.media))?
+    assert more.clips.len()==64 && more.clip_count==200
+    assert more.clips[0].at==78 && more.clips[63].at==141
+}
+
+test "cut director rejects extra instructions, duplicate fields, invalid numbers and unknown operations" {
+    let raw=r#"{"op":"split","frame":70,"layer":0,"value":0,"message":"Split here"}"#
+    assert cut_parse(raw).is_some()
+    for op in ["export","save","still","append","comp","overlay","position;save","open","shell",""] {
+        assert cut_parse(raw.replace("split",op)).is_none()
+    }
+    assert cut_parse(raw.replace("\"op\":","\"op\":\"remove\",\"op\":")).is_none()
+    assert cut_parse(raw.replace("\"op\":","\"path\":\"anything\",\"op\":")).is_none()
+    assert cut_parse(raw.replace("\"frame\":70,","")).is_none()
+    assert cut_parse(raw.replace("70","-1")).is_none()
+    assert cut_parse(raw.replace("70","0.5")).is_none()
+    assert cut_parse(raw.replace("70","1000000001")).is_none()
+    assert cut_parse(raw.replace("Split here","A\\nB")).is_none()
+    assert cut_parse("$raw$raw").is_none()
+    assert cut_parse("[$raw]").is_none()
+}
+
+priv fn directed_job(mut s:Studio,text:str) -> MediaJob needs {std.sys.Fs} {
+    let .Some(p)=cut_local(text,s.media) else {assert false;return MediaJob {seq:0,frame:0,op:""}}
+    assert cut_warning(s.media,p)==""
+    assert cut_apply(mut s,p)==""
+    let .Some(job)=s.media.queued else {assert false;return MediaJob {seq:0,frame:0,op:""}}
+    assert s.media.frame==70 && s.media.layer==7 && job.path=="" && job.seq==6
+    let copy=job.clone()
+    s.media.queued=.None
+    move copy
+}
+
+test "cut director maps one reviewed request to one bounded worker job without moving the current view" {
+    provide {std.sys.MemFs} {
+        let s=directed_cut()
+        let split=directed_job(mut s,"Split at frame 40 on layer 0")
+        assert split.op=="split" && split.frame==40 && split.layer==0
+        let mute=directed_job(mut s,"Mute")
+        assert mute.op=="gain" && mute.value==0
+        let volume=directed_job(mut s,"Set gain to 80%")
+        assert volume.op=="gain" && volume.value==80
+        let pip=directed_job(mut s,"Picture in picture top left on layer 2")
+        assert pip.op=="position" && pip.value==1 && pip.layer==2
+        let nudge=directed_job(mut s,"Nudge 12 frames earlier")
+        assert nudge.op=="move" && nudge.value==38 && nudge.clip_id=="hidden_id_4" && nudge.revision==4
+        let swap=directed_job(mut s,"Move later on layer 0")
+        assert swap.op=="move" && swap.value==100 && swap.clip_id=="hidden_id_1"
+        let move_job=directed_job(mut s,"Move clip to frame 50 on layer 2")
+        assert move_job.op=="move" && move_job.value==50 && move_job.layer==2
+        assert directed_job(mut s,"Trim in at frame 65").frame==65
+        assert directed_job(mut s,"Trim out at frame 89").op=="trim-out"
+        assert directed_job(mut s,"Remove clip").op=="remove"
+        assert directed_job(mut s,"Undo").op=="undo"
+        assert directed_job(mut s,"Redo").op=="redo"
+    }
+}
+
+test "cut director navigation uses the cut frame rate and leaves summaries read only" {
+    provide {std.sys.MemFs} {
+        let s=directed_cut()
+        s.media.cut.rate=30000
+        s.media.cut.scale=1001
+        for command in ["Summarize cut","Layer 2","Go to 2.5s","Seek 00:04"] {
+            let .Some(p)=cut_local(command,s.media) else {assert false;return}
+            assert cut_apply(mut s,p)=="" && s.media.queued.is_none()
+            if command=="Summarize cut" {assert p.message==cut_summary(s.media) && s.media.layer==7}
+            if command=="Go to 2.5s" {assert s.media.frame==75}
+        }
+        assert s.media.layer==2 && s.media.frame==120 && s.media.need
+    }
+}
+
+test "cut director rejects conflicting edits, hidden actions and invalid targets without touching the view" {
+    provide {std.sys.MemFs} {
+        let s=directed_cut()
+        for command in ["Nudge +41","Nudge -51","Gain 201%","Layer 30","Go to frame 200","Split at 50",
+                        "Mute on layer 2","Remove on layer 0","Move to 40 on layer 0","Trim out at 99",
+                        "Pip bottom right on layer 0","Split at 115","Nudge +10001"] {
+            let .Some(p)=cut_local(command,s.media) else {assert false;return}
+            assert cut_apply(mut s,p)!="" && s.media.frame==70 && s.media.layer==7 && s.media.queued.is_none()
+        }
+        for cmd in ["split then mute","please export","open C:\\file.mp4","undo; remove","delete all","mute or remove"] {
+            assert cut_local(cmd,s.media).is_none()
+        }
+        s.media.links_stale=true
+        let valid=CutProposal {op:"split",frame:10,layer:0}
+        assert cut_apply(mut s,valid)!="" && s.media.queued.is_none()
+        s.media.links_stale=false
+        assert cut_apply(mut s,valid)==""
+        assert cut_apply(mut s,valid)!=""
+        assert cut_apply(mut s,CutProposal {op:"save"})!=""
+    }
+}

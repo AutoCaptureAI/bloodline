@@ -1,0 +1,125 @@
+namespace worker
+
+// The player alternates these leases. Only the completed take in the
+// requested slot is replaced, leaving the playing take available throughout.
+priv const RANGE_LEASE: str = ".runtime/.receipts/range"
+priv const NEXT_RANGE_LEASE: str = ".runtime/.receipts/range-1"
+priv const MAX_SOURCE: u64 = 34_560
+priv const PCM_FRAME: u64 = 8_000
+
+// Never retire a malformed lease or a file claimed by another cache. A
+// valid range contains a WAV, optional device proof and sequential plates.
+priv fn valid_range_lease(entry: Receipt) -> bool {
+    let n = entry.files.len()
+    if entry.id == 0 || n < 2 || n > MAX_PREVIEW + 2 || entry.files[0].slot != 2 { return false }
+    let plates: u64 = if entry.files[1].slot == 7 { 2 } else { 1 }
+    if n == plates || n - plates > MAX_PREVIEW { return false }
+    for i in plates..n {
+        if entry.files[i].slot != RAW_SLOT + i - plates { return false }
+    }
+    true
+}
+
+priv fn retire_range(lease: str, entry: Receipt) needs { std.sys.Fs } {
+    if !valid_range_lease(entry) { return }
+    for other in [RANGE_LEASE, NEXT_RANGE_LEASE, ".runtime/.receipts/preview", ".runtime/.receipts/wave"] {
+        if other == lease { continue }
+        if (try std.json.decode<Receipt>(read_log(other))) is .Ok(pack) && pack.id == entry.id { return }
+    }
+    if (try std.sys.Fs.lstat(base(entry.id))) is .Ok(dir) && !(dir.kind is .Dir) { return }
+    retire(entry)
+}
+
+priv fn record_range(j: Job) needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    if j.op != .Range || j.total == 0 || j.total > MAX_PREVIEW { fail problem("Invalid range lease") }
+    let lease = if j.alternate_range { NEXT_RANGE_LEASE } else { RANGE_LEASE }
+    let entry = preview_receipt(j.id, j.total)
+    if !valid_range_lease(entry) || entry.files[entry.files.len()-1].slot != RAW_SLOT + j.total - 1 {
+        fail problem("Incomplete range preview")
+    }
+    let old = read_log(lease)
+    std.sys.Fs.write_atomic(lease, std.json.encode(entry))?
+    if (try std.json.decode<Receipt>(old)) is .Ok(previous) && previous.id != j.id {
+        retire_range(lease, previous)
+    }
+}
+
+// Only a genuinely newer editor session expires a range. A restarted
+// worker reuses its session seed, and --once has no session boundary.
+priv fn expire_ranges(serial: u64) needs { std.sys.Fs } {
+    for lease in [RANGE_LEASE, NEXT_RANGE_LEASE] {
+        let .Some(stamp) = fingerprint(lease, 0) else { continue }
+        let .Ok(entry) = try std.json.decode<Receipt>(read_log(lease)) else { continue }
+        if entry.id >= serial || !valid_range_lease(entry) { continue }
+        if fingerprint(lease, 0) is .Some(now) && unchanged(stamp, now) {
+            retire_range(lease, entry)
+            remove_file(lease)
+        }
+    }
+}
+
+priv fn range_request(id: u64, first: u64, width: u64, field: str) -> Job fails { Issue } {
+    if id == 0 || first >= MAX_SOURCE { fail problem("Invalid playback range") }
+    if width != 640 && width != 1280 { fail problem("Choose a 640 or 1280 pixel preview") }
+    if !field.starts_with("count=") { fail problem("Expected count=N for playback range") }
+    let count = number(field[6..]) ?? 0
+    if count == 0 || count > MAX_PREVIEW || count > MAX_SOURCE - first {
+        fail problem("Choose 1 through $MAX_PREVIEW frames within the film")
+    }
+    Job { id, op: .Range, frame: first, total: count, width: width.to_u32(), transient: true }
+}
+
+// Bloodshot mixes the original film, including its automation and filter
+// history. Each 24 fps picture spans exactly 2,000 stereo PCM16 samples.
+// Read only the requested samples, with 44 bytes of headroom for the RIFF.
+priv fn range_wave(j: Job) needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let path = base(j.id)
+    let fd = std.sys.Fs.open("$path/mix.wav", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len < 44 { fail problem("Incomplete range soundtrack") }
+    let header = std.sys.Fs.read_exact_at(fd, 0, 44)?
+    if !valid_pcm(header.view_of(), stat.len, j.source_frames) ||
+        j.total == 0 || j.total > MAX_PREVIEW || j.total > j.source_frames.saturating_sub(j.frame) {
+        fail problem("Range soundtrack does not match the full timeline")
+    }
+    let size = PCM_FRAME * j.total
+    let clip = std.sys.Fs.read_exact_at(fd, PCM_FRAME * j.frame, size + 44)?
+    for i in 0..44 { clip[i] = header[i] }
+    clip.put_u32_le(4, (size + 36).to_u32())
+    clip.put_u32_le(40, size.to_u32())
+    available("$path.wav")?
+    std.sys.Fs.write_atomic("$path.wav", clip)?
+}
+
+// A frame appears only after the producer atomically finishes that frame.
+// Sound is mixed before the first picture, so the first poll that sees a
+// picture can publish a complete, sample-aligned soundtrack for live playback.
+priv fn advance_preview(j: Job, local: u64) -> bool needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    if j.op != .Range { return preview_frame_ready(j, local)? }
+    if local >= j.total { fail problem("Invalid range frame") }
+    let folder = base(j.id)
+    let src = "$folder/source/${j.frame + local}.bgra"
+    if !plate_ready(j, local, src)? { return preview_frame_ready(j, local)? }
+    if local == 0 {
+        range_wave(j)?
+        std.sys.Fs.remove("$folder/mix.wav")?
+    }
+    let target = "$folder/$local.bgra"
+    available(target)?
+    std.sys.Fs.rename(src, target)?
+    true
+}
+
+// A failed or interrupted job can have both promoted and unpromoted frames.
+// Never traverse the directory, and never use arbitrary filenames from disk.
+priv fn discard_range_source(j: Job) needs { std.sys.Fs } {
+    if j.op != .Range || j.frame >= MAX_SOURCE || j.total > MAX_PREVIEW { return }
+    let folder = base(j.id)
+    if !((try std.sys.Fs.lstat(folder)) is .Ok(dir) && dir.kind is .Dir) { return }
+    remove_file("$folder/mix.wav")
+    let src = "$folder/source"
+    if !((try std.sys.Fs.lstat(src)) is .Ok(sub) && sub.kind is .Dir) { return }
+    for i in 0..j.total { remove_file("$src/${j.frame + i}.bgra") }
+    remove_file(src)
+}

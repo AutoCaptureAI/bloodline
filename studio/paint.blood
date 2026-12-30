@@ -1,0 +1,124 @@
+namespace studio
+
+pub const INK: u32 = 0xF6F5F7
+pub const SOFT: u32 = 0xC3C4CE
+pub const SUB: u32 = 0x999BA9
+pub const FAINT: u32 = 0x737683
+pub const BASE: u32 = 0x0A0B0F
+pub const PANEL: u32 = 0x15161B
+pub const LINE: u32 = 0x2B2C34
+pub const HOVER: u32 = 0x323440
+pub const FIELD: u32 = 0x202128
+pub const ACCENT: u32 = 0xFF534E
+pub const OKAY: u32 = 0x67DDB4
+pub const GOLD: u32 = 0xF5B573
+pub const SKY: u32 = 0x99BEFF
+
+pub fn rr(x: f32,y: f32,w: f32,h: f32) -> ui.Rect { ui.Rect.new(x,y,std.num.max(0.0,w),std.num.max(0.0,h)) }
+pub fn inside(box: ui.Rect, x: f32, y: f32) -> bool {
+    x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h
+}
+pub fn rgb(v: u32) -> ui.Color {
+    ui.Color.srgb((v >> 16).to_u8(),(v >> 8).to_u8(),v.to_u8(),1.0)
+}
+pub fn fill(mut sh: ui.Window, r: ui.Rect, col: u32, rad: f32 = 0.0, edge: u32 = 0) {
+    if r.w < 0.1 || r.h < 0.1 { return }
+    sh.core.fb.quads.push(ui.engine.quad(r,r,0,0,rad,if edge > 0 {1.0} else {0.0},rgb(col),rgb(edge),0.0,0.0,0.0,1.0))
+}
+pub fn bar(mut sh: ui.Window, x:f32, y:f32, w:f32, h:f32, col:u32, rad:f32 = 0.0) {
+    fill(mut sh,rr(x,y,w,h),col,rad)
+}
+pub fn tri(mut sh: ui.Window,x:f32,y:f32,bx:f32,by:f32,cx:f32,cy:f32, col:u32) {
+    sh.core.fb.tris.push(ui.engine.tri_solid(x,y,bx,by,cx,cy,rgb(col),1.0,0,0))
+}
+pub fn txt(mut sh: ui.Window, body: str, x:f32, y:f32, w:f32, size:f32, col:u32, face:u8=0, align:u8=0) {
+    if body.len()==0 || w < 1.0 { return }
+    let r = rr(x,y - size*0.83,w,size*1.66)
+    let off = sh.core.fb.text.len()
+    for i in 0..body.len() { sh.core.fb.text.push(body.byte(i)) }
+    sh.core.fb.runs.push(ui.engine.text_run(r,r,off.to_u32(),body.len().to_u32(),size,face,align,(col >> 16).to_u8(),(col >> 8).to_u8(),col.to_u8(),255))
+}
+pub fn symbol(mut sh:ui.Window, code:u32, x:f32, y:f32, size:f32, col:u32) {
+    let t = ""
+    let glyph:u32=match code {
+        0xE70D => 57453 // chevron-down
+        0xE70E => 57456 // chevron-up
+        0xE70F => 57849 // pencil
+        0xE710 => 57661 // plus
+        0xE711 => 57778 // x
+        0xE713 => 57684 // settings
+        0xE714 => 57444 // camera
+        0xE71B => 57602 // link
+        0xE721 => 57681 // search
+        0xE722 => 57783 // zoom-out
+        0xE72A => 57416 // arrow-left
+        0xE72B => 57417 // arrow-right
+        0xE72C => 57673 // rotate-cw
+        0xE72E => 57611 // lock
+        0xE736 => 57703 // square
+        0xE738 => 57628 // minus
+        0xE73E => 57452 // check
+        0xE740 => 57628 // minus
+        0xE74A => 57682 // send
+        0xE74D => 57741 // trash
+        0xE74E => 57677 // save
+        0xE74F => 57772 // volume-x
+        0xE753 => 57618 // maximize
+        0xE756 => 57729 // terminal
+        0xE75C => 57778 // x
+        0xE767 => 57771 // volume-2
+        0xE768 => 57660 // play
+        0xE76B => 57454 // chevron-left
+        0xE76C => 57455 // chevron-right
+        0xE777 => 57462 // circle
+        0xE77B => 57759 // user
+        0xE77F => 57764 // users
+        0xE7A6 => 58016 // redo-2
+        0xE7A7 => 58017 // undo-2
+        0xE7B3 => 57886 // person-standing
+        0xE7B8 => 57491 // code
+        0xE7BA => 57747 // triangle-alert
+        0xE7F4 => 58011 // clapperboard
+        0xE7FC => 57400 // activity
+        0xE80A => 57589 // house
+        0xE823 => 57824 // timer
+        0xE892 => 57695 // skip-back
+        0xE893 => 57696 // skip-forward
+        0xE898 => 57758 // upload
+        0xE8A7 => 57515 // crop
+        0xE8A9 => 57793 // layout-dashboard
+        0xE8B2 => 57552 // film
+        0xE8B5 => 57479 // clock
+        0xE8B7 => 57559 // folder
+        0xE8B9 => 57927 // folder-open
+        0xE8C6 => 57678 // scissors
+        0xE8C8 => 57502 // copy
+        0xE8D6 => 57606 // list
+        0xE8EE => 57765 // video
+        0xE8F1 => 57600 // library
+        0xE8F4 => 57882 // expand
+        0xE90F => 57644 // panels-top-left
+        0xE943 => 57862 // code-xml
+        0xE950 => 57629 // monitor
+        0xE977 => 57866 // square-terminal
+        0xE9D9 => 57463 // circle-alert
+        0xE9E9 => 57448 // chart-no-axes-column
+        0xEB9F => 57590 // image
+        0xEF3C => 57659 // pipette
+        _ => 57462
+    }
+    std.text.push_scalar(mut t,glyph)
+    txt(mut sh,t,x-size,y,size*2.0,size,col,16,1)
+}
+pub fn pair(n:u64) -> str { if n<10 {"0$n"} else {"$n"} }
+pub fn tc(frame:u64) -> str { "${pair(frame / 1440)}:${pair((frame / 24) % 60)}:${pair(frame % 24)}" }
+pub fn begin_paint(mut sh:ui.Window,w:f32,h:f32) {
+    sh.core.fb.clear()
+    sh.core.fb.clips.push(ui.engine.clip_rect(rr(0.0,0.0,w,h)))
+    bar(mut sh,0.0,0.0,w,h,BASE)
+}
+pub fn present(mut sh:ui.Window,headless:bool) needs { ui.WindowHost } {
+    sh.core.plan_frame()
+    if headless {let _ = sh.flush_offscreen(b"",.Paint,false)}
+    else {let _ = sh.flush(b"",.Paint,false)}
+}

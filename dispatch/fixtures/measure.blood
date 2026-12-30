@@ -1,0 +1,47 @@
+namespace vectors.measure
+
+// One receiving-side validation pass only. Synthetic opaque bytes. No
+// renderer, disk read or network traffic inside the timed region.
+@derive(std.Json)
+priv struct Pass {
+    workload:str,width:u64,frame_bytes:u64,passes:u64
+    first_ns:u64,warm_p50_ns:u64,warm_p95_ns:u64,bytes_per_second:u64
+    actual_sha256:str,elapsed_ns:Vec<u64>
+}
+
+priv fn measure(width:u64) -> Option<str> {
+    let bytes=width*width*9/4
+    let pixels=Vec.filled<u8>(bytes,255)
+    for i in 0..bytes/4 {pixels[4*i]=(i%256).to_u8()}
+    let marks:Vec<u64>=[]
+    let warm:Vec<u64>=[]
+    let digest=""
+    let total=0u64
+    for i in 0..65u64 {
+        let start=std.perf.now_ns()
+        let .Some(actual)=dispatch.frame_hash(pixels.view_of(),width) else {return .None}
+        let elapsed=std.perf.now_ns()-start
+        if elapsed==0 {return .None}
+        marks.push(elapsed)
+        if i==0 {digest=actual.clone()}
+        else {
+            if actual!=digest {return .None}
+            warm.push(elapsed)
+            total+=elapsed
+        }
+    }
+    warm.sort()
+    .Some(std.json.encode(Pass {workload:"opaque-alpha-and-sha256",width,frame_bytes:bytes,
+        passes:marks.len(),first_ns:marks[0],warm_p50_ns:warm[31],warm_p95_ns:warm[60],
+        bytes_per_second:bytes*64*1000000000/total,actual_sha256:move digest,elapsed_ns:move marks}))
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        for width in [640u64,1280] {
+            let .Some(line)=measure(width) else {return 2}
+            if (try std.sys.Stdio.write_out("$line\n")) is .Err {return 3}
+        }
+        0
+    }
+}

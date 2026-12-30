@@ -1,0 +1,335 @@
+namespace studio
+
+// Both endpoints are inclusive while marking. Persist source offsets in the
+// original cut's rational frame clock so later trims cannot move a select.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct SelectRange {
+    name:str
+    path:str
+    first:u64
+    frames:u64
+    rate:u64
+    scale:u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct SelectBin {version:u64,ranges:Vec<SelectRange>}
+
+@derive(Copy)
+pub struct SelectMarks {
+    full:bool=false
+    session:u64=0
+    revision:u64=0
+    clip:u64=0
+    start:Option<u64> = .None
+    end:Option<u64> = .None
+}
+
+pub struct Selects {
+    handles:SelectHandles=SelectHandles {}
+    open:bool=false
+    bin:SelectBin = SelectBin {version:1,ranges:[]}
+    marks:SelectMarks = SelectMarks {}
+    name:str=""
+    search:str=""
+    offset:u64=0
+    pick:u64=0
+    confirming:bool=false
+    unreadable:bool=false
+}
+
+priv fn select_range_ok(c:SelectRange) -> bool {
+    if c.name.trim().is_empty() || c.name.len()>120 || c.path.len()>4096 || !dropped_movie(c.path) ||
+        c.first>1_000_000_000 || c.frames==0 || c.frames>1_000_000_000-c.first ||
+        c.rate==0 || c.rate>1_000_000_000 || c.scale==0 || c.scale>1_000_000_000 {return false}
+    for ch in c.name.chars() {if ch<32 || ch==127 {return false}}
+    true
+}
+
+priv fn selects_file(proof:bool) -> (str,str) {
+    if proof {(".runtime",".runtime/media-proof-selects.json")} else {("selects","selects/bin.json")}
+}
+
+priv fn selects_read(proof:bool) -> Option<SelectBin> needs {std.sys.Fs} {
+    let (root,file)=selects_file(proof)
+    let empty=SelectBin {version:1,ranges:[]}
+    if !(std.sys.Fs.exists(root) ?? true) {return .Some(move empty)}
+    if !project_directory(root) {return .None}
+    if !(std.sys.Fs.exists(file) ?? true) {return .Some(move empty)}
+    let raw=preview_text(file,4194304)?
+    let result=std.json.decode<SelectBin>(raw) catch {std.json.Bad {..}=>return .None}
+    if result.version!=1 || result.ranges.len()>512 {return .None}
+    for c in result.ranges {if !select_range_ok(c) {return .None}}
+    .Some(move result)
+}
+
+priv fn selects_store(mut b:Selects,proof:bool,next:SelectBin) -> bool needs {std.sys.Fs} {
+    if b.unreadable || next.version!=1 || next.ranges.len()>512 {return false}
+    for row in next.ranges {if !select_range_ok(row) {return false}}
+    let (root,file)=selects_file(proof)
+    if !(std.sys.Fs.exists(root) ?? true) {std.sys.Fs.create_dir(root) catch {std.sys.IoError {..}=>return false}}
+    if !project_directory(root) {return false}
+    let .Some(disk)=selects_read(proof) else {return false}
+    if std.json.encode(disk)!=std.json.encode(b.bin) {return false}
+    let data=std.json.encode(next)
+    if data.len()>4194304 || !put_local(file,data) {return false}
+    b.bin=next.clone()
+    b.search=""
+    b.offset=0
+    b.pick=0
+    b.confirming=false
+    true
+}
+
+priv fn selects_active(v:Media) -> bool {
+    let m=v.selects.marks
+    m.session>0 && m.session==v.id && m.revision==v.cut.revision && m.clip<v.cut.clips.len()
+}
+
+priv fn selects_mark(mut v:Media,first:bool) -> str {
+    if handles_full(v) {return "Restore or clear the full source range first"}
+    if !media_can_edit(v) {return "Wait for the current media operation"}
+    let .Some(i)=media_selected(v) else {return "Choose a picture clip first"}
+    let c=v.cut.clips[i]
+    if !c.video || !dropped_movie(c.path) {return "Selects need a local picture source"}
+    let m=if selects_active(v) {v.selects.marks} else {SelectMarks {}}
+    if m.session==0 || m.clip!=i {
+        if !first && m.start.is_some() {return "Mark Out on the same clip or start a new range with I"}
+        m=SelectMarks {session:v.id,revision:v.cut.revision,clip:i}
+    }
+    if first {
+        if m.end is .Some(last) && last<v.frame {m.end=.None}
+        m.start=.Some(v.frame)
+    } else {
+        if m.start is .Some(start) && start>v.frame {return "Mark Out on or after In"}
+        m.end=.Some(v.frame)
+    }
+    v.selects.marks=m
+    if first {"In marked · Press O on the last frame"} else {"Out marked · Both endpoints are included"}
+}
+
+priv fn selects_current(v:Media) -> Option<SelectRange> {
+    if !selects_active(v) {return .None}
+    let m=v.selects.marks
+    let a=m.start?
+    let z=m.end?
+    let c=v.cut.clips[m.clip]
+    if !c.video || a>z || a<c.at || z-c.at>=c.frames || c.offset>1_000_000_000 {return .None}
+    let name=v.selects.name.trim()
+    let first=c.offset+a-c.at
+    if name.is_empty() {name="Take ${v.selects.bin.ranges.len()+1} · f$first"}
+    let row=SelectRange {name:move name,path:c.path.clone(),first,frames:z-a+1,rate:v.cut.rate,scale:v.cut.scale}
+    if !select_range_ok(row) {return .None}
+    if m.full {return handle_range(v,row)}
+    .Some(move row)
+}
+
+priv fn selects_save(mut v:Media,proof:bool) -> str needs {std.sys.Fs} {
+    if !media_can_edit(v) {return "Wait for the current media operation"}
+    let .Some(row)=selects_current(v) else {return "Mark In and Out on one picture clip first"}
+    let next=v.selects.bin.clone()
+    if next.ranges.len()>=512 {return "The bin is full · Remove a select first"}
+    next.ranges.insert(0,row.clone()) ?? ()
+    if !selects_store(mut v.selects,proof,next) {return "Cannot save · Reopen Selects and check the bin file"}
+    v.selects.marks=SelectMarks {}
+    v.selects.name=""
+    "Saved ${row.name} · ${row.frames} frames"
+}
+
+priv fn selects_match(b:Selects,query:str) -> Vec<u64> {
+    let result:Vec<u64>=[]
+    if query.trim()=="" {
+        for i in 0..b.bin.ranges.len() {result.push(i)}
+        return move result
+    }
+    let terms=query.trim().lower().split(" ")
+    for i in 0..b.bin.ranges.len() {
+        let c=b.bin.ranges[i]
+        let hay="${c.name} ${media_name(c.path)}".lower()
+        let ok=for term in terms {
+            if !term.is_empty() && !hay.contains(term) {break false}
+        } else {true}
+        if ok {result.push(i)}
+    }
+    move result
+}
+
+pub fn selects_finish(mut s:Studio,focus:str) {
+    if focus=="select-name" {s.media.selects.name=s.input.trim()}
+    if focus=="select-search" && s.media.selects.search!=s.input.trim() {
+        s.media.selects.search=s.input.trim()
+        let matches=selects_match(s.media.selects,s.media.selects.search)
+        s.media.selects.offset=0
+        s.media.selects.pick=if matches.is_empty() {0} else {matches[0]}
+    }
+    s.media.selects.confirming=false
+    s.focus=""
+    s.replace=false
+    s.dirty=true
+}
+
+priv fn selects_rate(v:Media,row:SelectRange) -> bool {
+    v.cut.rate>0 && v.cut.scale>0 && row.rate>0 && row.scale>0 &&
+        v.cut.rate<=1_000_000_000 && v.cut.scale<=1_000_000_000 &&
+        row.rate<=1_000_000_000 && row.scale<=1_000_000_000 &&
+        row.rate*v.cut.scale==v.cut.rate*row.scale
+}
+
+// A bin row identifies source frames, not a particular timeline instance.
+// Two complete matches can carry different sound, framing or linked takes.
+// Resolve the entire request before changing the active marks or playhead.
+priv fn locate_select(v:Media,row:SelectRange) -> (Option<u64>,str) {
+    if !media_can_edit(v) || v.trim.active || v.multicam.open || v.browse {
+        return (.None,"Wait for the current media operation")
+    }
+    if v.id==0 || v.cut.revision==0 || v.frames!=v.cut.frames || v.frames>1_000_000_000 || v.links_stale {
+        return (.None,"Open the current cut before locating a select")
+    }
+    if !select_range_ok(row) {return (.None,"Choose an intact source range")}
+    if !selects_rate(v,row) {return (.None,"This select uses a different sequence rate")}
+    let found:Option<u64> = .None
+    for i in 0..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        if !c.video || row.path!=c.path || row.first<c.offset ||
+            row.first-c.offset>=c.frames || row.frames>c.frames-(row.first-c.offset) {continue}
+        if found.is_some() {return (.None,"Multiple matches · Mark the intended clip directly")}
+        if c.nested || c.id.is_empty() || c.at>=v.frames || c.frames>v.frames-c.at ||
+            (c.layer!=0 && !v.layers.contains(c.layer)) ||
+            (c.source_frames!=0 && row.first+row.frames>c.source_frames) {
+            return (.None,"Choose a direct picture with valid source and timeline bounds")
+        }
+        found=.Some(i)
+    }
+    if found.is_none() {return (.None,"No complete match in this cut · Append to bring it in")}
+    (found,"")
+}
+
+priv fn selects_location(v:Media,row:SelectRange) -> Option<u64> {
+    locate_select(v,row).0
+}
+
+priv fn selects_location_error(v:Media,row:SelectRange) -> str {
+    locate_select(v,row).1
+}
+
+priv fn selects_seek(mut v:Media,row:SelectRange) -> str {
+    let (found,error)=locate_select(v,row)
+    let .Some(i)=found else {return move error}
+    let c=v.cut.clips[i]
+    let at=c.at+(row.first-c.offset)
+    let layer=c.layer
+    media_select(mut v,layer)
+    media_seek(mut v,at)
+    v.selects.marks=SelectMarks {session:v.id,revision:v.cut.revision,clip:i,
+        start:.Some(at),end:.Some(at+row.frames-1)}
+    "Located ${row.name} in this sequence"
+}
+
+priv fn selects_append(mut s:Studio,row:SelectRange) needs {std.sys.Fs} {
+    let lock=track_locked(s.media,0,true)
+    if lock!="" {notify(mut s,lock);return}
+    if !media_can_edit(s.media) {notify(mut s,"Wait for the current media operation");return}
+    if !select_range_ok(row) || !selects_rate(s.media,row) {
+        notify(mut s,"Choose a cut with the same frame rate as this select")
+        return
+    }
+    let v=s.media
+    let job=MediaJob {seq:v.seq+1,op:"select",frame:v.frame,layer:v.layer,revision:v.cut.revision,
+        value:row.first,duration:row.frames,path:row.path.clone(),rate:row.rate,scale:row.scale}
+    s.media.playing=false
+    if s.media.busy {s.media.queued=.Some(move job)}
+    else {media_send(mut s,job)}
+    if s.media.err=="" {notify(mut s,"Checking source · Appending ${row.frames} frames")}
+}
+
+pub fn selects_action(mut s:Studio,mut sh:ui.Window,action:str,arg:u64) needs {std.sys.Fs,ui.WindowHost} {
+    if s.focus.starts_with("select-") {
+        let active=s.focus.clone()
+        selects_finish(mut s,active)
+    }
+    s.focus=""
+    s.replace=false
+    s.dirty=true
+    let armed=s.media.selects.confirming
+    s.media.selects.confirming=false
+    if action=="media-selects" {
+        s.media.selects.open= !s.media.selects.open
+        if s.media.selects.open {
+            s.media.playing=false
+            if selects_read(s.headless) is .Some(bin) {
+                s.media.selects.bin=bin.clone()
+                s.media.selects.unreadable=false
+            } else {
+                s.media.selects.unreadable=true
+                notify(mut s,"Cannot read the selects bin · Original kept")
+            }
+            s.media.selects.search=""
+            s.media.selects.offset=0
+            s.media.selects.pick=0
+        }
+        return
+    }
+    if !s.media.selects.open {return}
+    if action.starts_with("media-select-route-") {route_manual(mut s,action,arg);return}
+    if action=="media-select-handles" {handles_click(mut s);return}
+    if action=="media-select-record" && arg>=10 && arg<=14 {
+        let note=record_action(mut s.media,arg.to_i64())
+        notify(mut s,note)
+        return
+    }
+    if action=="media-select-record-insert" {smart_manual(mut s,"record-insert");return}
+    if action=="media-select-record-overwrite" {smart_manual(mut s,"record-overwrite");return}
+    if action=="media-select-in" || action=="media-select-out" {
+        if s.media.source_view.open {
+            source_action(mut s,if action=="media-select-in" {"media-source-in"} else {"media-source-out"},0)
+            return
+        }
+        let status=selects_mark(mut s.media,action=="media-select-in")
+        notify(mut s,status)
+        return
+    }
+    if action=="media-select-clear" {s.media.selects.marks=SelectMarks {};return}
+    if action=="media-select-smart" {smart_manual(mut s);return}
+    if action=="media-select-insert" {smart_manual(mut s,"mark-insert");return}
+    if action=="media-select-overwrite" {smart_manual(mut s,"mark-overwrite");return}
+    if action=="media-select-above" {smart_manual(mut s,"mark-above");return}
+    if s.media.selects.unreadable {notify(mut s,"Check selects/bin.json and reopen Selects");return}
+    if action=="media-select-name" || action=="media-select-search" {
+        let naming=action=="media-select-name"
+        s.focus=if naming {"select-name"} else {"select-search"}
+        s.input=if naming {s.media.selects.name.clone()} else {s.media.selects.search.clone()}
+        s.replace=true
+        return
+    }
+    if action=="media-select-save" {
+        let status=selects_save(mut s.media,s.headless)
+        notify(mut s,status)
+        return
+    }
+    let count=s.media.selects.bin.ranges.len()
+    if action=="media-select-unfilter" {s.media.selects.search="";s.media.selects.offset=0;s.media.selects.pick=0;return}
+    if action=="media-select-page" {
+        let rows=selects_match(s.media.selects,s.media.selects.search)
+        if arg<rows.len() {s.media.selects.offset=arg;s.media.selects.pick=rows[arg]}
+        return
+    }
+    if arg>=count {return}
+    let row=s.media.selects.bin.ranges[arg].clone()
+    if action=="media-select-pick" {
+        s.media.selects.pick=arg
+        let message=selects_seek(mut s.media,row)
+        notify(mut s,message)
+    } else if action=="media-select-copy" {
+        if sh.clipboard_write(row.path) {notify(mut s,"Source path copied")}
+    } else if action=="media-select-append" {
+        selects_append(mut s,row)
+    } else if action=="media-select-delete" && s.media.selects.pick==arg {
+        if !armed {s.media.selects.confirming=true;notify(mut s,"Click again to remove this bin entry only");return}
+        let next=s.media.selects.bin.clone()
+        let _=next.ranges.remove(arg) ?? row
+        let saved=selects_store(mut s.media.selects,s.headless,next)
+        notify(mut s,if saved {"Select removed · Source kept"} else {"Bin changed · Reopen Selects"})
+    }
+}

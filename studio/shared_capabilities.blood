@@ -1,0 +1,95 @@
+namespace studio
+
+// These are local policy decisions, never capabilities supplied by a peer.
+// An offline check only admits a candidate for the resident Mac worker. The
+// worker still verifies the entire canonical snapshot, engine and asset pins.
+@derive(Copy,Eq)
+priv enum SharedWork {
+    Preview, Filmstrip, MediaProxy, OptimizedMedia, Waveform, Decode,
+    EffectsCache, Analysis, Tracking, Simulation, Encode, FinalRender,
+    Audio, Assembly, Viewer, Typography, Trace, Transition
+}
+
+@derive(Copy,Eq)
+priv enum SharedPartition {
+    MacOnly, WithinShot, FromPreview, WholeSource, WholeShot, Continuity, WholeStream
+}
+
+priv struct SharedCapability {
+    offline:bool=false
+    live:bool=false
+    partition:SharedPartition=.MacOnly
+    reason:str
+}
+
+// Partition describes the smallest safe unit if a backend is qualified.
+// No Windows backend has passed the required parity and handoff checks.
+priv fn shared_capability(work:SharedWork) -> SharedCapability {
+    match work {
+        .Preview=>SharedCapability {offline:true,partition:.WithinShot,reason:"Premiere 2D · offline Mac"}
+        .Filmstrip=>SharedCapability {offline:true,partition:.FromPreview,reason:"From verified preview pixels"}
+        .MediaProxy=>SharedCapability {partition:.WholeSource,reason:"Proxy timing and relink unverified"}
+        .OptimizedMedia=>SharedCapability {partition:.WholeSource,reason:"Optimized media and color unverified"}
+        .Waveform=>SharedCapability {partition:.WholeSource,reason:"Source sample alignment unverified"}
+        .Decode=>SharedCapability {partition:.WholeSource,reason:"Decoder and seek parity unverified"}
+        .EffectsCache=>SharedCapability {partition:.Continuity,reason:"Temporal effect history unverified"}
+        .Analysis=>SharedCapability {partition:.WholeShot,reason:"Analysis results unverified"}
+        .Tracking=>SharedCapability {partition:.Continuity,reason:"Tracking state must stay together"}
+        .Simulation=>SharedCapability {partition:.Continuity,reason:"Simulation state must stay together"}
+        .Transition=>SharedCapability {partition:.Continuity,reason:"Both sides of a transition stay together"}
+        .Trace=>SharedCapability {partition:.WholeShot,reason:"Traced shot stays on one renderer"}
+        .Encode=>SharedCapability {partition:.WholeStream,reason:"Codec and timestamp parity unverified"}
+        .FinalRender=>SharedCapability {partition:.Continuity,reason:"Final quality and continuity unverified"}
+        .Audio=>SharedCapability {reason:"Mac owns sound and transport"}
+        .Assembly=>SharedCapability {reason:"Mac owns assembly and delivery"}
+        .Viewer=>SharedCapability {reason:"Mac owns interactive display"}
+        .Typography=>SharedCapability {reason:"Mac owns native typography"}
+    }
+}
+
+// Reject changes to the source clock, shot order or renderer family before
+// scheduling. The only timing edit in protocol v2 is a Convergence head trim.
+// Bounded arithmetic also handles a damaged in-memory cut without calling
+// total() or locate() on arbitrary frame counts.
+priv fn premiere_range(cut:Project,first:u64,count:u64,strip:bool) -> bool {
+    if cut.name!="Bloodline Premiere" || cut.shots.len()!=20 || first>=1776 ||
+        count==0 || count>24 {return false}
+    let spans:[u64;20]=[72,96,84,96,84,96,96,102,78,60,114,90,114,114,108,96,30,66,84,96]
+    let palette=cut.shots[10].palette
+    if palette!="ice" && palette!="ember" && palette!="rose" {return false}
+    let start=0u64
+    let eligible=false
+    for ix in 0..20u64 {
+        let shot=cut.shots[ix]
+        if !shot.premiere || shot.hidden || shot.span!=spans[ix] || shot.offset>=shot.span ||
+            (ix!=16 && shot.offset!=0) || shot.frames!=shot.span-shot.offset {return false}
+        if first>=start && first-start<shot.frames {
+            if count>shot.frames-(first-start) || !shot.stage.parts.is_empty() ||
+                !shot.stage.lamps.is_empty() {return false}
+            // Only the authored 2D slots. A relabelled optic, traced stage,
+            // native type or signature must never become a range job.
+            let pulse=ix==2 || ix==11 || ix==16
+            let panel=ix==3 || ix==5 || ix==6 || ix==8 || ix==10 || (ix>=12 && ix<=15)
+            if !(pulse && shot.scene=="pulse" || panel && shot.scene=="interface") {return false}
+            eligible= !strip
+            if strip {
+                for j in 0..6u64 {
+                    let sample=start+(2*j+1)*shot.frames/12
+                    if sample>=first && sample-first<count {eligible=true;break}
+                }
+            }
+        }
+        start+=shot.frames
+    }
+    eligible
+}
+
+// No other job class can be admitted just by toggling a capability flag.
+// Additional classes need an explicit validator for their partition.
+priv fn shared_eligible(cut:Project,work:SharedWork,first:u64,count:u64,width:u64,live:bool=false) -> bool {
+    let cap=shared_capability(work)
+    if (live && !cap.live) || (!live && !cap.offline) || (width!=640 && width!=1280) {return false}
+    if work==.Preview && cap.partition==.WithinShot {return premiere_range(cut,first,count,false)}
+    if work==.Filmstrip && cap.partition==.FromPreview {return premiere_range(cut,first,count,true)}
+    false
+}

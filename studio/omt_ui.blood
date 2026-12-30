@@ -1,0 +1,119 @@
+/// Offline UI photography of the saved Premiere cut. Only pass --verified
+/// after the native verifier has accepted this exact project.
+namespace studio.omt_ui
+
+priv const ROOT: str = "assets/OneMoreTake"
+
+/// Timeline cells need texture handles, not copies of the source pixels.
+/// The five stills and the normal scene icons own their textures throughout.
+priv fn tile(img: studio.Display) -> studio.Display {
+    studio.Display { id:img.id, w:img.w, h:img.h }
+}
+
+priv fn bind_strips(mut s:studio.Studio, plates:[studio.Display]) -> bool {
+    if s.strips.len()!=12 || plates.len()!=5 {return false}
+    for i in 0..s.project.shots.len() {
+        let scene=s.project.shots[i].scene
+        let source=studio.Display {}
+        if i==studio.locate(s.project,251) {source=tile(plates[0])}
+        else if i==0 {source=tile(plates[1])}
+        else if i==studio.locate(s.project,405) {source=tile(plates[2])}
+        else if i==studio.locate(s.project,849) {source=tile(plates[3])}
+        else if scene=="optic" {source=tile(plates[4])}
+        else {
+            for j in 0..s.thumbs.len() {
+                if studio.scene_at(j)==scene {source=tile(s.thumbs[j]);break}
+            }
+        }
+        if source.id.is_none() {return false}
+        for _ in 0..6u64 {s.strips.push(tile(source))}
+    }
+    s.preview_id=s.serial
+    s.strip_preview=s.preview_id
+    s.strip_slot=s.strips.len()-12
+    true
+}
+
+priv fn capture(mut s:studio.Studio,mut sh:ui.Window,name:str,frame:u64,still:str) -> bool
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Stdio} {
+    studio.seek(mut s,frame)
+    if s.frame!=frame || !s.poster.load(mut sh,"$ROOT/$still.png") {return false}
+    s.shown_frame=frame
+    s.shown_rev=s.revision
+    s.need_frame=false
+    s.stage_open=name=="lamps"
+    if s.stage_open && s.project.shots[studio.index_of(s)].scene!="stage" {return false}
+    s.panel=if name=="typein" || s.stage_open {"director"} else {"shots"}
+    s.right=if name=="export" {"export"} else {"inspector"}
+    s.list_offset=studio.index_of(s).saturating_sub(2)
+    s.prompt=if name=="typein" {"Make it colder and add fog"} else {""}
+    s.focus=if name=="typein" {"prompt"} else {""}
+    let m=studio.Mouse {}
+    studio.draw_studio(mut s,mut sh,mut m,1520.0,920.0)
+    if !sh.screenshot("$ROOT/$name.png") {return false}
+    std.sys.Stdio.eprintln("$name · frame $frame · ${s.project.shots[studio.index_of(s)].name}")
+    for cell in m.cells {
+        if cell.action=="canvas" || cell.action=="prompt" || (name=="track" && cell.action=="scrub") {
+            let r=cell.r
+            std.sys.Stdio.eprintln("  ${cell.action}  ${r.x},${r.y}  ${r.w} × ${r.h}")
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide {ui.WindowHost,std.sys.Host} {
+        let args=std.os.args()
+        if args.len()>1 || (args.len()==1 && args[0]!="--verified") {
+            std.sys.Stdio.eprintln("Usage · premiere_ui [--verified]")
+            return 1
+        }
+        let .Some(project)=studio.load_project("One More Take") else {
+            std.sys.Stdio.eprintln("The One More Take project could not be opened")
+            return 2
+        }
+        if project.shots.len()!=22 || studio.total(project)<=849 {return 3}
+        let sh=ui.Window.open(1520.0,920.0,"Bloodline",.Dark,.Headless {scale:.Retina2x})
+        defer sh.close()
+        if !sh.is_open() {return 4}
+        let s=studio.init_studio(mut sh,true)
+        let plates:Vec<studio.Display>=[]
+        defer {
+            while s.strips.len()>12 {let _=s.strips.pop() ?? studio.Display {}}
+            while !plates.is_empty() {
+                let plate=plates.pop() ?? studio.Display {}
+                plate.close(mut sh)
+            }
+            studio.close_images(mut s,mut sh)
+        }
+        s.project=project.clone()
+        s.scale=1
+        s.pan=0
+        s.provider="local"
+        s.remote=false
+        s.render_width=1920
+        s.render_fps=24
+        if args.len()==1 {
+            s.checked=s.revision
+            s.verdict="CLEAN"
+            s.need_check=false
+        }
+        s.peaks=studio.waveform("assets/OneMoreTake/score.wav")
+        if s.peaks.is_empty() {return 5}
+        while s.peaks.len()<studio.total(s.project) {s.peaks.push(0.0)}
+        for still in ["actor","actor","iris","warm","iris"] {
+            let plate=studio.Display {}
+            if !plate.load(mut sh,"$ROOT/$still.png") {
+                std.sys.Stdio.eprintln("Missing still · $still")
+                return 6
+            }
+            plates.push(move plate)
+        }
+        if !bind_strips(mut s,plates.view_of()) {return 7}
+        if !capture(mut s,mut sh,"sequence",0,"actor") {return 8}
+        if !capture(mut s,mut sh,"typein",1008,"warm") {return 9}
+        if !capture(mut s,mut sh,"track",480,"iris") {return 10}
+        if !capture(mut s,mut sh,"export",1368,"walk") {return 11}
+        0
+    }
+}

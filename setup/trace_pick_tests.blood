@@ -1,0 +1,23 @@
+namespace setup
+
+test "Pick hooks replace the Metal check and expose only bounded sample packets" {
+    let api="    /// Single-pixel MetalRT hit\n    fn pathtrace_pick() = \"bloodshot_pathtrace_pick\"\n    /// Arm or finish a cancellable worker exposure"
+    let host="uint64_t bloodshot_canvas_arm_base("
+    let cli="    if std.os.target_os() != 1u8 {\n--pick requires the macOS MetalRT host\n    }\n    let buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS,"
+    pick_hooks(mut api,mut host,mut cli)?
+    assert !api.contains("fn pathtrace_pick(")
+    assert api.contains("bloodshot_pick_sample") && api.contains("bloodshot_pick_close")
+    assert host.contains("len<1072") && host.contains("x>=w || y>=h")
+    assert host.contains("Patch patch={tail,n,id};")
+    assert !cli.contains("macOS") && cli.contains("PICK_TOTAL_FLOATS")
+    assert (try pick_hooks(mut api,mut host,mut cli)).is_err()
+    let bridge=pick_bridge()
+    assert bridge.contains("nq!=26") && bridge.contains("nu!=6") && bridge.contains("j>=w->light_count")
+    assert bridge.contains("pt_release(&probe.world)") && bridge.contains("pt_hit(w,r,.5f,Primary,0,FLT_MAX)")
+}
+
+test "The light inspector refuses an incompatible selector or a missing coat term" {
+    let light="static Source propose() {return source;}\nSource pt_propose("
+    let bsdf="Response pt_eval() {return response;}\nV pt_scatter("
+    assert (try pick_kernels(mut light,mut bsdf)).is_err()
+}

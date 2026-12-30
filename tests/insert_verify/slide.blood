@@ -1,0 +1,44 @@
+namespace insert_verify
+
+// An independent frame map for the Skyline group fixture. Five straight
+// source cuts begin at 0, 16, 32, 48, 64. Slide the middle pair five
+// frames later. Do not derive the expected mapping from the saved edit.
+priv fn group_slide_frame(record:u64) -> u64 {
+    if record>=21 && record<53 {record-5} else {record}
+}
+
+priv fn verify_group_slide(original:[u8],edited:[u8]) -> u8 needs {std.sys.Stdio} {
+    let size=640u64*360*4
+    if original.len()!=96*size || edited.len()!=96*size {
+        std.sys.Stdio.eprintln("Expected two complete 96-frame yuv422p10le files")
+        return 2
+    }
+    let failed=0u64
+    let moved=0u64
+    for f in 0..96u64 {
+        let src=group_slide_frame(f)
+        let different=0u64
+        let changed=false
+        for i in 0..size {
+            let sample=edited[f*size+i]
+            if original[src*size+i]!=sample {different+=1}
+            if original[f*size+i]!=sample {changed=true}
+        }
+        if changed {moved+=1}
+        if different>0 {
+            if failed<6 {std.sys.Stdio.eprintln("f$f expected source f$src · $different different bytes")}
+            failed+=1
+        }
+    }
+    std.sys.Stdio.eprintln("Grouped slide · ${96-failed}/96 frames byte-identical to expected source · $moved changed from original timeline")
+    if failed!=0 || moved==0 {return 3}
+    std.sys.Stdio.eprintln("PASS · f21–52 map to f16–47 · both neighboring clips and f64–95 follow the original clock")
+    0
+}
+
+test "slide moves the inside joins and leaves the outer clock intact" {
+    assert group_slide_frame(20)==20 && group_slide_frame(21)==16
+    assert group_slide_frame(36)==31 && group_slide_frame(37)==32
+    assert group_slide_frame(52)==47 && group_slide_frame(53)==53
+    assert group_slide_frame(64)==64 && group_slide_frame(95)==95
+}

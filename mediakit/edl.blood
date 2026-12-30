@@ -1,0 +1,155 @@
+namespace mediakit
+
+// One contiguous picture track. The edit list uses the same zero-based
+// [in,out) intervals as Media. Never infer camera timecode or a tape ID.
+@derive(Copy)
+priv struct EdlClock {
+    nominal:u64
+    skip:u64=0
+}
+
+priv fn edl_rate(rate:u64,scale:u64) -> EdlClock fails {std.sys.IoError} {
+    if rate==0 || scale==0 || rate>1_000_000_000 || scale>1_000_000_000 {
+        fail std.sys.io(.Invalid,"Invalid EDL rate")
+    }
+    for n in [24u64,25u64,30u64,48u64,50u64,60u64] {
+        if rate==n*scale {return EdlClock {nominal:n}}
+    }
+    if 1001*rate==24000*scale {return EdlClock {nominal:24}}
+    if 1001*rate==30000*scale {return EdlClock {nominal:30,skip:2}}
+    if 1001*rate==60000*scale {return EdlClock {nominal:60,skip:4}}
+    fail std.sys.io(.Invalid,"Unsupported EDL rate · $rate/$scale")
+}
+
+priv fn edl_digits(n:u64,width:u64) -> str {
+    let text="$n"
+    let out=""
+    while out.len()+text.len()<width {out.push("0")}
+    out.push(text)
+    move out
+}
+
+priv fn edl_tc(clock:EdlClock,frame:u64) -> str fails {std.sys.IoError} {
+    let n=clock.nominal
+    let skip=clock.skip
+    let block=n*600-9*skip
+    if frame>=144*block {fail std.sys.io(.Invalid,"EDL timecode would cross 24 hours")}
+    // The first minute of each 10-minute block is full. Every following
+    // minute omits its first two or four labels while retaining every frame.
+    let elapsed=frame%block
+    let shortened=if elapsed<n*60 {0u64} else {1+(elapsed-n*60)/(n*60-skip)}
+    let labels=frame+(9*(frame/block)+shortened)*skip
+    let seconds=labels/n
+    let separator=if skip==0 {":"} else {";"}
+    let h=edl_digits(seconds/3600,2)
+    let m=edl_digits(seconds/60%60,2)
+    let s=edl_digits(seconds%60,2)
+    let f=edl_digits(labels%n,2)
+    "$h:$m:$s$separator$f"
+}
+
+priv fn edl_matches(rate:str,cut:MediaCut) -> bool {
+    let parts=rate.split("/")
+    if parts.is_empty() || parts.len()>2 || cut.rate>1_000_000_000 || cut.scale>1_000_000_000 {return false}
+    let num=number(parts[0])
+    let den=if parts.len()==1 {1u64} else {number(parts[1])}
+    num>0 && den>0 && num<=1_000_000_000 && den<=1_000_000_000 && num*cut.scale==den*cut.rate
+}
+
+// Media offsets are in timeline frames. Verify the actual source clocks
+// match before interpreting those offsets as source frame numbers. Do not
+// approximate placement or gain from the rounded inspector controls.
+priv fn edl_check(inspected:str,v:Version) fails {std.sys.IoError,std.json.Bad} {
+    let doc=std.json.Cursor.new(inspected)
+    if v.hash=="" || doc.field("revision")?.as_str()?!=v.hash || !edl_matches(doc.field("rate")?.as_str()?,v.info) {
+        fail std.sys.io(.Invalid,"The edit changed. Refresh before exporting the EDL.")
+    }
+    let sources=doc.field("sources")?
+    let rows=doc.field("project")?.field("clips")?
+    let count=0u64
+    while rows.next_elem()? is .Some(row) {
+        count+=1
+        if row.field("track")?.as_u64()?!=0 || !row.bool_or("video",true)? {
+            fail std.sys.io(.Invalid,"EDL requires a single picture lane without overlays or audio beds")
+        }
+        let src=sources.field(row.field("src")?.as_str()?)?
+        if !edl_matches(src.str_or("rate","")?,v.info) || !edl_matches(src.str_or("nominal_rate","")?,v.info) {
+            fail std.sys.io(.Invalid,"EDL requires matching source, nominal and sequence rates")
+        }
+        if row.opt_field("rect")? is .Some(rect) {
+            let r=rect.decode<Vec<u64>>()?
+            if r.len()!=4 || r[0]!=0 || r[1]!=0 || r[2]!=v.info.width || r[3]!=v.info.height {
+                fail std.sys.io(.Invalid,"EDL cannot retain transforms. Use full-frame clips.")
+            }
+        }
+        if src.bool_or("audio",false)? && row.bool_or("audio",true)? && row.f64_or("gain_db",0.0)?!=0.0 {
+            fail std.sys.io(.Invalid,"EDL cannot carry gain changes. Use 100% or mute.")
+        }
+    }
+    if count!=v.info.clips.len() {fail std.sys.io(.Invalid,"Refresh the cut before exporting the EDL")}
+}
+
+priv fn edl_name(path:str) -> str fails {std.sys.IoError} {
+    let name=std.path.file_name(path) ?? ""
+    if !local_media(path,false) || name!=name.trim() || name.len()>255 {
+        fail std.sys.io(.Invalid,"EDL needs an unambiguous local movie name")
+    }
+    for ch in name.chars() {
+        if ch<32 || ch>126 {fail std.sys.io(.Invalid,"Use printable ASCII movie names for this EDL")}
+    }
+    move name
+}
+
+priv fn edl_export(info:MediaCut) -> str fails {std.sys.IoError} {
+    if info.clips.is_empty() || info.clips.len()>999 || info.cameras.len()>1 {
+        fail std.sys.io(.Invalid,"EDL supports 1–999 straight cuts without a multicam bank")
+    }
+    if info.width<2 || info.height<2 || info.width>7680 || info.height>7680 || info.width%2!=0 || info.height%2!=0 {
+        fail std.sys.io(.Invalid,"EDL needs an even canvas from 2 to 7680 pixels")
+    }
+    let clock=edl_rate(info.rate,info.scale)?
+    let mode=if clock.skip==0 {"NON-DROP FRAME"} else {"DROP FRAME"}
+    let out="TITLE: BLOODLINE\r\nFCM: $mode\r\n"
+    let next=0u64
+    let reels:Map<str,str>=Map.new()
+    let originals:Map<str,str>=Map.new()
+    let ids:Set<str>=Set.new()
+    for i in 0..info.clips.len() {
+        let c=info.clips[i]
+        if c.nested || c.layer!=0 || !c.video || c.position!=4 {
+            fail std.sys.io(.Invalid,"EDL needs full-frame cuts on a single picture lane")
+        }
+        if c.at!=next || c.frames==0 || c.frames>info.frames.saturating_sub(c.at) ||
+            c.frames>c.source_frames.saturating_sub(c.offset) {
+            fail std.sys.io(.Invalid,"EDL requires contiguous cuts within known source handles")
+        }
+        if c.id.len()>255 || !media_key(c.id) || !ids.insert(c.id.clone()) {
+            fail std.sys.io(.Invalid,"EDL needs unique clip identifiers up to 255 characters")
+        }
+        if c.audio && c.gain!=0 && c.gain!=100 {
+            fail std.sys.io(.Invalid,"EDL cannot carry gain changes. Use 100% or mute.")
+        }
+        let name=edl_name(c.path)?
+        let key=name.lower()
+        if originals.lookup(key) is .Some(existing) {
+            if existing!=c.path {fail std.sys.io(.Invalid,"Ambiguous EDL filename · $name")}
+        } else {
+            let suffix=edl_digits(reels.len()+1,7)
+            originals.insert(key.clone(),c.path.clone())
+            reels.insert(key.clone(),"R$suffix")
+        }
+        let reel=reels.lookup(key) ?? ""
+        let event=edl_digits(i+1,3)
+        let channel=if c.audio && c.gain==100 {"AA/V"} else {"V   "}
+        let a=edl_tc(clock,c.offset)?
+        let b=edl_tc(clock,c.offset+c.frames)?
+        let x=edl_tc(clock,c.at)?
+        let y=edl_tc(clock,c.at+c.frames)?
+        out.push("\r\n$event  $reel $channel  C        $a $b $x $y\r\n")
+        out.push("* FROM CLIP NAME: $name\r\n* SOURCE FILE: $name\r\n* BLOODLINE ID: ${c.id}\r\n")
+        if i==0 {out.push("* BLOODLINE RATE: ${info.rate}/${info.scale}\r\n* BLOODLINE ORIGIN: ZERO\r\n* BLOODLINE SIZE: ${info.width}x${info.height}\r\n")}
+        next+=c.frames
+    }
+    if next!=info.frames {fail std.sys.io(.Invalid,"EDL timeline ends before the sequence")}
+    move out
+}

@@ -1,0 +1,69 @@
+namespace studio
+
+// An empty sequence is a real project with no drawable frame. Keep monitor
+// geometry and the transport in place when its first shot arrives.
+priv fn empty_monitor(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let right=r.x+r.w
+    fill(mut sh,r,0x090A0D)
+    bar(mut sh,r.x,r.y,r.w,37.0,0x121318)
+    symbol(mut sh,0xE7F4,r.x+20.0,r.y+18.0,14.0,SUB)
+    txt(mut sh,"Monitor",r.x+38.0,r.y+18.0,r.w-204.0,13.0,INK,2)
+    txt(mut sh,"16:9 · 24 fps",right-164.0,r.y+18.0,117.0,11.5,SOFT,4,2)
+    icon_btn(mut sh,mut m,right-22.0,r.y+18.0,0xE740,"wide","Focus monitor   F",s.wide)
+    let cx=r.x+r.w*0.5
+    let cy=r.y+(r.h-8.0)*0.5
+    let w=std.num.min(r.w-24.0,(r.h-96.0)*16.0/9.0)
+    let h=w*9.0/16.0
+    let frame=rr(cx-w*0.5,cy-h*0.5,w,h)
+    fade_panel(mut sh,frame,0x12141A,0x0B0C10)
+    for i in 0..4u64 {
+        let x=frame.x+if i%2==0 {0.0} else {w-1.0}
+        let y=frame.y+if i<2 {0.0} else {h-1.0}
+        bar(mut sh,x-if i%2==0 {0.0} else {14.0},y,15.0,1.0,0x41424C)
+        bar(mut sh,x,y-if i<2 {0.0} else {14.0},1.0,15.0,0x41424C)
+    }
+    let _=s.emblem.draw(mut sh,rr(cx-24.0,cy-73.0,48.0,48.0))
+    txt(mut sh,"Create your first shot",r.x,cy-2.0,r.w,20.0,INK,3,1)
+    button(mut sh,mut m,rr(cx-120.0,cy+28.0,116.0,34.0),"Direct a shot","direct-first",0,true)
+    button(mut sh,mut m,rr(cx+4.0,cy+28.0,116.0,34.0),"+  Add shot","add")
+    let y=r.y+r.h-23.0
+    fade_panel(mut sh,rr(r.x,y-22.0,r.w,45.0),0x1A1B21,0x111218)
+    txt(mut sh,tc(0),r.x+15.0,y,78.0,14.0,SUB,4)
+    if r.w>535.0 {txt(mut sh,"/  ${tc(0)}",r.x+90.0,y,94.0,11.5,FAINT,4)}
+    symbol(mut sh,0xE892,cx-75.0,y,14.0,FAINT)
+    symbol(mut sh,0xE76B,cx-41.0,y,14.0,FAINT)
+    bar(mut sh,cx-16.0,y-16.0,32.0,32.0,LINE,16.0)
+    tri(mut sh,cx-4.0,y-6.0,cx+6.0,y,cx-4.0,y+6.0,FAINT)
+    symbol(mut sh,0xE76C,cx+41.0,y,14.0,FAINT)
+    symbol(mut sh,0xE893,cx+75.0,y,14.0,FAINT)
+    symbol(mut sh,0xE8EE,right-27.0,y,14.0,FAINT)
+}
+
+priv fn empty_inspector(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+16.0
+    let w=r.w-32.0
+    let y=r.y+24.0
+    if s.right=="inspector" {
+        txt(mut sh,"Project",x,y,w,16.0,INK,3)
+        if s.panel=="projects" {txt(mut sh,s.project.name,x,y+40.0,w,13.0,SOFT,2)}
+        else {entry_box(s,mut sh,mut m,rr(x,y+23.0,w,34.0),"project-name",s.project.name,"Project name")}
+        inspector_label(mut sh,x,y+86.0,w,"SEQUENCE")
+        let labels=["Duration","Frame rate","Aspect ratio","Audio"]
+        let values=["00:00:00","24 fps","16:9","48 kHz"]
+        for n in 0..4u64 {
+            let row=y+114.0+29.0*n.to_f32()
+            txt(mut sh,labels[n],x,row,w*0.5,12.5,SUB,1)
+            txt(mut sh,values[n],x+w*0.5,row,w*0.5,12.0,SOFT,4,2)
+        }
+        bar(mut sh,x,y+230.0,w,1.0,LINE)
+        symbol(mut sh,0xE90F,x+9.0,y+256.0,14.0,SUB)
+        txt(mut sh,"Add a shot to edit its controls.",x+25.0,y+256.0,w-25.0,12.0,SUB,1)
+    } else {
+        let report=s.right=="report"
+        txt(mut sh,if report {"Verification"} else {"Delivery"},x,y,w,16.0,INK,3)
+        let body=if report {"Verification starts automatically when you add the first shot."} else {"Add a shot to save a still or render your film."}
+        let rows=wrapped(body,(w/7.0).to_u64())
+        for i in 0..rows.len() {txt(mut sh,rows[i],x,y+32.0+i.to_f32()*18.0,w,12.5,SOFT)}
+        if !report {button(mut sh,mut m,rr(x,y+100.0,w,30.0),"Open exports folder","folder")}
+    }
+}

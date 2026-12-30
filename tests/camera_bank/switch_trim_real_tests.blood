@@ -1,0 +1,207 @@
+namespace mediakit
+
+priv fn switch_host_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{
+        "src1":"Stage media/Camera 1.mov","camref_1_-3":"Stage media/Camera 2.mov",
+        "bl_cam_v1_2_2_0":"Stage media/Camera 1.mov","bl_cam_v1_2_1_-4":"Stage media/Camera 2.mov"},
+        "clips":[{"id":"anglepic_A","track":0,"src":"src1","at":0,"in":2,"duration":24,"audio":false,"fit":"contain"},
+        {"id":"anglepic_B","track":0,"src":"camref_1_-3","at":24,"in":21,"duration":48,"audio":false,"fit":"cover","rect":[0,0,256,144]},
+        {"id":"mastercam_1","track":2,"src":"src1","at":0,"in":0,"duration":72,"video":false,"audio":true,"gain_db":-3.125}],
+        "events":{"src1":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,"tags":["wide"],
+            "meta":{"take":"009","custom":"keep the original"}}]}}"#
+}
+
+priv fn switch_host_wire(v:Version,n:u64,frame:u64,d:i64) -> Job {
+    let slots:Vec<BankCamera>=[]
+    for i in 0..v.info.cameras.len() {
+        slots.push(BankCamera {path:v.info.cameras[i].clone(),shift:v.info.camera_offsets[i]})
+    }
+    Job {op:"camera-roll-preview",seq:n,revision:v.rev,frame,rate:24,scale:1,clip_id:"anglepic_A",
+        path:"anglepic_B",delta:d,bank:std.json.encode(slots)}
+}
+
+priv fn switch_host_refused(rt:Runtime,mut cut:Cut,j:Job) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let old=encode_history(rt,cut,j)?
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let preview:Option<()>=try review_trim(rt,mut cut,j)
+    let commit:Option<()>=try change(rt,mut cut,Job {op:"camera-roll",..j.clone()},false)
+    assert preview.is_none() && commit.is_none() && (try std.sys.Fs.lstat(project(rt,j.seq))).is_err()
+    assert old==encode_history(rt,cut,j)? && recovery==portable_read(".runtime/media-proof-last.json")?
+}
+
+// Verify the actual source clock independently of frame hashes and camera
+// aliases. The five white pixels of each Stage movie are at 16+3*f on y72.
+priv fn switch_host_tick(data:[u8],source:u64) {
+    let start=16+source*3
+    for x in 0..256u64 {
+        let p=(72*256+x)*4
+        let white=data[p]>195 && data[p+1]>195 && data[p+2]>195
+        assert white==(x>=start && x<start+5)
+    }
+}
+
+priv fn switch_host_edit(rt:Runtime,mut cut:Cut,j:Job,at:u64) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let before=cut.current.clone()
+    let old=encode_history(rt,cut,j)?
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let plate=std.path.join(rt.dir,"frame.bgra")
+    std.sys.Fs.write_atomic(plate,"record")?
+    review_trim(rt,mut cut,j)?
+    assert old==encode_history(rt,cut,j)? && recovery==portable_read(".runtime/media-proof-last.json")?
+    assert portable_read(plate)?=="record" && !std.sys.Fs.exists(project(rt,j.seq))?
+    for n in [0u64,3] {assert !std.sys.Fs.exists(slip_plate(rt,n))?}
+    let job=Job {op:"camera-roll",seq:j.seq+1,..j.clone()}
+    change(rt,mut cut,job,false)?
+    let v=cut.current
+    let c=v.info
+    assert c.frame==at-1 && c.layer==0 && c.frames==72 && c.canvas_fitted && c.full_locks.contains(2)
+    assert c.clips[0].frames==at && c.clips[0].offset==2 && c.clips[1].at==at
+    assert c.clips[1].offset==at-3 && c.clips[1].frames==72-at && c.camera_offsets[0]== -4
+    assert cut.past[cut.past.len()-1].frame==j.frame && before.info.source_ids==c.source_ids
+    let edit=switch_roll_job(before,job)?
+    let raw=portable_read(project(rt,v.rev))?
+    let tampered=raw.replace("keep the original","changed")
+    assert tampered!=raw
+    let check:Option<()>=try verify_switch_roll(rt,before,v,edit,tampered)
+    assert check.is_none()
+    let rev=v.rev
+    let manifest=std.path.join(rt.dir,"plan-$rev.json")
+    let cmd=command(rt,"project_render",[manifest,"--preview"])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    defer std.sys.IoChild.abort(move child)
+    for i in 1..=2u64 {
+        let frame=at+i-2
+        let preview=std.sys.Fs.read_regular_bounded_nofollow(slip_plate(rt,i),256*144*4)?
+        assert preview.len()==256*144*4
+        switch_host_tick(preview.view_of(),if i==1 {frame+2} else {frame-3})
+        seek(mut child,rt,c,frame)?
+        let record=std.sys.Fs.read_regular_bounded_nofollow(plate,256*144*4)?
+        assert std.bytes.eq(preview.view_of(),record.view_of())
+    }
+    let d=j.delta
+    let cursor=j.frame
+    std.sys.Stdio.eprintln("PASS · $d at f$cursor → join f$at · both BGRA plates match Record and slipped source ticks · modified extension refused")
+}
+
+// Operate on a private fixture copy only. Both movies have matching
+// dimensions, frame rate and duration so geometry checks alone would pass.
+priv fn switch_replaced(rt:Runtime,mut cut:Cut,j:Job) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let before=portable_read(project(rt,cut.current.rev))?
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let previous=encode_history(rt,cut,j)?
+    review_trim(rt,mut cut,j)?
+    let intent=Job {op:"camera-roll",seq:j.seq+1,..j.clone()}
+    check_switch_approval(cut.switch_review,cut.current,intent)?
+    let file="exports/Stage media/Camera 2.mov"
+    let keep=std.path.join(rt.dir,"original.mov")
+    let other=std.sys.Fs.read_regular_bounded_nofollow("exports/Stage media/Camera 1.mov",1_000_000)?
+    std.sys.Fs.rename(file,keep)?
+    defer std.sys.Fs.rename(keep,file) ?? ()
+    std.sys.Fs.write_atomic(file,other.view_of())?
+    let rejected=try {
+        change(rt,mut cut,intent,false)?
+        false
+    } catch {
+        std.sys.IoError {path,..}=>path.contains("review changed")
+        _=>?
+    }
+    assert rejected && cut.switch_review.commit=="" && (try std.sys.Fs.lstat(project(rt,intent.seq))).is_err()
+    assert portable_read(project(rt,cut.current.rev))?==before && encode_history(rt,cut,j)?==previous
+    assert portable_read(".runtime/media-proof-last.json")?==recovery
+    std.sys.Stdio.eprintln("PASS · same-path Stage movie replacement blocked after preview · history, working cut and recovery held")
+}
+
+priv fn switch_host_save(rt:Runtime) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    std.sys.Fs.write_atomic("exports/source.json",switch_host_fixture())?
+    std.sys.Fs.write_atomic(std.path.join(rt.dir,"source"),std.sys.Fs.resolve("exports/source.json")?)?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    let lock=Job {op:"track-lock",frame:24}
+    change(rt,mut cut,Job {seq:2,revision:1,value:1,..lock.clone()},false)?
+    let blocked=switch_host_wire(cut.current,3,24,2)
+    switch_host_refused(rt,mut cut,blocked)?
+    change(rt,mut cut,Job {seq:4,revision:2,value:2,..lock.clone()},false)?
+    let full=switch_host_wire(cut.current,5,23,1)
+    switch_host_refused(rt,mut cut,full)?
+    change(rt,mut cut,Job {seq:6,revision:4,value:0,..lock.clone()},false)?
+    change(rt,mut cut,Job {seq:7,revision:6,value:2,layer:2,..lock},false)?
+    let j=switch_host_wire(cut.current,14,24,2)
+    for bad in [Job {seq:8,revision:6,..j.clone()},Job {seq:9,frame:25,..j.clone()},
+        Job {seq:10,path:"src1",..j.clone()},Job {seq:11,bank:j.bank.replace("-4","-3"),..j.clone()},
+        Job {seq:12,delta: -22,..j.clone()},Job {seq:13,delta:48,..j.clone()}] {
+        switch_host_refused(rt,mut cut,bad)?
+    }
+    std.sys.Stdio.eprintln("PASS · both L0 locks, stale revision, non-boundary cursor, bad ID, stale sync and both handle limits refused for preview and commit")
+    switch_replaced(rt,mut cut,j)?
+    let before=std.path.join(rt.dir,"before.wav")
+    write_mix(rt,cut.current,before)?
+    switch_host_edit(rt,mut cut,Job {seq:16,..j},26)?
+    let back=switch_host_wire(cut.current,18,25,-4)
+    switch_host_edit(rt,mut cut,back,22)?
+    let after=std.path.join(rt.dir,"after.wav")
+    write_mix(rt,cut.current,after)?
+    let a=std.sys.Fs.read_regular_bounded_nofollow(before,1_000_000)?
+    let b=std.sys.Fs.read_regular_bounded_nofollow(after,1_000_000)?
+    assert a.len()>576000 && std.bytes.eq(a.view_of(),b.view_of())
+    let saved=export_cut(rt,cut,Job {seq:20,op:"save",revision:19,frame:21},false)?
+    std.sys.Fs.write_atomic("saved-path",saved)?
+    assert portable_read("exports/source.json")?==switch_host_fixture()
+    std.sys.Stdio.eprintln("PASS · full 24-bit WAV unchanged · $saved · original JSON intact")
+}
+
+priv fn switch_host_reopen(rt:Runtime) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let saved=portable_read("saved-path")?
+    assert saved=="exports/media-977-20.json"
+    let path=std.sys.Fs.resolve(saved)?
+    let h=std.json.decode<SavedHistory>(portable_read(history_path(path))?)?
+    std.sys.Fs.write_atomic(std.path.join(rt.dir,"source"),path)?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    assert cut.current.hash==h.current && cut.current.info.frame==21 && cut.current.info.clips[1].at==22
+    change(rt,mut cut,Job {seq:2,revision:1,op:"undo",frame:21},false)?
+    assert cut.current.hash==h.past[0].hash && cut.current.info.frame==25 && cut.current.info.clips[1].at==26
+    change(rt,mut cut,Job {seq:3,revision:2,op:"undo",frame:25},false)?
+    assert cut.current.hash==h.past[1].hash && cut.current.info.frame==24 && cut.current.info.clips[1].at==24
+    change(rt,mut cut,Job {seq:4,revision:3,op:"redo",frame:24},false)?
+    assert cut.current.info.frame==25 && cut.current.info.clips[1].at==26
+    change(rt,mut cut,Job {seq:5,revision:4,op:"redo",frame:25},false)?
+    assert cut.current.hash==h.current && cut.current.info.frame==21 && cut.current.info.full_locks.contains(2)
+    assert cut.current.info.camera_offsets[0]== -4 && cut.current.info.primary==cut.current.info.cameras[1]
+    assert portable_read("exports/source.json")?==switch_host_fixture()
+    std.sys.Stdio.eprintln("PASS · second process restored f21 · Undo f25 then f24 · Redo f25 then f21 · exact hashes, original slot 2 and L2 lock retained")
+}
+
+@timeout(ms:120000)
+test "camera roll preserves slipped source clocks, locked sound, metadata, card order and both saved cursors" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_BANK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("camera-bank.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target","exports","exports/Stage media"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "exports/Stage media/Camera 1.mov","exports/Stage media/Camera 2.mov"] {
+            assert std.sys.Fs.lstat(p)?.kind==.File
+        }
+        let phase=std.sys.Env.var("BL_SWITCH_TRIM_PHASE") ?? ""
+        assert phase=="save" || phase=="reopen"
+        let first=phase=="save"
+        if first {
+            assert (try std.sys.Fs.lstat(".runtime")).is_err() && (try std.sys.Fs.lstat("saved-path")).is_err()
+            assert std.sys.Fs.list("exports")?.len()==1
+            std.sys.Fs.create_dir(".runtime")?
+        }
+        assert std.sys.Fs.lstat(".runtime")?.kind==.Dir
+        let id=if first {977u64} else {978u64}
+        std.sys.Fs.create_dir(".runtime/media-$id")?
+        let rt=runtime(id)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"switch-trim")?
+        if first {switch_host_save(rt)?} else {switch_host_reopen(rt)?}
+    }
+}

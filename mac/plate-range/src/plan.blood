@@ -1,0 +1,78 @@
+namespace localrange
+
+/// Emit the established Bloodshot project format for a bounded sequence of explicitly selected frames.
+priv fn plan(scene: str, mode: str, frame: u64, count: u64) -> Option<str> {
+    if count < 1u64 || count > 1048575u64 || frame > 1048576u64 - count { return .None }
+    if frame < 1u64 || frame > 1048575u64 || !scene.starts_with("/") || !std.text.ascii_lower_str(scene).ends_with(".blend") { return .None }
+    let engine = match mode {
+        "workbench" => "BLENDER_WORKBENCH"
+        "wireframe" => "WIREFRAME"
+        "cycles-cpu" => "CYCLES"
+        "cycles-metal" => "CYCLES"
+        _ => return .None
+    }
+    let device = if mode == "cycles-metal" { "METAL" } else if mode == "cycles-cpu" { "CPU" } else { "AUTO" }
+    let layer = if engine == "CYCLES" { "" } else { ",\"layer\":\"beauty\"" }
+    let text = "{\"version\":1,\"size\":[640,360],\"rate\":\"24\",\"media\":{\"plate\":{\"type\":\"stream_plate\","
+    text.push("\"blend\":${std.json.encode(scene)},\"session\":\"localplate\",\"scene\":\"Scene\",")
+    text.push("\"passes\":[\"beauty\"],\"frames\":$count,\"frame_origin\":$frame,\"device\":\"$device\",")
+    text.push("\"engine\":\"$engine\",\"file_format\":\"OPEN_EXR\",\"samples\":16$layer}},")
+    text.push("\"clips\":[{\"id\":\"clip\",\"src\":\"plate\",\"at\":0,\"in\":0,\"duration\":$count,\"track\":0}]}")
+    .Some(text)
+}
+
+// Bound each EXR manifest and wire request, not the length of the finished cut.
+priv const BATCH:u64=120
+priv fn sequence(mode:str,first:u64,count:u64,edit:bool)->str {
+    let parts=""
+    let media=""
+    let clips=""
+    let offset=0u64
+    let layer=if mode.starts_with("cycles-") {""} else {",\"layer\":\"beauty\""}
+    while offset<count {
+        let n=std.num.min(BATCH,count-offset)
+        let start=first+offset
+        let folder=if offset==0 {"frozen"} else {"frozen-$offset"}
+        parts.push("$offset $start $n $folder\n")
+        if edit {
+            if offset>0 {media.push(",");clips.push(",")}
+            media.push("\"p$offset\":{\"type\":\"exr_sequence\",\"manifest\":\"$folder/plate/plates/manifest.json\",\"rate\":\"24\"$layer}")
+            clips.push("{\"id\":\"p$offset\",\"src\":\"p$offset\",\"track\":0,\"at\":$offset,\"in\":0,\"duration\":$n,\"video\":true,\"audio\":false,\"blend\":\"normal\",\"clock\":\"pictures\"}")
+        }
+        offset+=n
+    }
+    if edit {"{\"version\":1,\"rate\":\"24\",\"size\":[640,360],\"media\":{$media},\"clips\":[$clips]}"} else {move parts}
+}
+
+test "range rolls over without changing source time or clip position" {
+    assert sequence("workbench",7,121,false)=="0 7 120 frozen\n120 127 1 frozen-120\n"
+    let doc=sequence("cycles-metal",7,241,true)
+    assert doc.contains("\"at\":240,\"in\":0,\"duration\":1") && !doc.contains("beauty")
+    assert plan("/tmp/test.blend","workbench",1,1048575).is_some()
+    assert plan("/tmp/test.blend","workbench",2,1048575).is_none()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let frame = std.text.parse_u64(std.sys.Env.arg(2) ?? "") catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let count = std.num.parse_u64(std.sys.Env.arg(3) ?? "") ?? 0u64
+        if "$count" != (std.sys.Env.arg(3) ?? "") || "$frame" != (std.sys.Env.arg(2) ?? "") {return 2}
+        let result = plan(std.sys.Env.arg(0) ?? "", std.sys.Env.arg(1) ?? "", frame, count)
+        if result is .Some(text) {
+            let op=std.sys.Env.arg(4) ?? ""
+            let body=match op {
+                ""=>text.clone()
+                "--parts"=>sequence(std.sys.Env.arg(1) ?? "",frame,count,false)
+                "--edit"=>sequence(std.sys.Env.arg(1) ?? "",frame,count,true)
+                _=>return 2
+            }
+            try { std.sys.Stdio.write_out(body)? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        std.sys.Stdio.eprintln("Expected a local .blend, a supported mode and consecutive frames within 1–1048575")
+        2
+    }
+}

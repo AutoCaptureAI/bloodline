@@ -1,0 +1,7 @@
+namespace studio.precision_proof
+
+pub fn main() -> u8 {
+    provide {ui.WindowHost,studio.SoundHost,std.sys.Host} {
+        studio.precision_proof(std.os.args().get(0) ?? "")
+    }
+}

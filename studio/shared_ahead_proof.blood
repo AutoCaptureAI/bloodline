@@ -1,0 +1,234 @@
+namespace studio
+
+// Native offline proof. Use the same worker, gates, media controls and event
+// ordering as Studio. No injected load, prefilled ring or synthetic replies.
+priv struct AheadRows {
+    samples:str="source,revision,origin,frame,action,width,height,disabled_ns,predicted_ns,disabled_seeks,predicted_seeks,hits,disabled_sha256,predicted_sha256\n"
+    batches:str="source,revision,origin,queued_ms,ready_ms,count,bytes,ac,ram_mib,thermal,cpu_percent,marker_count\n"
+    cuts:Vec<str>=[]
+    disabled:Vec<u64>=[]
+    predicted:Vec<u64>=[]
+}
+
+priv fn ahead_pump(mut s:Studio,mut sh:ui.Window,m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>)
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process} {
+    pump_ranges(mut s,m,jobs,returns)
+    media_tick(mut s,mut sh)
+    pilot_tick(mut s,jobs)
+    forecast_tick(mut s,m,jobs)
+}
+
+priv fn ahead_sleep(s:Studio,m:Mouse) needs {std.sys.Clock} {
+    let delay=monitor_wait(s,m,now_ms())
+    if delay>0 {std.sys.Clock.sleep(std.time.Duration {ns:(delay*1000000).to_i64()})}
+}
+
+priv fn ahead_action(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,op:str,arg:u64) -> u64
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let start=std.perf.now_ns()
+    media_action(mut s,mut sh,op,arg)
+    loop {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        if !s.media.err.is_empty() || std.perf.now_ns()-start>=15000000000 {
+            std.sys.Stdio.eprintln("$op failed at f$arg ${s.media.err}")
+            return 0
+        }
+        if !s.media.busy && !s.media.need && s.media.queued.is_none() {break}
+        ahead_sleep(s,m)
+    }
+    if s.media.seen!=s.media.frame || s.media.monitor.id.is_none() {return 0}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    std.perf.now_ns()-start
+}
+
+priv fn ahead_wait(mut s:Studio,mut sh:ui.Window,m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,tag:str,targets:Vec<u64>,
+    mut proof:AheadRows) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let start=now_ms()
+    let origin=s.media.frame
+    let seq=s.media.seq
+    let queued=0u64
+    loop {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        let f=s.shared.forecast
+        let age=now_ms()-start
+        if s.media.seq!=seq || s.media.frame!=origin || s.shared.peer.is_some() ||
+            s.shared.simulation || s.shared.active.id!=0 || !s.media.err.is_empty() {return false}
+        if f.token>0 && queued==0 {queued=age}
+        if f.loaded>0 {
+            let cache=s.shared.footage
+            let load=s.shared.load
+            let v=s.media
+            if queued<200 || f.token!=0 || !f.received || !f.asked || !f.pictures.is_empty() ||
+                f.loaded!=4 || f.plan.positions!=targets || cache.items.len()!=4 || cache.hits!=0 ||
+                cache.bytes!=4*v.cut.pixels_w*v.cut.pixels_h*4 || cache.request!=0 ||
+                !load.power_known || load.battery || s.shared.preset!="Maximum" ||
+                !forecast_current(f.plan) || !footage_matches(cache,v) {return false}
+            if tag=="combined" {
+                if pilot_visible(s) || !s.shared.pilot.cuts.is_empty() {return false}
+            } else if !pilot_visible(s) || !pilot_current(s.shared.pilot.request) ||
+                s.shared.pilot.cuts!=[targets[0],targets[1]] {return false}
+            for n in targets {if !forecast_contains(cache,n) {return false}}
+            proof.batches.push("$tag,${v.cut.revision},$origin,$queued,$age,4,${cache.bytes},true,${load.ram_mib},${load.thermal},${load.cpu_percent},${s.shared.pilot.cuts.len()}\n")
+            return true
+        }
+        if age>8000 || (f.asked && f.token==0) || s.shared.pilot.stage=="blocked" {
+            std.sys.Stdio.eprintln("No ahead batch $tag age=$age queued=$queued asked=${f.asked} received=${f.received} pilot=${s.shared.pilot.stage} capacity=${forecast_capacity(s.shared,s.media.cut.pixels_w*s.media.cut.pixels_h*4,now_ms())} eligible=${forecast_can_run(s,m)} load=${std.json.encode(s.shared.load)}")
+            return false
+        }
+        ahead_sleep(s,m)
+    }
+}
+
+priv fn ahead_pass(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,tag:str,
+    origin:u64,targets:Vec<u64>,mut proof:AheadRows) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    if targets.len()!=4 || s.shared.enabled || s.shared.footage.bytes!=0 || s.shared.forecast.token!=0 {return 10}
+    let rev=s.media.cut.revision
+    let refs:Vec<str>=[]
+    let times:Vec<u64>=[]
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",origin)==0 || s.media.seen!=origin {return 11}
+    for n in targets {
+        let seq=s.media.seq
+        let d=ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",n)
+        if d==0 || s.media.seen!=n || s.media.seq!=seq+1 || s.shared.footage.bytes!=0 ||
+            s.shared.enabled || s.media.cut.revision!=rev {return 12}
+        let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+        if tag=="pilot" && refs.len()<2 {proof.cuts.push(hash.clone())}
+        if tag=="trim" && refs.len()<2 && proof.cuts[refs.len()]!=hash {return 13}
+        refs.push(move hash)
+        times.push(d)
+    }
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",origin)==0 || s.media.seen!=origin {return 14}
+    shared_control(mut s,"shared-enable",0)
+    shared_control(mut s,"shared-preset",2)
+    if !ahead_wait(mut s,mut sh,m,jobs,returns,tag,targets,mut proof) {return 15}
+    for i in 0..4u64 {
+        let n=targets[i]
+        let seq=s.media.seq
+        let hits=s.shared.footage.hits
+        let marker=tag!="combined" && i<2
+        let op=if marker {"media-pilot-cut"} else {"media-scrub"}
+        let elapsed=ahead_action(mut s,mut sh,mut m,jobs,returns,op,if marker {i} else {n})
+        let w=s.media.cut.pixels_w
+        let h=s.media.cut.pixels_h
+        if elapsed==0 || s.media.seq!=seq || s.shared.footage.hits!=hits+1 ||
+            s.media.seen!=n || s.media.cut.revision!=rev || s.media.monitor.pixels.len()!=w*h*4 {return 16}
+        let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+        if hash!=refs[i] {return 17}
+        proof.samples.push("$tag,$rev,$origin,$n,$op,$w,$h,${times[i]},$elapsed,1,0,1,${refs[i]},$hash\n")
+        proof.disabled.push(times[i])
+        proof.predicted.push(elapsed)
+    }
+    if !sh.screenshot("$PROOF_DIR/ahead-$tag.png") {return 18}
+    std.sys.Stdio.eprintln("$tag · 4/4 exact forecast hits, no foreground worker seeks")
+    0
+}
+
+
+// Purge a real dispatched job before admitting its reply. The foreground
+// no longer owns it. Pump until its stale completion has been consumed.
+priv fn ahead_cancel_proof(mut s:Studio,mut sh:ui.Window,m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let start=now_ms()
+    while s.shared.forecast.token==0 {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        if now_ms()-start>8000 {return false}
+        if s.shared.forecast.token==0 {ahead_sleep(s,m)}
+    }
+    if s.shared.forecast.received {return false}
+    let token=s.shared.forecast.token
+    let session=s.shared.forecast.session
+    let revision=s.shared.forecast.revision
+    shared_control(mut s,"shared-purge",0)
+    if !s.shared.suspended || !s.shared.cancel || s.shared.forecast.token!=0 {return false}
+    let stop=now_ms()+3500
+    let observed=false
+    // Only this proof reads the worker channel during cancellation. Forward
+    // each observed packet to the usual pump_ranges / finish_range path.
+    let checked=std.sync.Channel.new<RangePacket>(2)
+    defer std.sync.Channel.release<RangePacket>(move checked)
+    loop {
+        for _ in 0..2u64 {
+            let .Ok(p)=returns.try_recv() else {break}
+            if p.predicted && p.id==token && p.session==session && p.rev==revision {observed=true}
+            if checked.try_send(move p) is .Err {return false}
+        }
+        ahead_pump(mut s,mut sh,m,jobs,checked)
+        if checked.len()!=0 || returns.is_closed() {return false}
+        if s.shared.footage.bytes>0 || s.shared.forecast.media!=0 ||
+            s.shared.forecast.loaded>0 || !s.shared.footage.items.is_empty() {return false}
+        if observed && jobs.len()==0 && returns.len()==0 && !s.shared.cancel {break}
+        if now_ms()>stop {return false}
+        ahead_sleep(s,m)
+    }
+    true
+}
+
+priv fn ahead_metrics(times:Vec<u64>) -> str {
+    let ordered=times.clone()
+    ordered.sort()
+    let n=ordered.len()
+    if n==0 {return ""}
+    let mid=ordered[(n-1)/2]+ordered[n/2]
+    let median=if mid%2==0 {"${mid/2}"} else {"${mid/2}.5"}
+    "$n,$median,${ordered[(n*95+99)/100-1]},${ordered[n-1]}"
+}
+
+priv fn shared_ahead_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"Record prefetch QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    let proof=AheadRows {}
+    let before=std.json.encode(s.project)
+    if s.shared.enabled || pilot_open_source().is_none() {return 3}
+    s.show_media=true
+    shared_control(mut s,"shared-enable",0)
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-pilot-open",0)==0 ||
+        s.media.frames!=252 || pilot_trim(s.media)!=.Some(0) {return 4}
+    shared_control(mut s,"shared-enable",0)
+    let full=ahead_pass(mut s,mut sh,mut m,jobs,returns,"pilot",42,[72,168,43,44],mut proof)
+    if full!=0 {return full}
+    let rev=s.media.cut.revision
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",5)==0 ||
+        ahead_action(mut s,mut sh,mut m,jobs,returns,"media-trim-in",0)==0 ||
+        s.media.frames!=247 || s.media.cut.revision==rev || pilot_trim(s.media)!=.Some(5) ||
+        s.shared.footage.hits!=0 || s.shared.footage.items.len()>1 ||
+        forecast_contains(s.shared.footage,72) || forecast_contains(s.shared.footage,168) ||
+        (s.shared.forecast.media!=0 && s.shared.forecast.revision==rev) {return 20}
+    shared_control(mut s,"shared-enable",0)
+    let trim=ahead_pass(mut s,mut sh,mut m,jobs,returns,"trim",42,[67,163,43,44],mut proof)
+    if trim!=0 {return trim+20}
+    shared_control(mut s,"shared-enable",0)
+    if s.shared.enabled || s.shared.footage.bytes!=0 || !s.shared.footage.items.is_empty() ||
+        pilot_visible(s) || s.shared.forecast.loaded!=0 {return 40}
+    media_close(mut s,mut sh)
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve("mac/combined/Combined-960.mp4") ?? ""
+    if s.input.is_empty() || ahead_action(mut s,mut sh,mut m,jobs,returns,"media-open",0)==0 ||
+        s.media.frames!=252 || s.media.cut.pixels_w!=960 || s.media.cut.pixels_h!=540 {return 41}
+    let combined=ahead_pass(mut s,mut sh,mut m,jobs,returns,"combined",100,[101,102,103,104],mut proof)
+    if combined!=0 {return combined+40}
+    if !ahead_cancel_proof(mut s,mut sh,m,jobs,returns) {return 60}
+    shared_control(mut s,"shared-enable",0)
+    if s.shared.enabled || !s.shared.footage.items.is_empty() || std.json.encode(s.project)!=before ||
+        proof.disabled.len()!=12 || proof.predicted.len()!=12 {return 61}
+    let stats="mode,n,median_ns,p95_ns,max_ns\ndisabled,${ahead_metrics(proof.disabled)}\npredicted,${ahead_metrics(proof.predicted)}\n"
+    if !put_local("$PROOF_DIR/ahead.csv",proof.samples) ||
+        !put_local("$PROOF_DIR/ahead-batches.csv",proof.batches) ||
+        !put_local("$PROOF_DIR/ahead-summary.csv",stats) {return 62}
+    std.sys.Stdio.write_out(stats) ?? ()
+    std.sys.Stdio.eprintln("12/12 exact. Trim, stale receipt after purge, disable and revision checks passed.")
+    0
+}

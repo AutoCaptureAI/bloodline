@@ -1,0 +1,36 @@
+namespace studio
+
+test "scene picker, filmstrip IDs and project source use the same ordered scene names" {
+    let names=["summit","orbit","abstract","relay","relic","stage","optic","pulse","interface","type","signature","emo"]
+    let labels=["Summit","Orbit","Abstract","Relay","Relic","Stage","Optic","Pulse","Interface","Type","Signature","Emo"]
+    assert SCENE_COUNT==names.len() && tl_thumb("unknown")>=SCENE_COUNT
+    let s=Studio {project:initial()}
+    let original=project_source(s.project)
+    for i in 0..SCENE_COUNT {
+        assert scene_at(i)==names[i] && scene_label(names[i])==labels[i] && tl_thumb(names[i])==i
+        shot_action(mut s,"scene",i)
+        assert s.project.shots[0].scene==names[i] && valid_project(s.project)
+        let .Some(copy)=parse_project(project_source(s.project)) else {assert false;return}
+        assert std.json.encode(copy)==std.json.encode(s.project)
+        if i!=0 {
+            history(mut s,false)
+            assert project_source(s.project)==original
+        }
+    }
+}
+
+test "Optic and Emo request path tracing only while visible and the other motion scenes stay on the normal path" {
+    let s=Studio {project:initial()}
+    for i in 6..SCENE_COUNT {
+        shot_action(mut s,"scene",i)
+        assert traced_frame(s)==(scene_at(i)=="optic" || scene_at(i)=="emo")
+        assert contains_3d(s.project)==traced_frame(s)
+        shot_action(mut s,"hide",0)
+        assert !contains_3d(s.project) && !traced_frame(s)
+        shot_action(mut s,"hide",0)
+    }
+    for id in ["Optic","pulse.png","Interface","type ","signature/","Emo","emonad","trailer"] {
+        s.project.shots[0].scene=id.clone()
+        assert !valid_project(s.project)
+    }
+}

@@ -1,0 +1,102 @@
+namespace studio
+
+// Read only the contiguous prefix already published by the worker. The partial
+// take never owns a receipt, supplies an export, or displaces the last good cut.
+pub struct PreviewStream {
+    first_ms:u64=0, first_count:u64=0
+    live:bool=false, background:bool=false, stalls:u64=0
+}
+
+priv fn whole_preview(s:Studio) -> bool {
+    s.batch.id!=0 && s.batch.kind=="preview" && s.batch.rev==s.revision &&
+        s.batch.window==0 && s.batch.patch.id==0 && s.preview_id==0
+}
+
+// Charge the measured producer another 20% for scene changes. For slow
+// tracing we need a longer runway than for a lightweight graphics sequence.
+priv fn buffer_target(p:PreviewStream,ready:u64,n:u64,at:u64,t:u64) -> u64 {
+    if at>=n || ready>=n {return n}
+    let floor=std.num.min(n,at+12+std.num.min(3u64,p.stalls)*24)
+    if p.first_ms==0 || t<=p.first_ms || ready<=p.first_count {return n}
+    let elapsed=t-p.first_ms
+    let made=ready-p.first_count
+    let playable=(n-at)*1000*made/(std.num.min(elapsed,3600000u64)*30)
+    std.num.max(floor,n.saturating_sub(playable))
+}
+
+priv fn buffer_pause(mut s:Studio) needs {SoundHost} {
+    pause(mut s)
+    s.stream.stalls+=1
+    s.auto_play=true
+    s.need_frame=true
+}
+
+priv fn stream_progress(mut s:Studio,ready:u64,t:u64) needs {std.sys.Fs,SoundHost} {
+    if !whole_preview(s) {return}
+    if ready<s.cached_frames {
+        // A GPU retry starts over under the same ticket.
+        if s.stream.live {buffer_pause(mut s)}
+        s.stream=PreviewStream {background:s.stream.background}
+        if trace_job_id(s.poster.path)==s.batch.id {
+            s.poster.stamp=.None
+            s.shown_rev=0
+            s.need_frame=true
+        }
+    }
+    if ready>0 && s.stream.first_ms==0 {
+        s.stream.first_ms=t
+        s.stream.first_count=ready
+    }
+    s.cached_frames=ready
+    if !s.auto_play || s.playing || ready<=s.frame {return}
+    let n=total(s.project)
+    if ready<buffer_target(s.stream,ready,n,s.frame,t) {return}
+    let path=".runtime/${s.batch.id}"
+    let .Some(audio)=preview_stamp("$path.wav",0) else {return}
+    if audio.len!=44+n*8000 || !project_directory(path) {return}
+    let .Some(frame)=preview_stamp("$path/${s.frame}.bgra",0) else {return}
+    if frame.len!=s.preview_width*(s.preview_width*9/16)*4 {return}
+    if !play_sound("$path.wav",s.frame) {return}
+    s.play_base=s.frame
+    s.play_start=now_ms()
+    s.fraction=0.0
+    s.playing=true
+    s.auto_play=false
+    s.stream.live=true
+    s.need_frame=true
+    s.dirty=true
+}
+
+priv fn prefetch_idle(mut s:Studio,m:Mouse,t:u64) needs {std.sys.Fs} {
+    if !s.prefetch || idle_compute_busy(s) || foreground_media(s) {
+        if s.stream.background && !s.playing && !s.auto_play {
+            yield_idle_preview(mut s)
+            if s.batch.id==0 {s.prepared_rev=0}
+        }
+        if s.idle_since!=0 {s.idle_since=t}
+        return
+    }
+    if s.prepared_rev==s.revision || s.idle_since==0 ||
+        s.preview_id!=0 || s.project.shots.is_empty() || total(s.project)>720 {return}
+    if !idle_monitor(s,m) || s.show_native || s.settings_open || s.ai.id!=0 ||
+        s.queued_export || s.batch.id!=0 || s.ahead.id!=0 || (s.focus!="" && s.focus!="prompt") {
+        s.idle_since=t
+        return
+    }
+    if t<s.idle_since+1800 || s.still.id!=0 || s.need_frame || s.checked!=s.revision ||
+        s.verdict!="CLEAN" || !s.worker {return}
+    s.prepared_rev=s.revision
+    if restore_preview(mut s) {return}
+    if !patch_start(mut s) {batch_job(mut s,"preview")}
+    if s.batch.kind=="preview" {s.stream.background=true}
+}
+
+// An idle preview yields to an explicit render, still or report request.
+priv fn yield_idle_preview(mut s:Studio) needs {std.sys.Fs} {
+    if !s.stream.background || s.batch.kind!="preview" || s.playing || s.auto_play {return}
+    if !put_local(".runtime/${s.batch.id}.cancel","cancel") {return}
+    s.batch=TaskInfo {}
+    s.stream=PreviewStream {}
+    s.cached_frames=0
+    s.progress=""
+}

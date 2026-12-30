@@ -1,0 +1,52 @@
+namespace mediakit
+
+test "time aligned sound returns after Studio generated move" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_RESYNC_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("resync.")
+        assert (std.path.parent(root) ?? "")==std.path.join(std.sys.Env.var("BL_PRIVATE") ?? "","tmp")
+        for path in [".engine",".engine/target","exports","exports/Clock media"] {
+            assert std.sys.Fs.lstat(path)?.kind==.Dir
+        }
+        for tool in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$tool")?.kind==.File
+        }
+        for file in ["exports/aligned.json","exports/Clock media/Reference.mov"] {
+            assert std.sys.Fs.lstat(file)?.kind==.File
+        }
+        assert !std.sys.Fs.exists(".runtime")?
+        std.sys.Fs.make_dir_all(".runtime/media-401")?
+        let rt=runtime(401)?
+        std.sys.Fs.write_atomic(".runtime/media-401/source",std.sys.Fs.resolve("exports/aligned.json")?)?
+        std.sys.Fs.write_atomic(".runtime/media-401/proof","align")?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        let original=cut.current.hash.clone()
+        let before=std.path.join(rt.dir,"before.wav")
+        let _=monitor_bounce(rt,project(rt,1),before)?
+        change(rt,mut cut,Job {seq:2,op:"move",frame:20,layer:1,value:17,revision:1,clip_id:"bl_sound_2_1"},false)?
+        let late=cut.current.hash.clone()
+        assert original!=late
+        let candidate=studio.choose_sync(std.json.encode(cut.current.info))?
+        std.sys.Stdio.eprintln(candidate)
+        let job=std.json.decode<Job>(candidate)?
+        assert job.op=="move" && job.clip_id=="bl_sound_2_1" && job.value==16 && job.revision==2
+        change(rt,mut cut,job,false)?
+        assert cut.current.hash==original
+        let after=std.path.join(rt.dir,"after.wav")
+        let _=monitor_bounce(rt,project(rt,3),after)?
+        let a=std.sys.Fs.read_regular_bounded_nofollow(before,600_000)?
+        let b=std.sys.Fs.read_regular_bounded_nofollow(after,600_000)?
+        assert std.bytes.eq(a.view_of(),b.view_of())
+        change(rt,mut cut,Job {seq:4,op:"undo",revision:3},false)?
+        assert cut.current.hash==late
+        change(rt,mut cut,Job {seq:5,op:"redo",revision:4},false)?
+        assert cut.current.hash==original
+        std.sys.Stdio.eprintln("Aligned, original revision hash and ${b.len()}-byte WAV restored. Undo and redo matched.")
+        let mix=export_cut(rt,cut,Job {seq:6,op:"mix",revision:5,frame:20,layer:1},false)?
+        let delivered=std.sys.Fs.read_regular_bounded_nofollow(mix,600_000)?
+        assert std.bytes.eq(b.view_of(),delivered.view_of())
+        std.sys.Stdio.eprintln("Exported $mix · ${delivered.len()} bytes · byte match to monitor ${std.bytes.eq(b.view_of(),delivered.view_of())}")
+    }
+}

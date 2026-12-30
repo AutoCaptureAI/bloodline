@@ -1,0 +1,108 @@
+namespace studio
+
+priv fn camera_test_frame(mut v:Media,i:u64) {
+    let source=angle_source(v,i)
+    v.multicam.angles[i].shown=v.frame
+    v.multicam.angles[i].shown_source=source
+    v.multicam.angles[i].shown_revision=v.cut.revision
+    v.multicam.angles[i].ready=true
+}
+
+priv fn multicam_fixture() -> Media {
+    let v=Media {id:26,frames:80,frame:10,seq:9,
+        cut:MediaCut {rate:24,scale:1,revision:7,frames:80,primary:"C:\\A.mp4",
+            cameras:["C:\\A.mp4","C:\\B.mp4","C:\\C.mp4"],camera_offsets:[3i64,-2i64,0i64],
+            clips:[MediaClip {id:"base",video:true,audio:true,path:"C:\\A.mp4",offset:3,frames:80}]}}
+    v.multicam=angle_seed(v)
+    for i in 0..v.multicam.angles.len() {
+        v.multicam.angles[i].duration=200
+        camera_test_frame(mut v,i)
+    }
+    move v
+}
+
+test "paused camera requests require current pixels and a live cut waits for Record" {
+    let v=multicam_fixture()
+    v.frame+=1
+    assert angle_job(v,1).is_none()
+    camera_test_frame(mut v,1)
+    assert angle_job(v,1).is_some()
+    v.playing=true
+    v.prime_record=true
+    camera_take(mut v,1)
+    assert !camera_recording(v)
+    v.prime_record=false
+    v.cut.full_locks=[0u64]
+    camera_take(mut v,1)
+    assert !camera_recording(v)
+    v.cut.full_locks.clear()
+    camera_take(mut v,1)
+    assert camera_recording(v)
+}
+
+test "multicam signed offsets, original sound and source identity" {
+    let v=multicam_fixture()
+    assert angle_source(v,0)==13 && angle_source(v,1)==8
+    let .Some(job)=angle_job(v,1) else {assert false;return}
+    assert job.op=="angle" && job.frame==10 && job.value==8 && job.seq==10
+    assert job.revision==7 && job.clip_id=="base" && job.rate==24 && job.scale==1
+    assert angle_job(v,0).is_none() && angle_job(v,3).is_none()
+    v.cut.clips.push(MediaClip {id:"mastercam_1",path:"C:\\A.mp4",layer:2,at:8,offset:30,frames:48,audio:true})
+    assert angle_source(v,0)==32
+    angle_sync(mut v,1,"media-cam-back")
+    assert angle_source(v,1)== -16 && angle_request(v).frames[1]==0
+    assert angle_job(v,1).is_none()
+    angle_sync(mut v,1,"media-cam-zero")
+    assert angle_source(v,1)==10 && !v.multicam.angles[1].ready
+}
+
+test "multicam live pass records strict cuts, rejects stale revisions, stale sessions and failed coverage" {
+    let v=multicam_fixture()
+    v.playing=true
+    v.multicam.angles[1].duration=22
+    assert angle_job(v,1).is_none()
+    camera_take(mut v,1)
+    assert live_job(v).is_none()
+    camera_take(mut v,2)
+    assert v.multicam.live.decisions.len()==1 && live_camera(v)==2
+    camera_take(mut v,0)
+    assert !camera_recording(v)
+    camera_take(mut v,1)
+    v.frame=24
+    camera_test_frame(mut v,2)
+    camera_take(mut v,2)
+    v.frame=30
+    camera_test_frame(mut v,2)
+    camera_take(mut v,2)
+    let .Some(job)=live_job(v) else {assert false;return}
+    assert job.op=="switches" && job.frame==30 && job.path==std.json.encode(v.multicam.live.decisions)
+    assert v.multicam.live.decisions.len()==2 && v.multicam.live.decisions[0].value==8
+    assert v.multicam.live.decisions[1].frame==24 && v.multicam.live.decisions[1].value==24
+    v.id+=1
+    assert live_job(v).is_none()
+    v.id-=1
+    v.cut.revision+=1
+    assert live_job(v).is_none()
+    v.cut.revision-=1
+    v.multicam.angles[1].duration=21
+    assert live_job(v).is_none()
+    camera_discard(mut v,"")
+    assert !v.playing && !camera_recording(v)
+}
+
+test "multicam live pass cap and stop frame" {
+    let v=multicam_fixture()
+    v.playing=true
+    v.frames=160
+    v.cut.clips[0].frames=160
+    for i in 0..129u64 {
+        v.frame=i+3
+        camera_test_frame(mut v,i%2+1)
+        camera_take(mut v,i%2+1)
+    }
+    assert v.multicam.live.decisions.len()==128 && live_job(v).is_some()
+    v.frame=120
+    assert live_job(v).is_none()
+    v.frame=v.frames
+    assert live_job(v).is_none()
+}

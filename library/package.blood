@@ -1,0 +1,6 @@
+Package {
+    name: "library"
+    version: "0.1.0"
+    entry: "library.main"
+    caps: [.Fs, .Env, .Stdio]
+}

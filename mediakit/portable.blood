@@ -1,0 +1,218 @@
+namespace mediakit
+
+// Working revisions always use absolute paths. Only a published copy may
+// use references relative to its directory. No walk above that directory,
+// recursive search, proxy substitution, or automatic filename matching.
+@derive(Copy)
+priv enum PathIntent { Open, Save, Missing, Replace }
+
+priv struct PathMap {
+    intent: PathIntent
+    base: str
+    folder: str = ""
+    filenames: Map<str,str> = Map.new()
+    origins: Map<str,str> = Map.new()
+    changed: bool = false
+}
+
+priv fn path_map(path:str, intent:PathIntent, folder:str) -> PathMap
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !disk_link(path) || !path.lower().ends_with(".json") {
+        fail std.sys.io(.Invalid,"Choose a local Media JSON file")
+    }
+    let base=std.path.parent(path) ?? ""
+    let paths=PathMap {intent,base:move base}
+    if intent is .Replace || intent is .Missing {
+        let dir=if folder.ends_with("/") {folder[0..folder.len()-1].clone()} else {folder.clone()}
+        if !disk_link(dir) || "/$dir/".lower().contains("/.runtime/") || std.sys.Fs.lstat(dir)?.kind!=.Dir {
+            fail std.sys.io(.Invalid,"Choose a local media folder outside the runtime directory")
+        }
+        // APFS often resolves a case mismatch silently. Compare with real
+        // directory entries and reject colliding names even on other volumes.
+        for item in std.sys.Fs.list(dir)? {
+            let key=item.name.lower()
+            if paths.filenames.contains(key) || item.kind!=.File {
+                paths.filenames.insert(move key,"")
+            } else {
+                paths.filenames.insert(move key,item.name.clone())
+            }
+        }
+        paths.folder=move dir
+    }
+    move paths
+}
+
+// Inspect each relative component before following it. A missing segment
+// can be repaired explicitly. Symlinks, devices and permission errors cannot.
+priv fn portable_exists(base:str, relative:str) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let here=base.clone()
+    let parts=relative.split("/")
+    for i in 0..parts.len() {
+        here=std.path.join(here,parts[i])
+        let status=std.sys.Fs.lstat(here) catch {
+            std.sys.IoError {kind:.NotFound,..} => return false
+            _ => ?
+        }
+        let expected:std.sys.FileKind=if i+1==parts.len() {.File} else {.Dir}
+        if status.kind!=expected {fail std.sys.io(.Invalid,"Use regular media files without symlinks · $here")}
+    }
+    true
+}
+
+priv fn portable_target(mut paths:PathMap, original:str, linked:bool) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let relative=!original.starts_with("/")
+    let tail=if original.starts_with("./") {original[2..original.len()].clone()} else {original.clone()}
+    if relative && (!disk_link("/$tail") || "/$tail".lower().contains("/.runtime/")) {
+        fail std.sys.io(.Invalid,"Relative links must stay inside the saved cut folder")
+    }
+    let file=if relative {std.path.join(paths.base,tail)} else {original.clone()}
+    if (linked && !linked_path(file)) || (!linked && !local_media(file,false) && !audio_file(file)) {
+        fail std.sys.io(.Invalid,"Unsupported media reference · $original")
+    }
+    if paths.intent is .Save {
+        if relative {fail std.sys.io(.Invalid,"Unresolved link in working revision")}
+        let local=std.path.relative(paths.base,file)
+        if disk_link("/$local") && !"/$local".lower().contains("/.runtime/") && portable_exists(paths.base,local)? {
+            return move local
+        }
+        return move file
+    }
+
+    let missing=false
+    if relative {
+        missing=!portable_exists(paths.base,tail)?
+    } else if paths.intent is .Missing {
+        missing=!std.sys.Fs.exists(file)?
+    }
+    if linked || paths.intent is .Open {
+        if missing {fail std.sys.io(.NotFound,"Missing source file $file")}
+        return move file
+    }
+
+    let result=file.clone()
+    if missing || paths.intent is .Replace {
+        let name=std.path.file_name(file) ?? ""
+        if name.is_empty() || (paths.filenames.lookup(name.lower()) ?? "")!=name {
+            fail std.sys.io(.Invalid,"Need one exact, regular match in the chosen folder · $name")
+        }
+        result=std.path.join(paths.folder,name)
+        if std.sys.Fs.lstat(result)?.kind!=.File {
+            fail std.sys.io(.Invalid,"Relink target changed · $name")
+        }
+        if result!=file {paths.changed=true}
+    }
+    // Refuse to coalesce two original camera files with the same basename.
+    // Multiple media IDs for the same original are intentional in multicam.
+    let key=result.lower()
+    if paths.origins.lookup(key) is .Some(prior) {
+        if prior!=file {fail std.sys.io(.Invalid,"Two sources would share the same file · $result")}
+    } else {
+        paths.origins.insert(move key,move file)
+    }
+    move result
+}
+
+// Preserve unrelated bytes exactly, including escaped keys, whitespace,
+// numerical precision and identical strings in other parts of the document.
+// The caller still runs the Media schema and Bloodshot preflight on import.
+priv fn portable_rewrite(raw:str, path:str, intent:PathIntent, folder:str="") -> str
+    needs {std.sys.Fs} fails {std.json.Bad,std.sys.IoError} {
+    let doc=std.json.Cursor.new(raw)
+    if raw.len()>16_777_216 || doc.raw()?.len()!=raw.trim().len() {
+        fail std.sys.io(.Invalid,"Choose one Media JSON up to 16 MiB")
+    }
+    let paths=path_map(path,intent,folder)?
+    let output=""
+    let copied=0u64
+    let found=false
+    while doc.next_field()? is .Some(field) {
+        if field.key_str()?!="media" {continue}
+        if found {fail std.sys.io(.Invalid,"Duplicate media table")}
+        found=true
+        let media_length=field.value.raw()?.len()
+        let start=doc.offset()-media_length
+        let members=std.json.Cursor.new(raw[start..doc.offset()])
+        let ids:Set<str>=Set.new()
+        while members.next_field()? is .Some(entry) {
+            let id=entry.key_str()?
+            if !media_key(id) || !ids.insert(move id) {fail std.sys.io(.Invalid,"Invalid or repeated media ID")}
+            let size=entry.value.raw()?.len()
+            let end=start+members.offset()
+            let token=std.json.Cursor.new(raw[end-size..end])
+            let linked=!(token.kind()? is .Str)
+            let old=""
+            let length=size
+            if linked {
+                if token.field("type")?.as_str()?!="comp" {fail std.sys.io(.Invalid,"Unsupported media type")}
+                let object=token
+                let base=end-object.raw()?.len()
+                let has_path=false
+                while object.next_field()? is .Some(member) {
+                    if member.key_str()?!="path" {continue}
+                    if has_path {fail std.sys.io(.Invalid,"Duplicate linked cut path")}
+                    has_path=true
+                    length=member.value.raw()?.len()
+                    old=member.value.as_str()?
+                    end=base+object.offset()
+                }
+                if !has_path {fail std.sys.io(.Invalid,"Missing linked cut path")}
+            }
+            if !linked {old=token.as_str()?}
+            let next=portable_target(mut paths,old,linked)?
+            if old==next {continue}
+            output.push(raw[copied..end-length])
+            output.push(std.json.encode(next))
+            copied=end
+            if output.len()>16_777_216 {fail std.sys.io(.Invalid,"Expanded cut exceeds 16 MiB")}
+        }
+    }
+    if !found {fail std.sys.io(.Invalid,"Missing media table")}
+    if intent is .Replace && !paths.changed {fail std.sys.io(.Invalid,"These files are already linked")}
+    output.push(raw[copied..raw.len()])
+    if output.len()>16_777_216 {fail std.sys.io(.Invalid,"Expanded cut exceeds 16 MiB")}
+    move output
+}
+
+priv fn portable_open(raw:str,path:str,folder:str="") -> str
+    needs {std.sys.Fs} fails {std.json.Bad,std.sys.IoError} {
+    portable_rewrite(raw,path,if folder=="" {.Open} else {.Missing},folder)?
+}
+
+priv fn portable_read(path:str) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16_777_216)?
+    bytes.to_str() catch {std.Malformed {..} => fail std.sys.io(.Invalid,"Expected UTF-8 Media JSON")}
+}
+
+priv fn portable_relink(rt:Runtime,v:Version,folder:str,out:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.json.Bad,std.sys.IoError} {
+    verify_links(v.links,true)?
+    let source=project(rt,v.rev)
+    let raw=portable_read(source)?
+    // Fingerprint the exact bytes being rewritten, even if the media itself
+    // just went offline. The normal change transaction preflights the result.
+    let temp=std.r#test.TempDir.new_in(rt.dir,"relink")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let before=temp.join("before.json")?
+    std.sys.Fs.write_atomic(before,raw)?
+    let report=invoke(rt,["fingerprint",before])?
+    if std.json.Cursor.new(report).field("revision")?.as_str()?!=v.hash {
+        fail std.sys.io(.Invalid,"The cut changed on disk. Reopen before relinking.")
+    }
+    let next=portable_rewrite(raw,source,.Replace,folder)?
+    std.sys.Fs.write_atomic(out,next)?
+}
+
+priv fn portable_save(rt:Runtime,v:Version,source:str,dest:str,publish:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.json.Bad,std.sys.IoError} {
+    let payload=portable_rewrite(portable_read(source)?,publish,.Save)?
+    std.sys.Fs.write_atomic(dest,payload)?
+    // Reopen the bytes actually written in the context of their destination.
+    // The absolute project must still have the exact original engine revision.
+    let restored=portable_open(portable_read(dest)?,publish)?
+    let temp=std.r#test.TempDir.new_in(rt.dir,"publish")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let check=temp.join("check.json")?
+    std.sys.Fs.write_atomic(check,restored)?
+    check_revision(rt,v,check)?
+}

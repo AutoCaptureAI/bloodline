@@ -1,0 +1,61 @@
+namespace mediakit
+
+// Picture is gapless. Close the space left by the dragged clip, then open
+// a slot of exactly the same length at a cut in the remaining sequence.
+priv fn moved_start(c:MediaClip,drag:MediaClip,to:u64) -> u64 {
+    if c.id==drag.id {return to}
+    if c.layer!=0 || drag.layer!=0 {return c.at}
+    let closed=if c.at>drag.at {c.at-drag.frames} else {c.at}
+    if closed>=to {closed+drag.frames} else {closed}
+}
+
+priv fn move_operations(v:Version,j:Job,drag:MediaClip) -> (str,u64) fails {std.sys.IoError} {
+    let to=j.value
+    let n=v.info.frames
+    if j.revision!=v.rev || j.clip_id.is_empty() || j.clip_id!=drag.id {
+        fail std.sys.io(.Invalid,"The selected clip changed. Select it again.")
+    }
+    if drag.frames>n || to>n-drag.frames || to==drag.at {
+        fail std.sys.io(.Invalid,"Choose another start inside the timeline")
+    }
+    let ops="["
+    let boundary=to==0 || to==n-drag.frames
+    for c in v.info.clips {
+        if c.layer!=drag.layer {continue}
+        if c.id!=drag.id {
+            if c.layer==0 {
+                let closed=if c.at>drag.at {c.at-drag.frames} else {c.at}
+                if closed==to {boundary=true}
+            } else if c.at<to+drag.frames && to<c.at+c.frames {
+                fail std.sys.io(.Invalid,"Choose a free space on this layer")
+            }
+        }
+        let at=moved_start(c,drag,to)
+        if at==c.at {continue}
+        if ops.len()>1 {ops.push(",")}
+        let id=std.json.encode(c.id)
+        ops.push("{\"op\":\"set\",\"id\":$id,\"fields\":{\"at\":$at}}")
+    }
+    if drag.layer==0 && !boundary {fail std.sys.io(.Invalid,"Reorder picture clips at a cut")}
+    ops.push("]")
+    (move ops,to+(j.frame-drag.at))
+}
+
+// A successful move changes only timeline starts. The renderer has already
+// preflighted the cut, including media bounds, overlaps and picture coverage.
+priv fn verify_move(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    if before.frames!=after.frames || before.clips.len()!=after.clips.len() {
+        fail std.sys.io(.Invalid,"The moved cut changed length")
+    }
+    let .Some(drag)=selected(before,j.layer,j.frame) else {fail std.sys.io(.Invalid,"Missing moved clip")}
+    let by_id:Map<str,u64>=Map.new()
+    for i in 0..after.clips.len() {by_id.insert(after.clips[i].id.clone(),i)}
+    for c in before.clips {
+        let i=by_id.get(c.id) ?? after.clips.len()
+        if i>=after.clips.len() {fail std.sys.io(.Invalid,"Clip identity changed during move")}
+        let expected=MediaClip {at:moved_start(c,drag,j.value),..c}
+        if std.json.encode(expected)!=std.json.encode(after.clips[i]) {
+            fail std.sys.io(.Invalid,"Moving this clip would change its source or settings")
+        }
+    }
+}

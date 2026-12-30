@@ -1,0 +1,85 @@
+namespace routed_verify
+
+// Oracle derived solely from the marked ranges. Above the continuous
+// 72-frame base, f18-23 goes to f42 and f24-29 splits that copy at f45.
+priv fn upper(record:u64) -> Option<u64> {
+    if record<42 || record>=54 {return .None}
+    if record<45 {return .Some(record-42+18)}
+    if record<51 {return .Some(record-45+24)}
+    .Some(record-51+21)
+}
+
+test "destination joins preserve the original two halves around a new six-frame copy" {
+    assert upper(41).is_none() && upper(42)==.Some(18)
+    assert upper(44)==.Some(20) && upper(45)==.Some(24)
+    assert upper(50)==.Some(29) && upper(51)==.Some(21)
+    assert upper(53)==.Some(23) && upper(54).is_none()
+}
+
+priv fn expected_frame(f:u64,overwrite:bool) -> u64 {
+    if overwrite && f>=45 && f<48 {return 49+f-45}
+    upper(f) ?? f
+}
+
+test "a source overwrite changes only the first three frames of the six-frame insert" {
+    for f in 0..72u64 {
+        let changed=expected_frame(f,true)!=expected_frame(f,false)
+        assert changed==(f>=45 && f<48)
+    }
+    assert expected_frame(45,true)==49 && expected_frame(47,true)==51 && expected_frame(48,true)==27
+}
+
+priv fn compare(rgb:[u8],source:[u8],mix:[u8],overwrite:bool) -> u8 needs {std.sys.Stdio} {
+    if rgb.len()!=72*256*144*3 || source.len()!=144000*4 || mix.len()!=source.len() {
+        std.sys.Stdio.eprintln("Length mismatch · expected 72 frames and 144000 pairs per file")
+        return 2
+    }
+    let misses=0u64
+    let max_error=0i64
+    let wrong=0u64
+    let peak=0i64
+    for f in 0..72u64 {
+        let src=expected_frame(f,overwrite)
+        let first=16+3*src
+        for x in 0..256u64 {
+            let p=((f*144+72)*256+x)*3
+            let white=rgb[p]>195 && rgb[p+1]>195 && rgb[p+2]>195
+            if white!=(x>=first && x<first+5) {
+                if misses<4 {std.sys.Stdio.eprintln("Incorrect picture tick f$f, x$x, expected source f$src")}
+                misses+=1
+            }
+        }
+        for i in 0..2000u64 {
+            for ch in 0..2u64 {
+                let p=(f*2000+i)*4+ch*2
+                let expected=std.bytes.load_i16_le(source,p).to_i64()
+                if f>=42 && f<54 {
+                    expected+=std.bytes.load_i16_le(source,(src*2000+i)*4+ch*2).to_i64()
+                }
+                let got=std.bytes.load_i16_le(mix,p).to_i64()
+                let error=if got>expected {got-expected} else {expected-got}
+                if f==45 && got>peak {peak=got}
+                max_error=std.num.max(max_error,error)
+                if error>2 {
+                    if wrong<4 {std.sys.Stdio.eprintln("Channel $ch f$f +$i · expected $expected, got $got")}
+                    wrong+=1
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("72 RGB scanlines · $misses tick errors · 144000 stereo pairs checked · max PCM16 error $max_error · $wrong samples over tolerance · f45 peak $peak")
+    if misses!=0 || wrong!=0 || (!overwrite && peak<1024) {return 3}
+    std.sys.Stdio.eprintln("PASS · locked base plus one active audio copy · no doubled picture sound")
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=3 && (args.len()!=4 || args[3]!="overwrite") {return 1}
+        let rgb=std.sys.Fs.read_regular_bounded_nofollow(args[0],8_000_000)?
+        let base=std.sys.Fs.read_regular_bounded_nofollow(args[1],600_000)?
+        let output=std.sys.Fs.read_regular_bounded_nofollow(args[2],600_000)?
+        compare(rgb.view_of(),base.view_of(),output.view_of(),args.len()==4)
+    }
+}

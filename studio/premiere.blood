@@ -1,0 +1,124 @@
+/// Build the first cut through the editor's typed project path. Once saved,
+/// edits made in the studio take precedence. No regeneration over local work.
+namespace studio.premiere
+
+priv fn shot(scene:str,name:str,n:u64,palette:str="mono",title:str="",volume:f64=72.0) -> studio.Shot {
+    studio.Shot {scene:scene.clone(),name:name.clone(),frames:n,span:n,
+        palette:palette.clone(),title:title.clone(),light:80.0,haze:22.0,
+        drift:50.0,sun_x:50.0,sun_y:50.0,volume}
+}
+priv fn move_lens(move s:studio.Shot,start:f64,end:f64) -> studio.Shot {
+    s.keys=[
+        studio.Automation {frame:0,param:2,value:start},
+        studio.Automation {frame:s.span-1,param:2,value:end}
+    ]
+    move s
+}
+/// A twisting stack of milled blades. Every band, lamp and
+/// segment stays editable in Stage. All dimensions are in scene coordinates.
+priv fn turbine() -> studio.StagePlan {
+    let plan=studio.StagePlan {world:"studio",yaw:-60.0,orbit:23.0,elevation:13.0,
+        lamps:[
+            studio.Lamp {color:"FFF4DC",x:-1.4,y:3.7,z:5.0,width:3.3,height:6.7,power:54.0},
+            studio.Lamp {color:"FFF1DC",x:3.5,y:3.6,z:-1.4,width:1.42,height:4.0,power:78.0},
+            studio.Lamp {color:"FBFEFF",x:0.0,y:6.1,z:-3.4,width:5.5,height:2.1,power:66.0},
+            studio.Lamp {color:"FF3922",x:-3.0,y:3.0,z:-2.4,width:1.78,height:4.2,power:46.0}
+        ],
+        parts:[
+            studio.Part {shape:"cylinder",color:"D5AC6E",w:0.112,h:2.78,d:0.112,y:1.65,roughness:0.14},
+            studio.Part {shape:"cylinder",color:"353945",w:2.26,h:0.15,d:2.26,y:0.075,roughness:0.19},
+            studio.Part {shape:"cylinder",color:"DFBD86",w:2.28,h:0.028,d:2.28,y:0.093,roughness:0.125},
+            studio.Part {shape:"cylinder",color:"484547",w:2.14,h:0.064,d:2.14,y:0.179,roughness:0.14},
+            studio.Part {shape:"ring",color:"DBB575",w:1.22,h:0.028,d:1.22,y:0.219,roughness:0.155},
+            studio.Part {shape:"cylinder",color:"131619",w:0.61,h:0.172,d:0.61,y:0.288,roughness:0.22},
+            studio.Part {shape:"cylinder",color:"FFD29B",w:0.50,h:0.098,d:0.50,y:0.398,roughness:0.145},
+            studio.Part {shape:"cylinder",color:"212222",w:0.36,h:0.123,d:0.36,y:2.986,roughness:0.18},
+            studio.Part {shape:"cylinder",color:"DBB575",w:0.26,h:0.044,d:0.26,y:3.058,roughness:0.145}
+        ]}
+    for i in 0..19u64 {
+        let t=i.to_f64()/18.0
+        let y=0.49+2.40*t
+        let width=1.12+1.84*std.f64.sin(t*3.14159265*0.94+0.09)
+        let az=13.0+290.0*t
+        let spin=175.0-41.0*t
+        plan.parts.push(studio.Part {shape:"torus",color:"FFDC9C",w:width,h:0.112,d:0.56,y:y,yaw:az,spin:spin,roughness:0.172})
+        plan.parts.push(studio.Part {shape:"cylinder",color:"64271F",glow:0.185,w:width*0.71,h:0.109,d:0.418,y:y,yaw:az,spin:spin,roughness:0.15})
+    }
+    move plan
+}
+
+pub fn premiere_cut() -> studio.Project {
+    let macro=shot("optic","Focus",72,"ember","",77.0)
+    macro.drift=23.0
+    let glass=shot("stage","Helix",60,"ember","",82.0)
+    glass.stage=turbine()
+    glass.haze=0.0
+    let key=shot("pulse","Retime",90,"rose","Keyframe",75.0)
+    key.sun_y=43.0
+    key.drift=28.0
+    key.keys=[studio.Automation {frame:0,param:2,value:94.0},studio.Automation {frame:42,param:2,value:141.0}]
+    let p=studio.Project {name:"Bloodline Premiere",shots:[
+        move_lens(macro,169.0,120.0),
+        move_lens(shot("optic","Twelve blades",96,"ice","",80.0),102.0,91.0),
+        move_lens(shot("pulse","Ignition",84,"ember","BLOODLINE",90.0),78.0,124.0),
+        shot("interface","The reveal",96,"mono","Bloodline Premiere"),
+        shot("optic","Exploded view",84,"rose","",84.0),
+        shot("interface","Direction",96,"ember","Direct the shot.",73.0),
+        shot("interface","Edit",96,"ember","project.blood"),
+        move_lens(shot("optic","Aperture",102,"jade","",92.0),94.0,136.0),
+        shot("interface","Materials",78,"jade","Shape it in 3D."),
+        move_lens(glass,195.0,98.0),
+        shot("interface","Keyframes",114,"ice","Key every move."),
+        key,
+        shot("interface","The cut",114,"rose","Cut your footage."),
+        shot("interface","Save",114,"jade","project.blood"),
+        shot("interface","Diff",108,"ice","project.blood"),
+        shot("interface","Delivery",96,"mono","Verify and render."),
+        move_lens(shot("pulse","Convergence",30,"rose","",93.0),116.0,84.0),
+        shot("type","Source",66,"ember","WRITTEN IN BLOOD",95.0),
+        shot("signature","Bloodline",84,"mono","Made in Bloodline. Powered by Bloodshot.",100.0),
+        shot("emo","Emonad",96,"rose","Built by The Emonad Foundation",94.0)
+    ]}
+    let start:u64=0
+    for i in 0..p.shots.len() {
+        p.shots[i].narration=start+1
+        p.shots[i].premiere=true
+        start+=p.shots[i].frames
+    }
+    move p
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,ui.WindowHost,studio.SoundHost} {
+        let p=premiere_cut()
+        let args=std.os.args()
+        if args.len()==1 && args[0]=="--bench-preview" {return studio.trailer.benchmark(p.name)}
+        if args.len()==2 && args[0]=="--index-preview" {
+            let id=std.num.parse_u64(args[1]) ?? 0
+            let .Some(current)=studio.load_project(p.name) else {return 3}
+            let encoded=std.json.encode(current)
+            if id==0 || encoded!=studio.read_local(".runtime/premiere/cut.json") {return 7}
+            if !studio.read_local(".runtime/$id.done").starts_with("OK Preview") {return 8}
+            if !studio.remember_preview(current,id,studio.startup_trace_mode(),studio.startup_preview_width()) {return 9}
+            return 0
+        }
+        if args.len()==1 && args[0]=="--create" {
+            if studio.project_name_taken(studio.list_projects(),p.name) || !studio.save_project(p) {return 2}
+        }
+        let .Some(cut)=studio.load_project(p.name) else {return 3}
+        if !studio.valid_project(cut) {return 4}
+        std.sys.Fs.make_dir_all(".runtime/premiere") ?? return 5
+        std.sys.Fs.write_atomic(".runtime/premiere/cut.json",std.json.encode(cut)) ?? return 6
+        0
+    }
+}
+
+test "Premiere shots preserve the film clock and scene treatments" {
+    let original=premiere_cut()
+    let text=studio.project_source(original)
+    let .Some(p)=studio.parse_project(text) else {assert false;return}
+    assert studio.total(p)==1776 && p.shots.len()==20
+    assert p.shots[9].stage.parts.len()==47 && p.shots[9].stage.lamps.len()==4
+    for s in p.shots {assert s.premiere}
+    assert studio.project_source(p)==text
+}

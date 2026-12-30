@@ -1,0 +1,171 @@
+namespace studio
+
+// The tail matches Premiere after the six-frame Convergence head trim.
+// Empty buffers describe cache coverage only. Lease checks use real sizes.
+priv fn cached_unit(first:u64,count:u64) -> RangePacket {
+    let unit=RangePacket {id:first+1,session:81,rev:4,width:640,first}
+    for _ in 0..count {unit.frames.push([])}
+    unit
+}
+priv fn continuation_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".runtime/.receipts")?
+    let p=Project {shots:[Shot {frames:1440,span:1440},Shot {frames:60,span:60},
+        Shot {frames:24,span:30,offset:6},Shot {frames:66,span:66},
+        Shot {frames:84,span:84},Shot {frames:96,span:96}]}
+    let lane=PreviewLane {enabled:true,session:81,rev:4,width:640,mode:"Both",audio_id:82,
+        audio_rev:4,previewing:true,cache:[cached_unit(1500,12),cached_unit(1512,12)],
+        load:SharedLoad {ram_mib:6144,disk_mib:16384,threads:12,unified:true}}
+    Studio {project:move p,shared:move lane,worker:true,serial:82,frame:1500,playing:true,
+        play_start:123,play_base:1500,revision:4,preview_width:640}
+}
+
+test "shared continuation skips adjacent cached packets and queues one shot at the gap" {
+    provide {std.sys.MemFs} {
+        let s=continuation_fixture()?
+        assert total(s.project)==1770 && window_count(s.project,1524)==0
+        look_ahead(mut s)
+        assert s.ahead.frame==1524 && s.ahead.window==66 && s.ahead.slot==1
+        assert read_local(".runtime/83.job")=="range\n1524\n640\ntransient\ncount=66\nslot=1\n"
+        assert read_local(".runtime/83.json")==std.json.encode(s.project)
+        assert read_local(".runtime/83.trace")==s.trace_mode
+        assert !continuation_covers(s,1523) && continuation_covers(s,1524)
+        assert continuation_covers(s,1589) && !continuation_covers(s,1590)
+        seek(mut s,1523)
+        look_ahead(mut s)
+        assert s.serial==83 && s.batch.id==0 && s.preview_id==0
+        assert !continue_cached(mut s,1524)
+        seek(mut s,1524)
+        assert claim_next(mut s) && s.batch.id==83 && s.ahead.id==0
+        assert continuation_covers(s,1524)
+        install_window(mut s,[])
+        s.batch=TaskInfo {}
+        s.shared.previewing=false
+        look_ahead(mut s)
+        assert s.ahead.frame==1590 && s.ahead.window==180 && s.ahead.slot==0
+        assert read_local(".runtime/84.job")=="range\n1590\n640\ntransient\ncount=180\n"
+    }
+}
+
+test "shared continuation keeps the full sound clock on verified local and cached handoffs" {
+    provide {std.sys.MemFs} {
+        let s=continuation_fixture()?
+        s.shared.cache.push(cached_unit(1525,4))
+        s.peaks=Vec.filled<f32>(1770,0.5)
+        look_ahead(mut s)
+        assert s.ahead.window==1 && s.ahead.frame==1524
+        std.sys.Fs.make_dir_all(".runtime/83")?
+        std.sys.Fs.write_atomic(".runtime/83.wav",Vec.filled<u8>(8044,0))?
+        std.sys.Fs.write_atomic(".runtime/83/0.bgra",Vec.filled<u8>(921600,0))?
+        let .Some(wave)=preview_stamp(".runtime/83.wav",2) else {assert false;return}
+        let .Some(plate)=preview_stamp(".runtime/83/0.bgra",100) else {assert false;return}
+        let receipt=PreviewReceipt {id:83,files:[move wave,move plate]}
+        std.sys.write_text(".runtime/.receipts/range-1",std.json.encode(receipt))?
+        std.sys.write_text(".runtime/83.done","OK Preview")?
+        assert continue_cached(mut s,1524)
+        assert s.playing && s.shared.previewing && s.play_base==1500 && s.play_start==123
+        assert s.frame==1524 && s.preview_id==83 && s.preview_first==1524 && s.preview_count==1
+        assert s.batch.id==0 && s.ahead.id==0 && s.peaks[1524]==0.5
+        assert local_plate(s,1524)==0 && preview_covers(s,1524)
+        assert continue_cached(mut s,1525)
+        assert s.frame==1525 && s.preview_id==0 && range_cached(s,s.frame)
+        assert s.playing && s.shared.audio_id==82 && s.play_base==1500 && s.play_start==123
+    }
+}
+
+test "shared continuation rejects an incomplete range even with a success marker" {
+    provide {std.sys.MemFs} {
+        let s=continuation_fixture()?
+        look_ahead(mut s)
+        std.sys.write_text(".runtime/83.done","OK Preview")?
+        assert !continue_cached(mut s,1524)
+        assert s.ahead.id==0 && s.preview_id==0 && s.batch.id==0
+        assert s.frame==1500 && s.playing && s.shared.previewing
+    }
+}
+
+test "shared continuation avoids queued peer work, stale sessions and quality changes" {
+    provide {std.sys.MemFs} {
+        for reason in 0..6u64 {
+            let s=continuation_fixture()?
+            s.shared.active=RangeTask {id:70,first:1524,count:12,rev:4}
+            look_ahead(mut s)
+            assert s.ahead.id==0 && s.serial==82
+            s.shared.active.first=1530
+            look_ahead(mut s)
+            assert s.ahead.window==6 && s.serial==83
+            if reason==0 {s.revision+=1}
+            if reason==1 {s.shared.session+=1}
+            if reason==2 {s.preview_width=1280}
+            if reason==3 {s.trace_mode="cpu"}
+            if reason==4 {s.shared.enabled=false}
+            if reason==5 {s.playing=false}
+            look_ahead(mut s)
+            assert s.ahead.id==0 && read_local(".runtime/83.cancel")=="cancel"
+            assert !continuation_covers(s,1524) && !claim_next(mut s)
+            std.sys.Fs.remove(".runtime/83.cancel")?
+        }
+    }
+}
+
+test "shared continuation leaves off, strict, headless, busy and pressure cases alone" {
+    provide {std.sys.MemFs} {
+        for reason in 0..11u64 {
+            let s=continuation_fixture()?
+            if reason==0 {s.shared.enabled=false}
+            if reason==1 {s.shared.previewing=false}
+            if reason==2 {s.shared.mode="Windows Only"}
+            if reason==3 {s.headless=true}
+            if reason==4 {s.queued_export=true}
+            if reason==5 {s.batch.id=76}
+            if reason==6 {s.shared.paused=true}
+            if reason==7 {s.shared.load.disk_mib=1024}
+            if reason==8 {s.shared.load.thermal=2}
+            if reason==9 {s.shared.audio_rev=3}
+            if reason==10 {s.shared.cache.push(cached_unit(1524,246))}
+            look_ahead(mut s)
+            assert s.ahead.id==0 && s.serial==82 && !continuation_covers(s,1524)
+        }
+        assert !(std.sys.Fs.exists(".runtime/83.job") ?? true)
+    }
+}
+
+test "late handoff takes one whole traced shot under one local lease" {
+    provide {std.sys.MemFs} {
+        let s=continuation_fixture()?
+        s.project=studio.premiere.premiere_cut()
+        s.trace_mode="auto"
+        s.shared.previewing=false
+        s.preview_id=90
+        s.preview_first=168
+        s.preview_count=84
+        seek(mut s,251)
+        look_ahead(mut s)
+        assert s.ahead.frame==252 && s.ahead.window==96
+        seek(mut s,252)
+        assert claim_next(mut s)
+        assert !continuation_accepted(s,s.batch)
+        install_window(mut s,[])
+        s.batch=TaskInfo {}
+        look_ahead(mut s)
+        assert s.ahead.frame==348 && s.ahead.window==84
+        assert tail_size(s.project,349)==0
+        assert read_local(".runtime/84.trace")=="auto"
+        seek(mut s,353)
+        assert claim_next(mut s)
+        assert !continuation_accepted(s,s.batch)
+        s.shared.session+=1
+        assert !continuation_accepted(s,s.batch)
+        assert continuation_accepted(s,TaskInfo {})
+    }
+}
+
+test "every traced Premiere shot is an indivisible local continuation" {
+    let p=studio.premiere.premiere_cut()
+    for ix in 0..p.shots.len() {
+        if !traced_shot(p.shots[ix]) {continue}
+        let start=start_frame(p,ix)
+        assert tail_size(p,start)==p.shots[ix].frames
+        assert tail_size(p,start+1)==0
+        if start>0 {assert tail_size(p,start-1)<=1}
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "link"
+    entry: "link.main"
+    deps: [ Dep { name: "dispatch" } ]
+}

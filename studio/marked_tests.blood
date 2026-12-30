@@ -1,0 +1,69 @@
+namespace studio
+
+test "Record In or Out resolve the same target and expire when the source or record range changes" {
+    provide {std.sys.MemFs} {
+        let s=smart_session()
+        s.media.busy=false
+        s.media.frame=23
+        local_selection(mut s,"Set record In")
+        assert record_target(s.media,3)==.Some(23)
+        local_selection(mut s,"Clear record marks")
+        assert record_target(s.media,3).is_none() && selects_current(s.media).is_some()
+        s.media.frame=25
+        local_selection(mut s,"Set record Out")
+        assert record_target(s.media,3)==.Some(23)
+        s.media.frame=22
+        local_selection(mut s,"Set record In")
+        assert record_target(s.media,3).is_none()
+        local_selection(mut s,"Record overwrite")
+        assert s.media.director.error && !s.media.director.review
+        s.media.frame=23
+        local_selection(mut s,"Set record In")
+        s.media.frame=4
+        local_selection(mut s,"Record overwrite")
+        assert s.media.director.review && s.media.director.description.contains("f23–25")
+        s.media.record.start=.Some(21)
+        direction_commit(mut s)
+        assert !s.media.busy && s.media.director.error
+        s.media.record.start=.Some(23)
+        s.media.busy=true
+        let .Some(p)=cut_local("Record insert",s.media) else {assert false;return}
+        assert cut_apply(mut s,p)==""
+        let .Some(job)=s.media.queued else {assert false;return}
+        assert job.frame==23 && job.undo_cursor==5 && job.op=="mark-insert" && job.duration==3
+        assert job.clip_id=="two" && job.value==3 && job.delta==12
+    }
+}
+
+test "Exact range choices are explicit on one revision and reject stale marks or unsafe lanes" {
+    provide {std.sys.MemFs} {
+        for phrase in ["Insert at playhead","Overwrite at playhead","Place on top"] {
+            let s=smart_session()
+            s.media.sync_layer=0
+            let .Some(p)=cut_local(phrase,s.media) else {assert false;return}
+            assert cut_contract(p) && cut_warning(s.media,p)==""
+            assert cut_description(s.media,p).contains("f15")
+            assert cut_apply(mut s,p)==""
+            let .Some(j)=s.media.queued else {assert false;return}
+            assert j.frame==15 && j.delta==12 && j.duration==3 && j.revision==5 && j.op==p.op
+            s.media.queued=.None
+            s.media.busy=false
+            local_selection(mut s,phrase)
+            assert s.media.director.review
+            s.media.selects.marks.start=.Some(13)
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.busy && s.media.seq==9
+            s.media.frame=29
+            local_selection(mut s,phrase)
+            if phrase=="Insert at playhead" {assert s.media.director.review}
+            else {assert s.media.director.error}
+        }
+        let a=smart_session()
+        let .Some(above)=cut_local("Place on top",a.media) else {assert false;return}
+        assert cut_warning(a.media,above).contains("Unlink")
+        a.media.sync_layer=0
+        a.media.cut.clips[3].layer=65535
+        assert cut_warning(a.media,above).contains("No free layer")
+        assert cut_local("Overwrite at playhead and undo",a.media).is_none()
+    }
+}

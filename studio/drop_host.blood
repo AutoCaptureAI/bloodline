@@ -1,0 +1,140 @@
+namespace studio
+
+@repr(C)
+@derive(Copy)
+priv struct MacRect { x:f64,y:f64,width:f64,height:f64 }
+
+@repr(C)
+@derive(Copy)
+priv struct MacRange { start:u64,length:u64 }
+
+// AppKit retains the view. Its pending path is copied, then consumed
+// once by the editor on the same thread. No event retains Blood memory.
+pub extern service DropHost {
+    priv fn key(name:std.ffi.CStr) -> u64 = "sel_registerName"
+    priv fn get(owner:MacObject,key:u64) -> Option<MacObject> = "objc_getAssociatedObject"
+    priv fn set(owner:MacObject,key:u64,value:Option<MacObject>,policy:u64) = "objc_setAssociatedObject"
+    priv fn lookup(name:std.ffi.CStr) -> Option<MacObject> = "objc_lookUpClass"
+    priv fn subclass(parent:MacObject,name:std.ffi.CStr,extra:u64) -> Option<MacObject> = "objc_allocateClassPair"
+    priv fn add(cls:MacObject,sel:u64,imp:u64,types:std.ffi.CStr) -> bool = "class_addMethod"
+    priv fn register(cls:MacObject) = "objc_registerClassPair"
+    priv fn discard(cls:MacObject) = "objc_disposeClassPair"
+    @c_symbol("bl_hit_test") priv fn hit() -> std.ffi.CFn<fn(MacObject,u64,move MacSize)->u64>
+    @c_symbol("bl_drag_enter") priv fn enter() -> std.ffi.CFn<fn(MacObject,u64,MacObject)->u64>
+    @c_symbol("bl_drag_perform") priv fn perform() -> std.ffi.CFn<fn(MacObject,u64,MacObject)->bool>
+    @objc_class("NSView") priv fn views() -> MacObject
+    @objc_class("NSString") priv fn strings() -> MacObject
+    @objc_class("NSArray") priv fn arrays() -> MacObject
+    @objc_class("NSURL") priv fn urls() -> MacObject
+    @objc("stringWithUTF8String:") priv fn string(cls:MacObject,text:std.ffi.CStr) -> MacObject
+    @objc("arrayWithObject:") priv fn list(cls:MacObject,item:MacObject) -> MacObject
+    @objc("contentView") priv fn content(window:MacObject) -> Option<MacObject>
+    @objc("bounds") priv fn bounds(view:MacObject) -> MacRect
+    @objc("alloc") priv fn alloc(cls:MacObject) -> MacObject
+    @objc("initWithFrame:") priv fn frame(obj:MacObject,move frame:MacRect) -> Option<MacObject>
+    @objc("release") priv fn release(view:MacObject)
+    @objc("setAutoresizingMask:") priv fn autoresize(view:MacObject,mask:u64)
+    @objc("registerForDraggedTypes:") priv fn types(view:MacObject,types:MacObject)
+    @objc("addSubview:") priv fn attach(parent:MacObject,view:MacObject)
+    @objc("removeFromSuperview") priv fn detach(view:MacObject)
+    @objc("draggingPasteboard") priv fn board(sender:MacObject) -> MacObject
+    @objc("readObjectsForClasses:options:") priv fn read(board:MacObject,classes:MacObject,options:u64) -> Option<MacObject>
+    @objc("count") priv fn count(files:MacObject) -> u64
+    @objc("objectAtIndex:") priv fn item(files:MacObject,index:u64) -> MacObject
+    @objc("isFileURL") priv fn file(url:MacObject) -> bool
+    @objc("path") priv fn path(url:MacObject) -> Option<MacObject>
+    @objc("length") priv fn length(s:MacObject) -> u64
+    @objc("getCharacters:range:") priv fn chars(s:MacObject,@ptr mut out:[u16],move range:MacRange)
+}
+
+@c_fn("bl_hit_test")
+pub fn mac_hit_test(_view:MacObject,_sel:u64,move _point:MacSize) -> u64 {0}
+
+@c_fn("bl_drag_enter")
+pub fn mac_drag_enter(_view:MacObject,_sel:u64,_sender:MacObject) -> u64 {1}
+
+@c_fn("bl_drag_perform")
+pub fn mac_drag_perform(view:MacObject,_sel:u64,sender:MacObject) -> bool {
+    provide {DropHost} {
+        let classes=DropHost.list(DropHost.arrays(),DropHost.urls())
+        let .Some(files)=DropHost.read(DropHost.board(sender),classes,0) else {return false}
+        mac_drop_files(view,files)
+    }
+}
+
+priv fn mac_drop_files(view:MacObject,files:MacObject) -> bool needs {DropHost} {
+    let pending=DropHost.key(c"blPendingFile")
+    if DropHost.get(view,pending).is_some() {return false}
+    let one=mac_nil()
+    for i in 0..DropHost.count(files) {
+        let url=DropHost.item(files,i)
+        if !DropHost.file(url) {continue}
+        if one.raw!=0 {return false}
+        one=url
+    }
+    if one.raw==0 {return false}
+    let .Some(path)=DropHost.path(one) else {return false}
+    let n=DropHost.length(path)
+    if n==0 || n>=4096 {return false}
+    DropHost.set(view,pending,.Some(path),3)
+    true
+}
+
+priv fn mac_drop_class() -> Option<MacObject> needs {DropHost} {
+    let name=c"BLStudioDropView"
+    if DropHost.lookup(name) is .Some(cls) {return .Some(cls)}
+    let .Some(cls)=DropHost.subclass(DropHost.views(),name,0) else {return .None}
+    if !DropHost.add(cls,DropHost.key(c"hitTest:"),DropHost.hit().raw(),c"@@:{CGPoint=dd}") ||
+        !DropHost.add(cls,DropHost.key(c"draggingEntered:"),DropHost.enter().raw(),c"Q@:@") ||
+        !DropHost.add(cls,DropHost.key(c"performDragOperation:"),DropHost.perform().raw(),c"B@:@") {
+        DropHost.discard(cls)
+        return .None
+    }
+    DropHost.register(cls)
+    .Some(cls)
+}
+
+priv fn mac_attach_drop(parent:MacObject) -> u64 needs {DropHost} {
+    let .Some(cls)=mac_drop_class() else {return 0}
+    let .Some(view)=DropHost.frame(DropHost.alloc(cls),DropHost.bounds(parent)) else {return 0}
+    defer DropHost.release(view)
+    DropHost.autoresize(view,18)
+    let file=DropHost.string(DropHost.strings(),c"public.file-url")
+    DropHost.types(view,DropHost.list(DropHost.arrays(),file))
+    let key=DropHost.key(c"blActiveDropView")
+    if DropHost.get(DropHost.views(),key) is .Some(old) {DropHost.detach(old)}
+    DropHost.attach(parent,view)
+    DropHost.set(DropHost.views(),key,.Some(view),1)
+    view.raw
+}
+
+pub fn drop_start() -> u64 needs {FolderHost,DropHost} {
+    let window=mac_window()
+    if window.raw==0 {return 0}
+    let .Some(parent)=DropHost.content(window) else {return 0}
+    mac_attach_drop(parent)
+}
+
+pub fn drop_stop(hwnd:u64) needs {DropHost} {
+    let key=DropHost.key(c"blActiveDropView")
+    if DropHost.get(DropHost.views(),key) is .Some(view) {
+        if hwnd==view.raw {
+            DropHost.detach(view)
+            DropHost.set(DropHost.views(),key,.None,1)
+        }
+    }
+}
+
+priv fn drop_take(hwnd:u64) -> Option<str> needs {DropHost} {
+    if hwnd==0 {return .None}
+    let .Some(view)=DropHost.get(DropHost.views(),DropHost.key(c"blActiveDropView")) else {return .None}
+    if hwnd!=view.raw {return .None}
+    let key=DropHost.key(c"blPendingFile")
+    let .Some(s)=DropHost.get(view,key) else {return .None}
+    defer DropHost.set(view,key,.None,1)
+    let n=DropHost.length(s)
+    if n==0 || n>=4096 {return .None}
+    let path:[u16;4096]=[0;4096]
+    DropHost.chars(s,mut path,MacRange {start:0,length:n})
+    (try std.utf16.utf16_to_utf8_strict(path[0..n])).ok()
+}

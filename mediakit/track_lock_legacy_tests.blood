@@ -1,0 +1,21 @@
+namespace mediakit
+
+test "prior saved histories without lock fields restore prior edits in unlocked mode" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("work")?
+        std.sys.Fs.make_dir_all(".runtime")?
+        let rt=Runtime {dir:"work",id:3,env:[],target:"",root:""}
+        let source="/saved/movie.json"
+        std.sys.Fs.write_atomic("work/source",source)?
+        let body=std.json.encode(saved_snapshot_fixture())
+        let row="{\"body\":$body,\"hash\":\"prior\",\"frame\":1,\"layer\":0}"
+        let history="{\"current\":\"now\",\"frame\":2,\"layer\":0,\"past\":[$row],\"future\":[]}"
+        std.sys.Fs.write_atomic(history_path(source),history)?
+        let cut=Cut {}
+        let v=Version {hash:"now",info:MediaCut {frames:12}}
+        resume_history(rt,mut cut,mut v)
+        assert v.info.frame==2 && !has_locks(v.info) && cut.past.len()==1 && cut.past[0].hash=="prior"
+        assert cut.past[0].locks.position.is_empty() && cut.past[0].locks.full.is_empty()
+        assert portable_read(project(rt,cut.past[0].rev))?==saved_snapshot_fixture()
+    }
+}

@@ -1,0 +1,401 @@
+namespace studio
+
+pub struct CameraTake {
+    path:str
+    shift:i64=0
+    plate:Display=Display {}
+    duration:u64=0
+    ready:bool=false
+    fault:str=""
+    shown:u64=0
+    shown_source:i64= -1
+    shown_revision:u64=0
+}
+
+pub struct Multicam {
+    live:CameraPass=CameraPass {}
+    swap_from:u64=0
+    swap_mark:str=""
+    swap_error:str=""
+    open:bool=false
+    session:u64=0
+    angles:Vec<CameraTake>=[]
+    capacity:u64=4
+    page:u64=0
+    token:u64=0
+    seq:u64=0
+    version:u64=1
+    sent_version:u64=0
+    sent_capacity:u64=4
+    sent_page:u64=0
+    sent_revision:u64=0
+    sent_frame:u64=0
+    sent_sources:Vec<i64>=[]
+    received:u64=0
+    pending:bool=false
+    polled:u64=0
+    started:u64=0
+    fault:str=""
+    message:str=""
+}
+
+@derive(std.Json)
+priv struct AngleRequest {
+    seq:u64
+    rate:u64
+    scale:u64
+    paths:Vec<str>=[]
+    frames:Vec<u64>=[]
+}
+
+@derive(std.Json)
+priv struct AngleReply {
+    seq:u64
+    error:str=""
+    errors:Vec<str>=[]
+    durations:Vec<u64>=[]
+}
+
+priv fn angle_at_frame(v:Media,f:u64) -> Option<u64> {
+    for i in 0..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        if c.layer==0 && c.video && f>=c.at && f-c.at<c.frames {return .Some(i)}
+    }
+    .None
+}
+
+priv fn angle_base(v:Media) -> Option<u64> {angle_at_frame(v,v.frame)}
+
+priv fn angle_index(c:Multicam,path:str) -> Option<u64> {
+    let key=path.lower()
+    for i in 0..c.angles.len() {
+        if c.angles[i].path.lower()==key {return .Some(i)}
+    }
+    .None
+}
+
+priv fn angle_seed(v:Media) -> Multicam {
+    let c=Multicam {open:true,session:v.id}
+    if v.cut.banked && valid_bank_receipt(v.cut) {
+        for i in 0..v.cut.cameras.len() {
+            c.angles.push(CameraTake {path:v.cut.cameras[i].clone(),shift:v.cut.camera_offsets[i]})
+        }
+        if v.cut.cameras[0]!=v.cut.primary && angle_base(v) is .Some(k) {
+            c.page=(angle_index(c,v.cut.clips[k].path) ?? 0)/angle_capacity(c)
+        }
+        return move c
+    }
+    let first=v.cut.primary.clone()
+    if first=="" {
+        for clip in v.cut.clips {
+            if clip.video && clip.layer==0 {first=clip.path.clone();break}
+        }
+    }
+    if first=="" {return c}
+    let shift:i64=0
+    for clip in v.cut.clips {
+        if clip.layer==0 && clip.path==first {shift=clip.offset.to_i64()-clip.at.to_i64();break}
+    }
+    c.angles.push(CameraTake {path:move first,shift})
+    for i in 0..v.cut.cameras.len() {
+        let path=v.cut.cameras[i]
+        let sync=std.num.clamp(v.cut.camera_offsets.get(i) ?? 0,-1000000000i64,1000000000i64)
+        if angle_index(c,path) is .Some(k) {c.angles[k].shift=sync}
+        else if path!="" && c.angles.len()<8 {c.angles.push(CameraTake {path:path.clone(),shift:sync})}
+    }
+    c
+}
+
+priv fn angle_capacity(c:Multicam) -> u64 {
+    match c.capacity {1=>1,2=>2,_=>4}
+}
+
+priv fn angle_first(c:Multicam) -> u64 {
+    std.num.min(8,c.page)*angle_capacity(c)
+}
+
+// At most one empty page is available for adding the next camera.
+// During a pass the last reachable page always has a real tile.
+priv fn angle_last_page(c:Multicam) -> u64 {
+    let n=std.num.min(8,c.angles.len())
+    let last=if c.live.decisions.is_empty() {std.num.min(n,7)} else {n.saturating_sub(1)}
+    last/angle_capacity(c)
+}
+
+priv fn angle_count(c:Multicam) -> u64 {
+    std.num.min(angle_capacity(c),std.num.min(8,c.angles.len()).saturating_sub(angle_first(c)))
+}
+
+priv fn angle_visible(c:Multicam,i:u64) -> bool {
+    i<8 && i<c.angles.len() && i/angle_capacity(c)==c.page
+}
+
+/// Preview slots are reused between pages. Keep known source lengths for
+/// earlier live decisions, but require fresh pixels even on a quick return.
+priv fn angle_layout(mut c:Multicam,capacity:u64,page:u64) {
+    if page==c.page && capacity==c.capacity {return}
+    c.capacity=capacity
+    c.page=page
+    c.version+=1
+    c.message=""
+    for camera in mut c.angles {camera.ready=false}
+}
+
+priv fn angle_page(mut c:Multicam,page:u64) {
+    if page>angle_last_page(c) {return}
+    angle_layout(mut c,angle_capacity(c),page)
+}
+
+// The absolute program camera remains the anchor even when the user has
+// paged away from it. An unrelated sequence shot has no camera identity.
+priv fn angle_resize(mut v:Media,capacity:u64) {
+    if (capacity!=1 && capacity!=2 && capacity!=4) || v.id==0 || v.pending!=0 ||
+        v.frame>=v.frames || (v.multicam.session!=0 && v.multicam.session!=v.id) {return}
+    if v.multicam.angles.is_empty() {
+        if v.multicam.open || !v.cut.banked || v.cut.cameras.is_empty() || v.cut.cameras.len()>8 ||
+            !valid_bank_receipt(v.cut) {return}
+        let seeded=angle_seed(v)
+        if seeded.angles.is_empty() || seeded.angles.len()!=v.cut.cameras.len() {return}
+        seeded.open=false
+        v.multicam=move seeded
+    }
+    let n=v.multicam.angles.len()
+    if n>8 || v.multicam.session!=v.id {return}
+    let active=live_camera(v)
+    let anchor=if active<n {active} else {std.num.min(angle_first(v.multicam),n-1)}
+    angle_layout(mut v.multicam,capacity,anchor/capacity)
+}
+
+priv fn angle_release_hidden(mut c:Multicam,mut sh:ui.Window) needs {ui.WindowHost} {
+    for i in 0..c.angles.len() {
+        if !angle_visible(c,i) && (!c.angles[i].plate.id.is_none() || !c.angles[i].plate.pixels.is_empty()) {
+            c.angles[i].plate.close(mut sh)
+        }
+    }
+}
+
+/// The detached audio carries the original source clock even after previous
+/// cuts. Other cameras can be nudged independently in project frames.
+priv fn bank_shift_at(v:Media,i:u64,path:str,shift:i64,f:u64) -> i64 {
+    if (v.cut.primary=="" && i==0) || (v.cut.primary!="" && path==v.cut.primary) {
+        for c in v.cut.clips {
+            if c.id.starts_with("mastercam_") && c.path==path && f>=c.at && f-c.at<c.frames {
+                return c.offset.to_i64()-c.at.to_i64()
+            }
+        }
+    }
+    shift
+}
+
+priv fn bank_shift(v:Media,i:u64,path:str,shift:i64) -> i64 {
+    bank_shift_at(v,i,path,shift,v.frame)
+}
+
+priv fn angle_shift(v:Media,i:u64) -> i64 {
+    let camera=v.multicam.angles[i]
+    if live_picture(v) {
+        let entries=v.multicam.live.decisions
+        let take=entries[entries.len()-1]
+        if take.path==camera.path {return take.value.to_i64()-take.frame.to_i64()}
+    }
+    bank_shift(v,i,camera.path,camera.shift)
+}
+
+priv fn angle_source(v:Media,i:u64) -> i64 {
+    v.frame.to_i64()+angle_shift(v,i)
+}
+
+// A submitted seek never vouches for the picture already on screen.
+// In continuous playback the clock may have just advanced one tick.
+// Reject a discontinuity in source time even across a single tick.
+priv fn angle_fresh(v:Media,i:u64) -> bool {
+    if !v.multicam.open || v.id==0 || v.multicam.session!=v.id || !angle_visible(v.multicam,i) ||
+        v.frame>=v.frames || v.multicam.fault!="" {return false}
+    let c=v.multicam.angles[i]
+    if !c.ready || c.fault!="" || c.shown_revision!=v.cut.revision || c.shown>v.frame ||
+        c.shown_source<0 || (v.playing && c.shown<v.base) {return false}
+    let age=v.frame-c.shown
+    if age>1 || (age!=0 && !v.playing) {return false}
+    let source=angle_source(v,i)
+    source>=0 && source.to_u64()<c.duration && c.shown_source+age.to_i64()==source
+}
+
+// Keep offsets, the camera directory and edits. Drain any outstanding
+// packet under its original generation, including a seek away and back.
+priv fn angle_reposition(mut c:Multicam) {
+    if !c.open {return}
+    c.version+=1
+    for camera in mut c.angles {camera.ready=false}
+}
+
+priv fn angle_program(v:Media) -> u64 {
+    let .Some(ix)=angle_base(v) else {return 8}
+    let clip=v.cut.clips[ix]
+    angle_index(v.multicam,clip.path) ?? 8
+}
+
+priv fn angle_issue(v:Media,i:u64) -> str {
+    let lock=track_locked(v,0,true)
+    if lock!="" {return move lock}
+    if !v.multicam.open || v.multicam.session!=v.id {return "Open the current camera bank."}
+    if !angle_visible(v.multicam,i) {return "Choose a camera on this page."}
+    if !media_can_edit(v) {return "Wait for the current edit to finish."}
+    let .Some(ix)=angle_base(v) else {return "Choose a frame on the picture track."}
+    let clip=v.cut.clips[ix]
+    let camera=v.multicam.angles[i]
+    let source=angle_source(v,i)
+    if source<0 {return "This camera starts later. Adjust its sync or seek forward."}
+    if camera.path==clip.path && source.to_u64()==clip.offset+v.frame-clip.at {return "This camera is already on air."}
+    if camera.duration==0 {return if camera.fault!="" {camera.fault.clone()} else {"Wait for the source check."}}
+    if source.to_u64()+clip.frames-(v.frame-clip.at)>camera.duration {
+        return "Take too short for this interval. Adjust sync or shorten the base clip."
+    }
+    if !angle_fresh(v,i) {return "Wait for the camera frame."}
+    ""
+}
+
+priv fn angle_job(v:Media,i:u64) -> Option<MediaJob> {
+    if angle_issue(v,i)!="" {return .None}
+    let .Some(ix)=angle_base(v) else {return .None}
+    .Some(MediaJob {seq:v.seq+1,op:"angle",bank:camera_bank_wire(v),frame:v.frame,layer:0,value:angle_source(v,i).to_u64(),
+        path:v.multicam.angles[i].path.clone(),revision:v.cut.revision,rate:v.cut.rate,scale:v.cut.scale,clip_id:v.cut.clips[ix].id.clone()})
+}
+
+priv fn angle_root(c:Multicam) -> str {"${media_dir(c.session)}/angle-${c.token}"}
+
+priv fn angle_stop(mut c:Multicam) needs {std.sys.Fs} {
+    if c.token!=0 {let _=put_local("${angle_root(c)}.stop","stop")}
+    c.token=0
+    c.pending=false
+    c.sent_version=0
+    for camera in mut c.angles {camera.ready=false}
+}
+
+pub fn multicam_reset(mut v:Media,mut sh:ui.Window) needs {std.sys.Fs,ui.WindowHost} {
+    angle_stop(mut v.multicam)
+    for camera in mut v.multicam.angles {camera.plate.close(mut sh)}
+    v.multicam=Multicam {}
+}
+
+pub fn multicam_add(mut s:Studio,path:str,i:u64) {
+    if !media_can_edit(s.media) || !s.media.multicam.open || s.media.multicam.session!=s.media.id || camera_recording(s.media) ||
+        reference_angle(s.media,i) || i> s.media.multicam.angles.len() || i>=8 {return}
+    let file=clean_movie(path)
+    if file.is_empty() {return}
+    if angle_index(s.media.multicam,file).is_some() {
+        s.media.multicam.message="This file already has a camera."
+        s.dirty=true
+        return
+    }
+    if i==s.media.multicam.angles.len() {
+        s.media.multicam.angles.push(CameraTake {path:move file})
+    } else {
+        s.media.multicam.angles[i].path=move file
+        s.media.multicam.angles[i].shift=0
+        s.media.multicam.angles[i].duration=0
+        s.media.multicam.angles[i].ready=false
+        s.media.multicam.angles[i].fault=""
+    }
+    let page=i/angle_capacity(s.media.multicam)
+    angle_page(mut s.media.multicam,page)
+    s.media.multicam.version+=1
+    s.media.multicam.message=""
+    s.media.multicam.fault=""
+    s.media.playing=false
+    s.dirty=true
+}
+
+priv fn angle_sync(mut v:Media,i:u64,action:str) {
+    if !media_can_edit(v) || reference_angle(v,i) || !angle_visible(v.multicam,i) || camera_recording(v) {return}
+    let fps=std.num.max(1,(v.cut.rate+v.cut.scale/2)/std.num.max(1,v.cut.scale)).to_i64()
+    let at=v.multicam.angles[i].shift
+    let delta=match action {
+        "media-cam-late"=>1i64,"media-cam-early"=> -1i64,
+        "media-cam-back"=> -fps,"media-cam-forward"=>fps,
+        "media-cam-zero"=> -at,_=>return
+    }
+    v.multicam.angles[i].shift=std.num.clamp(at+delta,-1000000000i64,1000000000i64)
+    v.multicam.angles[i].ready=false
+    v.multicam.angles[i].fault=""
+    v.multicam.version+=1
+    v.multicam.message=""
+    v.playing=false
+}
+
+pub fn multicam_action(mut s:Studio,mut sh:ui.Window,action:str,arg:u64) needs {std.sys.Fs,ui.WindowHost} {
+    s.dirty=true
+    if action=="media-cam-close" {
+        swap_cancel(mut s.media.multicam)
+        s.media.multicam.live=CameraPass {}
+        angle_stop(mut s.media.multicam)
+        s.media.multicam.open=false
+        s.media.multicam.message=""
+        s.media.playing=false
+        return
+    }
+    if action=="media-cam-open" {
+        if s.media.frames==0 || s.media.pending!=0 {notify(mut s,"Open a movie first.");return}
+        if s.media.multicam.session!=s.media.id || s.media.multicam.angles.is_empty() {
+            multicam_reset(mut s.media,mut sh)
+            s.media.multicam=angle_seed(s.media)
+        }
+        s.media.multicam.open=true
+        s.media.multicam.message=""
+        s.media.multicam.fault=""
+        s.media.layer=0
+        s.media.playing=false
+        s.focus=""
+        s.replace=false
+        return
+    }
+    if !s.media.multicam.open || s.media.multicam.session!=s.media.id {return}
+    if action=="media-cam-swap" || action=="media-cam-target" ||
+        action=="media-cam-reorder" || action=="media-cam-cancel" {
+        swap_pick(mut s,action,arg)
+        return
+    }
+    if action=="media-cam-find" {switch_find(mut s.media);return}
+    if action=="media-cam-roll" {switch_from_grid(mut s,arg);return}
+    if action=="media-cam-audio" {sound_switch(mut s,arg);return}
+    if action=="media-cam-grid" {
+        angle_resize(mut s.media,arg)
+        angle_release_hidden(mut s.media.multicam,mut sh)
+        return
+    }
+    if action=="media-cam-page" {
+        angle_page(mut s.media.multicam,arg)
+        angle_release_hidden(mut s.media.multicam,mut sh)
+        return
+    }
+    if action=="media-cam-browse" {
+        if !media_can_edit(s.media) || reference_angle(s.media,arg) || arg> s.media.multicam.angles.len() || arg>=8 || camera_recording(s.media) ||
+            (arg<s.media.multicam.angles.len() && !angle_visible(s.media.multicam,arg)) {return}
+        s.media.playing=false
+        s.media.browse=true
+        s.media.browse_op="angle"
+        s.media.browse_value=arg
+        return
+    }
+    if action=="media-cam-retry" {
+        angle_stop(mut s.media.multicam)
+        s.media.multicam.fault=""
+        s.media.multicam.message=""
+        s.media.multicam.version+=1
+        return
+    }
+    if action=="media-cam-cut" {
+        if s.media.playing {camera_take(mut s.media,arg);return}
+        let .Some(job)=angle_job(s.media,arg) else {
+            s.media.multicam.message=angle_issue(s.media,arg)
+            notify(mut s,s.media.multicam.message)
+            return
+        }
+        s.media.playing=false
+        s.media.layer=0
+        s.media.multicam.message=""
+        if s.media.busy {s.media.queued=.Some(move job)}
+        else {media_send(mut s,job)}
+        return
+    }
+    angle_sync(mut s.media,arg,action)
+}

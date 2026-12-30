@@ -1,0 +1,112 @@
+namespace setup.native_jobs
+
+// Native stills and --pick use physical pixels in the same 1280 × 720
+// top-left coordinate space. Keep coordinates separate from FilmParams.
+@derive(Copy)
+priv struct PickPoint {x:u64,y:u64}
+
+priv fn pick_point(raw:str) -> PickPoint fails {Rejected} {
+    let pieces=raw.split(",")
+    expect(pieces.len()==2,"Expected @pick=x,y on the native still.")?
+    let x=std.num.parse_u64(pieces[0]) ?? std.u64.MAX
+    let y=std.num.parse_u64(pieces[1]) ?? std.u64.MAX
+    expect(x<1280 && y<720 && "$x,$y"==raw,"Choose a pixel in the 1280 × 720 native still.")?
+    PickPoint {x,y}
+}
+
+priv fn pick_number(doc:std.json.Cursor,key:str) -> f64 fails {std.json.Bad,Rejected} {
+    let value=doc.field(key)?.as_f64()?
+    expect(std.f64.is_finite(value),"Non-finite value in pixel report.")?
+    value
+}
+
+priv fn pick_vector(doc:std.json.Cursor,key:str,n:u64=3) fails {std.json.Bad,Rejected} {
+    let values=doc.field(key)?
+    for _ in 0..n {
+        let .Some(v)=values.next_elem()? else {fail Rejected {detail:"Incomplete $key in pixel report."}}
+        expect(std.f64.is_finite(v.as_f64()?),"Invalid $key in pixel report.")?
+    }
+    expect(values.next_elem()?.is_none(),"Unexpected $key length in pixel report.")?
+}
+
+priv fn pick_contribution(doc:std.json.Cursor) fails {std.json.Bad,Rejected} {
+    let share=pick_number(doc,"share_pct")?
+    // A finite f32 percentage can round just above 100.
+    expect(share>=0.0 && share<=100.001,"Invalid light share in pixel report.")?
+    let _=pick_number(doc,"luma")?
+    pick_vector(doc,"rgb")?
+}
+
+// Preserve the complete engine report for inspection, including reflection
+// and aim_highlight. A geometrical miss is valid and has no surface data.
+priv fn pick_report(raw:str,point:PickPoint) -> bool fails {std.json.Bad,Rejected} {
+    expect(!raw.is_empty() && raw.len()<=1048576,"Expected a pixel report up to 1 MiB.")?
+    let doc=std.json.Cursor.new(raw)
+    expect(doc.raw()?.len()==raw.trim().len(),"Expected one pixel report.")?
+    let pixel=doc.field("pixel")?
+    let size=doc.field("frame_size")?
+    expect(pixel.field("x")?.as_u64()?==point.x && pixel.field("y")?.as_u64()?==point.y &&
+        size.field("w")?.as_u64()?==1280 && size.field("h")?.as_u64()?==720,
+        "Bloodshot inspected a different pixel or canvas size.")?
+    let lights=doc.field("lights")?
+    if !doc.field("hit")?.as_bool()? {
+        expect(lights.next_elem()?.is_none() && doc.opt_field("pos")?.is_none() && doc.opt_field("material_id")?.is_none(),
+            "A missed pixel cannot carry a surface or lights.")?
+        return false
+    }
+    for key in ["instance_id","mesh_id","material_id"] {
+        expect(doc.field(key)?.as_u64()?<=4294967295,"Invalid $key in pixel report.")?
+    }
+    for key in ["pos","normal","geom_normal","albedo","view_dir","reflect_dir"] {pick_vector(doc,key)?}
+    pick_vector(doc,"uv",2)?
+    for key in ["distance","roughness","metallic","coat","coat_roughness","exposure","total_luma"] {
+        let _=pick_number(doc,key)?
+    }
+    let reflected=doc.field("reflection_hit")?
+    let _=reflected.field("hit")?.as_bool()?
+    let _=pick_number(reflected,"distance")?
+    let aims=doc.field("aim_highlight")?
+    for i in 1..4u64 {
+        let .Some(a)=aims.next_elem()? else {fail Rejected {detail:"Missing highlight position."}}
+        expect(pick_number(a,"dist_m")?==i.to_f64(),"Unexpected highlight distance.")?
+        pick_vector(a,"pos")?
+    }
+    expect(aims.next_elem()?.is_none(),"Unexpected highlight count.")?
+    pick_contribution(doc.field("env")?)?
+    pick_contribution(doc.field("indirect")?)?
+    let total=doc.field("total_lights")?.as_u64()?
+    let count=0u64
+    while lights.next_elem()? is .Some(light) {
+        count+=1
+        expect(count<=64 && count<=total,"Unexpected light count in pixel report.")?
+        let _=light.field("index")?.as_u64()?
+        let _=light.field("draw_index")?.as_u64()?
+        for field in ["kind","dominant"] {
+            let label=light.field(field)?.as_str()?
+            expect(label.len()>0 && label.len()<=32,"Invalid light label in pixel report.")?
+            for ch in label.chars() {
+                expect((ch>='a' && ch<='z') || ch=='_',"Invalid light label in pixel report.")?
+            }
+        }
+        for field in ["in_reflection","occluded","partially_occluded"] {let _=light.field(field)?.as_bool()?}
+        for key in ["angle_from_reflect_deg","visibility","unoccluded_luma"] {let _=pick_number(light,key)?}
+        for key in ["diffuse_rgb","specular_rgb","coat_rgb"] {pick_vector(light,key)?}
+        pick_contribution(light)?
+    }
+    expect(count==std.num.min(64,total),"Missing direct light records.")?
+    true
+}
+
+priv fn publish_pick(id:str,slug:str,copy:str,frames:u64,point:PickPoint,raw:str) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError,Rejected} {
+    let hit=pick_report(raw,point) catch {
+        std.json.Bad {..}=>fail Rejected {detail:"Malformed Bloodshot pixel report. Check the native log."}
+        _=>?
+    }
+    let dest=".runtime/$id.pick"
+    check_build(slug,copy)?
+    expect(ticket(id) && unused(dest),"Refusing to replace an existing pixel report.")?
+    std.sys.Fs.write_atomic(dest,raw)?
+    let result=if hit {"HIT"} else {"MISS"}
+    "CLEAN · $frames frames · Pick ${point.x},${point.y} · $result"
+}

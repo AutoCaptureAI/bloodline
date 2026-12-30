@@ -1,0 +1,12 @@
+namespace studio
+
+test "Finder accepts one absolute movie path and rejects code or device paths" {
+    for name in ["/Volumes/Camera/shot 1.MP4","/Users/série/é🎥.mov","/Volumes/Cam/a.mkv","/Volumes/D/a.m4v"] {
+        assert dropped_movie(name)
+    }
+    for name in ["","./sample.mp4","a.mov","\\\\server\\video.mov","\\\\?\\/Volumes/C/movie.mp4",
+        "/Volumes/D/foo.exe","/Volumes/D/fake.mov.exe","/Volumes/D/movie.mp4:extra.mov","/Volumes/C/film.blood",
+        "/Volumes/C/cut.json","/Volumes/C/../movie.mkv","/Volumes/C/NUL.mp4","/Volumes/C/shot\nbad.mp4","/Volumes/C/a.mp4\""] {
+        assert !dropped_movie(name)
+    }
+}

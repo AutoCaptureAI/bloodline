@@ -1,0 +1,99 @@
+namespace studio
+
+test "record endpoints span picture edits and never change the active source selection" {
+    let s=smart_session()
+    let before=std.json.encode(s.media.cut)
+    let source=selects_current(s.media)
+    assert source.is_some()
+    s.media.layer=3
+    s.media.frame=8
+    assert record_warning(s.media,10)==""
+    let _=record_action(mut s.media,10)
+    assert record_active(s.media) && record_range(s.media).is_none() && record_warning(s.media,13)!=""
+    s.media.frame=24
+    let label=record_action(mut s.media,11)
+    assert label.contains("17f") && record_range(s.media)==.Some((8,24))
+    assert record_warning(s.media,12)=="" && record_warning(s.media,13)==""
+    s.media.playing=true
+    let _=record_action(mut s.media,12)
+    assert !s.media.playing && s.media.frame==8 && s.media.layer==3
+    let _=record_action(mut s.media,13)
+    assert s.media.frame==24 && s.media.need && s.media.layer==3
+    let _=record_action(mut s.media,14)
+    assert !record_active(s.media) && record_warning(s.media,14)!=""
+    assert std.json.encode(selects_current(s.media))==std.json.encode(source)
+    assert std.json.encode(s.media.cut)==before && s.media.queued.is_none()
+}
+
+test "record marks allow one frame and out first, refusing backwards out without losing the range" {
+    let s=precision_session()
+    s.media.frame=29
+    let _=record_action(mut s.media,11)
+    assert s.media.record.start.is_none() && record_warning(s.media,12)!=""
+    let _=record_action(mut s.media,10)
+    assert record_range(s.media)==.Some((29,29))
+    s.media.frame=28
+    let warning=record_warning(s.media,11)
+    assert warning!="" && record_action(mut s.media,11)==warning
+    assert record_range(s.media)==.Some((29,29))
+    s.media.frame=0
+    let _=record_action(mut s.media,10)
+    let _=record_action(mut s.media,11)
+    assert record_range(s.media)==.Some((0,0))
+    s.media.frame=19
+    let _=record_action(mut s.media,10)
+    assert s.media.record.start==.Some(19) && s.media.record.end.is_none()
+}
+
+test "record commands reject stale, busy or malformed sessions and never carry marks into a revision" {
+    let s=precision_session()
+    let _=record_action(mut s.media,10)
+    s.media.frame=20
+    let _=record_action(mut s.media,11)
+    s.media.cut.revision+=1
+    assert !record_active(s.media) && record_warning(s.media,12)!="" && record_warning(s.media,13)!=""
+    let _=record_action(mut s.media,11)
+    assert s.media.record.start.is_none() && s.media.record.revision==s.media.cut.revision
+    s.media.id+=1
+    assert !record_active(s.media)
+    let _=record_action(mut s.media,10)
+    assert s.media.record.end.is_none() && s.media.record.session==s.media.id
+    s.media.record.end=.Some(s.media.frames)
+    assert !record_active(s.media)
+    s.media.record.end=.Some(0)
+    assert !record_active(s.media)
+    assert record_warning(s.media,9)!="" && record_warning(s.media,15)!=""
+    s.media.op="split"
+    assert record_warning(s.media,10)!=""
+    s.media.busy=false
+    s.media.director.review=true
+    assert record_warning(s.media,10)!=""
+    s.media.director.review=false
+    s.media.frame=s.media.frames
+    assert record_warning(s.media,11)!=""
+}
+
+test "local record and source navigation are independent from each other and create no worker edits" {
+    provide {std.sys.MemFs} {
+        let s=smart_session()
+        s.media.busy=false
+        s.media.frame=8
+        local_selection(mut s,"Set record In")
+        s.media.frame=22
+        local_selection(mut s,"Set record Out")
+        assert record_range(s.media)==.Some((8,22))
+        local_selection(mut s,"Go to In")
+        assert s.media.frame==12
+        local_selection(mut s,"Go to record In")
+        assert s.media.frame==8
+        local_selection(mut s,"Go to Out")
+        assert s.media.frame==14
+        local_selection(mut s,"Go to record Out")
+        assert s.media.frame==22
+        local_selection(mut s,"Clear marks")
+        assert !selects_active(s.media) && record_range(s.media)==.Some((8,22))
+        local_selection(mut s,"Clear record marks")
+        assert !record_active(s.media) && !s.media.director.error && !s.media.director.review
+        assert !s.media.busy && s.media.queued.is_none() && !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}

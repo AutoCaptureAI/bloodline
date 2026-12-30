@@ -1,0 +1,76 @@
+namespace studio
+
+test "a Director question receives a chat answer without touching the cut or crossing providers" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.provider="chatgpt"
+        s.remote=true
+        let p=std.json.encode(s.project)
+        s.ai=TaskInfo {id:31,rev:s.revision}
+        s.pending_prompt="how would you improve this ?"
+        say(mut s,"You",s.pending_prompt)
+        for ext in ["ai","context"] {assert put_local(".runtime/31.$ext","private text")}
+        assert put_local(".runtime/31.reply","ANSWER Let the first shot breathe.")
+        check_reply(mut s)
+        assert s.ai.id==0 && s.prompt=="" && s.pending_prompt==""
+        assert s.revision==1 && s.undo.is_empty() && std.json.encode(s.project)==p
+        assert s.chat.len()==2 && s.chat[1].body=="Let the first shot breathe."
+        assert current_context(s).contains("Let the first shot breathe.")
+        assert !std.sys.Fs.exists(".runtime/31.ai")? && !std.sys.Fs.exists(".runtime/31.context")?
+        s.provider="claude"
+        assert !current_context(s).contains("Let the first shot breathe.")
+        s.ai=TaskInfo {id:32,rev:0}
+        assert put_local(".runtime/32.reply","ANSWER From a stale job")
+        check_reply(mut s)
+        assert !current_context(s).contains("From a stale job") && std.json.encode(s.project)==p
+    }
+}
+
+test "Director reorder preserves the moved shot and Undo returns to the original frame" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.project=Project {shots:[Shot {name:"A"},Shot {name:"B",premiere:true}]}
+        s.frame=32
+        let p=std.json.encode(s.project)
+        s.ai=TaskInfo {id:31,rev:s.revision,frame:s.frame}
+        let q=Project {shots:[s.project.shots[1].clone(),s.project.shots[0].clone()]}
+        assert put_local(".runtime/31.edit",std.json.encode(q)) && put_local(".runtime/31.reply","OK Moved B to the front.")
+        check_reply(mut s)
+        assert s.undo.len()==1 && s.project.shots[0].premiere && !s.project.shots[1].premiere
+        history(mut s,false)
+        assert std.json.encode(s.project)==p && s.frame==32
+    }
+}
+
+test "playback preferences persist independently of editing, active jobs and numeric focus" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.project.shots[0].light=22.123456
+        let p=std.json.encode(s.project)
+        s.focus="number"
+        s.input=number_text(s,0)
+        finish_field(mut s,0)
+        assert std.json.encode(s.project)==p && s.undo.is_empty()
+        assert startup_preview_width()==1280 && !motion_preference()
+        s.preview_id=19
+        select_motion(mut s,true)
+        assert motion_preference() && s.preview_id==19 && s.revision==1
+        s.batch=TaskInfo {id:13}
+        select_preview(mut s,1280)
+        assert s.preview_width==640 && s.preview_id==19
+        s.batch=TaskInfo {}
+        // Online playback keeps Draft available during the HD transition.
+        let online=s.clone()
+        select_preview(mut online,1280)
+        assert online.preview_id==19 && online.draft_base==19 && online.batch.id>0 && online.preview_width==1280
+        // Without a worker a resolution change must invalidate the old take.
+        s.worker=false
+        select_preview(mut s,1280)
+        assert s.preview_id==0 && s.preview_width==1280 && s.need_frame
+        assert !remember_preview(s.project,19,"cpu",1280)
+        select_preview(mut s,640)
+        select_motion(mut s,false)
+        assert !motion_preference() && startup_preview_width()==640
+        assert s.saved && s.undo.is_empty() && std.json.encode(s.project)==p
+    }
+}

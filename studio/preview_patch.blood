@@ -1,0 +1,114 @@
+namespace studio
+
+// An unchanged cut retains one complete, verified base. A short changed
+// span gets a separate range lease. The base is never mutated or relabeled.
+pub struct PreviewPatch {
+    base:u64=0, id:u64=0, first:u64=0, count:u64=0, wave:u64=0, rev:u64=0
+}
+
+priv fn changed_span(old:Project,current:Project) -> Option<PreviewPatch> {
+    if current.name!=old.name || old.shots.len()!=current.shots.len() || current.shots.len()<2 ||
+        !valid_project(old) || !valid_project(current) {return .None}
+    let n=total(current)
+    if n>FULL_TAKE || n==0 {return .None}
+    let first=n
+    let end=0u64
+    let start=0u64
+    for i in 0..current.shots.len() {
+        let shot=current.shots[i]
+        if shot.frames!=old.shots[i].frames {return .None}
+        if std.json.encode(shot)!=std.json.encode(old.shots[i]) {
+            first=std.num.min(first,start)
+            end=start+shot.frames
+        }
+        start+=shot.frames
+    }
+    if end<=first || end-first>=n || end-first>WINDOW_FRAMES {return .None}
+    .Some(PreviewPatch {first,count:end-first})
+}
+
+priv fn patch_basis(s:Studio) -> Option<PreviewPatch> needs {std.sys.Fs} {
+    if !s.worker || s.preview_id!=0 || total(s.project)>FULL_TAKE || !project_directory(".runtime") {return .None}
+    let index=preview_text(PREVIEW_INDEX,PREVIEW_INDEX_LIMIT)?
+    let lines=std.text.splitn(index,"\n",6)
+    if lines.len()!=6 || lines[0]!="Bloodline preview 2 ${s.preview_width}" {return .None}
+    let .Ok(original)=try std.json.decode<Project>(lines[2]) else {return .None}
+    let span=changed_span(original,s.project)?
+    let base=Studio {project:move original,worker:true,trace_mode:s.trace_mode.clone(),preview_width:s.preview_width}
+    // Validate every frame, the selected backend, the old project, the
+    // producer and all assets just as on a fresh launch.
+    if !restore_preview(mut base) {return .None}
+    .Some(PreviewPatch {base:base.preview_id,rev:s.revision,..span})
+}
+
+priv fn patch_start(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if s.batch.id!=0 || s.preview_id!=0 || !s.worker {return false}
+    let .Some(span)=patch_basis(s) else {return false}
+    // Audio is a whole-film mix. It can depend on nearby cuts, voice,
+    // automation and filter tails even when the picture timing is unchanged.
+    let wave=if s.wave_job.rev==s.revision {s.wave_job.id} else {0u64}
+    if wave==0 {
+        let job=submit(mut s,"wave",640)
+        if job.id==0 {return false}
+        wave=job.id
+        s.wave_rev=s.revision
+        s.wave_job=move job
+    }
+    let task=next_task(mut s,"preview")
+    let id=task.id
+    let path=".runtime/$id"
+    let request="range\n${span.first}\n${s.preview_width}\ntransient\ncount=${span.count}\n"
+    if !put_local("$path.json",std.json.encode(s.project)) || !put_local("$path.trace",s.trace_mode) ||
+        !put_local("$path.job",request) {return false}
+    task.frame=span.first
+    task.window=span.count
+    task.patch=PreviewPatch {id,wave,..span}
+    s.batch=move task
+    s.cached_frames=0
+    s.progress="Updating ${span.count} frames · keeping ${total(s.project)-span.count}"
+    notify(mut s,s.progress.clone())
+    true
+}
+
+priv fn patch_wave(p:PreviewPatch,n:u64) -> bool needs {std.sys.Fs} {
+    if p.wave==0 {return false}
+    let path=".runtime/${p.wave}"
+    if !read_local("$path.done").starts_with("OK ") {return false}
+    let .Some(audio)=preview_stamp("$path.wav",2) else {return false}
+    if audio.len!=44+n*8000 {return false}
+    let expected=std.json.encode(PreviewReceipt {id:p.wave,files:[move audio]})
+    (preview_text(".runtime/.receipts/wave",4096) ?? "")==expected
+}
+
+priv fn patch_install(mut s:Studio) -> bool needs {std.sys.Fs} {
+    let p=s.batch.patch
+    if p.id==0 || p.id!=s.batch.id || p.rev!=s.revision || p.count!=s.batch.window ||
+        p.first!=s.batch.frame || s.batch.rev!=s.revision {return false}
+    let .Some(span)=patch_basis(s) else {return false}
+    if span.base!=p.base || span.first!=p.first || span.count!=p.count {return false}
+    if preview_proof(p.id,p.count,s.preview_width,".runtime/.receipts/range").is_none() ||
+        !patch_wave(p,total(s.project)) {return false}
+    s.peaks=waveform(".runtime/${p.wave}.wav")
+    s.patch=p.clone()
+    s.preview_id=p.base
+    s.preview_first=0
+    s.preview_count=0
+    s.strip_slot=0
+    s.strip_preview=p.base
+    s.frame_error=""
+    s.need_frame=true
+    s.dirty=true
+    true
+}
+
+priv fn patch_active(s:Studio) -> bool {
+    s.preview_id!=0 && s.preview_count==0 && s.patch.base==s.preview_id &&
+        s.patch.id!=0 && s.patch.rev==s.revision
+}
+
+priv fn plate_address(s:Studio,f:u64) -> (u64,u64) {
+    if patch_active(s) && f>=s.patch.first && f-s.patch.first<s.patch.count {
+        return (s.patch.id,f-s.patch.first)
+    }
+    (s.preview_id,local_plate(s,f))
+}

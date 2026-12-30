@@ -1,0 +1,131 @@
+namespace mediakit
+
+// B and E contain the first cue at source f24. The independent muted
+// fourth layer spans both candidate insertion points and must split.
+priv fn smart_clock_json() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","tone":"Cues.wav"},"clips":[
+        {"id":"A","src":"src1","track":0,"at":0,"in":0,"duration":20,"audio":false},
+        {"id":"B","src":"src1","track":0,"at":20,"in":20,"duration":24,"audio":false},
+        {"id":"C","src":"src1","track":0,"at":44,"in":44,"duration":28,"audio":false},
+        {"id":"D","src":"tone","track":2,"at":0,"in":0,"duration":20,"video":false,"audio":true},
+        {"id":"E","src":"tone","track":2,"at":20,"in":20,"duration":24,"video":false,"audio":true},
+        {"id":"F","src":"tone","track":2,"at":44,"in":44,"duration":28,"video":false,"audio":true},
+        {"id":"bed","src":"tone","track":4,"at":0,"in":0,"duration":72,"video":false,"audio":true,"gain_db":-120}
+    ]}"#
+}
+
+priv fn smart_decode(rt:Runtime,movie:str,at:u64,linked:bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let rgb=std.path.join(rt.dir,"clock.gray")
+    let wav=std.path.join(rt.dir,"clock.pcm")
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-filter_threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","gray","-threads","1","-fps_mode","passthrough","-f","rawvideo",rgb.clone(),
+        "-map","0:a:0","-acodec","pcm_s16le","-f","s16le",wav.clone()]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Decode failed · ${output.stderr}")
+        _=>?
+    }
+    let image=std.sys.Fs.read_regular_bounded_nofollow(rgb,78*256*144)?
+    let sound=std.sys.Fs.read_regular_bounded_nofollow(wav,156000*4)?
+    if image.len()!=78*256*144 || sound.len()!=156000*4 {fail std.sys.io(.Invalid,"Unexpected export length")}
+    for f in 0..78u64 {
+        let src=if f<at {f} else if f<at+6 {22+f-at} else {f-6}
+        let left=16+3*src
+        for x in 0..256u64 {
+            // Midway between the dark field and the bright marker, allowing for H.264 edge ringing.
+            let tick=image.view_of()[(f*144+72)*256+x]>165
+            if tick!=(x>=left && x<left+5) {
+                std.sys.Stdio.eprintln("Wrong tick at f$f, expected f$src from x=$left, x=$x luma=${image.view_of()[(f*144+72)*256+x]}")
+                fail std.sys.io(.Invalid,"Wrong tick at f$f, expected f$src")
+            }
+        }
+    }
+    let cues:Vec<u64>=if linked {[22,30,54]} else {[24,54]}
+    for cue in cues {
+        let sample=cue*2000
+        for channel in 0..2u64 {
+            let hit=for i in sample-2000..sample+2000 {
+                let v=std.bytes.load_i16_le(sound.view_of(),i*4+channel*2)
+                if v>327 || v< -327 {break i}
+            } else {sample+2000}
+            if hit+32<sample || hit>sample+32 {fail std.sys.io(.Invalid,"Wrong audio cue at f$cue")}
+            std.sys.Stdio.eprintln("Stereo cue f$cue channel=$channel sample=$hit expected=$sample")
+        }
+    }
+    if !linked {
+        for i in (at+1)*2000..(at+5)*2000 {
+            for ch in 0..2u64 {
+                let v=std.bytes.load_i16_le(sound.view_of(),i*4+ch*2)
+                if v>327 || v< -327 {fail std.sys.io(.Invalid,"Unlinked sound leaked into inserted range")}
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("$movie · all 78 picture ticks · stereo 156000 samples per channel")
+}
+
+test "Smart Insert delivers the closest marked picture range with and without matching recorder sound" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_SMART_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("smart-insert.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir("exports")?
+        std.sys.Fs.write_atomic("clock.json",smart_clock_json())?
+        for frame in [32u64,33] {
+            let linked=frame==32
+            let at=if linked {20u64} else {44u64}
+            let id=900+frame
+            std.sys.Fs.create_dir(".runtime/media-$id")?
+            let rt=runtime(id)?
+            let source=std.path.join(rt.dir,"source")
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+            std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"smart")?
+            let cut=Cut {}
+            change(rt,mut cut,Job {seq:1,op:"open"},false)?
+            let original=cut.current.hash.clone()
+            let prior=std.sys.Fs.read_text(".runtime/media-proof-last.json") ?? ""
+            let job=Job {seq:4,op:"smart-insert",frame,revision:1,clip_id:"B",delta:22,duration:6,
+                rate:24,scale:1,value:if linked {2} else {0}}
+            for bad in [Job {seq:2,clip_id:"A",..job.clone()},Job {seq:3,value:4,..job.clone()}] {
+                let failed:Option<()>=try change(rt,mut cut,bad,false)
+                assert failed.is_none() && !std.sys.Fs.exists(project(rt,bad.seq))?
+                assert cut.current.hash==original && cut.past.is_empty() && cut.future.is_empty()
+                assert (std.sys.Fs.read_text(".runtime/media-proof-last.json") ?? "")==prior
+            }
+            change(rt,mut cut,std.json.decode<Job>(std.json.encode(job))?,false)?
+            let revised=cut.current.hash.clone()
+            let info=cut.current.info.clone()
+            assert revised!=original && info.frames==78 && info.frame==at && info.undo
+            let .Some(c)=selected(info,0,at) else {assert false;return}
+            assert c.id!="B" && c.offset==22 && c.frames==6 && c.at==at && c.video
+            assert selected(info,2,at).is_some()==linked && selected(info,4,at).is_none()
+            let .Some(tail)=selected(info,4,at+6) else {assert false;return}
+            assert tail.id!="bed" && tail.offset==at && tail.frames==72-at && tail.gain==0
+            change(rt,mut cut,Job {seq:5,op:"undo",revision:4,frame:at},false)?
+            assert cut.current.hash==original && cut.current.info.frame==frame && !cut.current.info.undo
+            change(rt,mut cut,Job {seq:6,op:"redo",revision:5,frame},false)?
+            assert cut.current.hash==revised && cut.current.info.frame==at
+            let saved=export_cut(rt,cut,Job {seq:7,op:"save",revision:6,frame:at},false)?
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+            let reopened=Cut {}
+            change(rt,mut reopened,Job {seq:8,op:"open"},false)?
+            assert reopened.current.hash==revised && reopened.current.info.frame==at
+            assert reopened.current.info.undo && std.json.encode(reopened.current.info.clips)==std.json.encode(info.clips)
+            let movie=export_cut(rt,reopened,Job {seq:9,op:"export",revision:8},false)?
+            std.sys.Stdio.eprintln("Playhead f$frame · marked f22–27 · inserted at f$at linked=$linked")
+            smart_decode(rt,movie,at,linked)?
+            change(rt,mut reopened,Job {seq:10,op:"undo",revision:8,frame:at},false)?
+            assert reopened.current.hash==original && !reopened.current.info.undo
+            std.sys.Stdio.eprintln("PASS · invalid clip and recorder rejected, undo/redo, save/reopen and recovered undo")
+        }
+        assert portable_read("clock.json")?==smart_clock_json()
+    }
+}

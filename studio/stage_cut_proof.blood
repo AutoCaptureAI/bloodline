@@ -1,0 +1,477 @@
+namespace studio
+
+// Draw actual camera plates and record their displayed timeline positions.
+// Distinct backgrounds independently identify each visible source.
+priv fn stage_color(plate:Display,slot:u64,frame:u64) -> bool {
+    let w=plate.w
+    let h=plate.h
+    if w==0 || h==0 || plate.pixels.len()!=w*h*4 || slot>=5 {return false}
+    let i=((12*h/144)*w+230*w/256)*4
+    let palette:Vec<Vec<i64>>=[
+        [168,40,49],[26,128,49],[26,40,174],[250,160,26],[18,200,223],[211,72,177],[146,209,55]
+    ]
+    let goal=if slot==0 {frame/24} else {slot+2}
+    if goal>=palette.len() {return false}
+    for j in 0..3u64 {
+        let delta=plate.pixels[i+j].to_i64()-palette[goal][j]
+        if delta< -24 || delta>24 {return false}
+    }
+    true
+}
+
+// Measure the moving clock in the actual 640 x 360 plate. The five
+// source pixels span 12.5 preview pixels. Their center in quarter pixels
+// is (18.5 + 3*f) * 10 - 2, advancing by 7.5 pixels per frame.
+priv fn stage_scanline(row:[u8],f:u64) -> bool {
+    if row.len()!=2560 || f>=72 {return false}
+    let n=0u64
+    let sum=0u64
+    for x in 0..640u64 {
+        let i=4*x
+        if row[i]>195 && row[i+1]>195 && row[i+2]>195 {n+=1;sum+=x}
+    }
+    if n<9 || n>15 {return false}
+    let target=(183+30*f)*n
+    let measured=4*sum
+    measured<=target+6*n && target<=measured+6*n
+}
+
+priv fn stage_marker(plate:Display,f:u64) -> bool {
+    if plate.w!=640 || plate.h!=360 || plate.pixels.len()!=921600 {return false}
+    let start=180u64*2560
+    stage_scanline(plate.pixels[start..start+2560],f)
+}
+
+priv fn stage_switches(frames:Vec<u64>) -> bool {
+    if frames.len()!=5 || frames[4]!=36 {return false}
+    for i in 0..4u64 {
+        let at=(i+1)*6
+        if frames[i]<at-2 || frames[i]>at+2 {return false}
+    }
+    true
+}
+
+priv fn stage_cut_shape(v:Media,paths:Vec<str>,frames:Vec<u64>,fifth:bool) -> bool {
+    let c=v.cut
+    let n=if fifth {5u64} else {4u64}
+    if !stage_switches(frames) || !c.banked || !c.undo || v.frames!=72 || c.frames!=72 || c.rate!=24 ||
+        c.scale!=1 || !c.audio || c.clips.len()!=n+2 || c.starts.len()!=n+1 || c.offsets.len()!=n+1 ||
+        c.cameras.len()!=n || c.camera_offsets.len()!=n {return false}
+    for i in 0..n {
+        if c.cameras[i]!=paths[i] || c.camera_offsets[i]!=0 {return false}
+    }
+    let order=[0u64,1,2,3,0,4]
+    for i in 0..n+1 {
+        let row=c.clips[i]
+        let at=if i==0 {0u64} else {frames[i-1]}
+        let end=if i==n {72u64} else {frames[i]}
+        if !row.video || row.audio || row.gain!=0 || row.layer!=0 || row.path!=paths[order[i]] ||
+            row.at!=at || row.offset!=at || row.frames!=end-at || c.starts[i]!=at || c.offsets[i]!=at {return false}
+    }
+    let bed=c.clips[n+1]
+    bed.id.starts_with("mastercam_") && bed.audio && !bed.video && bed.gain==100 && bed.layer>0 &&
+        bed.at==0 && bed.offset==0 && bed.frames==72 && bed.path==paths[0]
+}
+
+// Sample both sides of every boundary, including when camera 1 returns.
+priv fn stage_pixels(mut s:Studio,mut sh:ui.Window,frames:Vec<u64>) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let order=[0u64,1,2,3,0,4]
+    for i in 0..5u64 {
+        for k in 0..2u64 {
+            let f=frames[i]-1+k
+            if !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f ||
+                !stage_color(s.media.monitor,order[i+k],f) {
+                std.sys.Stdio.eprintln("Wrong program color at f$f for camera ${order[i+k]+1}")
+                return false
+            }
+        }
+    }
+    bank_wait(mut s,mut sh,"media-scrub",71) && stage_color(s.media.monitor,4,71) &&
+        bank_wait(mut s,mut sh,"media-scrub",36)
+}
+
+priv fn stage_add(mut s:Studio,mut sh:ui.Window,path:str,i:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let start=now_ms()
+    media_action(mut s,mut sh,"media-cam-browse",i)
+    if !s.media.browse || s.media.browse_op!="angle" || s.media.browse_value!=i {return false}
+    s.media.browse=false
+    s.media.browse_op=""
+    multicam_add(mut s,path,i)
+    if !bank_wait(mut s,mut sh) || s.media.multicam.angles.len()!=i+1 {return false}
+    std.sys.Stdio.eprintln("Camera ${i+1} added and ready · ${now_ms()-start}ms")
+    let camera=s.media.multicam.angles[i]
+    camera.path==path && camera.shift==0 && stage_color(camera.plate,i,s.media.frame)
+}
+
+priv struct StageMeter {
+    seen:Vec<u64>=[]
+    lag:u64=0
+}
+
+// A missed redraw belongs to its own decision window. Only the newest
+// attempt can receive a sample, even when a prior camera comes back later.
+@derive(Copy)
+priv struct StageSample {shown:u64,transport:u64,elapsed:u64}
+priv struct StageResponse {
+    slot:u64
+    frame:u64
+    pressed:u64
+    accepted:bool
+    first:Option<StageSample>=.None
+    fresh:Option<StageSample>=.None
+    last:u64=0
+}
+
+priv fn stage_draw(mut rows:Vec<StageResponse>,active:u64,shown:u64,transport:u64,now:u64) {
+    if rows.is_empty() {return}
+    let i=rows.len()-1
+    if !rows[i].accepted || rows[i].slot!=active || shown>transport || now<rows[i].pressed {return}
+    let sample=StageSample {shown,transport,elapsed:now-rows[i].pressed}
+    if rows[i].first.is_none() {rows[i].first=.Some(sample)}
+    if rows[i].fresh.is_none() && shown>=rows[i].frame {rows[i].fresh=.Some(sample)}
+    rows[i].last=shown
+}
+
+priv fn stage_delivered(rows:Vec<StageResponse>) -> bool {
+    if rows.len()!=4 {return false}
+    for r in rows {
+        if !r.accepted || r.first.is_none() || r.fresh.is_none() {return false}
+    }
+    true
+}
+
+priv fn stage_result(rows:Vec<StageResponse>) -> str {
+    let report=""
+    for i in 0..rows.len() {
+        let row=rows[i]
+        let name="Camera ${row.slot+1} · f${row.frame}"
+        if !row.accepted {report.push("$name · rejected · no redraw credited\n");continue}
+        let end=if i+1<rows.len() {"next key f${rows[i+1].frame}"} else {"playback end"}
+        if row.first is .Some(a) {
+            report.push("$name · first redraw f${a.shown} at transport f${a.transport} · ${a.elapsed/1000}µs after key\n")
+        } else {report.push("$name · missed first redraw before $end\n")}
+        if row.fresh is .Some(b) {
+            report.push("$name · first redraw at or beyond decision f${b.shown} at transport f${b.transport} · ${b.elapsed/1000}µs after key\n")
+        } else {
+            let last=if row.first.is_none() {"no sample"} else {"last shown f${row.last}"}
+            report.push("$name · missed fresh redraw before $end · $last\n")
+        }
+    }
+    report
+}
+
+// Time accepted group responses only. Neither polling a pending request
+// nor replacing it with a newer seek counts as a fresh set of plates.
+@derive(Copy)
+priv struct StageReceipts {
+    seq:u64
+    last:u64
+    count:u64=0
+    first:u64=0
+    longest:u64=0
+    from:u64=0
+    to:u64=0
+}
+
+priv fn stage_receipt(mut r:StageReceipts,received:u64,now:u64) {
+    if received==0 || received<=r.seq || now<r.last {return}
+    let gap=now-r.last
+    if r.count==0 {r.first=gap}
+    else if gap>r.longest {r.longest=gap;r.from=r.seq;r.to=received}
+    r.last=now
+    r.seq=received
+    r.count+=1
+}
+
+priv fn stage_pass(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,mut frames:Vec<u64>) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !s.media.sound.muted || s.media.frame!=0 || s.media.multicam.page!=0 ||
+       s.media.multicam.angles.len()!=4 || !bank_tile(mut s,mut sh,0,".runtime/stage-four.png") {return false}
+    let rev=s.media.cut.revision
+    let m=Mouse {}
+    let meter:Vec<StageMeter>=[]
+    for _ in 0..4u64 {meter.push(StageMeter {})}
+    let ticks:Vec<u64>=[]
+    let order=[1u64,2,3,0]
+    let rows:Vec<StageResponse>=[]
+    let report=""
+    let start=std.perf.now_ns()
+    let receipts=StageReceipts {seq:s.media.multicam.received,last:start}
+    media_action(mut s,mut sh,"media-play",0)
+    while s.media.playing {
+        if std.perf.now_ns()-start>10_000_000_000 || !s.media.sound.muted || s.media.cut.revision!=rev ||
+            s.media.multicam.page!=0 || s.media.err!="" || s.media.multicam.fault!="" {return false}
+        let f=s.media.frame
+        if f>=72 {return false}
+        if !ticks.contains(f) {ticks.push(f)}
+        let k=rows.len()
+        if k<4 && f>=(k+1)*6 {
+            let slot=order[k]
+            let c=s.media.multicam
+            let shown=c.angles[slot].shown
+            let n=c.live.decisions.len()
+            let sent=c.sent_frame
+            let started=c.started
+            let pending=c.pending
+            let request=c.seq
+            let received=c.received
+            let t=std.perf.now_ns()
+            key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:0,a:0,b:(slot+49).to_i32(),t_ns:t})
+            let handler=std.perf.now_ns()-t
+            let active=live_camera(s.media)
+            let accepted=false
+            if s.media.multicam.live.decisions.len()==n+1 && active==slot {
+                let point=s.media.multicam.live.decisions[n]
+                if point.path==paths[slot] && point.value==f && point.frame==f {
+                    accepted=true
+                    frames.push(point.frame)
+                }
+            }
+            rows.push(StageResponse {slot,frame:f,pressed:t,accepted})
+            let decision=if accepted {"decision f$f"} else {"REJECTED at f$f · ${s.media.multicam.message}"}
+            let age=if pending && t/1000000>=started {t/1000000-started} else {0u64}
+            report.push("Camera ${slot+1} · target f${(k+1)*6} · $decision · ${(t-start)/1000000}ms elapsed · key handler ${handler/1000}µs\n")
+            report.push("At key · shown f$shown · lag ${f.to_i64()-shown.to_i64()}f · request $request sent f$sent · pending $pending · pending age ${age}ms · accepted $received\n")
+        }
+        if s.dirty || k!=rows.len() {
+            draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+            let drawn=std.perf.now_ns()
+            s.dirty=false
+            let active=live_camera(s.media)
+            for slot in 0..4u64 {
+                let cam=s.media.multicam.angles[slot]
+                if !cam.ready || cam.plate.id.is_none() || cam.shown>f || !stage_color(cam.plate,slot,cam.shown) {return false}
+                if !meter[slot].seen.contains(cam.shown) {
+                    if !stage_marker(cam.plate,cam.shown) {
+                        std.sys.Stdio.eprintln("Camera ${slot+1} · wrong moving marker on shown f${cam.shown} at transport f$f")
+                        return false
+                    }
+                    meter[slot].seen.push(cam.shown)
+                }
+                meter[slot].lag=std.num.max(meter[slot].lag,f-cam.shown)
+                if slot==active {stage_draw(mut rows,slot,cam.shown,f,drawn)}
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:5_000_000})
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+        if s.media.playing {stage_receipt(mut receipts,s.media.multicam.received,std.perf.now_ns())}
+    }
+    let stop=std.perf.now_ns()
+    let ended=s.media.frame==71
+    // Never let a missed sample short-circuit the worker and history checks.
+    // A fully rejected pass has no job to clear the stale-key notice.
+    // Let outstanding reads finish even then. Keep the notice intact
+    // because bank_wait must still report this run as unsuccessful.
+    let until=now_ms()+45000
+    while s.media.multicam.message!="" && s.media.err=="" && s.media.multicam.fault=="" && now_ms()<until {
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+        if !s.media.busy && !s.media.need && s.media.queued.is_none() && !s.media.multicam.pending {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+    }
+    let settled=bank_wait(mut s,mut sh)
+    let ready=std.perf.now_ns()
+    frames.push(36)
+    let committed=stage_cut_shape(s.media,paths,frames,false)
+    let delivered=stage_delivered(rows)
+    report.push(stage_result(rows))
+    report.push("Muted playback · ${(stop-start)/1000000}ms · transport ${ticks.len()}/72 · four visible\n")
+    let first=if receipts.count==0 {"none"} else {"${receipts.first/1000}µs"}
+    let gap=if receipts.count<2 {"none"} else {"${receipts.longest/1000}µs · seq ${receipts.from} to ${receipts.to}"}
+    report.push("Accepted groups ${receipts.count} · first $first · longest receipt gap $gap · final wait ${(stop-receipts.last)/1000}µs\n")
+    for i in 0..4u64 {
+        let n=meter[i].seen.len()
+        report.push("Camera ${i+1} · $n/72 distinct positions · ${72-n} unshown · max lag ${meter[i].lag}f · $n plate markers checked\n")
+    }
+    report.push("Playback end to readiness check · ${(ready-stop)/1000000}ms · ${(ready-start)/1000000}ms cumulative\n")
+    report.push("Ended f71 $ended · ready $settled · committed shape $committed · four fresh redraws $delivered\n")
+    std.sys.Stdio.eprintln(report)
+    if !put_local(".runtime/stage-live",report) {return false}
+    ended && settled && committed && delivered
+}
+
+priv fn stage_initial(mut s:Studio,mut sh:ui.Window,paths:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    s.focus="media-path"
+    s.input=paths[0].clone()
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 || !s.media.cut.audio ||
+        !bank_wait(mut s,mut sh,"media-cam-open") {return 10}
+    for i in 1..4u64 {
+        if !stage_add(mut s,mut sh,paths[i],i) {return 11}
+    }
+    let frames:Vec<u64>=[]
+    if !stage_pass(mut s,mut sh,paths,mut frames) {return 12}
+    let live=std.json.encode(s.media.cut.clips)
+    let master=std.json.encode(s.media.cut.clips[5])
+    if !bank_wait(mut s,mut sh,"media-scrub",36) || !stage_color(s.media.monitor,0,36) ||
+        !stage_add(mut s,mut sh,paths[4],4) || !bank_tile(mut s,mut sh,1,".runtime/stage-five.png",true) {return 13}
+    if !bank_wait(mut s,mut sh) || !stage_cut_shape(s.media,paths,frames,true) ||
+        std.json.encode(s.media.cut.clips[6])!=master || !stage_pixels(mut s,mut sh,frames) {return 14}
+    let manual=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    if !bank_wait(mut s,mut sh,"media-undo") || !s.media.cut.redo ||
+        std.json.encode(s.media.cut.clips)!=live || !stage_cut_shape(s.media,paths,frames,false) ||
+        !bank_wait(mut s,mut sh,"media-scrub",36) || !stage_color(s.media.monitor,0,36) {return 15}
+    // Undo restored the four registered slots. Register camera 5 again
+    // using the same picker handoff before requesting a reviewed take.
+    if s.media.multicam.angles.len()!=4 || !stage_add(mut s,mut sh,paths[4],4) ||
+        !bank_wait(mut s,mut sh,"media-cam-close") {return 16}
+    let rev=s.media.cut.revision
+    media_action(mut s,mut sh,"media-director",0)
+    s.media.director.prompt="Cut to camera 5"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review || !direction_matches(s) ||
+        !s.media.director.description.contains("source f36") || s.media.frame!=36 || s.media.cut.revision!=rev ||
+        std.json.encode(s.media.cut.clips)!=live {return 17}
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/stage-review.png") || !proof_step(mut s,mut sh,"media-director-apply") ||
+        s.media.director.error || !stage_cut_shape(s.media,paths,frames,true) || std.json.encode(s.media.cut.clips[6])!=master ||
+        s.media.frame!=36 || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=manual ||
+        !stage_pixels(mut s,mut sh,frames) {return 18}
+    if !select_command(mut s,mut sh,"Save cut",true) || !s.media.saved.ends_with(".json") ||
+        !put_local(".runtime/stage-cut",s.media.saved) {return 19}
+    let list:Vec<str>=[]
+    for f in frames {list.push("$f")}
+    if !put_local(".runtime/stage-decisions",std.text.join(list,"\n")) {return 20}
+    std.sys.Stdio.eprintln("PASS real-time 2/3/4/1 and paused 5 · decisions ${std.json.encode(frames)} · manual undo and Local agree · original master")
+    0
+}
+
+// Rebuild the same switch list on a fresh media session. Registering a
+// file remains a local picker operation. Local commands have no paths.
+priv fn stage_replay(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,frames:Vec<u64>,saved:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let first=read_local(saved)
+    let mix=read_local(".runtime/stage-mix").trim()
+    let .Ok(audio)=try std.sys.Fs.read_regular_bounded_nofollow(mix,1_000_000) else {return 30}
+    if first.is_empty() || audio.is_empty() {return 30}
+    let session=s.media.id
+    s.focus="media-path"
+    s.input=paths[0].clone()
+    if !proof_step(mut s,mut sh,"media-open") || s.media.id==session || s.media.cut.clips.len()!=1 ||
+        s.media.cut.undo || !bank_wait(mut s,mut sh,"media-cam-open") {return 31}
+    for i in 1..4u64 {
+        if !stage_add(mut s,mut sh,paths[i],i) {return 32}
+    }
+    if !bank_wait(mut s,mut sh,"media-cam-close") {return 33}
+    let order=[2u64,3,4,1,5]
+    let report=""
+    let start=now_ms()
+    for i in 0..5u64 {
+        if i==4 {
+            if !stage_cut_shape(s.media,paths,frames,false) ||
+                !bank_wait(mut s,mut sh,"media-cam-open") || !stage_add(mut s,mut sh,paths[4],4) ||
+                !bank_wait(mut s,mut sh,"media-cam-close") {return 34}
+        }
+        let f=frames[i]
+        let camera=order[i]
+        let t=now_ms()
+        if !select_command(mut s,mut sh,"Go to frame $f",false) || s.media.frame!=f {return 35}
+        let ready=now_ms()
+        let rev=s.media.cut.revision
+        s.media.director.prompt="Cut to camera $camera"
+        if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review || !direction_matches(s) ||
+            s.media.cut.revision!=rev || !s.media.director.description.contains("source f$f") {return 36}
+        let review=now_ms()
+        if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error ||
+            s.media.cut.revision<=rev || s.media.frame!=f || s.media.cut.clips.len()!=i+3 ||
+            !stage_color(s.media.monitor,camera-1,f) {return 37}
+        let done=now_ms()
+        report.push("Local camera $camera · f$f · seek ${ready-t}ms · review ${review-ready}ms · apply ${done-review}ms · ${done-start}ms cumulative\n")
+    }
+    std.sys.Stdio.eprintln(report)
+    if !stage_cut_shape(s.media,paths,frames,true) || !stage_pixels(mut s,mut sh,frames) ||
+        !put_local(".runtime/stage-local",report) {return 38}
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/stage-local.png") || !select_command(mut s,mut sh,"Save cut",true) ||
+        !s.media.saved.ends_with(".json") || s.media.saved==saved || !put_local(".runtime/stage-local-cut",s.media.saved) {return 39}
+    if !select_command(mut s,mut sh,"Export WAV",true) || !s.media.saved.ends_with(".wav") ||
+        s.media.saved==mix || !put_local(".runtime/stage-local-mix",s.media.saved) {return 40}
+    let .Ok(replay)=try std.sys.Fs.read_regular_bounded_nofollow(s.media.saved,1_000_000) else {return 41}
+    if !std.bytes.eq(audio.view_of(),replay.view_of()) || first!=read_local(saved) ||
+        read_local(".runtime/stage-cut").trim()!=saved {return 42}
+    std.sys.Stdio.eprintln("PASS independent Local replay · five reviewed takes · same program colors, geometry and exact WAV · original saved edit untouched")
+    0
+}
+
+priv fn stage_restart(mut s:Studio,mut sh:ui.Window,paths:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let frames:Vec<u64>=[]
+    for line in read_local(".runtime/stage-decisions").lines() {
+        frames.push(std.num.parse_u64(line) ?? 0)
+    }
+    let saved=read_local(".runtime/stage-cut").trim()
+    if !stage_switches(frames) || !saved.starts_with("exports/media-") ||
+        !saved.ends_with(".json") || saved.contains("..") {return 21}
+    let json=read_local(saved)
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if json.is_empty() || json.contains("/Users/") || !proof_step(mut s,mut sh,"media-open") ||
+        !stage_cut_shape(s.media,paths,frames,true) || !stage_pixels(mut s,mut sh,frames) {return 22}
+    let final=std.json.encode(s.media.cut.clips)
+    let bed=std.json.encode(s.media.cut.clips[6])
+    if !select_command(mut s,mut sh,"Undo",true) || !s.media.cut.redo || !stage_cut_shape(s.media,paths,frames,false) ||
+        std.json.encode(s.media.cut.clips[5])!=bed || !bank_wait(mut s,mut sh,"media-scrub",36) ||
+        !stage_color(s.media.monitor,0,36) {return 23}
+    if !select_command(mut s,mut sh,"Undo",true) || s.media.cut.clips.len()!=1 || !s.media.cut.redo ||
+        s.media.cut.clips[0].path!=paths[0] || s.media.cut.clips[0].frames!=72 ||
+        !s.media.cut.clips[0].audio || !s.media.cut.clips[0].video {return 24}
+    if !select_command(mut s,mut sh,"Redo",true) || !stage_cut_shape(s.media,paths,frames,false) ||
+        !select_command(mut s,mut sh,"Redo",true) || !stage_cut_shape(s.media,paths,frames,true) ||
+        std.json.encode(s.media.cut.clips)!=final || !stage_pixels(mut s,mut sh,frames) {return 25}
+    if !bank_wait(mut s,mut sh,"media-cam-open") || !bank_tile(mut s,mut sh,0,".runtime/stage-reopen.png") ||
+        !bank_wait(mut s,mut sh,"media-cam-close") {return 26}
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") ||
+        !put_local(".runtime/stage-master",s.media.saved) {return 27}
+    if !select_command(mut s,mut sh,"Export WAV",true) || !s.media.saved.ends_with(".wav") ||
+        !put_local(".runtime/stage-mix",s.media.saved) || read_local(saved)!=json {return 28}
+    std.sys.Stdio.eprintln("PASS reopened five cameras · two undos and redos · left and right program colors at all joins · ProRes and WAV")
+    stage_replay(mut s,mut sh,paths,frames,saved)
+}
+
+pub fn stage_cut_proof(mode:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if hashes.contains(digest) || paths.contains(path) {return 4}
+        hashes.push(move digest)
+        paths.push(move path)
+    }
+    let small=mode=="stage-lag-small"
+    let w=if small {1000.0f32} else {1440.0f32}
+    let h=if small {660.0f32} else {900.0f32}
+    let sh=ui.Window.open(w,h,"Bloodline Dev · Live cuts",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=match mode {
+        "stage-lag"|"stage-lag-small"=>stage_lag(mut s,mut sh,paths,w,h)
+        "stage-cut-reopen"=>stage_restart(mut s,mut sh,paths)
+        "stage-cut"=>stage_initial(mut s,mut sh,paths)
+        _=>return 2
+    }
+    if code!=0 {
+        std.sys.Stdio.eprintln("Stage step $code · f${s.media.frame} · ${s.media.err} ${s.media.multicam.message} ${s.media.director.answer}")
+        return code
+    }
+    for i in 0..5u64 {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 7}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hashes[i] {return 8}
+    }
+    std.sys.Stdio.eprintln("PASS five distinct original movie hashes retained")
+    0
+}

@@ -1,0 +1,31 @@
+namespace setup
+
+test "Native cloud patches only the staged Scene3D entry and preserves sibling declarations" {
+    let source = "namespace bloodshot\npub fn Scene3D.sphere_cloud(mut s: Scene3D, cloud: SphereCloud3D, m: Transform3D, mat: Material3D) {\n    s.spheres.spans.push(first)\n}\n\n/// Linear affine motion over the same shutter\npub fn Scene3D.moving_instance() {}"
+    let twice = "$source\n$source"
+    assert (try cloud_api(mut twice)).is_err()
+    cloud_api(mut source)?
+    assert source.contains("bloodline_cloud(mut s, cloud, m, mat)")
+    assert !source.contains("s.spheres.spans")
+    assert source.ends_with("pub fn Scene3D.moving_instance() {}")
+    assert (try cloud_api(mut source)).is_err()
+}
+
+test "Native cloud patch binds authored geometry count and requires verifier and capture guards" {
+    let state = "pub struct SceneSpheres3D {\n}\npub fn SceneSpheres3D.clear(mut s: SceneSpheres3D) {\n}"
+    let draw = "    Painter.draw(scene.rig, sample, mut stage, mut slab.v)"
+    let audit = "    st.stage.scene3d.patch.check()?"
+    let plate = "    current.patch.check()?\n    let ok = if current.patch.state is .Ready {"
+    cloud_state(mut state)?
+    cloud_eval(mut draw)?
+    cloud_verify(mut audit)?
+    cloud_capture(mut plate)?
+    assert state.contains("s.windows_count = 0") && state.contains("s.windows_issue = \"\"")
+    assert draw.contains("(scene.geometry.spans.len()/4).to_u32()")
+    assert audit.contains("bloodline_cloud_check(scene.geometry, st.stage.scene3d)?")
+    assert plate.contains("bloodline_cloud_check(scene.geometry, current)?")
+    assert plate.contains("bloodline_cloud_submit(scene.geometry, current)?")
+    let changed = "    stage.draw()"
+    assert (try cloud_eval(mut changed)).is_err()
+    assert (try cloud_capture(mut changed)).is_err()
+}

@@ -1,0 +1,162 @@
+namespace studio
+
+priv fn maximum_lane(t:u64) -> PreviewLane {
+    PreviewLane {enabled:true,preset:"Maximum",session:41,mode:"Auto",sample_at:t+700,
+        load:SharedLoad {sampled_ms:t+1,ram_mib:4096,physical_mib:16384}}
+}
+
+priv fn maximum_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    let s=residency_fixture()?
+    s.serial=41
+    let lane=maximum_lane(now_ms())
+    s.shared.session=lane.session
+    s.shared.footage.session=lane.session
+    s.shared.preset="Maximum"
+    s.shared.sample_at=lane.sample_at
+    s.shared.load=lane.load.clone()
+    move s
+}
+
+test "Maximum residency fits the whole 252-frame pilot and shrinks on resource samples" {
+    provide {std.sys.MemFs} {
+        let s=maximum_fixture()?
+        for n in 0..252u64 {
+            s.shared.sample_at=now_ms()+700
+            residency_reply(mut s,n)
+        }
+        assert s.shared.footage.items.len()==252 && s.shared.footage.bytes==232243200
+        for i in 0..252u64 {
+            let f=s.shared.footage.items[i]
+            assert f.at==i && f.rgba.len()==921600 && f.rgba[0]==i.to_u8()
+        }
+        s.shared.load.ram_mib=3071
+        footage_maintenance(mut s.shared,now_ms())
+        assert s.shared.footage.items.len()==96 && s.shared.footage.bytes==96*921600
+        for i in 0..96u64 {
+            let f=s.shared.footage.items[i]
+            assert f.at==156+i && f.rgba[0]==(156+i).to_u8()
+        }
+        s.shared.footage.request=999
+        s.shared.load.thermal=2
+        footage_maintenance(mut s.shared,now_ms())
+        assert s.shared.footage.items.is_empty() && s.shared.footage.bytes==0
+        assert s.shared.footage.request==0
+        s.shared.load.thermal=0
+        s.shared.load.ram_mib=4096
+        residency_reply(mut s,1)
+        assert s.shared.footage.items.len()==1 && s.shared.footage.items[0].at==1
+        s.shared.load.ram_mib=2047
+        footage_maintenance(mut s.shared,now_ms())
+        assert s.shared.footage.items.is_empty() && s.shared.footage.bytes==0
+    }
+}
+
+test "Maximum residency uses measured fresh headroom without enlarging renderer limits" {
+    let t=3500u64
+    let lane=maximum_lane(t)
+    assert footage_slots(lane,921600,t)==256 && footage_slots(lane,2073600,t)==129
+    assert footage_slots(lane,921600,t+3000)==256
+    assert footage_slots(lane,921600,t+3001)==96 && footage_slots(lane,921600,t-1)==96
+    assert footage_slots(lane,0,t)==0 && footage_slots(lane,MAX_FOOTAGE_BYTES+1,t)==0
+    let renderer=shared_limits("Maximum",640)
+    assert renderer.frames==24 && renderer.threads==12 && renderer.flight_mib==96
+    assert renderer.cache_mib==1024 && renderer.footage_frames==96
+    for change in 0..8u64 {
+        let current=maximum_lane(t)
+        if change==0 {current.load.physical_mib=0}
+        if change==1 {current.load.sampled_ms=0}
+        if change==2 {current.sample_at=0}
+        if change==3 {current.load.ram_mib=2048}
+        if change==4 {current.load.thermal=1}
+        if change==5 {current.load.low_power=true}
+        if change==6 {current.unavailable=true}
+        if change==7 {current.revoked=true}
+        assert footage_slots(current,921600,t)==96
+    }
+    lane.preset="Balanced"
+    assert footage_slots(lane,921600,t)==48
+    lane.preset="Quiet"
+    assert footage_slots(lane,921600,t)==24
+    lane.mode="Windows Only"
+    assert footage_slots(lane,921600,t)==0
+}
+
+test "Maximum residency shares bytes in both directions and rounds down partial slots" {
+    let t=2000u64
+    let lane=maximum_lane(t)
+    let quota=shared_limits("Maximum",640).cache_mib*SHARED_MIB
+    lane.bytes=quota-252*921600
+    assert footage_slots(lane,921600,t)==252
+    lane.bytes+=1
+    assert footage_slots(lane,921600,t)==251
+    lane.bytes=std.u64.MAX
+    assert footage_slots(lane,921600,t)==0
+    for overflow in 0..2u64 {
+        let s=fault_fixture()
+        s.shared.preset="Maximum"
+        s.shared.footage.bytes=quota-921600+overflow
+        let p=range_reply(s.shared.active)
+        p.receipt="verified"
+        p.frames.push(Vec.filled<u8>(921600,0))
+        finish_range(mut s,move p)
+        assert s.shared.completed==1-overflow
+        assert s.shared.bytes+s.shared.footage.bytes<=quota
+    }
+}
+
+test "Maximum residency rejects late replies after revocation, session rotation, pause or cancel" {
+    provide {std.sys.MemFs} {
+        for action in ["shared-revoke","shared-disconnect","shared-purge","shared-enable","shared-pause","shared-cancel","rotate"] {
+            let s=maximum_fixture()?
+            residency_reply(mut s,1)
+            s.media.seq+=1
+            s.media.frame=2
+            s.shared.footage.request=s.media.seq
+            s.shared.footage.requested_frame=2
+            if action=="rotate" {s.shared.session+=1}
+            else {shared_control(mut s,action,0)}
+            if action=="shared-pause" {shared_control(mut s,action,0)}
+            if action=="shared-cancel" {s.shared.suspended=false}
+            remember_footage(mut s,2)
+            assert s.shared.footage.request==0
+            if action=="shared-pause" || action=="shared-cancel" {
+                assert s.shared.footage.items.len()==1 && s.shared.footage.items[0].at==1
+            } else {
+                assert s.shared.footage.items.is_empty() && s.shared.footage.bytes==0
+            }
+            if action=="shared-revoke" {
+                assert s.shared.revoked && s.shared.session!=41
+                assert footage_slots(s.shared,921600,now_ms())==96
+            }
+        }
+    }
+}
+
+test "Maximum residency blocks stale revisions, file stamps and renderer changes" {
+    provide {std.sys.MemFs} {
+        for change in 0..4u64 {
+            let s=maximum_fixture()?
+            residency_reply(mut s,8)
+            if change==0 {s.media.cut.revision+=1}
+            if change==1 {std.sys.Fs.write_atomic(s.media.path,"replaced source")?}
+            if change==2 {std.sys.Fs.write_atomic(record_plan_path(1,14),"replaced plan")?}
+            if change==3 {std.sys.Fs.write_atomic(".engine/target/project_render","replaced renderer")?}
+            residency_reply(mut s,9)
+            assert s.shared.footage.blocked && s.shared.footage.items.is_empty()
+            assert s.shared.footage.bytes==0 && s.shared.footage.request==0
+        }
+    }
+}
+
+test "Maximum residency clock rotates one bounded pass and preserves descriptor order" {
+    let cache=FootageCache {}
+    for i in 0..256u64 {cache.items.push(FootageFrame {at:i,revisited:true,rgba:[i.to_u8()]})}
+    yield_cold_frame(mut cache,[0,1])
+    for i in 0..256u64 {
+        let row=cache.items[i]
+        assert !row.revisited && row.at==(i+2)%256 && row.rgba[0]==row.at.to_u8()
+    }
+    retain_recent(mut cache,200,1)
+    for i in 0..200u64 {assert cache.items[i].at==(i+58)%256}
+    assert cache.bytes==200
+}

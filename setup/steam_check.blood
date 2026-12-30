@@ -1,0 +1,35 @@
+namespace setup
+
+// The steam probe must actually exercise the CPU tracer. An explicit
+// hardware request must fail, even if a CPU path would produce an image.
+priv fn steam_check(exe:str,cwd:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let baseline=""
+    for mode in ["cpu","auto","wgpu"] {
+        let cmd=std.sys.command(exe)
+        cmd.cwd=cwd.clone()
+        cmd.args=["--steam-proof"]
+        let env=compiler_env(true)?
+        env.push("BLOODSHOT_GPU_INFO=1")
+        env.push("BLOODSHOT_TRACE=$mode")
+        cmd.env=.Some(move env)
+        cmd.timeout_ns=120_000_000_000
+        let done=std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero {output} => {
+                if mode=="wgpu" && (output.stderr.contains("Windows steam NullScatter requires CPU") ||
+                   output.stderr.contains("failed (steam NullScatter CPU only)")) {
+                    log("Forced GPU correctly rejected CPU-only steam")
+                    return
+                }
+                fail Problem {detail:"$mode steam test failed\n${output.stderr}"}
+            }
+            _ => ?
+        }
+        require(mode!="wgpu","Forced GPU silently accepted CPU steam")?
+        let lines=done.stdout.trim()
+        require(lines.starts_with("Steam R3 RGB ") && done.stderr.contains("trace: CPU"),
+            "Missing $mode steam probe results\n${done.stderr}")?
+        if mode=="cpu" {baseline=lines.clone();log(baseline)}
+        else {require(lines==baseline,"Automatic steam measurements differed from CPU")?}
+    }
+}

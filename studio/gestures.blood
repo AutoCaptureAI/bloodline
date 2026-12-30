@@ -1,0 +1,125 @@
+namespace studio
+
+/// Capture the transform at pointer-down. Ripple edits change the visible span
+/// while dragging, but one pixel must keep the same meaning throughout a gesture.
+pub fn begin_gesture(mut s:Studio,mut m:Mouse,action:str,arg:u64) {
+    if s.project.shots.is_empty() || m.time_rail.w<=0.0 {return}
+    m.origin_x=m.x
+    m.origin_y=m.y
+    m.frame_step=m.time_rail.w/view_range(s).to_f32()
+    m.drag=action.clone()
+    m.arg=arg
+    m.before=.Some(snapshot(s))
+    m.was_saved=s.saved
+    if action=="drag-key" {seek(mut s,arg/8)}
+    else if arg<s.project.shots.len() {
+        let start=start_frame(s.project,arg)
+        let last=start+s.project.shots[arg].frames-1
+        seek(mut s,if action=="edge-in" {start} else {last})
+    }
+}
+pub fn timeline_gesture(mut s:Studio,m:Mouse) {
+    let .Some(old)=m.before else {return}
+    let keys=m.drag=="drag-key"
+    let ix=if keys {locate(old.project,m.arg/8)} else {m.arg}
+    if ix>=old.project.shots.len() || ix>=s.project.shots.len() || m.frame_step<=0.0 {return}
+    let start=start_frame(old.project,ix)
+    let dx=(m.x-m.origin_x)/m.frame_step
+    let next=old.project.shots[ix].clone()
+    let magnet=s.snapping && !m.free_drag && (dx>=0.5 || dx<= -0.5)
+    if !s.snap_label.is_empty() {s.dirty=true}
+    s.snap_label=""
+    let end=next.offset+next.frames
+    let target=start
+    if keys {
+        if m.arg/8<start || m.arg/8>=start+next.frames {return}
+        let source=next.offset+(m.arg/8-start)
+        let channel=m.arg%8
+        let i=key_index(next,source,channel)
+        if i>=next.keys.len() || next.keys[i].frame!=source || next.keys[i].param!=channel {return}
+        let lo=next.offset
+        let hi=end-1
+        if i>0 && next.keys[i-1].param==channel {lo=std.num.max(lo,next.keys[i-1].frame+1)}
+        if i+1<next.keys.len() && next.keys[i+1].param==channel {hi=std.num.min(hi,next.keys[i+1].frame-1)}
+        let f=std.num.clamp(source.to_f32()+dx+0.5,lo.to_f32(),hi.to_f32()).to_u64()
+        if magnet {
+            let point=edit_magnet(next,start,old.frame,f,lo,hi,channel,m.frame_step)
+            f=point.frame
+            s.snap_label=point.label.clone()
+        }
+        let dy=m.origin_y-m.y
+        let lim=limits(channel)
+        if (dy>2.5 || dy< -2.5) && m.key_height>0.0 {
+            let value=next.keys[i].value+dy.to_f64()*(lim.1-lim.0)/m.key_height.to_f64()
+            next.keys[i].value=(std.num.clamp(value,lim.0,lim.1)+0.5).to_u64().to_f64()
+        }
+        if i<s.project.shots[ix].keys.len() && s.project.shots[ix].keys[i].frame==f &&
+            s.project.shots[ix].keys[i].value==next.keys[i].value {return}
+        next.keys[i].frame=f
+        target=start+(f-next.offset)
+    } else if m.drag=="edge-in" {
+        next.offset=std.num.clamp(next.offset.to_f32()+dx+0.5,0.0,(end-1).to_f32()).to_u64()
+        if magnet {
+            let point=edit_magnet(old.project.shots[ix],start,old.frame,next.offset,0,end-1,8,m.frame_step)
+            next.offset=point.frame
+            s.snap_label=point.label.clone()
+        }
+        next.frames=end-next.offset
+    } else if m.drag=="edge-out" {
+        next.frames=std.num.clamp(next.frames.to_f32()+dx+0.5,1.0,(next.span-next.offset).to_f32()).to_u64()
+        if magnet {
+            let point=edit_magnet(old.project.shots[ix],start,old.frame,next.offset+next.frames-1,next.offset,next.span-1,8,m.frame_step)
+            next.frames=point.frame-next.offset+1
+            s.snap_label=point.label.clone()
+        }
+        target=start+next.frames-1
+    } else {return}
+    if !keys && next.offset==s.project.shots[ix].offset && next.frames==s.project.shots[ix].frames {return}
+    s.dirty=true
+    s.project.shots[ix]=move next
+    s.frame=target
+    modified(mut s)
+    notify(mut s,if keys {"${field_name(m.arg%8)} key  ·  ${tc(target)}"} else {"Shot ${ix+1}  ·  ${tc(s.project.shots[ix].frames)}"})
+}
+test "one gesture trims a clip and restores handles without retiming automation" {
+    let s=Studio {project:initial()}
+    let m=Mouse {x:0.0,y:0.0,time_rail:rr(0.0,0.0,288.0,10.0)}
+    begin_gesture(mut s,mut m,"edge-in",0)
+    m.x=24.0
+    timeline_gesture(mut s,m)
+    assert s.project.shots[0].offset==24 && s.project.shots[0].frames==120
+    m.x=30.0
+    timeline_gesture(mut s,m)
+    release_drag(mut s,mut m)
+    assert total(s.project)==258 && s.undo.len()==1
+    history(mut s,false)
+    assert total(s.project)==288 && s.project.shots[0].offset==0
+    begin_gesture(mut s,mut m,"edge-out",1)
+    m.x= -500.0
+    timeline_gesture(mut s,m)
+    assert s.project.shots[1].frames==1 && valid_project(s.project)
+    m.x=900.0
+    timeline_gesture(mut s,m)
+    assert s.project.shots[1].frames==96
+}
+test "key gesture moves one point inside its neighbors and channel bounds" {
+    let s=Studio {project:initial()}
+    let m=Mouse {x:0.0,y:0.0,time_rail:rr(0.0,0.0,288.0,10.0),key_height:20.0}
+    begin_gesture(mut s,mut m,"drag-key",48*8)
+    m.x=12.0
+    m.y=4.0
+    timeline_gesture(mut s,m)
+    assert s.frame==60 && evaluated(s.project.shots[0],60,0)==58.0
+    m.x=200.0
+    m.y= -50.0
+    timeline_gesture(mut s,m)
+    assert s.frame==142 && evaluated(s.project.shots[0],142,0)==100.0
+    m.x= -100.0
+    m.y=0.0
+    timeline_gesture(mut s,m)
+    assert s.frame==1 && evaluated(s.project.shots[0],1,0)==78.0
+    release_drag(mut s,mut m)
+    assert valid_project(s.project) && s.undo.len()==1
+    history(mut s,false)
+    assert s.frame==48 && has_key(s.project.shots[0],48,0)
+}

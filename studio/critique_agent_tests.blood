@@ -1,0 +1,143 @@
+namespace studio.agent
+
+test "acting review gives evidence bounds to drafts, Studio and visual critique" {
+    let (_,prompt)=prepare_direction("0\n${std.json.encode(studio.Project {})}\nReview the character acting.")?
+    assert prompt.contains("READ ONLY") && prompt.contains("opposing thumb") && prompt.contains("shared support")
+    provide {std.sys.MemFs} {
+        let draft=draft_payload(SAMPLE_DRAFT,"Pass the prop, then walk away.")?
+        assert draft.contains("elbows") && draft.contains("full-speed playback")
+        assert draft.contains("gravity") && draft.contains("cheek displacement")
+    }
+    let p=critique_packet(CRITIQUE_SAMPLE)?
+    p.frames=[451,460,461,470]
+    let hand=critique_payload(p)
+    assert hand.contains("middle two frames") && hand.contains("uncertain depth")
+    assert hand.contains("foreshortening") && !hand.contains("Adjacent exposures")
+    p.frames=[0,1,718,719]
+    let join=critique_payload(p)
+    assert join.contains("bottom pair") && join.contains("cannot establish") && !join.contains("middle two frames")
+}
+
+priv const CRITIQUE_SAMPLE:str=r#"{"take":123,"width":1920,"height":1080,"fps":60,"frames":[0,1,5,9],"intent":"Keep stylized silhouettes readable.","controls":[{"name":"sweep","value":"39","min":"-75","max":"75"}]}"#
+priv const CRITIQUE_RESULT:str=r#"{"take":123,"frame":1,"observation":"Left rim merges with the lamp.","reason":"Compare separation at the same exposure.","control":"sweep","value":"23"}"#
+
+test "a visual critique distinguishes poses from adjacent exposures at the actual frame rate" {
+    let p=critique_packet(CRITIQUE_SAMPLE)?
+    let poses=critique_payload(p)
+    assert poses.contains("Separated poses") && poses.contains("1, 4, 4 at 60 fps")
+    assert poses.contains("150 ms") && !poses.contains("Adjacent exposures")
+    p.frames=[456,457,458,459]
+    let adjacent=critique_payload(p)
+    assert adjacent.contains("Adjacent exposures") && adjacent.contains("50 ms")
+    assert !adjacent.contains("Separated poses") && adjacent.contains("landmark")
+    p.fps=24
+    assert critique_payload(p).contains("125 ms")
+}
+
+test "critique anchors one numeric adjustment to the provided sheet and take" {
+    let p=critique_packet(CRITIQUE_SAMPLE)?
+    let payload=critique_payload(p)
+    assert payload.ends_with("Review packet (JSON)\n$CRITIQUE_SAMPLE")
+    assert payload.contains("Four stills cannot prove") && payload.contains("stylized")
+    assert validated_critique(CRITIQUE_SAMPLE,CRITIQUE_RESULT)==.Some(CRITIQUE_RESULT)
+    for text in ["-75","75","0","12.5","-0.01","1e-3"] {
+        let answer=CRITIQUE_RESULT.replace("\"23\"","\"$text\"")
+        assert critique_reply(p,answer)?==answer
+    }
+    let none=CRITIQUE_RESULT.replace("\"sweep\"","\"\"").replace("\"23\"","\"\"")
+    assert critique_reply(p,none)?==none
+    p.controls=[]
+    assert validated_critique(std.json.encode(p),none)==.Some(none)
+    assert validated_critique(std.json.encode(p),CRITIQUE_RESULT).is_none()
+}
+
+test "critique rejects changed takes, hidden fields, stale values and fabricated controls" {
+    let r=CRITIQUE_RESULT
+    for bad in ["","$r$r","$r\ntrailing","[$r]",r.replace("123","124"),r.replace("frame\":1","frame\":3"),
+        r.replace("\"frame\":","\"frame\":0,\"frame\":"),r.replace("{","{\"command\":\"apply\","),
+        r.replace("\"sweep\"","\"\""),r.replace("\"sweep\"","\"glow\""),r.replace("\"23\"","23"),
+        r.replace("\"value\":\"23\"","\"value\":\"19\",\"value\":\"23\""),r.replace("\"take\":123,",""),
+        r.replace("Left rim merges with the lamp."," "),r.replace("Left","/Users/secret"),r.replace("Left","A\\nB"),
+        r.replace("Compare","http://example.com"),r.replace("Compare","\\u202eCompare")] {
+        assert validated_critique(CRITIQUE_SAMPLE,bad).is_none()
+    }
+    for text in [""," 2","2 ","012","1,2","--1","NaN","Infinity","1e309","76","-75.1","39","39.000"] {
+        assert validated_critique(CRITIQUE_SAMPLE,r.replace("\"23\"","\"$text\"")).is_none()
+    }
+    let huge="a"
+    for _ in 0..10 {huge="$huge$huge"}
+    assert validated_critique(CRITIQUE_SAMPLE,r.replace("Left",huge)).is_none()
+}
+
+test "critique input has four ordered frames, bounded metadata and anonymous numeric controls" {
+    let p=CRITIQUE_SAMPLE
+    for bad in ["","$p$p","[$p]",p.replace("123","0"),p.replace("1920","0"),p.replace("1080","9000"),
+        p.replace("60,","241,"),p.replace("0,1,5,9","0,1,5"),p.replace("0,1,5,9","0,1,5,9,18"),
+        p.replace("0,1,5,9","0,1,1,2"),p.replace("0,1,5,9","0,9,5,9"),p.replace("Keep","/Users/private"),
+        p.replace("60,","60,\"fps\":60,"),p.replace("Keep","A\\tB"),p.replace("{\"name\"","{\"path\":1,\"name\""),
+        p.replace("sweep","x=1"),p.replace("sweep","--draft"),p.replace("39","90"),p.replace("39","47px"),
+        p.replace("-75","60"),p.replace("\"75\"","\"NaN\"")] {
+        assert (try critique_packet(bad)).is_err()
+    }
+    let request=critique_packet(p)?
+    let first=request.controls[0].clone()
+    request.controls.push(first.clone())
+    assert (try critique_packet(std.json.encode(request))).is_err()
+    request.controls=[]
+    for i in 0..25u64 {
+        let c=first.clone()
+        c.name="sweep.$i"
+        request.controls.push(move c)
+    }
+    assert (try critique_packet(std.json.encode(request))).is_err()
+    let _=try request.controls.pop()
+    assert (try critique_packet(std.json.encode(request))).is_ok()
+}
+
+test "critique uses its own tool-free policy and requires an image" {
+    provide {std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test} {
+        let cmd=child_command("fixture/review",false,false,false,10,true)
+        assert cmd.args.contains("Bloodline critique") && cmd.args.contains("fixture/review")
+        assert !cmd.args.contains("--auto") && cmd.timeout_ns==600_000_000_000
+        let .Some(vars)=cmd.env else {assert false; return}
+        assert vars.contains("OPENCODE_CONFIG_CONTENT=${CRITIQUE_POLICY[0..CRITIQUE_POLICY.len()-1]},\"model\":\"fixture/review\"}")
+        assert CRITIQUE_POLICY.contains(r#""effect":"deny""#)
+        assert (try query_model("fixture/review","test","",false,false,10,true)).is_err()
+        assert (try query_model("fixture/review","test","sheet.png",true,false,10,true)).is_err()
+        assert (try query_model("fixture/review","test","sheet.png",false,true,10,true)).is_err()
+    }
+}
+
+test "critique rejects damaged PNGs and only consumes its own one-turn request" {
+    provide {std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        assert dispatch_critique("../1","fixture/review")?==2
+        std.sys.write_text(".runtime/4.review.json",CRITIQUE_SAMPLE)?
+        std.sys.write_text(".runtime/4.frame.png","Broken")?
+        std.sys.write_text(".runtime/5.review.json","Untouched")?
+        assert dispatch_critique("4","fixture/review")?==1
+        assert std.sys.Fs.read_text(".runtime/4.reply")?.starts_with("ERROR Expected a PNG")
+        assert !std.sys.Fs.exists(".runtime/4.frame.png")? && !std.sys.Fs.exists(".runtime/4.review.json")?
+        assert !std.sys.Fs.exists(".runtime/4.critique")?
+        assert std.sys.Fs.read_text(".runtime/5.review.json")?=="Untouched"
+        let png=image.png_encode(image.Image {w:4,h:2,pixels:Vec.filled<u8>(32,255)})?
+        std.sys.write_text(".runtime/6.review.json",CRITIQUE_SAMPLE)?
+        std.sys.Fs.write(".runtime/6.frame.png",png)?
+        assert dispatch_critique("6","--bad")?==1
+        assert std.sys.Fs.read_text(".runtime/6.reply")?.starts_with("ERROR Unknown provider")
+        assert !std.sys.Fs.exists(".runtime/6.frame.png")? && !std.sys.Fs.exists(".runtime/6.review.json")?
+        std.sys.Fs.write(".runtime/7.frame.png",png.slice(0,33))?
+        assert (try attachment("7",true)).is_err()
+        std.sys.write_text(".runtime/8.critique","Keep")?
+        assert dispatch_critique("8","fixture/review")?==1
+        assert std.sys.Fs.read_text(".runtime/8.critique")?=="Keep"
+        assert dispatch_critique("8","fixture/review")?==2
+    }
+}
+
+test "review permits manual decimal spelling and requires standard JSON numbers for new suggestions" {
+    let packet=CRITIQUE_SAMPLE.replace("\"39\"","\".5\"")
+    assert validated_critique(packet,CRITIQUE_RESULT).is_some()
+    assert validated_critique(packet,CRITIQUE_RESULT.replace("\"23\"","\"+8\"")).is_none()
+    assert validated_critique(packet,CRITIQUE_RESULT.replace("\"23\"","\"0.5\"")).is_none()
+}

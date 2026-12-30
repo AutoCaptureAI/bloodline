@@ -1,0 +1,106 @@
+namespace studio
+
+priv fn boundary_fixture() -> Media {
+    Media {id:8,seq:3,frame:15,frames:30,sync_layer:3,layers:[3],
+        cut:MediaCut {revision:7,rate:24000,scale:1001,frames:30,starts:[0,8,20],undo:true,clips:[
+            MediaClip {id:"A",video:true,frames:8,offset:100,source_frames:112}
+            MediaClip {id:"B",video:true,at:8,frames:12,offset:20,source_frames:36}
+            MediaClip {id:"C",video:true,at:20,frames:10,offset:6,source_frames:23}
+            MediaClip {id:"D",layer:3,audio:true,frames:8,offset:61,source_frames:71}
+            MediaClip {id:"E",layer:3,audio:true,at:8,frames:12,offset:88,source_frames:101}
+            MediaClip {id:"F",layer:3,audio:true,at:20,frames:10,offset:3,source_frames:18}
+        ]}}
+}
+
+test "slide preserves both center source frames and moves neighbor edges while roll shows one cut pair" {
+    let v=boundary_fixture()
+    let original=std.json.encode(v.cut)
+    for op in ["slide","roll"] {
+        for frame in [8u64,15,19] {
+            for n in 0..31u64 {
+                let d=n.to_i64()-15
+                let p=CutProposal {op:op.clone(),frame,value:d}
+                let linked=boundary_preview(v,p)
+                let allowed=d!=0 && d>= -3 && d<=if op=="slide" {2} else {1}
+                assert linked.error.is_empty()==allowed && linked.error==cut_warning(v,p)
+                if allowed {
+                    assert linked.linked
+                    if op=="slide" {
+                        assert linked.before==.Some((107+d).to_u64()) && linked.after==.Some((6+d).to_u64())
+                        assert linked.in_frame==20 && linked.out_frame==31
+                        assert linked.sound_in==88 && linked.sound_out==99
+                    } else {
+                        assert linked.before.is_none() && linked.after.is_none()
+                        assert linked.in_frame==(31+d).to_u64() && linked.out_frame==(6+d).to_u64()
+                        assert linked.sound_in==(99+d).to_u64() && linked.sound_out==(3+d).to_u64()
+                    }
+                }
+                v.sync_layer=0
+                let single=boundary_preview(v,p)
+                assert !single.linked && single.error.is_empty()==(d!=0 && d>= -6 && d<=4)
+                if single.error=="" {
+                    if op=="roll" {assert single.in_frame==(31+d).to_u64() && single.out_frame==(6+d).to_u64()}
+                    else {assert single.before==.Some((107+d).to_u64()) && single.after==.Some((6+d).to_u64())}
+                }
+                v.sync_layer=3
+            }
+        }
+    }
+    assert std.json.encode(v.cut)==original && v.seq==3 && v.frame==15 && v.queued.is_none()
+}
+
+test "first clip rolls without a left neighbor and a selected upper lane can slide independently" {
+    let v=boundary_fixture()
+    let first=boundary_preview(v,CutProposal {op:"roll",frame:0,value:1})
+    assert first.error=="" && first.in_frame==108 && first.out_frame==21 && first.linked
+    assert first.sound_in==69 && first.sound_out==89
+    let audio=boundary_preview(v,CutProposal {op:"slide",frame:9,layer:3,value:-3})
+    assert audio.error=="" && !audio.linked && audio.before==.Some(65) && audio.after==.Some(0)
+    assert audio.in_frame==88 && audio.out_frame==99
+    assert boundary_preview(v,CutProposal {op:"slide",frame:7,value:1}).error!=""
+    for op in ["roll","slide"] {
+        assert boundary_preview(v,CutProposal {op:op.clone(),frame:20,value:1}).error!=""
+    }
+    v.sync_layer=0
+    v.cut.clips[0].frames=7
+    assert boundary_preview(v,CutProposal {op:"slide",frame:8,value:1}).error!=""
+    v.cut.clips[2].at=21
+    v.cut.clips[2].frames=9
+    assert boundary_preview(v,CutProposal {op:"roll",frame:8,value:1}).error!=""
+}
+
+test "invalid requests and unsafe clips cannot return a boundary pair" {
+    let v=boundary_fixture()
+    for op in ["roll","slide"] {
+        let p=CutProposal {op:op.clone(),frame:12,value:1}
+        for d in [std.i64.MIN,-10001,0,10001,std.i64.MAX] {
+            assert boundary_preview(v,CutProposal {value:d,..p.clone()}).error!=""
+        }
+        assert boundary_preview(v,CutProposal {frame:std.u64.MAX,..p.clone()}).error!=""
+        assert boundary_preview(v,CutProposal {layer:std.u64.MAX,..p.clone()}).error!=""
+        for n in 0..18u64 {
+            let bad=boundary_fixture()
+            if n==0 {bad.cut.clips[2].frames=std.u64.MAX}
+            if n==1 {bad.cut.clips[4].offset=std.u64.MAX}
+            if n==2 {bad.cut.clips[5].at=std.u64.MAX}
+            if n==3 {bad.cut.clips[1].frames=0}
+            if n==4 {bad.cut.clips[2].offset=1_000_000_000;bad.cut.clips[2].source_frames=std.u64.MAX}
+            if n==5 {bad.cut.clips[2].source_frames=15}
+            if n==6 {bad.cut.clips[5].frames=9}
+            if n==7 {bad.cut.clips[5].video=true}
+            if n==8 {bad.cut.clips[5].at=19}
+            if n==9 {bad.layers.clear()}
+            if n==10 {bad.cut.clips[2].id=""}
+            if n==11 {bad.cut.clips[5].source_frames=0}
+            if n==12 {bad.links_stale=true}
+            if n==13 {bad.frames=std.u64.MAX}
+            if n==14 {bad.cut.revision=0}
+            if n==15 {bad.cut.scale=std.u64.MAX}
+            if n==16 {bad.busy=true;bad.op="export"}
+            if n==17 {bad.cut.clips[2].id="B"}
+            let failed=boundary_preview(bad,p)
+            assert failed.error!="" && failed.before.is_none() && failed.after.is_none()
+        }
+    }
+    assert boundary_preview(v,CutProposal {op:"slip",frame:12,value:1}).error!=""
+}

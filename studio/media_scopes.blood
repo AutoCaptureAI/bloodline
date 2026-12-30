@@ -1,0 +1,121 @@
+namespace studio
+
+// Read only accepted monitor texels. Use the same 8-bit Y′ coefficients as
+// Studio's paused scopes, but cap live work to 216 × 128 sample locations.
+pub struct MediaScopes {
+    helio:str="",full:Vec<u64>=[]
+    open:bool=false
+    mode:u64=1
+    session:u64=0
+    revision:u64=0
+    frame:u64=0
+    sampled:u64=0
+    levels:MonitorScopes=MonitorScopes {}
+    columns:u64=54
+    rows:u64=33
+    density:Vec<u64>=[]
+    peak:u64=0
+}
+
+// Full-range Rec.709 chroma, calculated before rounding luma. Both
+// components are centred at 128. Keep the arithmetic nonnegative.
+priv fn monitor_chroma(r:u64,b:u64,luma:u64) -> (u64,u64) {
+    ((10000*b+9278*256-luma)/18556,(10000*r+7874*256-luma)/15748)
+}
+
+// Quantize codes to the nearest bin centre, with 0 and 255 on the ends.
+// Reference targets and guide marks use this same coordinate transform.
+priv fn scope_bin(value:u64,count:u64) -> u64 {
+    (value*(count-1)+127)/255
+}
+
+priv fn record_trace(mut a:MediaScopes,x:u64,value:u64) {
+    let index=(a.rows-1-scope_bin(value,a.rows))*a.columns+x
+    a.density[index]+=1
+    a.peak=std.num.max(a.peak,a.density[index])
+}
+
+priv fn measure_monitor(d:Display,mode:u64,detail:bool=false) -> MediaScopes {
+    let a=MediaScopes {open:true,mode}
+    if d.w==0 || d.h==0 || d.w>7680 || d.h>7680 || d.pixels.len()!=4*d.w*d.h || mode>7 {return move a}
+    let cols=std.num.min(d.w,216)
+    let rows=std.num.min(d.h,128)
+    a.sampled=cols*rows
+    a.levels.bins=Vec.filled<u64>(1024,0)
+    a.levels.totals=Vec.filled<u64>(4,0)
+    // Keep the original compact grid for small previews. Finer bins resolve
+    // more of the same samples with no extra pixel reads or interpolation.
+    if mode==3 {
+        a.columns=if detail {89} else {45}
+        a.rows=a.columns
+    } else if detail {
+        a.columns=108
+        a.rows=97
+    }
+    if mode!=0 {a.density=Vec.filled<u64>(a.columns*a.rows,0)}
+    let third=a.columns/3
+    for sy in 0..rows {
+        let row=((2*sy+1)*d.h/(2*rows))*d.w
+        for sx in 0..cols {
+            let col=(2*sx+1)*d.w/(2*cols)
+            let k=(row+col)*4
+            if d.pixels[k+3]!=255 {continue}
+            let r=d.pixels[k].to_u64()
+            let g=d.pixels[k+1].to_u64()
+            let b=d.pixels[k+2].to_u64()
+            let raw=2126*r+7152*g+722*b
+            let y=(raw+5000)/10000
+            a.levels.opaque+=1
+            a.levels.bins[y]+=1
+            a.levels.bins[256+r]+=1
+            a.levels.bins[512+g]+=1
+            a.levels.bins[768+b]+=1
+            a.levels.totals[0]+=y
+            a.levels.totals[1]+=r
+            a.levels.totals[2]+=g
+            a.levels.totals[3]+=b
+            if r==0 || g==0 || b==0 {a.levels.low+=1}
+            if r==255 || g==255 || b==255 {a.levels.high+=1}
+            if mode==0 {continue}
+            if mode==3 {
+                let (cb,cr)=monitor_chroma(r,b,raw)
+                record_trace(mut a,scope_bin(cb,a.columns),cr)
+            } else if mode==2 || mode==7 {
+                let x=col*third/d.w
+                let (u,v)=if mode==2 {(g,b)} else {monitor_chroma(r,b,raw)}
+                record_trace(mut a,x,if mode==2 {r} else {y})
+                record_trace(mut a,x+third,u)
+                record_trace(mut a,x+2*third,v)
+            } else {
+                let value=match mode {4=>r,5=>g,6=>b,_=>y}
+                record_trace(mut a,col*a.columns/d.w,value)
+            }
+        }
+    }
+    move a
+}
+
+priv fn monitor_available(v:Media) -> bool {
+    !v.monitor.id.is_none() && v.cut.revision!=0 && !v.links_stale &&
+        v.seen<v.frames && (v.playing || v.seen==v.frame)
+}
+
+priv fn update_scopes(mut v:Media) {
+    if !v.scopes.open {return}
+    if !monitor_available(v) {v.scopes=MediaScopes {open:true,mode:v.scopes.mode};return}
+    let a=measure_monitor(v.monitor,v.scopes.mode,v.monitor.w>=216 && v.monitor.h>=128)
+    a.session=v.id
+    a.revision=v.cut.revision
+    a.frame=v.seen
+    v.scopes=move a
+}
+
+priv fn scopes_action(mut v:Media,action:str,arg:u64) {
+    if action=="media-scopes" {
+        v.scopes.open=!v.scopes.open
+        if v.scopes.open {v.index_open=false;v.precision=false}
+    } else if action=="media-scopes-mode" && v.scopes.open && arg<=7 {
+        v.scopes.mode=arg
+    } else {return}
+    update_scopes(mut v)
+}

@@ -1,0 +1,123 @@
+namespace studio
+
+priv fn example_index_cut() -> MediaCut {
+    MediaCut {revision:9,frames:40,rate:24,scale:1,clips:[
+        MediaClip {id:"base",video:true,path:"/A/take.mov",frames:20,offset:10}
+        MediaClip {id:"mid",video:true,path:"/A/take.mov",at:20,frames:3,offset:14}
+        MediaClip {id:"edge",video:true,path:"/A/take.mov",at:23,frames:4,offset:28}
+        MediaClip {id:"touch",video:true,path:"/A/take.mov",at:27,frames:4,offset:32}
+        MediaClip {id:"other",video:true,path:"/B/take.mov",at:31,frames:7,offset:14}
+        MediaClip {id:"triple",video:true,path:"/A/take.mov",at:38,frames:2,offset:15}
+        MediaClip {id:"overlay",video:true,path:"/A/take.mov",layer:1,frames:20,offset:10}
+        MediaClip {id:"bed",audio:true,path:"/A/take.mov",layer:2,frames:20,offset:10}
+    ]}
+}
+
+test "duplicate ranges include original use, partial overlaps and exact record positions" {
+    let cut=example_index_cut()
+    let rows=repeated_ranges(cut)
+    assert rows.len()==5
+    let at=[4u64,18,20,23,38]
+    let lengths=[3u64,2,3,2,2]
+    let clips=[0u64,0,1,2,5]
+    for i in 0..at.len() {
+        assert rows[i].at==at[i] && rows[i].frames==lengths[i] && rows[i].clip==clips[i]
+    }
+    for i in [3u64,4,6,7] {assert !event_matches(cut,i,6)}
+    assert event_matches(cut,0,6)
+}
+
+test "thresholds use strict short and inclusive long boundaries at rational rates" {
+    let cut=example_index_cut()
+    cut.clips[0].frames=240
+    assert event_matches(cut,0,4)
+    cut.clips[0].frames=239
+    assert !event_matches(cut,0,4)
+    cut.clips[0].frames=12
+    assert !event_matches(cut,0,5)
+    cut.clips[0].frames=11
+    assert event_matches(cut,0,5)
+    cut.rate=24000
+    cut.scale=1001
+    cut.clips[0].frames=12
+    assert !indexed_match(cut,0,5,10,500)
+    assert indexed_match(cut,0,5,10,550)
+    cut.scale=1_000_000_000
+    cut.rate=1_000_000_000
+    cut.clips[0].frames=1_000_000_000
+    assert indexed_match(cut,0,4,120,1000) && !indexed_match(cut,0,5,120,1000)
+}
+
+test "index clicks and next duplicate seek share ranges and reject a stale receipt" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial(),show_media:true}
+        s.media=Media {id:12,frames:40,cut:example_index_cut()}
+        assert next_event(s.media,6)==.Some(4)
+        let .Some(proposal)=cut_local("Next duplicate",s.media) else {assert false;return}
+        assert proposal.op=="seek" && proposal.frame==4 && proposal.layer==0
+        index_action(mut s,"media-index",0)
+        for i in 0..6u64 {index_action(mut s,"media-index-filter",0)}
+        assert s.media.index_filter==6 && s.media.index_cache.rows.len()==5
+        let first=9u64*4_294_967_296
+        index_action(mut s,"media-index-row",first)
+        assert s.media.frame==4 && s.media.layer==0 && s.media.queued.is_none()
+        assert next_event(s.media,6)==.Some(18)
+        index_action(mut s,"media-index-row",first+1)
+        assert s.media.frame==18
+        s.media.cut.revision=10
+        s.media.cut.clips[2].path="/new.mov"
+        media_ready(mut s.media)
+        index_action(mut s,"media-index-row",first)
+        assert s.media.frame==18 && s.media.index_cache.rows.len()==3
+        assert next_event(s.media,6)==.Some(20)
+        index_action(mut s,"media-index-filter",0)
+        assert s.media.index_filter==0 && s.media.index_cache.rows.len()==8
+    }
+}
+
+test "threshold controls reset pagination and update the same navigation filter" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial(),show_media:true}
+        s.media=Media {id:5,frames:40,cut:example_index_cut(),index_filter:5,short_ms:150}
+        index_action(mut s,"media-index",0)
+        assert next_event(s.media,5)==.Some(20)
+        index_action(mut s,"media-index-page",2)
+        index_action(mut s,"media-index-threshold",0)
+        assert s.media.index_start==0 && s.media.short_ms==100 && next_event(s.media,5)==.Some(38)
+        assert s.media.index_cache.rows.len()==1 && s.media.index_cache.rows[0].at==38
+        index_action(mut s,"media-index-threshold",0)
+        index_action(mut s,"media-index-threshold",0)
+        assert s.media.short_ms==50 && next_event(s.media,5).is_none()
+        s.media.index_filter=4
+        s.media.cut.rate=1
+        s.media.long_seconds=5
+        index_action(mut s,"media-index-threshold",0)
+        assert s.media.long_seconds==4 && next_event(s.media,4)==.Some(23)
+    }
+}
+
+test "a sweep of nested, identical and touching ranges agrees with per-frame coverage" {
+    let cut=MediaCut {revision:8,scale:1,rate:25}
+    for i in 0..130u64 {
+        let frames=1+(i*17)%13
+        let path="/card${i%5}/take.mov"
+        cut.clips.push(MediaClip {id:"c$i",video:true,path:move path,at:cut.frames,offset:(i*19)%175,frames})
+        cut.frames+=frames
+    }
+    let coverage=Vec.filled<u64>(cut.frames,0)
+    for row in repeated_ranges(cut) {
+        let c=cut.clips[row.clip]
+        assert row.frames>0 && row.at>=c.at && row.at+row.frames<=c.at+c.frames
+        for t in row.at..row.at+row.frames {coverage[t]+=1}
+    }
+    for c in cut.clips {
+        for f in 0..c.frames {
+            let source=c.offset+f
+            let uses=0u64
+            for other in cut.clips {
+                if other.path==c.path && source>=other.offset && source<other.offset+other.frames {uses+=1}
+            }
+            assert coverage[c.at+f]==if uses>1 {1u64} else {0u64}
+        }
+    }
+}

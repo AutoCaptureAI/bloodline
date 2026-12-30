@@ -1,0 +1,150 @@
+namespace studio
+
+priv fn source_log_op(op:str) -> bool {op=="source-log" || op=="source-find"}
+
+priv fn source_log_contract(p:CutProposal) -> bool {
+    if !source_log_op(p.op) || !media_tool_allowed(p.op,p.value) || !log_text_ok(p.message) {return false}
+    if p.op=="source-find" {return (p.value==3)==(p.message!="")}
+    if p.value<=10 {return p.message==""}
+    p.value<=15 || p.message!=""
+}
+
+priv fn source_log_label(code:u64) -> str {
+    match code {
+        11=>"Scene",12=>"Shot",13=>"Take",14=>"Reel",15=>"Camera"
+        16=>"Keyword",17=>"Remove keyword",_=>"Find keyword"
+    }
+}
+
+priv fn source_log_description(p:CutProposal) -> str {
+    if !source_log_contract(p) {return "Invalid source log request"}
+    let n=p.value
+    if p.op=="source-find" {
+        if n>=11 {return log_browse_name(n)}
+        return match n {
+            1=>"Next favorite source",2=>"Next flagged source",3=>"Next keyword · ${p.message}"
+            10=>"Next unrated source",_=>"Next source rated ${n-4}"
+        }
+    }
+    let action=match n {
+        0=>"Clear rating",7=>"Mark favorite",8=>"Remove favorite",9=>"Set flag",10=>"Clear flag"
+        _=>{
+            if n<=6 {"Rate ${n-1} of 5"} else {
+                let field=source_log_label(n.to_u64())
+                if p.message=="" {"Clear $field"} else {"$field · ${p.message}"}
+            }
+        }
+    }
+    "$action · All uses of this source in the cut"
+}
+
+// Preserve original case, punctuation, spacing inside a label and leading
+// zeros. The verb alone is folded. Text never becomes a path or operation.
+priv fn source_log_local(prompt:str,v:Media) -> Option<CutProposal> {
+    let raw=prompt.trim()
+    let word=raw.lower()
+    let p=CutProposal {op:"source-log",frame:v.frame,layer:v.layer}
+    let toggles=["unrate source","favorite source","unfavorite source","flag source","unflag source"]
+    for i in 0..toggles.len() {
+        if word==toggles[i] {p.value=if i==0 {0} else {i.to_i64()+6};return .Some(move p)}
+    }
+    for n in 0..6i64 {
+        if word=="rate $n" {p.value=n+1;return .Some(move p)}
+        if word=="next rating $n" {p.op="source-find";p.value=n+4;return .Some(move p)}
+    }
+    for code in 11..19u64 {
+        let name=if code==18 {"next keyword"} else {source_log_label(code).lower()}
+        if code<=15 && word=="clear $name" {p.value=code.to_i64();return .Some(move p)}
+        if !word.starts_with("$name ") || name.len()>=raw.len() || raw.byte(name.len())!=' ' {continue}
+        if code==18 {p.op="source-find";p.value=3} else {p.value=code.to_i64()}
+        p.message=raw[name.len()+1..].trim()
+        if p.message=="" || !source_log_contract(p) {return .None}
+        return .Some(move p)
+    }
+    p.op="source-find"
+    for n in 11..15i64 {
+        if word==log_browse_name(n).lower() {p.value=n;return .Some(move p)}
+    }
+    p.value=match word {"next favorite"=>1,"next flagged"=>2,"next unrated"=>10,_=>return .None}
+    .Some(move p)
+}
+
+priv fn source_log_at(cut:MediaCut,i:u64) -> SourceLog {
+    if i>=cut.source_ids.len() {return SourceLog {}}
+    let key=cut.source_ids[i]
+    for row in cut.logs {if row.key==key {return row.clone()}}
+    SourceLog {key:key.clone()}
+}
+
+priv fn source_log_matches(log:SourceLog,p:CutProposal) -> bool {
+    match p.value {
+        1=>log.favorite,2=>log.flag,3=>log_keyword(log.tags,p.message).is_some()
+        10=>log.stars== -1,_=>log.stars==p.value-4
+    }
+}
+
+// Browse matching clip uses in record order, then by layer. The worker
+// sorts clips by lane, so a simple first hit would skip earlier overlays.
+priv fn next_source_log(v:Media,p:CutProposal) -> Option<u64> {
+    if p.value>=11 {return log_browse(v,p.value).clip}
+    let cut=v.cut
+    if cut.clips.len()!=cut.source_ids.len() {return .None}
+    let keys:Set<str>=Set.new()
+    for row in cut.logs {
+        let include=if p.value==10 {row.stars>=0} else {source_log_matches(row,p)}
+        if include {let _=keys.insert(row.key.clone())}
+    }
+    let current=media_selected(v)
+    let best=cut.clips.len()
+    let distance=std.u64.MAX
+    for i in 0..cut.clips.len() {
+        let c=cut.clips[i]
+        if current==.Some(i) || c.nested || c.frames==0 || c.at>=v.frames || c.frames>v.frames-c.at ||
+            c.layer>1_000_000_000 || cut.source_ids[i]=="" {continue}
+        let matches=keys.contains(cut.source_ids[i])!=(p.value==10)
+        if !matches {continue}
+        let ahead=c.at>v.frame || (c.at==v.frame && c.layer>v.layer)
+        let d=if ahead {c.at-v.frame} else {v.frames-v.frame+c.at}
+        if d<distance {distance=d;best=i}
+    }
+    if best==cut.clips.len() {.None} else {.Some(best)}
+}
+
+priv fn source_log_warning(v:Media,p:CutProposal) -> str {
+    if !source_log_contract(p) || v.frame>=v.frames || v.frames>1_000_000_000 ||
+        v.cut.clips.len()!=v.cut.source_ids.len() || v.links_stale || p.layer!=v.layer || p.frame!=v.frame {
+        return "Reopen this cut or choose the current source"
+    }
+    if p.op=="source-find" {
+        if p.value>=11 {return log_browse(v,p.value).error}
+        return if next_source_log(v,p).is_none() {"No other matching use in this cut"} else {""}
+    }
+    let .Some(i)=media_selected(v) else {return "Select a clip to log"}
+    if v.cut.clips[i].nested || v.cut.clips[i].id=="" || v.cut.source_ids[i]=="" {
+        return "Choose a direct movie or audio source"
+    }
+    let row=source_log_at(v.cut,i)
+    log_change(mut row,p.value.to_u64(),p.message)
+}
+
+priv fn apply_source_log(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    if p.op=="source-find" {
+        let .Some(i)=next_source_log(s.media,p) else {return "No matching source"}
+        let c=s.media.cut.clips[i]
+        let seek=CutProposal {op:"seek",frame:c.at,layer:c.layer}
+        return cut_apply(mut s,seek)
+    }
+    let .Some(i)=media_selected(s.media) else {return "Select a clip to log"}
+    if s.media.seq>=1_999_999_999 {return "Reopen the cut to continue"}
+    let job=MediaJob {seq:s.media.seq+1,op:"source-log",revision:s.media.cut.revision,
+        frame:p.frame,layer:p.layer,value:p.value.to_u64(),log_text:p.message.clone(),
+        clip_id:s.media.cut.clips[i].id.clone()}
+    s.media.playing=false
+    s.dirty=true
+    if s.media.busy {s.media.queued=.Some(move job)}
+    else {
+        media_send(mut s,job)
+        if !s.media.busy {return "Could not send the source log"}
+    }
+    ""
+}

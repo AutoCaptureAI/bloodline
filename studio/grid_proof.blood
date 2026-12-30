@@ -1,0 +1,183 @@
+namespace studio
+
+// Exercise mouse hit targets and accepted camera replies in the real headless
+// window. The active pixel buffer and preflight receipt are independent guards.
+priv fn grid_press(mut s:Studio,mut sh:ui.Window,action:str,arg:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Fs} {
+    let m=Mouse {}
+    let w=1440.0f32
+    let h=900.0f32
+    draw_studio(mut s,mut sh,mut m,w,h)
+    let rect=for cell in m.cells {
+        if cell.action==action && cell.arg==arg {break cell.r}
+    } else {ui.Rect.zero()}
+    if rect.w<1.0 || rect.h<1.0 {return false}
+    let a=((rect.x+rect.w*0.5)*16.0).to_i32()
+    let b=((rect.y+rect.h*0.5)*16.0).to_i32()
+    for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+        event(mut s,mut sh,mut m,ui.engine.HostEvent {kind,mods:0,a,b,t_ns:std.perf.now_ns()},mut w,mut h)
+    }
+    true
+}
+
+priv fn grid_pixels(d:Display,slot:u64,frame:u64) -> bool {
+    if d.id.is_none() || !stage_color(d,slot,frame) {return false}
+    let x=(18+3*frame)*d.w/256
+    let i=(d.h/2*d.w+x)*4
+    d.pixels[i]>195 && d.pixels[i+1]>195 && d.pixels[i+2]>195
+}
+
+priv struct GridState {
+    cut:str
+    hash:str
+    frame:u64
+    slot:u64
+}
+
+priv fn grid_state(v:Media,slot:u64) -> GridState {
+    GridState {cut:std.json.encode(v.cut),hash:std.enc.hex_32(std.crypto.sha256(v.monitor.pixels)),frame:v.frame,slot}
+}
+
+priv fn grid_capture(mut s:Studio,mut sh:ui.Window,g:GridState,size:u64,label:str,started:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let page=g.slot/size
+    loop {
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+        let v=s.media
+        let c=v.multicam
+        if !c.open || c.fault!="" || c.message!="" || v.err!="" || now_ms()>started+15000 ||
+            c.angles.len()!=5 || angle_capacity(c)!=size || c.page!=page || v.frame!=g.frame ||
+            live_camera(v)!=g.slot || v.playing || !v.sound.muted {return false}
+        if !v.busy && !v.need && v.queued.is_none() && !c.pending && angle_current(v) &&
+            c.sent_frame==g.frame && v.seen==g.frame {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:3_000_000})
+    }
+    let ready=now_ms()-started
+    if std.json.encode(s.media.cut)!=g.cut || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=g.hash ||
+        !grid_pixels(s.media.monitor,g.slot,g.frame) {return false}
+    let visible:Vec<u64>=[]
+    for i in 0..5u64 {
+        let a=s.media.multicam.angles[i]
+        if a.path!=s.media.cut.cameras[i] || a.shift!=0 || angle_visible(s.media.multicam,i)!=(i/size==page) {return false}
+        if i/size==page {
+            if !a.ready || a.shown!=g.frame || a.fault!="" || a.duration!=72 ||
+                a.plate.w!=640 || a.plate.h!=360 || !grid_pixels(a.plate,i,g.frame) {return false}
+            visible.push(i+1)
+        } else if !a.plate.id.is_none() {return false}
+    }
+    let prefix=angle_root(s.media.multicam)
+    let .Ok(q)=try std.json.decode<AngleRequest>(read_local("$prefix.json")) else {return false}
+    let .Ok(r)=try std.json.decode<AngleReply>(read_local("$prefix.reply")) else {return false}
+    if q.seq!=s.media.multicam.seq || r.seq!=q.seq || r.error!="" || q.paths.len()!=visible.len() ||
+        q.frames.len()!=visible.len() || angle_count(s.media.multicam)!=visible.len() {return false}
+    for i in 0..visible.len() {
+        if q.paths[i]!=s.media.cut.cameras[visible[i]-1] || q.frames[i]!=g.frame {return false}
+    }
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    let hits:Vec<u64>=[]
+    for cell in m.cells {if cell.action=="media-cam-cut" {hits.push(cell.arg+1)}}
+    if hits!=visible || !sh.screenshot(".runtime/grid-$label.png") {return false}
+    std.sys.Stdio.eprintln("$label · f${g.frame} camera ${g.slot+1} · capacity $size page $page · tiles ${std.json.encode(visible)} · seq ${q.seq} ready ${ready}ms · revision ${s.media.cut.revision}")
+    true
+}
+
+priv fn grid_resize(mut s:Studio,mut sh:ui.Window,g:GridState,size:u64,label:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let old=s.media.multicam.version
+    let start=now_ms()
+    grid_press(mut s,mut sh,"media-cam-grid",size) && s.media.multicam.version>old &&
+        grid_capture(mut s,mut sh,g,size,label,start)
+}
+
+priv fn grid_run(mut s:Studio,mut sh:ui.Window,saved:str,paths:Vec<str>,fourth:u64) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.cut.cameras!=paths || !s.media.cut.banked ||
+        s.media.frames!=72 || s.media.cut.clips.len()!=7 || !bank_wait(mut s,mut sh,"media-scrub",36) {return 10}
+    let fifth=grid_state(s.media,4)
+    if !bank_wait(mut s,mut sh,"media-cam-open") {return 11}
+    if s.media.multicam.page!=1 && !grid_press(mut s,mut sh,"media-cam-page",1) {return 12}
+    if !grid_capture(mut s,mut sh,fifth,4,"initial",now_ms()) {return 13}
+    if !grid_resize(mut s,mut sh,fifth,2,"two") {return 14}
+    if !grid_resize(mut s,mut sh,fifth,1,"one") {return 15}
+    if !grid_resize(mut s,mut sh,fifth,4,"four") {return 16}
+    if !bank_wait(mut s,mut sh,"media-cam-close") || s.media.multicam.open {return 17}
+    let local=now_ms()
+    if !select_command(mut s,mut sh,"Show 2 camera tiles",false) || !s.media.multicam.open ||
+        !grid_capture(mut s,mut sh,fifth,2,"local",local) {return 18}
+    if !grid_resize(mut s,mut sh,fifth,4,"restored") {return 19}
+    if !bank_wait(mut s,mut sh,"media-scrub",fourth) || std.json.encode(s.media.cut)!=fifth.cut {return 20}
+    let g=grid_state(s.media,3)
+    let start=now_ms()
+    if s.media.multicam.page!=0 && !grid_press(mut s,mut sh,"media-cam-page",0) {return 21}
+    if !grid_capture(mut s,mut sh,g,4,"all",start) {return 22}
+    if !grid_resize(mut s,mut sh,g,2,"pair") {return 23}
+    if !grid_resize(mut s,mut sh,g,1,"solo") {return 24}
+    if !grid_resize(mut s,mut sh,g,4,"return") {return 25}
+    // Leave the two-up request outstanding while the user chooses one-up.
+    // Its reply must never mark any camera ready on the replacement page.
+    if !grid_press(mut s,mut sh,"media-cam-grid",2) {return 26}
+    multicam_tick(mut s,mut sh)
+    if !s.media.multicam.pending || !angle_current(s.media) || s.media.multicam.sent_capacity!=2 {return 27}
+    let old=s.media.multicam.seq
+    let since=now_ms()
+    if !grid_press(mut s,mut sh,"media-cam-grid",1) || angle_current(s.media) ||
+        !s.media.multicam.pending || s.media.multicam.page!=3 {return 28}
+    while s.media.multicam.seq==old {
+        if !s.media.multicam.pending || now_ms()>since+15000 {return 29}
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+        for a in s.media.multicam.angles {if a.ready {return 33}}
+        std.sys.Clock.sleep(std.time.Duration {ns:3_000_000})
+    }
+    if !s.media.multicam.pending || s.media.multicam.seq!=old+1 ||
+        !grid_capture(mut s,mut sh,g,1,"stale",since) {return 34}
+    std.sys.Stdio.eprintln("PASS · ignored superseded two-camera reply $old before accepting ${old+1}")
+    0
+}
+
+pub fn grid_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let saved=read_local(".runtime/stage-cut").trim()
+    if !saved.starts_with("exports/media-") || !saved.ends_with(".json") || saved.contains("..") {return 3}
+    let raw=read_local(saved)
+    let frames:Vec<u64>=[]
+    for line in read_local(".runtime/stage-decisions").lines() {frames.push(std.num.parse_u64(line) ?? 0)}
+    if raw=="" || !stage_switches(frames) {return 4}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 5}
+        let digest=std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        if hashes.contains(digest) {return 6}
+        paths.push(move path)
+        hashes.push(move digest)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Camera grid",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 7}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 8}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=grid_run(mut s,mut sh,saved,paths,frames[2])
+    if code!=0 {
+        std.sys.Stdio.eprintln("Grid step $code · frame ${s.media.frame} · page ${s.media.multicam.page} · ${s.media.err} ${s.media.multicam.message} ${s.media.director.answer}")
+        return code
+    }
+    if read_local(saved)!=raw {return 30}
+    for i in 0..5u64 {
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 31}
+        if std.enc.hex_32(std.crypto.sha256(bytes.view_of()))!=hashes[i] {return 32}
+    }
+    std.sys.Stdio.eprintln("PASS · unchanged project receipt, program pixels, saved edit and five original camera files")
+    0
+}

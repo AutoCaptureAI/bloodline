@@ -1,0 +1,5 @@
+namespace studio
+
+// The source distribution has no paired helper or authorized executable.
+priv const DESK_ROOT:str=""
+priv const DESK_IMAGE:str=""

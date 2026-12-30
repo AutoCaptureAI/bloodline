@@ -1,0 +1,79 @@
+namespace mediakit
+
+test "a large inset or offset is not full canvas for layered ProRes" {
+    assert canvas_fill(std.json.Cursor.new("{}"),256,144)?
+    assert canvas_fill(std.json.Cursor.new("{\"rect\":[0,0,256,144]}"),256,144)?
+    for rect in ["[0,0,255,144]","[1,0,256,144]","[0,1,256,144]","[0,0,256,143]"] {
+        let row=std.json.Cursor.new("{\"rect\":$rect}")
+        assert position_of(row,256,144)?==4 && !canvas_fill(row,256,144)?
+    }
+}
+
+test "routed marks preserve unrelated clips and map every destination frame including source overlap" {
+    let v=smart_fixture()?
+    v.info.clips[1].audio=true
+    v.info.clips[1].gain=92
+    v.info.full_locks=[0,4]
+    for op in ["mark-insert","mark-overwrite"] {
+        let insert=op=="mark-insert"
+        for mode in 0..5u64 {
+            let picture=mode<3
+            let sound=mode!=0
+            let link=mode==2 || mode==4
+            for frame in 0..28u64 {
+                let j=Job {op:op.clone(),route_picture:if picture {5} else {0},route_sound:if sound {2} else {0},
+                    value:if link {2} else {0},..smart_job(frame)}
+                let plan=smart_plan(v.info,j)?
+                assert plan.focus==frame && plan.frames==v.info.frames
+                let after=MediaCut {frame,clips:plan.clips.clone(),..v.info.clone()}
+                pack_timeline(mut after)?
+                verify_smart_insert(v.info,after,j)?
+                for lane in [0u64,2,4,5] {
+                    for f in 0..30u64 {
+                        let affected=(picture && lane==5) || (sound && lane==2)
+                        if affected && f>=frame && f<frame+3 {
+                            let .Some(row)=selected(after,lane,f) else {assert false;return}
+                            assert row.frames==3 && row.at==frame
+                            if lane==5 {assert row.video && row.gain==0 && row.offset==22 && row.path=="/b.mov"}
+                            else {
+                                assert row.audio && !row.video && row.offset==if link {32} else {22}
+                                assert row.gain==if link {80} else {92}
+                            }
+                        } else {
+                            let src=if affected && insert && f>=frame+3 {f-3} else {f}
+                            assert marked_match(v.info,after,src,f,lane,lane)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "routed edits fail closed on stale and mixed requests, missing audio, locks, wrong lanes and overflow" {
+    let v=smart_fixture()?
+    let j=Job {op:"mark-insert",route_picture:5,route_sound:2,..smart_job(13)}
+    let wire=std.json.decode<Job>(std.json.encode(j))?
+    assert wire.route_picture==5 && wire.route_sound==2
+    for bad in [Job {op:"smart-insert",..j.clone()},Job {op:"mark-above",..j.clone()},
+        Job {op:"split",..j.clone()},Job {op:"seek",..j.clone()},Job {route_picture:2,..j.clone()},
+        Job {route_picture:4,..j.clone()},Job {route_sound:5,route_picture:3,..j.clone()},
+        Job {route_sound:0,..j.clone()},Job {route_picture:65536,..j.clone()},Job {route_sound:65536,..j.clone()},
+        Job {clip_id:"a",..j.clone()},Job {value:4,..j.clone()},Job {value:0,..j.clone()},
+        Job {revision:6,..j.clone()},Job {frame:28,..j.clone()},Job {group_slide:true,..j.clone()},
+        Job {route_sound:4,..j.clone()}] {
+        assert (try smart_insert(v,bad)).is_err()
+    }
+    for mode in [TrackLocks {position:[2]},TrackLocks {full:[5]}] {
+        install_locks(mut v.info,mode)
+        assert (try smart_insert(v,j)).is_err()
+    }
+    install_locks(mut v.info,TrackLocks {full:[0,2]})
+    let empty=Job {route_picture:65535,route_sound:6,..j.clone()}
+    let plan=smart_plan(v.info,empty)?
+    assert plan.clips.len()==v.info.clips.len()+2
+    v.info.clips[3].gain=0
+    assert (try smart_insert(v,empty)).is_err()
+    let legacy=std.json.decode<Job>(r#"{"op":"mark-overwrite"}"#)?
+    assert !routed(legacy)
+}

@@ -1,0 +1,149 @@
+namespace studio
+
+priv fn lock_test_session(mode:u64,layer:u64) -> Studio {
+    let s=precision_session()
+    s.media.busy=false
+    s.media.layer=layer
+    if mode==1 {s.media.cut.position_locks=[layer]}
+    if mode==2 {s.media.cut.full_locks=[layer]}
+    move s
+}
+
+test "manual U and reviewed Local track locks produce the same revision scoped request including upper gaps" {
+    provide {std.sys.MemFs,ui.WindowHost,SoundHost,std.sys.Process.Test} {
+        let path=".runtime/media-7/request"
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let sh=ui.Window.headless(.Dark)
+        let mouse=Mouse {}
+        assert media_shortcut(117,false,false)=="media-track-lock"
+        for layer in [0u64,3] {
+            for mode in 0..3u64 {
+                let s=lock_test_session(mode,layer)
+                if layer==3 {s.media.frame=2}
+                let local=s.clone()
+                let original=std.json.encode(s.media.cut)
+                let word=match mode {0=>"Lock position",1=>"Lock track",_=>"Unlock track"}
+                key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:117,b:0,mods:0,t_ns:17})
+                assert s.media.busy && s.media.seq==10 && std.json.encode(s.media.cut)==original
+                let raw=read_local(path)
+                let j=std.json.decode<MediaJob>(raw)?
+                assert j.op=="track-lock" && j.layer==layer && j.frame==s.media.frame && j.value==(mode+1)%3
+                assert j.revision==5 && j.path=="" && j.clip_id=="" && j.slip_ids.is_empty() && j.ripple_hold.is_empty()
+                std.sys.Fs.remove(path)?
+                local_selection(mut local,word)
+                assert local.media.director.review && !local.media.director.error && !local.media.busy
+                assert local.media.director.description.contains("L$layer") && !std.sys.Fs.exists(path)?
+                direction_commit(mut local)
+                assert local.media_job.submitting && local.media.busy && read_local(path)==raw
+                assert std.json.encode(local.media.cut)==original
+                std.sys.Fs.remove(path)?
+            }
+        }
+    }
+}
+
+test "remote proposals cannot change locks, stale reviews cannot retarget, and duplicate settings never dispatch" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=lock_test_session(2,3)
+        let .Some(unlock)=cut_local("Unlock track",s.media) else {assert false;return}
+        let raw=std.json.encode(unlock)
+        assert cut_contract(unlock) && cut_parse(raw).is_none()
+        s.remote=true
+        s.media.director.open=true
+        s.media_job=direction_snapshot(s)
+        direction_receive(mut s,"OK $raw")
+        assert s.media.director.error && !s.media.director.review
+        s.media.director.prompt="Unlock track"
+        direction_request(mut s)
+        assert s.media.director.error && s.media.director.answer.contains("Nothing sent")
+        assert !s.media.director.pending && !s.media.busy && s.media.seq==9
+        s.remote=false
+        for i in 0..5u64 {
+            let local=s.clone()
+            local_selection(mut local,"Unlock track")
+            assert local.media.director.review
+            if i==0 {local.media.layer=0}
+            if i==1 {local.media.frame+=1}
+            if i==2 {local.media.cut.revision+=1}
+            if i==3 {local.media.cut.full_locks.clear()}
+            if i==4 {local.remote=true}
+            direction_commit(mut local)
+            assert local.media.director.error && !local.media.busy && local.media.seq==9 && local.media.queued.is_none()
+        }
+        for p in [CutProposal {op:"track-lock",layer:3,frame:15,value:2},
+            CutProposal {op:"track-lock",layer:0,frame:15,value:1},
+            CutProposal {op:"track-lock",layer:3,frame:15,value:3},
+            CutProposal {op:"track-lock",layer:3,frame:14,value:0}] {
+            assert cut_apply(mut s,p)!="" && !s.media.busy && s.media.seq==9
+        }
+        assert media_catalog(s.media,"locks").len()==3
+        for word in ["unlock track 3","lock position on layer 0","unlock track then slide +1","lock track and save"] {
+            assert cut_local(word,s.media).is_none()
+        }
+    }
+}
+
+test "position locks allow fixed time content, full locks protect linked sound, solo trims respect the actual target" {
+    provide {std.sys.MemFs} {
+        for layer in [0u64,3] {
+            for mode in [1u64,2] {
+                let v=boundary_fixture()
+                if mode==1 {v.cut.position_locks=[layer]} else {v.cut.full_locks=[layer]}
+                for op in ["roll","slide","shuttle","slip","solo-slip","solo-roll","solo-slide"] {
+                    let p=CutProposal {op:op.clone(),frame:15,value:1}
+                    let allowed=(op.starts_with("solo-") && layer==3) || (mode==1 && op.ends_with("slip"))
+                    let issue=cut_warning(v,p)
+                    assert issue.is_empty()==allowed
+                    if !allowed {assert issue.contains("L$layer")}
+                }
+                let gain=CutProposal {op:"gain",layer:3,frame:15,value:50}
+                assert cut_warning(v,gain).is_empty()==(mode==1 || layer==0)
+                assert cut_warning(v,CutProposal {op:"undo",frame:15}).is_empty()
+                assert cut_warning(v,CutProposal {op:"seek",frame:2}).is_empty()
+                assert track_job_warning(v,MediaJob {seq:4,op:"source-log",layer,frame:15})==""
+                assert track_job_warning(v,MediaJob {seq:4,op:"mark-above",layer:0,frame:15})==""
+                assert track_job_warning(v,MediaJob {seq:4,op:"position",layer,frame:15}).is_empty()==(mode==1)
+            }
+        }
+        let s=group_slide_session()
+        s.media.busy=true
+        s.media.op="seek"
+        s.media.cut.position_locks=[4u64]
+        precision_action(mut s,"media-precision-slide",1)
+        assert s.media.queued.is_none()
+        precision_action(mut s,"media-precision-slip",1)
+        let .Some(j)=s.media.queued else {assert false;return}
+        assert j.op=="slip" && j.value==4 && j.slip_ids==s.media.slip_ids
+    }
+}
+
+test "locked lanes retain scrub targets but lose move and trim handles including stale hit cells" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=lock_test_session(1,0)
+        let m=Mouse {}
+        let r=rr(120.0,0.0,600.0,39.0)
+        media_lane(s.media,mut sh,mut m,r,0)
+        let found=false
+        let lock=false
+        for cell in m.cells {
+            if cell.action=="media-scrub" {found=true}
+            if cell.action=="media-track-lock" {lock=true}
+            assert cell.action!="media-move" && !cell.action.starts_with("media-edge")
+        }
+        assert found && lock
+        for op in ["media-move","media-edge-in","media-edge-out"] {
+            let stale=Mouse {time_rail:r,cells:[Cell {action:op.clone(),arg:1,r}]}
+            assert media_trim_event(mut s,mut stale,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:2400,b:160,mods:0,t_ns:10})
+            assert !s.media.trim.active && stale.drag==""
+        }
+        s.media.busy=true
+        s.media.op="seek"
+        media_nudge(mut s,true)
+        assert s.media.queued.is_none()
+        s.media.cut.full_locks=[3u64]
+        s.media.layer=3
+        media_submit(mut s,"gain",0)
+        assert s.media.queued.is_none() && s.media.seq==9 && s.media.err==""
+    }
+}

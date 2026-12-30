@@ -1,0 +1,137 @@
+namespace studio
+
+priv fn packed_ring(count:u64,spare:u64) -> FootageCache {
+    let c=reserve_fixture()
+    c.items.clear()
+    for n in 0..count {
+        c.items.push(FootageFrame {at:n,rgba:[(n%256).to_u8()],prefetched:n<spare})
+    }
+    c.bytes=c.items.len()*PLAY_BYTES
+    move c
+}
+
+test "packed AC ring reclaims only unused predictions and always preserves its foreground reserve" {
+    for used in 250..259u64 {
+        let c=packed_ring(used,100)
+        assert play_room(c,258)==0
+        let released=play_reclaim(mut c,1620,258)
+        assert released==24 && c.items.len()==used-24 && c.bytes==c.items.len()*PLAY_BYTES
+        assert forecast_contains(c,0) && forecast_contains(c,78)
+        let pending=play_buffer(c,1620,24,258,true)
+        assert pending.len()==258-used+16 && pending[0]==1621
+        for n in pending {c.items.push(FootageFrame {at:n,rgba:[],prefetched:true})}
+        assert c.items.len()==250
+        for n in 100..used {assert forecast_contains(c,n)}
+    }
+    let c=packed_ring(258,9)
+    assert play_reclaim(mut c,1620,258)==0 && c.items.len()==258
+    let low=packed_ring(258,100)
+    assert play_reclaim(mut low,1620,258,4)==12 && play_room(low,258)==4
+}
+
+test "one missing frame never discards an entire idle batch" {
+    let c=packed_ring(250,100)
+    for i in 1..97u64 {
+        if i!=2 {c.items[99+i].at=1620+i}
+    }
+    assert buffer_depth(c,1620)==1
+    assert play_reclaim(mut c,1620,258)==1
+    assert play_buffer(c,1620,24,258,true)==[1622u64]
+    assert c.items.len()==249 && c.bytes==249*PLAY_BYTES
+}
+
+test "a single gap repays excess speculation and foreground reserve together" {
+    for used in [246u64,258] {
+        let c=packed_ring(used,133)
+        for i in 1..97u64 {
+            if i!=2 {c.items[149+i].at=1620+i}
+        }
+        assert play_room(c,258)==0 && buffer_depth(c,1620)==1
+        let released=if used==246 {5u64} else {9u64}
+        assert play_reclaim(mut c,1620,258)==released
+        assert play_room(c,258)==1 && c.items.len()==used-released
+        assert play_pending(c)==133-released && c.bytes==c.items.len()*PLAY_BYTES
+        assert forecast_contains(c,0) && forecast_contains(c,78)
+        assert play_buffer(c,1620,24,258,true)==[1622u64]
+        c.items.push(FootageFrame {at:1622,rgba:[],prefetched:true})
+        c.bytes+=PLAY_BYTES
+        assert buffer_depth(c,1620)==96 && play_pending(c)<=129 && c.items.len()<=250
+        assert play_reclaim(mut c,1620,258)==0
+    }
+}
+
+test "speculative overage cannot spend a whole batch without buying a frame" {
+    let c=packed_ring(250,153)
+    assert play_reclaim(mut c,1620,258)==0
+    assert c.items.len()==250 && play_pending(c)==153 && c.bytes==250*PLAY_BYTES
+    let low=packed_ring(250,133)
+    assert play_reclaim(mut low,1620,258,4)==8
+    assert play_room(low,258)==4 && play_pending(low)==125
+}
+
+test "bounded presence scan survives 2256 shuffled seeks, bit boundaries, gaps and invalidation" {
+    let c=packed_ring(258,0)
+    for n in 0..c.items.len() {c.items[n].at=(n*37+77)%2256}
+    for origin in 0..2256u64 {
+        let bits=play_window(c,origin)
+        assert !play_has(bits,0) && !play_has(bits,97)
+        let count=0u64
+        for i in 1..97u64 {
+            let at=origin+i
+            let expected=at<2256 && forecast_contains(c,at)
+            assert play_has(bits,i)==expected
+            if expected && count+1==i {count+=1}
+        }
+        assert buffer_depth(c,origin)==count
+    }
+    c.blocked=true
+    assert buffer_depth(c,0)==0 && play_buffer(c,0,24,258,true).is_empty()
+}
+
+test "a full ring can settle for idle reclamation but cannot dispatch under pressure or stale stamps" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        for fault in 0..6u64 {
+            let s=play_buffer_fixture()
+            s.shared.footage=packed_ring(258,100)
+            let t=now_ms()
+            s.shared.sample_at=t+700
+            s.shared.load.ram_mib=5000
+            s.shared.load.disk_mib=5000
+            s.shared.load.threads=12
+            s.shared.load.cpu_percent=37
+            if fault==1 {s.shared.load.battery=true}
+            if fault==2 {s.shared.load.ram_mib=4000}
+            if fault==3 {s.shared.load.thermal=1}
+            if fault==4 {s.media.sound.active=true}
+            if fault==5 {s.shared.cancel=true}
+            assert forecast_capacity(s.shared,PLAY_BYTES,t)==0
+            forecast_tick(mut s,Mouse {},jobs)
+            assert jobs.len()==0 && s.shared.footage.items.len()==258
+            if fault==0 {
+                assert s.shared.forecast.media==s.media.id && s.shared.forecast.after>=t+200
+                s.shared.forecast.after=t
+                forecast_tick(mut s,Mouse {},jobs)
+                assert s.shared.footage.blocked && jobs.len()==0
+            } else {assert s.shared.forecast.media==0}
+        }
+        jobs.close()
+    }
+}
+
+test "record clock distinguishes omitted and late draws and rejects changed monitor bytes" {
+    let table=ClockTable {}
+    let pic=Vec.filled<u8>(PLAY_BYTES,17u8)
+    let hash=dispatch.digest(pic.view_of())
+    for i in 0..CLOCK_COUNT {table.manual.push(hash.clone())}
+    let b=CLOCK_FIRST
+    let frames:Vec<ClockFrame>=[
+        ClockFrame {n:b+1,target:b+2,elapsed:clock_deadline(b,b+2)+1,frame:pic.clone()},
+        ClockFrame {n:b+3,target:b+3,elapsed:clock_deadline(b,b+3),frame:move pic}
+    ]
+    assert clock_audit(mut table,"synthetic",frames,2,0,0,3)
+    assert table.summary.contains("synthetic,$CLOCK_COUNT,2,${CLOCK_COUNT-2},1,2,0,0,3,2,")
+    frames[1].frame[37]=11u8
+    assert !clock_audit(mut table,"synthetic",frames,2,0,0,3)
+}

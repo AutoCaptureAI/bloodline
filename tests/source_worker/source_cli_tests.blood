@@ -1,0 +1,147 @@
+namespace mediakit
+
+priv fn source_test_job(dir:str,j:Job,expected:str)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    let start=std.sys.Clock.now()
+    std.sys.Fs.write_atomic("$dir/request",std.json.encode(j))?
+    while std.sys.Clock.now()-start<10_000_000_000 {
+        let status=portable_read("$dir/reply") ?? ""
+        if status.starts_with("${j.seq}\n") {
+            std.sys.Stdio.eprintln("${j.seq} · ${j.op} · ${status.lines()[1]} · ${(std.sys.Clock.now()-start)/1000} us")
+            if status=="${j.seq}\n$expected" || (expected=="ERROR" && status.starts_with("${j.seq}\nERROR ")) {return}
+            fail std.sys.io(.Invalid,status)
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:1_000_000})
+    }
+    fail std.sys.io(.Invalid,"Worker timeout")
+}
+
+priv fn source_test_tick(path:str,src:u64) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,256*144*4)?
+    assert data.len()==256*144*4
+    let left=16+src*3
+    for x in 0..256u64 {
+        let i=(72*256+x)*4
+        let b=data.view_of()
+        assert (b[i]>193 && b[i+1]>193 && b[i+2]>193)==(x>=left && x<left+5)
+    }
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn source_active_dir(dir:str) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let found=""
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind!=.Dir {continue}
+        assert found==""
+        found=entry.name.clone()
+    }
+    move found
+}
+
+priv fn source_released(dir:str,reason:str) -> u64
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    let start=std.sys.Clock.now()
+    while std.sys.Clock.now()-start<4_000_000_000 {
+        if source_active_dir(dir)?=="" {
+            let ms=(std.sys.Clock.now()-start)/1_000_000
+            std.sys.Stdio.eprintln("Released private decoder directory · $reason · ${ms}ms")
+            return ms
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:5_000_000})
+    }
+    fail std.sys.io(.Invalid,"Source decoder never released")
+}
+
+test "source and record decoder requests remain isolated" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_SOURCE_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("source-monitor.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","mediakit"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        let dir=".runtime/media-653"
+        std.sys.Fs.make_dir_all(dir)?
+        let raw=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov"},"clips":[
+            {"id":"A","src":"src1","track":0,"at":0,"in":4,"duration":16},
+            {"id":"B","src":"src1","track":0,"at":16,"in":28,"duration":32},
+            {"id":"top","src":"src1","track":2,"at":12,"in":0,"duration":32,"audio":false}
+        ]}"#
+        std.sys.Fs.write_atomic("clock.json",raw)?
+        std.sys.Fs.write_atomic("$dir/source",std.sys.Fs.resolve("clock.json")?)?
+        std.sys.Fs.write_atomic("$dir/proof","source")?
+        let cmd=std.sys.command(std.sys.Fs.resolve("mediakit")?)
+        cmd.args=["653"]
+        let proc=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer std.sys.IoChild.abort(move proc)
+        source_test_job(dir,Job {op:"open",seq:1},"READY")?
+        source_test_job(dir,Job {op:"track-lock",seq:2,revision:1,value:2,frame:6},"READY")?
+        source_test_job(dir,Job {op:"seek",seq:3,revision:2,frame:18},"FRAME 18")?
+        let composite=source_test_tick("$dir/frame.bgra",6)?
+        let project=portable_read("$dir/cut-2.json")?
+        let plan=portable_read("$dir/plan-2.json")?
+        let receipt=portable_read("$dir/current-2")?
+        let recovery=portable_read(".runtime/media-proof-last.json")?
+        let j=Job {op:"source-view",revision:2,clip_id:"B",rate:24,scale:1,frame:18}
+        let seq=3u64
+        let first=""
+        let slot=""
+        for f in [18u64,19,37,16,47,18] {
+            seq+=1
+            let actual=f+12
+            source_test_job(dir,Job {frame:f,seq,..j.clone()},"SOURCE $f $actual")?
+            let stamp=source_test_tick("$dir/source.bgra",actual)?
+            assert source_test_tick("$dir/frame.bgra",6)?==composite && stamp!=composite
+            if seq==4 {first=stamp.clone();slot=source_active_dir(dir)?}
+            assert slot!="" && source_active_dir(dir)?==slot
+            if seq==9 {assert stamp==first}
+        }
+        source_test_job(dir,Job {frame:15,seq:10,clip_id:"A",..j.clone()},"SOURCE 15 19")?
+        assert source_active_dir(dir)?!="" && source_active_dir(dir)?!=slot
+        let last=source_test_tick("$dir/source.bgra",19)?
+        for bad in [Job {seq:11,revision:1,..j.clone()},Job {seq:12,layer:2,..j.clone()},
+            Job {seq:13,clip_id:"A",..j.clone()},Job {seq:14,rate:25,..j.clone()},
+            Job {seq:15,frame:48,..j.clone()},Job {seq:16,path:"Reference.mov",..j.clone()},
+            Job {seq:17,route_picture:1,..j.clone()}] {
+            source_test_job(dir,bad,"ERROR")?
+            assert source_test_tick("$dir/source.bgra",19)?==last
+        }
+        assert source_test_tick("$dir/frame.bgra",6)?==composite
+        assert portable_read("$dir/cut-2.json")?==project && portable_read("$dir/plan-2.json")?==plan
+        assert portable_read("$dir/current-2")?==receipt && portable_read(".runtime/media-proof-last.json")?==recovery
+        std.sys.Fs.rename("$dir/source.bgra","$dir/last.bgra")?
+        std.sys.Fs.symlink("frame.bgra","$dir/source.bgra")?
+        source_test_job(dir,Job {seq:18,..j.clone()},"ERROR")?
+        assert source_test_tick("$dir/frame.bgra",6)?==composite && std.sys.Fs.lstat("$dir/source.bgra")?.kind==.Symlink
+        std.sys.Fs.remove("$dir/source.bgra")?
+        std.sys.Fs.write_atomic("$dir/cut-2.json",project.replace("\"B\"","\"bad\""))?
+        source_test_job(dir,Job {seq:19,..j.clone()},"ERROR")?
+        std.sys.Fs.write_atomic("$dir/cut-2.json",project)?
+        source_test_job(dir,Job {seq:20,..j.clone()},"SOURCE 18 30")?
+        assert source_test_tick("$dir/source.bgra",30)?==first
+        assert source_active_dir(dir)?!=""
+        std.sys.Fs.write_atomic("$dir/source-close","20")?
+        assert source_released(dir,"close")?<1200
+        source_test_job(dir,Job {seq:21,..j.clone()},"SOURCE 18 30")?
+        assert source_active_dir(dir)?!=""
+        assert source_released(dir,"idle")?>=1000
+        source_test_job(dir,Job {seq:22,..j.clone()},"SOURCE 18 30")?
+        assert source_active_dir(dir)?!=""
+        source_test_job(dir,Job {op:"seek",seq:23,revision:2,frame:45},"FRAME 45")?
+        assert source_active_dir(dir)?==""
+        let rec=source_test_tick("$dir/frame.bgra",57)?
+        assert source_test_tick("$dir/source.bgra",30)?==first && rec!=composite
+        source_test_job(dir,Job {op:"undo",seq:24,revision:2,frame:18},"READY")?
+        let done=std.json.decode<MediaCut>(portable_read("$dir/current-24")?)?
+        assert !done.undo && done.redo && !has_locks(done) && done.frame==6
+        source_test_job(dir,Job {seq:25,revision:24,..j.clone()},"SOURCE 18 30")?
+        assert source_active_dir(dir)?!=""
+        std.sys.Fs.write_atomic("$dir/stop","close")?
+        assert source_released(dir,"stop")?<1200
+        assert portable_read("clock.json")?==raw
+        std.sys.Stdio.eprintln("PASS · locked source under L2, isolated record seek, stale and linked destinations, undo intact")
+    }
+}

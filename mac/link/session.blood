@@ -1,0 +1,251 @@
+namespace link
+
+// One serialized I/O lane per TLS session. Never enter these methods in a
+// render callback, UI event handler or audio service.
+priv struct Session {
+    wire:Channel
+    offer:dispatch.Hello
+    lease:dispatch.Lease
+    outstanding:str=""
+    expires:Deadline=Deadline {at:0}
+    ready_to_publish:bool=false
+}
+
+pub linear struct Link {
+    priv session:Session
+}
+
+@derive(Copy)
+pub struct Cancellation {
+    priv token:u64
+}
+
+// No path, project source or shell command is representable by this type.
+@derive(Copy)
+pub struct Request {
+    pub job:u64, revision:u64, first:u64, count:u64
+    pub attempt:u64=1, byte_limit:u64
+}
+
+// All raw data stays private until the caller has revalidated its active
+// assignment on the publication lane. There is no on-disk partial cache.
+pub struct Pending {
+    priv raw:str
+    priv receipt:str
+    priv frames:Vec<Vec<u8>>
+    priv hashes:Vec<str>
+}
+
+pub struct Verified {
+    pub receipt:str
+    pub frames:Vec<Vec<u8>>
+    pub ticket:dispatch.Ticket
+}
+
+priv fn negotiate(mut wire:Channel,h:dispatch.Hello,deadline:Deadline) -> Session
+    needs {Stream,std.sys.Clock} fails {Error} {
+    let .Some(offer)=dispatch.hello(h) else {fail .Malformed}
+    let .Some(expected)=dispatch.ready(h) else {fail .Malformed}
+    let .Some(lease)=dispatch.lease(h) else {fail .Malformed}
+    send_control(mut wire,offer,deadline)?
+    if control(mut wire,deadline,false,wait_for_reply)?!=expected {fail .Rejected}
+    Session {wire:wire,offer:h.clone(),lease:move lease}
+}
+
+/// Populate the approved offer with both independently checked pins and
+/// fresh OS randomness. No session can be resumed or created from a file.
+pub fn open(p:Pair,limits:dispatch.Hello,timeout_ms:u64=5000) -> Link
+    needs {MacTLS,std.sys.Clock} fails {Error} {
+    if !APPROVED_BUILD || MacTLS.enabled()!=1 {fail .Disabled}
+    if timeout_ms>10000 {fail .Bounds}
+    let deadline=after(timeout_ms)?
+    let (local,remote)=verify(p)?
+    if limits.client!=p.client || limits.peer!=p.peer || !limits.session.is_empty() {fail .BadPin}
+    // Check all capability and budget fields before touching the OS connector.
+    // A non-identity placeholder is only ever passed to the local validator.
+    let check=limits.clone()
+    check.session=dispatch.digest("local-only capability validation")
+    if dispatch.hello(check).is_none() {fail .Malformed}
+    let nonce:[u8;32]=[0;32]
+    let token=MacTLS.connect(local,remote,p.port,p.client_der.view_of(),p.client_der.len(),
+        p.peer_der.view_of(),p.peer_der.len(),remaining(deadline)?,mut nonce)
+    if token==0 {fail .Unavailable}
+    errdefer {let _=MacTLS.stop(token)}
+    let h=limits.clone()
+    h.session=std.enc.hex_32(nonce)
+    let wire=Channel {token}
+    provide {PlatformStream} {
+        let session=negotiate(mut wire,h,deadline)?
+        Link {session:move session}
+    }
+}
+
+/// Safe to give this value to the cancellation lane. It cannot submit jobs
+/// or close the next session after a reconnect.
+pub fn Link.cancellation(c:Link) -> Cancellation {Cancellation {token:c.session.wire.token}}
+
+pub fn Cancellation.interrupt(x:Cancellation) needs {MacTLS} {
+    let _=MacTLS.stop(x.token)
+}
+
+pub fn Link.close(move c:Link) needs {MacTLS} {
+    let Link {session}=move c
+    let _=MacTLS.stop(session.wire.token)
+}
+
+pub fn Link.offer(c:Link) -> dispatch.Hello {c.session.offer.clone()}
+
+priv fn invalidate(mut s:Session) needs {Stream} {
+    s.lease.close()
+    s.outstanding=""
+    s.ready_to_publish=false
+    Stream.stop(s.wire.token)
+}
+
+priv fn status(raw:str,kind:str) -> str fails {Error} {
+    let .Some(msg)=dispatch.control(raw,kind) else {fail .Malformed}
+    move msg
+}
+
+priv fn submit(mut s:Session,base:str,snapshot:str,r:Request,stopped:()->bool) -> str
+    needs {Stream,std.sys.Clock} fails {Error} {
+    if !s.outstanding.is_empty() || s.lease.state()==.Closed {fail .Stale}
+    if r.count==0 || r.count>s.offer.max_frames || r.byte_limit>88473600 ||
+        r.count*s.offer.width*s.offer.width*9/4>r.byte_limit {fail .Bounds}
+    s.expires=after(s.offer.wall_ms)?
+    let t=dispatch.Ticket {session:s.offer.session.clone(),peer:s.offer.peer.clone(),
+        job:r.job,revision:r.revision,attempt:r.attempt,first:r.first,count:r.count,
+        width:s.offer.width,build:s.offer.build.clone(),dependencies:s.offer.dependencies.clone(),
+        backend:"wgpu-vulkan"}
+    let .Some(raw)=dispatch.make_request(snapshot,t) else {fail .Malformed}
+    if s.lease.admit(raw,base)!=.Start {fail .Stale}
+    if stopped() {fail .Cancelled}
+    s.outstanding=raw.clone()
+    send_control(mut s.wire,raw,s.expires)?
+    let response=control(mut s.wire,s.expires,false,stopped)?
+    if response==status(raw,"rejected")? {
+        let _=s.lease.failed(raw)
+        s.outstanding=""
+        fail .Rejected
+    }
+    if response!=status(raw,"accepted")? {fail .Malformed}
+    move raw
+}
+
+priv fn start_checked(mut s:Session,base:str,snapshot:str,r:Request,stopped:()->bool) -> str
+    needs {Stream,std.sys.Clock} fails {Error} {
+    submit(mut s,base,snapshot,r,stopped) catch {
+        Error.Rejected=>fail .Rejected
+        e=>{invalidate(mut s);fail e}
+    }
+}
+
+priv fn start(mut s:Session,base:str,snapshot:str,r:Request) -> str
+    needs {Stream,std.sys.Clock} fails {Error} {
+    start_checked(mut s,base,snapshot,r,wait_for_reply)?
+}
+
+/// The caller owns renderer parity, cut/continuity and memory admission.
+/// Keep this exact returned envelope beside the active immutable revision.
+pub fn Link.submit(mut c:Link,base:str,snapshot:str,r:Request) -> str
+    needs {MacTLS,std.sys.Clock} fails {Error} {
+    provide {PlatformStream} {start(mut c.session,base,snapshot,r)?}
+}
+
+/// The caller may interrupt a stalled acceptance or generation change.
+pub fn Link.submit_checked(mut c:Link,base:str,snapshot:str,r:Request,stopped:()->bool) -> str
+    needs {MacTLS,std.sys.Clock} fails {Error} {
+    provide {PlatformStream} {start_checked(mut c.session,base,snapshot,r,stopped)?}
+}
+
+priv fn receive(mut s:Session,expected:Vec<str>,stopped:()->bool) -> Pending
+    needs {Stream,std.sys.Clock} fails {Error} {
+    if s.ready_to_publish || s.lease.state()!=.Running {fail .Stale}
+    let raw=s.outstanding.clone()
+    let .Some(t)=dispatch.ticket(raw) else {fail .Malformed}
+    let receipt=control(mut s.wire,s.expires,true,stopped)?
+    if receipt==status(raw,"failed")? {
+        let _=s.lease.failed(raw)
+        s.outstanding=""
+        fail .Failed
+    }
+    if !dispatch.preflight(raw,receipt) {fail .Malformed}
+    if !dispatch.accept(raw,receipt,expected) {fail .Integrity}
+    let frame_bytes=t.width*t.width*9/4
+    let hashes:Vec<str>=[]
+    let frames:Vec<Vec<u8>>=[]
+    for i in 0..t.count {
+        if stopped() {fail .Cancelled}
+        let plate=std.bytes.Bytes.zeroed(frame_bytes)
+        let at=0u64
+        while at<frame_bytes {
+            let end=std.num.min(at+65536,frame_bytes)
+            read_exact(mut s.wire,mut plate.slice_mut(at,end),s.expires,stopped)?
+            at=end
+        }
+        let .Some(hash)=dispatch.frame_hash(plate.view_of(),t.width) else {fail .Integrity}
+        if hash!=expected[i] {fail .Integrity}
+        hashes.push(move hash)
+        frames.push(std.bytes.Bytes.into_vec(move plate))
+    }
+    if control(mut s.wire,s.expires,false,stopped)?!=status(raw,"end")? ||
+        !dispatch.accept(raw,receipt,hashes) {fail .Integrity}
+    if stopped() {fail .Cancelled}
+    let _=remaining(s.expires)?
+    s.ready_to_publish=true
+    Pending {raw:move raw,receipt:move receipt,frames:move frames,hashes:move hashes}
+}
+
+priv fn collect_checked(mut s:Session,expected:Vec<str>,stopped:()->bool) -> Pending
+    needs {Stream,std.sys.Clock} fails {Error} {
+    receive(mut s,expected,stopped) catch {
+        Error.Failed=>fail .Failed
+        e=>{invalidate(mut s);fail e}
+    }
+}
+
+pub fn Link.collect_checked(mut c:Link,expected:Vec<str>,stopped:()->bool) -> Pending
+    needs {MacTLS,std.sys.Clock} fails {Error} {
+    provide {PlatformStream} {
+        if expected.is_empty() {invalidate(mut c.session);fail .Integrity}
+        collect_checked(mut c.session,expected,stopped)?
+    }
+}
+
+// The active request must come from the current Mac job table. An empty
+// string means superseded. Never accept a copy of the peer's request.
+priv fn publish(mut s:Session,move p:Pending,current:str) -> Verified
+    needs {Stream,std.sys.Clock} fails {Error} {
+    errdefer invalidate(mut s)
+    let _=remaining(s.expires)?
+    if !s.ready_to_publish || p.raw!=current || s.outstanding!=current ||
+        !Stream.alive(s.wire.token) || !s.lease.commit(current,p.receipt,p.hashes) {fail .Stale}
+    let .Some(ticket)=dispatch.ticket(current) else {fail .Malformed}
+    let _=remaining(s.expires)?
+    if !Stream.alive(s.wire.token) {fail .Dropped}
+    s.outstanding=""
+    s.ready_to_publish=false
+    Verified {ticket:move ticket,receipt:move p.receipt,frames:move p.frames}
+}
+
+pub fn Link.commit(mut c:Link,move p:Pending,current:str) -> Verified
+    needs {MacTLS,std.sys.Clock} fails {Error} {
+    provide {PlatformStream} {publish(mut c.session,move p,current)?}
+}
+
+// Cooperative cancellation is only between submit and collect. A racing
+// complete message or failed acknowledgement tears down the session.
+priv fn stop(mut s:Session) needs {Stream,std.sys.Clock} fails {Error} {
+    errdefer invalidate(mut s)
+    let raw=s.outstanding.clone()
+    if s.ready_to_publish || !s.lease.cancel(raw) {fail .Stale}
+    let d=after(250)?
+    d.at=std.num.min(d.at,s.expires.at)
+    send_control(mut s.wire,status(raw,"cancel")?,d)?
+    if control(mut s.wire,d,false,wait_for_reply)?!=status(raw,"cancelled")? {fail .Malformed}
+    s.outstanding=""
+}
+
+pub fn Link.cancel(mut c:Link) needs {MacTLS,std.sys.Clock} fails {Error} {
+    provide {PlatformStream} {stop(mut c.session)?}
+}

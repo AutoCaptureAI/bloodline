@@ -1,0 +1,52 @@
+namespace studio
+
+// Resolve all distances on the transform captured at pointer-down. A small
+// frame cap keeps a compressed ruler from pulling a gesture half a shot away.
+priv struct SnapPoint {
+    frame:u64
+    distance:u64
+    label:str=""
+}
+
+priv fn snap_target(mut best:SnapPoint,raw:u64,candidate:u64,lo:u64,hi:u64,label:str) {
+    if candidate<lo || candidate>hi {return}
+    let d=std.num.max(raw,candidate)-std.num.min(raw,candidate)
+    if d<best.distance {best=SnapPoint {frame:candidate,distance:d,label:label.clone()}}
+}
+
+priv fn edit_magnet(shot:Shot,start:u64,playhead:u64,raw:u64,lo:u64,hi:u64,channel:u64,step:f32) -> SnapPoint {
+    let radius=std.num.min(6u64,(6.0/std.num.max(0.01f32,step)).to_u64())
+    let best=SnapPoint {frame:raw,distance:radius+1}
+    if playhead>=start && playhead<start+shot.frames {
+        snap_target(mut best,raw,shot.offset+playhead-start,lo,hi,"Playhead")
+    }
+    for key in shot.keys {
+        if key.param!=channel {snap_target(mut best,raw,key.frame,lo,hi,"Key")}
+    }
+    if channel<8 {
+        snap_target(mut best,raw,shot.offset,lo,hi,"In")
+        snap_target(mut best,raw,shot.offset+shot.frames-1,lo,hi,"Out")
+    }
+    best
+}
+
+priv fn ruler_magnet(p:Project,raw:u64,step:f32,first:u64,count:u64) -> SnapPoint {
+    let radius=std.num.min(3u64,(3.0/std.num.max(0.01f32,step)).to_u64())
+    let best=SnapPoint {frame:raw,distance:radius+1}
+    let at=0u64
+    for shot in p.shots {
+        snap_target(mut best,raw,at,first,first+count-1,"Cut")
+        at+=shot.frames
+    }
+    best
+}
+
+test "magnets respect trim offsets, key neighbours, screen distance and visible cuts" {
+    let shot=Shot {offset:12,frames:60,span:72,keys:[Automation {frame:36,param:2,value:100.0}]}
+    assert edit_magnet(shot,80,89,23,12,71,0,2.0).frame==21
+    assert edit_magnet(shot,80,89,35,12,71,0,2.0).frame==36
+    assert edit_magnet(shot,80,89,35,12,35,0,2.0).frame==35
+    assert edit_magnet(shot,80,89,35,12,71,0,9.0).frame==35
+    assert ruler_magnet(initial(),142,1.0,0,288).frame==144
+    assert ruler_magnet(initial(),142,1.0,0,144).frame==142
+}

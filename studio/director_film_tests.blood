@@ -1,0 +1,100 @@
+namespace studio
+
+test "Director film route requires explicit creation and a connected Studio" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        let idea="Make a new film about a moonrise."
+        assert !tool_direct(mut s,idea)
+        s.remote=true
+        s.show_media=true
+        assert !tool_direct(mut s,idea)
+        s.show_media=false
+        s.attach_frame=true
+        assert !tool_direct(mut s,idea)
+        s.attach_frame=false
+        for other in ["Make this film warmer","Create a new title for my film","Make a new film title",
+            "Make an original film score","Make a film grain effect from scratch","Create a film from my footage",
+            "Create a new film using these clips","Make a new film from the selected shot","Make the first shot longer",
+            "Can you make a new film about rain?","How do I create a new film","Make a new film?",
+            "Add a title called \"Make a new film\"","/filming this","/reviseLater","/find film","/render","/trim"] {
+            assert !tool_direct(mut s,other)
+        }
+        assert !s.show_native && s.chat.is_empty() && s.ai.id==0
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.write_text("native/FirstLight/film.blood","// starter")?
+        let original=std.json.encode(s.project)
+        for line in [idea.clone(),"Please create an original short film: a crow lands.",
+            "MAKE ME A 10-second film from scratch about the sky.","Draft a new animation of a bird.",
+            "Create a new Bloodshot film called \"🌓\"","/film\nA clockwork sun"] {
+            s.prompt=line.clone()
+            assert tool_direct(mut s,line)
+            assert s.show_native && s.native.slug=="FirstLight" && s.native.source=="// starter"
+            assert s.native.tab=="source" && s.input.starts_with("Make a new film from scratch.")
+            assert s.input.ends_with(if line.starts_with("/") {"A clockwork sun"} else {line.clone()})
+            assert s.prompt=="" && s.ai.id==0 && s.native.job.id==0 && !s.native.armed
+            assert !s.native.built && !s.native.clean && std.json.encode(s.project)==original
+            native_dispatch(mut s,"native-close")
+        }
+    }
+}
+
+test "Director film route keeps failed briefs and revises only the selected source" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),remote:true,prompt:"Keep this brief"}
+        assert tool_direct(mut s,"/film a sunrise") && !s.show_native
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.write_text("native/FirstLight/film.blood","// sample")?
+        assert tool_direct(mut s,"/revise change light") && !s.show_native
+        std.sys.Fs.make_dir_all("native/River")?
+        std.sys.write_text("native/River/film.blood","// river")?
+        native_refresh(mut s,"River")
+        s.native.job.id=15
+        assert tool_direct(mut s,"/film a sunrise") && !s.show_native
+        s.native.job.id=0
+        let big="abc"
+        for _ in 0..10 {big.push(big.clone())}
+        for invalid in ["/film","/revise  ","/film $big","/revise $big"] {
+            assert tool_direct(mut s,invalid) && !s.show_native
+        }
+        assert s.prompt=="Keep this brief" && s.native.slug=="River"
+        s.native.armed=true
+        s.native.feature="OldSelection"
+        assert tool_direct(mut s,"/revise Hold on the moon.")
+        assert s.show_native && s.input=="Hold on the moon." && s.native.slug=="River"
+        assert s.native.feature=="" && !s.native.armed && !s.native.built && s.native.job.id==0
+        assert native_source("River")=="// river" && native_source("FirstLight")=="// sample"
+        native_dispatch(mut s,"native-close")
+        std.sys.Fs.remove("native/River/film.blood")?
+        assert tool_direct(mut s,"/revise keep me") && !s.show_native
+        assert s.native.slug=="River"
+    }
+}
+
+test "Director film route in Media keeps the cut and separate Studio text intact" {
+    provide {std.sys.MemFs,std.sys.Process.Test,ui.WindowHost,SoundHost} {
+        let s=precision_session()
+        let sh=ui.Window.headless(.Dark)
+        let m=Mouse {}
+        s.remote=true
+        s.prompt="Keep this Studio message"
+        s.media.busy=false
+        s.media.director.open=true
+        let cut=std.json.encode(s.media.cut)
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.write_text("native/FirstLight/film.blood","// starter")?
+        command_draft(mut s,"/filming")
+        assert searching_commands(s.media.director)
+        command_draft(mut s,"/film A red kite")
+        assert !searching_commands(s.media.director)
+        s.media.director.attach=true
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:13,b:0,mods:0,t_ns:30})
+        assert s.show_native && s.show_media && s.input.ends_with("A red kite")
+        assert s.media.director.prompt=="" && !s.media.director.attach
+        native_dispatch(mut s,"native-close")
+        command_draft(mut s,"/revise Blue wings")
+        media_prompt_action(mut s,mut sh,"media-director-send",0)
+        assert s.show_native && s.input=="Blue wings" && s.native.job.id==0
+        assert !s.media.director.pending && s.media_job.id==0 && s.ai.id==0
+        assert s.prompt=="Keep this Studio message" && std.json.encode(s.media.cut)==cut
+    }
+}

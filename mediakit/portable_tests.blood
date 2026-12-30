@@ -1,0 +1,136 @@
+namespace mediakit
+
+test "portable save keeps siblings and descendants relative and external references absolute" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/show/Cut/media/夜")?
+        std.sys.Fs.write_atomic("/show/Cut/main.mp4","movie")?
+        std.sys.Fs.write_atomic("/show/Cut/media/夜/room tone.wav","mic")?
+        let original=saved_snapshot_fixture().replace("/Volumes/Media/Films/main.mp4","/show/Cut/main.mp4")
+            .replace("/Volumes/Media/Films/room tone.wav","/show/Cut/media/夜/room tone.wav")
+        let portable=portable_rewrite(original,"/show/Cut/final.json",.Save)?
+        assert !portable.contains("/show")
+        assert portable.contains("media/夜/room tone.wav")
+        assert portable.contains("\"main.mp4\"")
+        assert portable_open(portable,"/show/Cut/final.json")?==original
+        let external=original.replace("/show/Cut/main.mp4","/show/Cut B/main.mp4")
+        let partial=portable_rewrite(external,"/show/Cut/final.json",.Save)?
+        assert partial.contains("/show/Cut B/main.mp4")
+        assert portable_open(partial,"/show/Cut/final.json")?==external
+        std.sys.Fs.rename("/show/Cut","/show/Moved")?
+        let reopened=portable_open(portable,"/show/Moved/final.json")?
+        let cut=saved_cut(reopened)?
+        check_links(cut)?
+        assert reopened==original.replace("/show/Cut/","/show/Moved/")
+        assert cut.time.rate==24000 && cut.time.scale==1001 && cut.time.clips[1].offset==18
+    }
+}
+
+test "path rewriting preserves unrelated bytes including escaped keys and numerals" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/Cuts")?
+        std.sys.Fs.write_atomic("/Cuts/plate.mov","picture")?
+        let raw=r#"  { "m\u0065dia" : { "src1" : "./plate.mov" }, "foreign": ["./plate.mov",1.0000e+013,true] }  "#
+        let result=portable_open(raw,"/Cuts/edit.json")?
+        assert result==raw.replace(r#" : "./plate.mov""#,r#" : "/Cuts/plate.mov""#)
+        assert rejected(result)
+        for bad in [
+            r#"{"media":{"src1":"plate.mov"},"media":{}}"#
+            r#"{"media":{"src1":"plate.mov","src1":"plate.mov"}}"#
+            r#"{"media":{"src1":"plate.mov"}}{}"#
+            r#"{"media":{"one":{"type":"comp","path":"/a.json","path":"/b.json"}}}"#
+            r#"{"media":{"one":{"type":"generator","path":"plate.mov"}}}"#
+        ] {
+            assert denied_open(bad,"/Cuts/edit.json")
+        }
+    }
+}
+
+test "relative links resolve at each document directory without following symlinks" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/show/video")?
+        std.sys.Fs.write_atomic("/show/main.mp4","v")?
+        std.sys.Fs.write_atomic("/show/video/room tone.wav","a")?
+        std.sys.Fs.write_atomic("/show/video/main.mp4","v2")?
+        let child=saved_snapshot_fixture().replace("/Volumes/Media/Films/","")
+        std.sys.Fs.write_atomic("/show/video/scene.json",child)?
+        let raw=link_fixture().replace("/Volumes/Media/","")
+        let opened=portable_open(raw,"/show/main.json")?
+        assert opened==link_fixture().replace("/Volumes/Media/","/show/")
+        assert portable_rewrite(opened,"/show/main.json",.Save)?==raw
+        let saved=saved_cut(opened,true)?
+        assert saved.linked.len()==1 && saved.paths[1]=="/show/video/scene.json"
+        let nested=saved_cut(portable_open(child,saved.paths[1])?)?
+        check_links(nested)?
+        assert nested.first=="/show/video/main.mp4"
+        std.sys.Fs.symlink("video","/show/elsewhere")?
+        std.sys.Fs.symlink("main.mp4","/show/alias.mp4")?
+        for bad in ["../main.mp4","./../main.mp4","//server/share.mp4","http://example/v.mp4","a//b.mp4",
+                    "a/./main.mp4","NUL.mp4","main.mp4:stream.mp4",".runtime/view.mp4","elsewhere/main.mp4","alias.mp4"] {
+            assert denied_open(raw.replace("main.mp4",bad),"/show/main.json")
+            assert denied_open(raw.replace("main.mp4",bad),"/show/main.json","/show/video")
+        }
+    }
+}
+
+test "explicit offline recovery repairs only missing names and never overwrites originals" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/cut")?
+        std.sys.Fs.make_dir_all("/Card S")?
+        std.sys.Fs.write_atomic("/cut/main.mp4","original")?
+        std.sys.Fs.write_atomic("/Card S/main.mp4","alternate")?
+        std.sys.Fs.write_atomic("/Card S/room tone.wav","audio")?
+        let raw=saved_snapshot_fixture().replace("/Volumes/Media/Films/","")
+        std.sys.Fs.write_atomic("/cut/old.json",raw)?
+        assert denied_open(raw,"/cut/old.json")
+        let restored=portable_open(raw,"/cut/old.json","/Card S/")?
+        let cut=saved_cut(restored)?
+        check_links(cut)?
+        assert cut.first=="/cut/main.mp4" && cut.paths[1]=="/Card S/room tone.wav"
+        assert portable_read("/cut/old.json")?==raw
+        let changed=portable_rewrite(restored,"/cut/current.json",.Replace,"/Card S")?
+        assert changed==saved_snapshot_fixture().replace("/Volumes/Media/Films/","/Card S/")
+        assert denied_rewrite(changed,"/cut/current.json",.Replace,"/Card S")
+        let offline=portable_open(saved_snapshot_fixture(),"/cut/old.json","/Card S")?
+        assert offline==changed
+        let available=portable_open(restored,"/cut/old.json","/Card S")?
+        assert available==restored
+    }
+}
+
+test "batch relink refuses aliases, collisions, wrong case, missing and nonregular files" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/new")?
+        std.sys.Fs.write_atomic("/new/main.mp4","v")?
+        std.sys.Fs.write_atomic("/new/room tone.wav","a")?
+        std.sys.Fs.symlink("new","alias")?
+        let raw=saved_snapshot_fixture()
+        let doubled=raw.replace("/Volumes/Media/Films/room tone.wav","/cardB/main.mp4")
+        let different=raw.replace("main.mp4","main.MP4")
+        for bad in [doubled,different,raw.replace("main.mp4","other.mov")] {
+            assert denied_rewrite(bad,"/cut/ok.json",.Replace,"/new")
+            assert denied_open(bad,"/cut/ok.json","/new")
+        }
+        let same=raw.replace("room tone.wav","main.mp4")
+        let reuse=portable_rewrite(same,"/cut/ok.json",.Replace,"/new")?
+        assert saved_cut(reuse)?.paths[1]=="/new/main.mp4"
+        for folder in ["/alias","/new/../new","//server/share","relative",""] {
+            assert denied_rewrite(raw,"/cut/ok.json",.Replace,folder)
+        }
+        std.sys.Fs.write_atomic("/new/Main.mp4","another")?
+        assert denied_rewrite(raw,"/cut/ok.json",.Replace,"/new")
+        std.sys.Fs.remove("/new/Main.mp4")?
+        std.sys.Fs.remove("/new/main.mp4")?
+        std.sys.Fs.symlink("room tone.wav","/new/main.mp4")?
+        assert denied_rewrite(raw,"/cut/ok.json",.Replace,"/new")
+    }
+}
+
+priv fn denied_open(raw:str,path:str,folder:str="") -> bool needs {std.sys.Fs} {
+    let ok:Option<str>=try portable_open(raw,path,folder)
+    ok.is_none()
+}
+
+priv fn denied_rewrite(raw:str,path:str,intent:PathIntent,folder:str) -> bool needs {std.sys.Fs} {
+    let ok:Option<str>=try portable_rewrite(raw,path,intent,folder)
+    ok.is_none()
+}

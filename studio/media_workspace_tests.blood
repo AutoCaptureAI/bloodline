@@ -1,0 +1,325 @@
+namespace studio
+
+priv fn media_edit_fixture() -> Studio {
+    let s=Studio {project:initial(),show_media:true}
+    s.media=Media {id:5,frames:200,frame:70,seq:5,cut:MediaCut {revision:4,layer:7,frames:200,starts:[0,100],clips:[
+        MediaClip {layer:7,at:140,frames:20,audio:true},
+        MediaClip {layer:0,at:0,frames:100,video:true},
+        MediaClip {layer:0,at:100,frames:100,video:true},
+        MediaClip {layer:2,at:30,frames:100,video:true},
+        MediaClip {layer:7,at:50,frames:50,audio:true}
+    ]}}
+    media_ready(mut s.media)
+    s
+}
+
+test "media shortcuts and clip navigation respect selected layers and track gaps" {
+    let s=media_edit_fixture()
+    assert media_shortcut(63234,false,true)=="media-prev-clip"
+    assert media_shortcut(63235,false,true)=="media-next-clip"
+    assert media_shortcut(63273,false,false)=="media-head" && media_shortcut(63275,false,false)=="media-tail"
+    assert media_shortcut(105,false,false)=="media-trim-in" && media_shortcut(111,false,false)=="media-trim-out"
+    assert media_shortcut(63272,false,false)=="media-remove" && media_shortcut(127,true,false)==""
+    assert media_shortcut(109,false,false)=="media-mute"
+    assert media_jump(s.media,true)==.Some(140) && media_jump(s.media,false)==.Some(50)
+    media_seek(mut s.media,120)
+    assert media_edit_warning(s.media,"split")!="" && media_edit_warning(s.media,"remove")!=""
+    media_change_layer(mut s.media,false)
+    assert s.media.layer==2 && media_selected(s.media)==.Some(3)
+    media_change_layer(mut s.media,false)
+    assert s.media.layer==0 && media_jump(s.media,false)==.Some(100)
+    media_change_layer(mut s.media,true)
+    assert s.media.layer==2 && media_jump(s.media,true).is_none()
+}
+
+test "media zoom and scrub use one half-open frame range and follow the playhead" {
+    let s=media_edit_fixture()
+    let m=Mouse {area:rr(20.0,40.0,400.0,30.0),x:120.0}
+    assert media_at(s,m)==50
+    media_zoom(mut s.media,"media-zoom-in")
+    assert s.media.first==20 && media_span(s.media)==100
+    assert media_at(s,m)==45
+    m.x=500.0
+    assert media_at(s,m)==119
+    media_seek(mut s.media,199)
+    assert s.media.first==100 && media_at(s,m)==199
+    for _ in 0..10 {media_zoom(mut s.media,"media-zoom-in")}
+    assert media_span(s.media)==12 && s.media.first==188
+    media_seek(mut s.media,0)
+    assert s.media.first==0
+    media_zoom(mut s.media,"media-fit")
+    assert media_span(s.media)==200 && media_at(s,m)==199
+}
+
+test "media trim drags submit once on release and preserve exact inclusive out and layer" {
+    provide {std.sys.MemFs} {
+        for left in [true,false] {
+            let s=media_edit_fixture()
+            s.media.busy=true
+            s.media.op="seek"
+            let m=Mouse {time_rail:rr(0.0,0.0,1000.0,100.0)}
+            let _=hit(mut m,rr(94.0,0.0,12.0,30.0),if left {"media-edge-in"} else {"media-edge-out"},4)
+            let event=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:1600,b:160,mods:0,t_ns:0}
+            assert media_trim_event(mut s,mut m,event) && s.media.trim.active
+            event.kind=ui.engine.EV_MOVE
+            event.a=if left {2400} else {800}
+            assert media_trim_event(mut s,mut m,event)
+            assert s.media.trim.removed==10 && s.media.queued.is_none()
+            event.kind=ui.engine.EV_UP
+            assert media_trim_event(mut s,mut m,event) && !s.media.trim.active && m.drag==""
+            let .Some(j)=s.media.queued else {assert false;return}
+            assert j.seq==6 && j.layer==7
+            if left {assert j.op=="trim-in" && j.frame==60}
+            else {assert j.op=="trim-out" && j.frame==89}
+            assert !media_trim_event(mut s,mut m,event)
+        }
+    }
+}
+
+test "media trim cancellation, no movement, and stale targets leave no queued changes" {
+    provide {std.sys.MemFs} {
+        let s=media_edit_fixture()
+        let m=Mouse {time_rail:rr(0.0,0.0,1000.0,100.0)}
+        let _=hit(mut m,rr(94.0,0.0,12.0,30.0),"media-edge-in",4)
+        let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:1600,b:160,mods:0,t_ns:0}
+        assert media_trim_event(mut s,mut m,ev)
+        ev.kind=ui.engine.EV_UP
+        assert media_trim_event(mut s,mut m,ev) && s.media.seq==5
+        ev.kind=ui.engine.EV_DOWN
+        assert media_trim_event(mut s,mut m,ev)
+        ev.kind=ui.engine.EV_MOVE
+        ev.a=6400
+        assert media_trim_event(mut s,mut m,ev) && s.media.frame==99
+        ev.kind=ui.engine.EV_KEY
+        ev.a=27
+        assert media_trim_event(mut s,mut m,ev)
+        assert s.media.frame==70 && !s.media.trim.active && m.drag=="" && s.media.seq==5
+        media_select(mut s.media,0)
+        assert media_edit_warning(s.media,"remove")!=""
+        ev.kind=ui.engine.EV_DOWN
+        ev.a=1600
+        assert media_trim_event(mut s,mut m,ev) && !s.media.trim.active
+    }
+}
+
+test "media moving a clip snaps picture to edit points but leaves a soundtrack frame precise" {
+    let s=media_edit_fixture()
+    assert media_drop(s.media,1,40)==(0,false)
+    assert media_drop(s.media,1,60)==(100,false)
+    assert media_drop(s.media,2,0)==(0,false)
+    assert media_drop(s.media,4,90)==(90,false)
+    assert media_drop(s.media,4,91)==(91,true)
+    assert media_drop(s.media,3,150)==(100,false)
+    assert media_shortcut(44,false,false)=="media-earlier"
+    assert media_shortcut(46,false,false)=="media-later"
+}
+
+test "media drag queues one revision-bound move and a simple click never mutates the cut" {
+    provide {std.sys.MemFs} {
+        for index in [1u64,3,4] {
+            let s=media_edit_fixture()
+            s.media.cut.clips[index].id="motion"
+            s.media.busy=true
+            s.media.op="seek"
+            let m=Mouse {time_rail:rr(0.0,0.0,1000.0,100.0)}
+            let _=hit(mut m,rr(304.0,0.0,12.0,30.0),"media-move",index)
+            let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:4960,b:160,mods:0,t_ns:0}
+            assert media_trim_event(mut s,mut m,ev)
+            ev.kind=ui.engine.EV_UP
+            assert media_trim_event(mut s,mut m,ev)
+            assert s.media.frame==62 && s.media.queued.is_none() && media_selected(s.media)==.Some(index)
+            ev.kind=ui.engine.EV_DOWN
+            assert media_trim_event(mut s,mut m,ev)
+            ev.kind=ui.engine.EV_MOVE
+            ev.a=if index==1 {11200} else {5760}
+            assert media_trim_event(mut s,mut m,ev)
+            let expected=if index==1 {100u64} else if index==3 {40u64} else {60u64}
+            assert s.media.trim.destination==expected && s.media.queued.is_none()
+            assert media_projected_start(s.media,index)==expected
+            if index==1 {assert media_projected_start(s.media,2)==0 && media_projected_start(s.media,4)==50}
+            else {assert media_projected_start(s.media,2)==100}
+            ev.kind=ui.engine.EV_UP
+            assert media_trim_event(mut s,mut m,ev)
+            let .Some(j)=s.media.queued else {assert false;return}
+            assert j.op=="move" && j.revision==4 && j.clip_id=="motion"
+            assert j.frame==62 && j.value==expected && j.layer==s.media.cut.clips[index].layer
+            assert m.drag=="" && !s.media.trim.active
+        }
+    }
+}
+
+test "media keyboard nudge moves one frame on a layer and swaps adjacent picture clips" {
+    provide {std.sys.MemFs} {
+        let s=media_edit_fixture()
+        s.media.busy=true
+        s.media.op="seek"
+        s.media.cut.clips[4].id="audio"
+        media_nudge(mut s,false)
+        let .Some(sound)=s.media.queued else {assert false;return}
+        assert sound.op=="move" && sound.clip_id=="audio" && sound.value==49
+        s.media.queued=.None
+        s.media.cut.clips[1].id="base"
+        media_select(mut s.media,0)
+        media_nudge(mut s,true)
+        let .Some(base)=s.media.queued else {assert false;return}
+        assert base.op=="move" && base.clip_id=="base" && base.value==100
+    }
+}
+
+test "media drag cancels on Esc, collisions or blur and refuses studio gestures and modal surfaces" {
+    provide {std.sys.MemFs} {
+        let s=media_edit_fixture()
+        s.media.cut.clips[4].id="bed"
+        let m=Mouse {time_rail:rr(0.0,0.0,1000.0,100.0)}
+        let _=hit(mut m,rr(304.0,0.0,12.0,30.0),"media-move",4)
+        let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:4960,b:160,mods:0,t_ns:0}
+        m.drag="slider"
+        assert !media_trim_event(mut s,mut m,ev)
+        m.drag=""
+        s.show_native=true
+        assert !media_trim_event(mut s,mut m,ev)
+        s.show_native=false
+        s.settings_open=true
+        assert !media_trim_event(mut s,mut m,ev)
+        s.settings_open=false
+        for kind in [ui.engine.EV_KEY,ui.engine.EV_UP,ui.engine.EV_BLUR] {
+            assert media_trim_event(mut s,mut m,ev)
+            assert media_trim_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_MOVE,a:9760,..ev})
+            assert s.media.trim.blocked
+            let _=media_trim_event(mut s,mut m,ui.engine.HostEvent {kind,a:if kind==ui.engine.EV_KEY {27} else {9760},..ev})
+            assert s.media.frame==70 && m.drag=="" && !s.media.trim.active && s.media.seq==5
+        }
+    }
+}
+
+test "media layer pages preserve sparse ids, cuts and empty intervals" {
+    let v=Media {frame:9,cut:MediaCut {layer:9,clips:[
+        MediaClip {layer:9,at:10,frames:15,audio:true},
+        MediaClip {layer:1,at:0,frames:10,video:true},
+        MediaClip {layer:3,at:0,frames:24,audio:true},
+        MediaClip {layer:7,at:0,frames:24,video:true},
+        MediaClip {layer:1,at:10,frames:14,video:true},
+        MediaClip {layer:0,at:0,frames:25,video:true}
+    ]}}
+    media_ready(mut v)
+    assert v.layer==9 && v.layer_page==1 && media_visible(v)==1
+    assert media_selected(v).is_none()
+    media_select(mut v,1)
+    assert v.layer_page==0 && media_visible(v)==3 && media_selected(v)==.Some(1)
+    v.frame=10
+    assert media_selected(v)==.Some(4)
+    media_select(mut v,9)
+    assert media_selected(v)==.Some(0)
+    v.frame=25
+    assert media_selected(v).is_none()
+    v.cut.clips.clear()
+    media_ready(mut v)
+    assert v.layer_page==0 && v.layer==0 && media_visible(v)==0
+}
+
+test "queued media additions keep the layer, frame and placement from the click" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial()}
+        s.media=Media {id:99,frames:500,seq:5,busy:true,op:"seek",layer:3,frame:22}
+        media_add(mut s,"overlay","D:/A.mp4",4)
+        s.media.layer=1
+        s.media.frame=33
+        media_add(mut s,"bed","D:/B.wav",0)
+        assert s.media.queued.is_some()
+        if s.media.queued is .Some(job) {
+            assert job.layer==3 && job.frame==22 && job.value==4
+            assert job.seq==6 && job.path=="D:/A.mp4" && job.op=="overlay"
+        }
+    }
+}
+
+test "legacy media receipt expands to base clips with in points" {
+    let cut=MediaCut {path:"movie.mp4",audio:true,frames:120,starts:[0,80],offsets:[7,99]}
+    assert media_clips(mut cut)
+    assert cut.clips.len()==2 && cut.clips[0].frames==80 && cut.clips[1].frames==40
+    assert cut.clips[1].at==80 && cut.clips[1].offset==99 && cut.clips[1].video && cut.clips[1].audio
+    cut.clips[1].gain=201
+    assert !media_clips(mut cut)
+}
+
+test "media linked cuts stay distinct from inserted snapshots and queue a full frame picture" {
+    let clip=MediaClip {path:"D:/Cuts/Scene.JSON",layer:1,nested:true,video:true,frames:7}
+    assert media_linked(clip)
+    let cut=MediaCut {clips:[clip.clone()]}
+    assert media_has_links(cut)
+    clip.path="D:/Cuts/Scene.mp4"
+    assert !media_linked(clip)
+    assert !media_has_links(MediaCut {clips:[clip.clone()]})
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial()}
+        s.media=Media {id:72,seq:7,busy:true,op:"seek",frame:3,frames:12,cut:move cut}
+        media_add(mut s,"comp","D:/Cuts/Scene.JSON",4)
+        s.media.frame=10
+        assert s.media.queued.is_some()
+        if s.media.queued is .Some(job) {
+            assert job.op=="comp" && job.frame==3 && job.value==4 && job.path=="D:/Cuts/Scene.JSON"
+        }
+        media_error(mut s,"Unrelated preview error")
+        assert !s.media.links_stale
+        media_error(mut s,"Preview failed · Linked cut changed. Refresh links.")
+        assert s.media.links_stale && !s.media.busy && s.media.queued.is_none()
+    }
+}
+
+test "saved cuts accept multiple local movies and audio across out of order rows" {
+    let raw=r#"{"version":1,"size":[1280,720],"rate":"24","media":{"a":"/Movies/A.mp4","b":"/Movies/B.mov","music":"/Movies/Song.wav"},"clips":[{"id":"two","src":"b","track":0,"at":10,"in":0,"duration":10},{"id":"mix","src":"music","track":1,"at":1,"in":2,"duration":12},{"id":"one","src":"a","track":0,"at":0,"in":0,"duration":10}]}"#
+    assert recovery_movie(raw)?==r#"/Movies/A.mp4"#
+    assert recovery_movie(raw.replace("Song.wav","Song.json"))?.is_empty()
+    assert recovery_movie(raw.replace("A.mp4","A.wav"))?.is_empty()
+    assert recovery_movie(raw.replace("\"at\":10","\"at\":0"))?.is_empty()
+    assert recovery_movie(raw.replace("\"duration\":12","\"duration\":21"))?.is_empty()
+}
+
+test "media inspector buttons and source row keep separate targets on compact and wide panels" {
+    provide {ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=media_edit_fixture()
+        s.media.cut.rate=24
+        for panel in [rr(756.0,105.0,244.0,249.0),rr(1156.0,105.0,324.0,570.0)] {
+            let m=Mouse {}
+            media_inspector(s.media,mut sh,mut m,panel)
+            for name in ["media-track-lock","media-index","media-precision","media-log","media-layer"] {
+                let rect=for c in m.cells {if c.action==name {break c.r}} else {ui.Rect.zero()}
+                assert rect.w>20.0 && rect.h>=22.0
+                for x in [rect.x+1.0,rect.x+rect.w-1.0] {
+                    for y in [rect.y+0.5,rect.y+rect.h-0.5] {
+                        m.x=x
+                        m.y=y
+                        let .Some(cell)=mouse_cell(m) else {assert false;return}
+                        assert cell.action==name
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "media scrub reaches the last frame and releases a stale rail when resized" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=media_edit_fixture()
+        s.media.frames=2256
+        s.media.cut.frames=2256
+        let w=1000.0f32
+        let h=660.0f32
+        let m=Mouse {area:rr(122.0,450.0,856.0,30.0),x:977.0}
+        assert media_at(s,m)==2255
+        s.media.first=100
+        s.media.span=1400
+        assert media_at(s,m)==1499
+        m.x=550.0
+        assert media_at(s,m)==800
+        m.drag="media-scrub"
+        let resize=ui.engine.HostEvent {kind:ui.engine.EV_RESIZE,a:19200,b:12000,mods:0,t_ns:1}
+        event(mut s,mut sh,mut m,resize,mut w,mut h)
+        assert m.drag=="" && w==1200.0 && h==750.0
+        let before=s.media.frame
+        event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_MOVE,a:12800,b:7200,..resize},mut w,mut h)
+        assert s.media.frame==before
+    }
+}

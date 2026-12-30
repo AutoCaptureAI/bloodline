@@ -1,0 +1,130 @@
+namespace studio
+
+priv fn source_match_fixture() -> Media {
+    Media {id:9,frame:7,frames:32,seq:8,layers:[1,4],
+        cut:MediaCut {revision:3,frames:32,rate:30000,scale:1001,undo:true,redo:true,clips:[
+            MediaClip {id:"s1",path:"/A/take.MOV",video:true,at:0,frames:10,offset:100,source_frames:112}
+            MediaClip {id:"s2",path:"/B/take.MOV",video:true,at:10,frames:5,offset:105,source_frames:112}
+            MediaClip {id:"alias",path:"/A/take.MOV",video:true,at:15,frames:4,offset:107,source_frames:112}
+            MediaClip {id:"gap",path:"/A/take.MOV",video:true,at:19,frames:3,offset:0,source_frames:112}
+            MediaClip {id:"s4",path:"/A/take.MOV",video:true,at:22,frames:8,offset:104,source_frames:112}
+            MediaClip {id:"s5",path:"/A/take.MOV",video:true,at:30,frames:2,offset:106,source_frames:112}
+            MediaClip {id:"overlay",path:"/A/take.MOV",layer:1,video:true,frames:32,offset:95}
+            MediaClip {id:"bed",path:"/A/take.MOV",layer:4,audio:true,frames:32,offset:97}
+        ]}}
+}
+
+test "match maps source 107 to its exact record positions and wraps in either direction" {
+    let v=source_match_fixture()
+    let saved=std.json.encode(v.cut)
+    let order=[7u64,15,25,31]
+    for i in 0..order.len() {
+        v.frame=order[i]
+        assert source_match(v,true)==.Some(order[(i+1)%4])
+        assert source_match(v,false)==.Some(order[(i+3)%4])
+        assert v.frame==order[i] && v.queued.is_none()
+    }
+    for f in [0u64,3,10,12,14,19,21,29] {
+        v.frame=f
+        assert source_match(v,true).is_none() && source_match(v,false).is_none()
+    }
+    v.frame=18
+    assert source_match(v,true)==.Some(28) && source_match(v,false)==.Some(28)
+    assert v.seq==8 && std.json.encode(v.cut)==saved
+    v.cut.clips[4].path="/A/take.mov"
+    assert source_match(v,true).is_none()
+    v.cut.clips[4].path="/A/take.MOV"
+    v.cut.clips[4].source_frames=0
+    assert source_match(v,true)==.Some(28)
+    v.layer=1
+    assert source_match(v,true).is_none()
+    v.layer=4
+    assert source_match(v,false).is_none()
+}
+
+test "the destination agrees with a circular frame search and duplicate index across mixed shots" {
+    let v=Media {id:1,cut:MediaCut {revision:1,rate:24}}
+    let keys:Vec<u64>=[]
+    for i in 0..68u64 {
+        let movie=i%4
+        let offset=(i*11)%29
+        let length=1+i%11
+        let path="/card$movie/reel.mkv"
+        v.cut.clips.push(MediaClip {id:"clip$i",video:true,path:move path,at:keys.len(),
+            offset,frames:length,source_frames:40})
+        for j in 0..length {keys.push(100*movie+offset+j)}
+    }
+    v.frames=keys.len()
+    v.cut.frames=v.frames
+    let coverage=Vec.filled<u64>(v.frames,0)
+    for row in repeated_ranges(v.cut) {
+        for f in row.at..row.at+row.frames {coverage[f]+=1}
+    }
+    for f in 0..v.frames {
+        v.frame=f
+        for forward in [true,false] {
+            let expect:Option<u64>=.None
+            for n in 1..v.frames {
+                let step=if forward {n} else {v.frames-n}
+                let candidate=(f+step)%v.frames
+                if keys[f]==keys[candidate] {expect=.Some(candidate);break}
+            }
+            assert source_match(v,forward)==expect
+            assert expect.is_some()==(coverage[f]==1)
+        }
+    }
+}
+
+test "a malformed record or unsupported base movie invalidates even an earlier candidate" {
+    for n in 0..20u64 {
+        let v=source_match_fixture()
+        if n==0 {v.frame=std.u64.MAX}
+        if n==1 {v.frames=std.u64.MAX}
+        if n==2 {v.cut.frames=33}
+        if n==3 {v.cut.revision=0}
+        if n==4 {v.cut.scale=0}
+        if n==5 {v.links_stale=true}
+        if n==6 {v.cut.clips[5].at=31}
+        if n==7 {v.cut.clips[3].at=18}
+        if n==8 {v.cut.clips[5].frames=1}
+        if n==9 {v.cut.clips[5].frames=std.u64.MAX}
+        if n==10 {v.cut.clips[5].frames=0}
+        if n==11 {v.cut.clips[0].offset=std.u64.MAX}
+        if n==12 {v.cut.clips[5].source_frames=107}
+        if n==13 {v.cut.clips[2].nested=true}
+        if n==14 {v.cut.clips[1].path="/B/scene.json"}
+        if n==15 {v.cut.clips[4].path="/A/../A/take.MOV"}
+        if n==16 {v.cut.clips[5].video=false;v.cut.clips[5].audio=true}
+        if n==17 {v.cut.clips[3].id="s4"}
+        if n==18 {v.cut.clips[4].path=""}
+        if n==19 {v.cut.clips[0].path="https://example.invalid/take.MOV"}
+        assert source_match(v,true).is_none() && source_match(v,false).is_none()
+    }
+}
+
+test "large source addresses retain exact offsets without expanding the movie" {
+    let v=Media {id:1,frames:1_000_000_000,frame:999_999_999,
+        cut:MediaCut {revision:2,rate:24000,scale:1001,frames:1_000_000_000,clips:[
+            MediaClip {id:"a",video:true,path:"/x.m4v",frames:500_000_000,offset:1_000_000_000,source_frames:1_500_000_000}
+            MediaClip {id:"b",video:true,path:"/x.m4v",at:500_000_000,frames:500_000_000,offset:1_000_000_000,source_frames:1_500_000_000}
+        ]}}
+    assert source_match(v,true)==.Some(499_999_999)
+    v.frame=0
+    assert source_match(v,false)==.Some(500_000_000)
+}
+
+test "local Director and explicit navigation use the same occurrence with no project mutation" {
+    provide {std.sys.MemFs} {
+        for words in ["Next use","Previous use of this frame"] {
+            let s=Studio {project:initial(),show_media:true,media:source_match_fixture()}
+            let saved=std.json.encode(s.media.cut)
+            let forward=words=="Next use"
+            let .Some(at)=source_match(s.media,forward) else {assert false;return}
+            let .Some(p)=cut_local(words,s.media) else {assert false;return}
+            assert p.op=="match-use" && p.frame==7 && p.layer==0 && p.value==if forward {1} else {2}
+            assert cut_apply(mut s,p)=="" && s.media.frame==at && s.media.layer==0
+            assert cut_apply(mut s,p)!="" && s.media.frame==at
+            assert s.media.queued.is_none() && std.json.encode(s.media.cut)==saved
+        }
+    }
+}

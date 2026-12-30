@@ -1,0 +1,148 @@
+namespace helios
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeAsset {name:str,hash:str}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeManifest {
+    version:u64,slug:str,source:str,frames:u64,sets:Vec<str>,assets:Vec<TakeAsset>,key:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeRequest {slug:str,binary:str,source:str,sets:Vec<str>}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TakeReceipt {take:TakeManifest,stamps:Vec<str>,binary:str,reused:u64=0}
+
+priv fn take_reserved(name:str) -> bool {
+    let low=std.text.ascii_lower_str(name)
+    let device=low.split(".")[0]
+    device=="aux" || device=="prn" || device=="nul" || device=="con" ||
+        (device.len()==4 && (device.starts_with("lpt") || device.starts_with("com")) &&
+        device.byte(3)>='0' && device.byte(3)<='9')
+}
+
+priv fn take_slug(slug:str) -> bool {
+    if slug.is_empty() || slug.len()>48 || !std.text.is_ascii_alpha(slug.byte(0)) || take_reserved(slug) {return false}
+    for c in slug.chars() {
+        if !(c>='A' && c<='Z' || c>='a' && c<='z' || c>='0' && c<='9' || c=='_' || c=='-') {return false}
+    }
+    true
+}
+
+priv fn take_path(slug:str,name:str) -> bool {
+    if !take_slug(slug) || name.len()>144 || name.contains("..") ||
+        (!name.starts_with("assets/") && !name.starts_with("native/$slug/assets/")) {return false}
+    let parts=name.split("/")
+    if parts.len()>12 {return false}
+    for part in parts {
+        if part.is_empty() || part.len()>96 || part.starts_with(".") || part.ends_with(".") ||
+            part.trim()!=part || take_reserved(part) {return false}
+        for c in part.chars() {
+            if !(c>='A' && c<='Z' || c>='a' && c<='z' || c>='0' && c<='9' ||
+                c=='_' || c=='-' || c=='.') {return false}
+        }
+    }
+    true
+}
+
+priv fn take_args(sets:Vec<str>) -> bool {
+    if sets.len()>64 {return false}
+    let prior=""
+    let names=Set.new<str>()
+    for pair in sets {
+        let v=pair.split("=")
+        if pair<=prior || v.len()!=2 || v[0].is_empty() || v[0].len()>64 || v[1].is_empty() ||
+            take_reserved(v[0]) || v[0].ends_with(".") || v[0].contains("..") ||
+            v[1].len()>128 || v[1].starts_with("--") || v[1].contains("..") ||
+            !names.insert(std.text.ascii_lower_str(v[0])) {return false}
+        for k in 0..v[0].len() {
+            let c=v[0].byte(k)
+            if !std.text.is_ascii_alpha(c) && c!='_' && (k==0 || ((c<'0' || c>'9') && c!='.' && c!='-')) {return false}
+        }
+        for c in v[1].chars() {
+            if !(c>='A' && c<='Z' || c>='a' && c<='z' || c>='0' && c<='9' ||
+                c=='_' || c=='-' || c=='.' || c=='+' || c==',' || c=='#') {return false}
+        }
+        prior=pair.clone()
+    }
+    true
+}
+
+priv fn take_key(m:TakeManifest) -> str fails {Error} {
+    if m.version!=2 || !take_slug(m.slug) || !key_ok(m.source) || m.frames==0 ||
+        m.frames>90000 || !take_args(m.sets) || m.assets.len()>64 {fail problem("Invalid take manifest")}
+    let text=""
+    let last=""
+    let seen:Vec<str>=[]
+    for a in m.assets {
+        if a.name<=last || !take_path(m.slug,a.name) || !key_ok(a.hash) {fail problem("Invalid take path")}
+        let low=std.text.ascii_lower_str(a.name)
+        for name in seen {
+            if low==name || low.starts_with("$name/") || name.starts_with("$low/") {
+                fail problem("Ambiguous take path")
+            }
+        }
+        seen.push(move low)
+        text.push("${a.name}|${a.hash}\n")
+        last=a.name.clone()
+    }
+    let assets=if text.is_empty() {"none"} else {fingerprint(text)}
+    let options=""
+    for pair in m.sets {options.push("$pair\n")}
+    let settings=if options.is_empty() {"defaults"} else {fingerprint(options)}
+    fingerprint("bloodline-native-v2|${m.source}|$assets|$settings|1920x1080|60|${m.frames}|silent")
+}
+
+// Only exact relative asset literals and explicit asset declarations are
+// eligible for packaging. Nothing enumerates a library or follows a link.
+priv fn take_names(slug:str,source:str) -> Vec<str> fails {Error} {
+    let names:Vec<str>=[]
+    for row in source.lines() {
+        let line=row.trim()
+        let declaration="// bloodline-asset "
+        if line.starts_with(declaration) {
+            let name=line[declaration.len()..].trim()
+            if !take_path(slug,name) {fail problem("Invalid asset declaration · use portable names without spaces, up to 144 bytes per path")}
+            if !names.contains(name) {names.push(name.clone())}
+        } else if !line.starts_with("//") {
+            let fields=line.split("\"")
+            for i in 0..fields.len() {
+                if i%2==0 {continue}
+                let word=fields[i]
+                if word.starts_with("../") {
+                    let name=word[3..]
+                    if !take_path(slug,name) {fail problem("Use ../assets or the film's assets folder · portable names without spaces, up to 144 bytes per path")}
+                    if !names.contains(name) {names.push(name.clone())}
+                } else if word.starts_with("/") || word.contains("../") || word.contains("..\\") ||
+                    word.contains(":\\") || word.contains(":/") || word.starts_with("~") {
+                    fail problem("Nonportable file reference in film")
+                }
+            }
+        }
+        if names.len()>64 {fail problem("More than 64 take assets")}
+    }
+    names.sort()
+    move names
+}
+
+priv fn take_text(file:str,limit:u64=2097152) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,limit)?
+    if bytes.is_empty() {fail problem("Empty take file")}
+    bytes.to_str() ?? fail problem("Invalid UTF-8 in take")
+}
+
+priv fn take_build(slug:str,binary:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    if !take_slug(slug) || !key_ok(binary) || std.sys.Fs.lstat("native")?.kind!=.Dir ||
+        std.sys.Fs.lstat("native/$slug")?.kind!=.Dir || std.sys.Fs.lstat(".runtime")?.kind!=.Dir {
+        fail problem("Invalid native build folder")
+    }
+    let bin="native/$slug/film"
+    let src=take_text("$bin.blood")?
+    let st=std.sys.Fs.lstat(bin)?
+    let receipt=".runtime/native-$slug"
+    if st.kind!=.File || st.len>67108864 || small_text("$receipt.stamp")?!="${st.len} ${st.modified.ns} ${st.inode}" ||
+        take_text("$receipt.built")?!=src || identify(bin)?!=binary {fail problem("Review and rebuild the current film")}
+    src.replace("\r\n","\n")
+}

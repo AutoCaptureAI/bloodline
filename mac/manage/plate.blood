@@ -1,0 +1,183 @@
+namespace manage
+
+@derive(std.Json)
+priv struct Shutdown {bye:bool,exited:bool,session_id:str}
+@derive(std.Json)
+priv struct Frozen {frames:u64,available:Vec<u64>}
+@derive(std.Json)
+priv struct Takes {plate:Frozen}
+@derive(std.Json)
+priv struct Freeze {ok:bool,takes:Takes}
+@derive(std.Json)
+priv struct Review {ok:bool,frames:u64,engine:str,output_range:str,rate:str}
+@derive(std.Json)
+priv struct Picture {
+    codec_name:str,nb_read_frames:str,time_base:str,duration_ts:u64,width:u64,height:u64
+    avg_frame_rate:str,color_space:str,color_transfer:str,color_primaries:str
+}
+@derive(std.Json)
+priv struct Probe {streams:Vec<Picture>}
+
+priv fn verified_freeze(raw:str,start:u64,count:u64) -> bool {
+    let .Ok(f)=try std.json.decode<Freeze>(raw) else {return false}
+    let p=f.takes.plate
+    f.ok && p.frames==count && p.available.len()==2 && p.available[0]==start && p.available[1]==start+count
+}
+
+priv fn verified_movie(raw:str,count:u64) -> bool {
+    let .Ok(m)=try std.json.decode<Probe>(raw) else {return false}
+    if m.streams.len()!=1 {return false}
+    let s=m.streams[0]
+    s.codec_name=="h264" && s.nb_read_frames=="$count" && s.time_base=="1/24000" && s.duration_ts==count*1000 &&
+        s.width==640 && s.height==360 && s.avg_frame_rate=="24/1" && s.color_space=="bt709" &&
+        s.color_transfer=="bt709" && s.color_primaries=="bt709"
+}
+
+priv fn progress(receipt:str,msg:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !receipt.is_empty() {write("$receipt.progress","$msg\n")?}
+}
+
+priv fn review_plate(c:Context,dest:str,count:u64) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let report=project(c,true,["render","$dest/edit.json","--engine","linear","--codec","prores","--no-audio","-o","$dest/review.mov"],true)?
+    write("$dest/review.log",report)?
+    let .Ok(r)=try std.json.decode<Review>(report) else {fail std.sys.io(.Invalid,"Missing render report")}
+    require(r.ok && r.frames==count && r.engine=="linear" && r.output_range=="display_rec709" && r.rate=="24","Review color or clock")?
+    run(c,"ffmpeg",["-nostdin","-n","-v","error","-xerror","-i","$dest/review.mov","-map","0:v:0","-an","-r","24","-fps_mode","cfr",
+        "-movie_timescale","24000","-video_track_timescale","24000","-c:v","libx264","-crf","15","-preset","fast","-pix_fmt","yuv420p",
+        "-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv","-movflags","+faststart","$dest/review.mp4"])?
+    let probe=execute(c,c.root,"ffprobe",["-v","error","-count_frames","-show_streams","-of","json","$dest/review.mp4"],true)?
+    write("$dest/review-probe.json",probe)?
+    require(verified_movie(probe,count),"Review stream")?
+    run(c,"ffmpeg",["-nostdin","-v","error","-xerror","-i","$dest/review.mp4","-f","null","-"])?
+}
+
+priv struct Plate {scene:str,mode:str,first:u64,count:u64,range:bool,dest:str,receipt:str}
+
+priv fn parse_plate(args:Vec<str>,range:bool) -> Plate fails {std.sys.IoError} {
+    require((if range {args.len()==7} else {args.len()==5 || args.len()==6}) && args[0]=="--trusted","Explicit trusted scene required")?
+    let dest=if range {args[5].clone()} else {args[4].clone()}
+    let receipt=if range {args[6].clone()} else {args.get(5) ?? ""}
+    let mode=args[2]
+    require(mode=="workbench" || mode=="wireframe" || mode=="cycles-cpu" || mode=="cycles-metal","Mode")?
+    let first=std.num.parse_u64(args[3]) ?? 0
+    let count=if range {std.num.parse_u64(args[4]) ?? 0} else {1u64}
+    require(first>=1 && first<=1048575 && count>=1 && count<=1048576-first &&
+        "$first"==args[3] && (!range || "$count"==args[4]),"Frame range")?
+    require(dest.starts_with("/") && args[1].starts_with("/") && args[1].lower().ends_with(".blend") &&
+        (!range || !receipt.is_empty()) && (receipt.is_empty() || receipt.starts_with("/")),"Absolute plate paths")?
+    Plate {scene:args[1].clone(),mode:mode.clone(),first,count,range,dest,receipt}
+}
+
+priv fn capture(c:Context,p:Plate,ba:str,runtime:str) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let dest=p.dest
+    let opened=execute(c,c.root,ba,["--session","localplate","session.open","--path",p.scene.clone(),"--read_only","true"],true)?
+    write("$dest/open.log",opened)?
+    let offset=0u64
+    while offset<p.count {
+        let tag=if offset==0 {""} else {"-$offset"}
+        let n=std.num.min(120u64,p.count-offset)
+        let start=p.first+offset
+        let live="$dest/live$tag.json"
+        let frozen="$dest/frozen$tag"
+        if p.range {
+            progress(p.receipt,"Rendering ${p.mode} · $offset of ${p.count} frames saved")?
+            let plan=execute(c,c.root,"${c.root}/mac/plate-range/plan",[p.scene.clone(),p.mode.clone(),"$start","$n"],true)?
+            write(live,plan)?
+        }
+        write("$dest/preflight$tag.log",project(c,true,["validate",live.clone(),"--engine","linear","--preflight"],true)?)?
+        let report=project(c,true,["freeze",live.clone(),"-o",frozen.clone()],true)?
+        write("$dest/freeze$tag.log",report)?
+        if p.range {
+            require(verified_freeze(report,start,n),"Incorrect plate interval")?
+            write("$dest/import$tag.log",project(c,true,["import-take","$frozen/plate/take.json","--engine","linear","-o","$dest/take$tag.json"],true)?)?
+        }
+        offset+=n
+    }
+    if p.mode.starts_with("cycles-") {
+        let lines=execute(c,c.root,"/usr/bin/strings",["$runtime/logs/localplate.log"],true)?
+        let backend=""
+        let verified=false
+        for line in lines.lines() {
+            if line.starts_with("device=") {
+                backend.push("$line\n")
+                if (p.mode=="cycles-metal" && line.contains(" id=METAL_")) || (p.mode=="cycles-cpu" && line.ends_with(" id=CPU")) {verified=true}
+            }
+        }
+        write("$dest/backend.log",backend)?
+        require(verified,"Requested Cycles backend was not reported")?
+    }
+}
+
+priv fn render_plate(c:Context,p:Plate) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    regular(p.scene)?
+    let plate=p.clone()
+    plate.scene=std.sys.Fs.resolve(p.scene)?
+    let root=c.root
+    let dest=p.dest
+    let baku="$root/mac/coverage/baku/source"
+    let ba="$baku/target/debug/ba"
+    let daemon="$baku/target/debug/ba-daemon"
+    let cycles="$baku/build/ba-cycles-worker/package/ba-cycles-worker"
+    let plan=if p.range {execute(c,root,"$root/mac/plate-range/plan",[plate.scene.clone(),p.mode.clone(),"${p.first}","${p.count}","--parts"],true)?}
+        else {execute(c,root,"$root/mac/plate-helper/plan",[plate.scene.clone(),p.mode.clone(),"${p.first}"],true)?}
+    regular(ba)?
+    regular(daemon)?
+    if p.mode.starts_with("cycles-") {regular(cycles)?}
+    std.sys.Fs.create_dir_mode(dest,448)?
+    if p.range {
+        write("$dest/batches.txt",plan)?
+        progress(p.receipt,"Opening Blender…")?
+    } else {write("$dest/live.json",plan)?}
+    let runtime=execute(c,root,"/usr/bin/mktemp",["-d","/private/tmp/blplate.XXXXXXXX"],true)?.trim().clone()
+    require(parent(runtime)=="/private/tmp" && runtime.starts_with("/private/tmp/blplate.") &&
+        runtime.len()==29 && std.sys.Fs.lstat(runtime)?.kind==.Dir,"Private scene session")?
+    let stamp=std.sys.Fs.lstat(runtime)?
+    let child=c.clone()
+    setting(mut child.env,"BAKU_DAEMON_BIN",daemon)
+    setting(mut child.env,"BA_CYCLES_WORKER",cycles)
+    setting(mut child.env,"BAKU_RUNTIME_DIR",runtime)
+    setting(mut child.env,"BAKU_STATE_DIR","$runtime/state")
+    setting(mut child.env,"BLOODSHOT_PLATE_RUNTIME_DIR",runtime)
+    // Shutdown is attempted even when opening, validating or freezing fails.
+    let captured=try capture(child,plate,ba,runtime)
+    let stop=execute(child,root,ba,["--session","localplate","session.shutdown"],true)?
+    write("$dest/stop.log",stop)?
+    let .Ok(done)=try std.json.decode<Shutdown>(stop) else {fail std.sys.io(.Invalid,"Missing shutdown report")}
+    require(done.bye && done.exited && done.session_id=="localplate","Unconfirmed plate shutdown")?
+    let current=std.sys.Fs.lstat(runtime)?
+    require(current.kind==.Dir && current.dev==stamp.dev && current.inode==stamp.inode && current.inode_hi==stamp.inode_hi,runtime)?
+    run(c,"/usr/bin/find",["-P","-x",runtime.clone(),"-depth","-delete"])?
+    if captured is .Err(err) {fail err}
+    let ready="$dest/ready.json"
+    if !p.range {
+        write("$dest/import.log",project(child,true,["import-take","$dest/frozen/plate/take.json","--engine","linear","-o",ready.clone()],true)?)?
+    } else {
+        progress(p.receipt,"Checking ${p.count} frozen frames…")?
+        if p.count>120 {
+            write(ready,execute(c,root,"$root/mac/plate-range/plan",[plate.scene.clone(),p.mode.clone(),"${p.first}","${p.count}","--edit"],true)?)?
+        } else {write(ready,read("$dest/take.json")?)?}
+    }
+    write("$dest/exr.log",project(child,true,["still",ready.clone(),"--engine","linear","--at","f0","-o","$dest/plate.exr"],true)?)?
+    write("$dest/preview.log",project(child,true,["still",ready.clone(),"--engine","linear","--at","f0","-o","$dest/preview.png"],true)?)?
+    std.sys.Fs.rename(ready,"$dest/edit.json")?
+    let _=project(child,true,["validate","$dest/edit.json","--engine","linear","--preflight"],false)?
+    if p.range {
+        progress(p.receipt,"Encoding ${p.count} frames for Media…")?
+        review_plate(child,dest,p.count)?
+    }
+}
+
+priv fn plate_cli(c:Context,args:Vec<str>,range:bool) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let receipt=args.get(if range {6u64} else {5u64}) ?? ""
+    if !receipt.is_empty() {
+        require(receipt.starts_with("/") && absent(receipt)? && std.sys.Fs.lstat(parent(receipt))?.kind==.Dir,"Unused absolute receipt path required")?
+    }
+    let result=try {let p=parse_plate(args,range)?;render_plate(c,p)?}
+    if !receipt.is_empty() {
+        let tmp=execute(c,c.root,"/usr/bin/mktemp",["${parent(receipt)}/.plate-receipt.XXXXXXXX"],true)?.trim().clone()
+        defer {std.sys.Fs.remove(tmp) ?? ()}
+        write(tmp,if result.is_ok() {"OK\n"} else {"ERROR\n"})?
+        let _=std.sys.Fs.copy_file_with(tmp,receipt,std.sys.CopyOptions {overwrite:.FailIfExists,mode:.Default})?
+    }
+    if result is .Err(err) {fail err}
+}

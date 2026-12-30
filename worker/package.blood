@@ -1,0 +1,7 @@
+Package {
+    name: "worker"
+    version: "0.1.0"
+    entry: "worker.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Clock, .Env, .Process, .Stdio, .Scheduler]
+}

@@ -1,0 +1,132 @@
+namespace setup
+
+// Couple the existing plume grid and analytic cryogenic fields only when
+// both participate in an exterior segment. The shared grid already carries
+// the precomputed incident field, including its cryogenic attenuation.
+priv fn coupled_gpu_shadows(mut pane:str,mut thermal:str) fails {Problem} {
+    let sun="        if(peak(E)>0.) {sum+=E*coldPhase(dot(rd,to),g,coldTau(ray,dist));}"
+    host_change(mut pane,sun,"        if(hasFire && peak(E)>0.) {E*=soot(ray,dist,time,.5);}\n$sun")?
+    let sky="        if(peak(sky)>0.) {sum+=sky*exp(-.55*coldTau(ray,far));}"
+    host_change(mut pane,sky,"        if(hasFire && peak(sky)>0.) {sky*=soot(ray,far,time,.5);}\n$sky")?
+    let visibility="    let vis=visibilityFrom(ray,dist,time,start,0u);"
+    let attenuated="    var vis=visibilityFrom(ray,dist,time,start,0u);\n    if(hasCold && peak(vis)>0.) {vis*=exp(-coldTau(ray,dist));}"
+    host_change(mut thermal,visibility,attenuated)?
+}
+
+// Reuse the exact cryogenic field sampler, incident-light cache and
+// jitter sequence. A cold miss can still contain thermal emission.
+priv fn coupled_gpu_march(pane:str,thermal:str,metal:str) -> str fails {Problem} {
+    require(metal.contains("float sigma = cv.a+cc.a;") && metal.contains("light += T * (l0 * absorb + cv.rgb * spanInt);"),
+        "Unexpected Aether combined extinction or radiance")?
+    let density=host_section(pane,"        let fp=tm*pitch+width;","        let l0=coeff*incident/sigma;")?
+    host_change(mut density,"        if(sigma<=1.e-6) {continue;}","        if(sigma<=1.e-6) {return vec4f(0);}")?
+    density=density.replace("cacheEnd","(*cache).end").replace("cacheG","(*cache).g").replace("incident","(*cache).incoming")
+    require(density.contains("(*cache).incoming=coldIncident(p,r.d,time,g)") &&
+        density.contains("coeff+=a*o.base.xyz"),"Unexpected cryogenic sampling or phase cache")?
+    let span=host_section(thermal,"        let tau0=ds*v.w;","        radiance+=e*(tr*span);")?
+    span=span.replace("v.w","sigma")
+    let source=r#"
+struct MixedCache {incoming:vec3f, end:f32, g:f32,}
+fn mixedCold(q:ColdRay,r:Ray,p:vec3f,tm:f32,time:f32,pitch:f32,width:f32,cache:ptr<function,MixedCache>)->vec4f {
+"#
+    source.push(density)
+    source.push(r#"
+    return vec4f(coeff*(*cache).incoming,sigma);
+}
+fn mixedSegment(r:Ray,end:f32,time:f32,n:Net,turn:u32,depth:u32,pitch:f32,width:f32,share:vec3f)->vec4f {
+    let q=coldRay(r,end,pitch,width);
+    let dim=select((depth+1u)*12u,512u+(depth*32u+turn)*6u-1u,turn>0u);
+    if(peak(share)<=0.) {
+        let trans=soot(r,end,time,draw(n,dim))*exp(-coldTau(r,end));
+        return vec4f(0.,0.,0.,trans);
+    }
+    if(q.mask==0u) {return flame(r,end,time,draw(n,dim),share);}
+    let h=chord(r.o,r.d,end,true);
+    if(h.y<=0.) {return coldSegment(r,end,time,n,turn,pitch,width,share);}
+    let axis=h.y*r.d*cam.domain.xyz/(2.*cam.extent.xyz);
+    let thermalStep=h.y/clamp(ceil(peak(abs(axis))*1.62),1.,144.);
+    var uj=draw(Net(n.seed+0x882du+turn*5963u,n.sample),3u);
+    var tc=min(q.start,h.x);
+    let fin=max(q.end,h.x+h.y);
+    var T=1.;
+    var light=vec3f(0);
+    var cache=MixedCache(vec3f(0),0.,0.);
+    // Four endpoints split the union into at most three intervals. Never
+    // carry a long empty-space step across the boundary of the other field.
+    for(var part=0u;part<3u && tc<fin && T>.0005;part++) {
+        var stop=fin;
+        if(tc<q.start) {stop=min(stop,q.start);} else if(tc<q.end) {stop=min(stop,q.end);}
+        if(tc<h.x) {stop=min(stop,h.x);} else if(tc<h.x+h.y) {stop=min(stop,h.x+h.y);}
+        let hot=tc>=h.x && tc<h.x+h.y;
+        let cold=tc>=q.start && tc<q.end;
+        if(!hot && !cold) {tc=stop;continue;}
+        for(var sub=0u;sub<384u && tc<stop && T>.0005;sub++) {
+            let left=stop-tc;
+            let floorDs=select(left/f32(384u-sub),max(1.e-8,tc*1.2e-7),sub<192u);
+            var wish=select(left,min(left,thermalStep),hot);
+            if(cold) {wish=coldStep(q,r.o+r.d*tc,width+tc*pitch,wish);}
+            let ds=min(left,max(wish,floorDs));
+            uj=fract(uj+.754877666);
+            let tm=tc+ds*(.25+.5*uj);
+            let p=r.o+tm*r.d;
+            var sigma=0.;
+            var e=vec3f(0);
+            if(hot) {
+                let coord=domain(p);
+                let v=heat(coord,time);
+                e=v.xyz;
+                if(v.w>.0001) {e+=fill(coord).xyz;}
+                sigma=v.w;
+            }
+            if(cold) {
+                let c=mixedCold(q,r,p,tm,time,pitch,width,&cache);
+                e+=c.xyz;
+                sigma+=c.w;
+            }
+"#)
+    source.push(span)
+    source.push(r#"
+            light+=e*(T*span);
+            T*=t;
+            tc+=ds;
+        }
+        tc=stop;
+    }
+    return vec4f(share*light,T);
+}
+"#)
+    move source
+}
+
+// Mixed shots integrate once, at the top of panes, including the initial
+// ray. Keep the original sample dimensions for pure-fire subsegments.
+priv fn coupled_gpu_routes(mut path:str,mut pane:str) fails {Problem} {
+    host_change(mut path,"if(hasFire && inside==none) {","if(hasFire && !hasCold && inside==none) {")?
+    let secondary="if(hasFire) {\n            let v=flame(s.r,s.h.t,time,draw(n,k+5u),"
+    host_change(mut pane,secondary,secondary.replace("if(hasFire)","if(hasFire && (!hasCold || !exterior))"))?
+    let cold="            let v=coldSegment(s.r,s.h.t,time,n,i,pitch,incoming+walked*pitch,select(vec3f(1),share,s.pdf>0.));"
+    let either=r#"            var v:vec4f;
+            if(hasFire) {
+                v=mixedSegment(s.r,s.h.t,time,n,i,depth,pitch,incoming+walked*pitch,select(vec3f(1),share,s.pdf>0.));
+            } else {
+                v=coldSegment(s.r,s.h.t,time,n,i,pitch,incoming+walked*pitch,select(vec3f(1),share,s.pdf>0.));
+            }"#
+    host_change(mut pane,cold,either)?
+}
+
+priv fn windows_coupled_gpu(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let dir="$stage/src/linux/trace/gpu"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(dir)?,std.sys.Fs.resolve(".engine/src/linux/trace/gpu")?),
+        "Use a staged tracer for mixed cryo and thermal integration")?
+    let pane=read("$dir/pane.wgsl.inc")?.replace("\r\n","\n")
+    let path=read("$dir/path.wgsl.inc")?.replace("\r\n","\n")
+    let thermal=read("$dir/thermal.wgsl.inc")?.replace("\r\n","\n")
+    let metal=read("$stage/src/mac/shaders/pathtrace_aether_trace_segment.metal.inc")?.replace("\r\n","\n")
+    coupled_gpu_shadows(mut pane,mut thermal)?
+    let march=coupled_gpu_march(pane,thermal,metal)?
+    coupled_gpu_routes(mut path,mut pane)?
+    pane.push(march)
+    std.sys.write_text("$dir/path.wgsl.inc",path)?
+    std.sys.write_text("$dir/pane.wgsl.inc",pane)?
+    std.sys.write_text("$dir/thermal.wgsl.inc",thermal)?
+}

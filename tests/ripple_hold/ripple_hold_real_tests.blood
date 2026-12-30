@@ -1,0 +1,145 @@
+namespace mediakit
+
+// A, B and C cover consecutive clock frames. The shorter sound layer
+// spans both trims. Its source frame 4 starts at sequence frame 3, so the
+// original source cues at 24 and 48 should land at 23 and 47 when held.
+// The silent tail must move with the new end, or the trim must fail.
+priv fn hold_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","tone":"Cues.wav"},"clips":[
+        {"id":"A","src":"src1","track":0,"at":0,"in":0,"duration":10,"audio":false},
+        {"id":"B","src":"src1","track":0,"at":10,"in":10,"duration":10,"audio":false},
+        {"id":"C","src":"src1","track":0,"at":20,"in":20,"duration":52,"audio":false},
+        {"id":"bed","src":"tone","track":4,"at":3,"in":4,"duration":58,"video":false,"audio":true},
+        {"id":"tail","src":"tone","track":9,"at":68,"in":0,"duration":4,"video":false,"audio":true,"gain_db":-120}
+    ]}"#
+}
+
+// Decode both streams outside the renderer. AAC may carry final packet
+// padding. Check the entire visible duration and both original cue onsets.
+priv fn hold_decode(rt:Runtime,movie:str,start:u64,held:bool)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let gray=std.path.join(rt.dir,"clock.gray")
+    let audio=std.path.join(rt.dir,"clock.pcm")
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-filter_threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","gray","-threads","1","-f","rawvideo",gray.clone(),
+        "-map","0:a:0","-acodec","pcm_s16le","-f","s16le",audio.clone()]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Could not decode ripple export · ${output.stderr}")
+        _=>?
+    }
+    let luma=std.sys.Fs.read_regular_bounded_nofollow(gray,68*256*144)?
+    let pcm=std.sys.Fs.read_regular_bounded_nofollow(audio,(136000+1024)*4)?
+    if luma.len()!=68*256*144 || pcm.len()<136000*4 || pcm.len()%4!=0 {
+        fail std.sys.io(.Invalid,"Unexpected clock export length")
+    }
+    for frame in 0..68u64 {
+        let src=if frame<start {frame} else {frame+4}
+        let left=16+3*src
+        for x in 0..256u64 {
+            let tick=luma.view_of()[(frame*144+72)*256+x]>195
+            if tick!=(x>=left && x<left+5) {fail std.sys.io(.Invalid,"Unexpected clock tick at f$frame")}
+        }
+    }
+    let first=if held {23u64} else {19u64}
+    for channel in 0..2u64 {
+        for cue in [first,first+24] {
+            let sample=cue*2000
+            let hit=for i in sample-2000..sample+2000 {
+                let v=std.bytes.load_i16_le(pcm.view_of(),i*4+channel*2)
+                if v>327 || v< -327 {break i}
+            } else {sample+2000}
+            if hit+32<sample || hit>sample+32 {fail std.sys.io(.Invalid,"Unexpected stereo cue at f$cue")}
+        }
+    }
+    std.sys.Stdio.eprintln("$movie · 68/68 picture ticks · stereo cues f$first and f${first+24} within 32 samples · ${pcm.len()/4} decoded stereo frames")
+}
+
+test "Real ripple in and out retain a held sound bed, split a released bed and reject a held overrun" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_RIPPLE_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("ripple-hold.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        for path in ["Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(path)?.kind==.File}
+        for path in [".runtime","exports","clock.json"] {assert (try std.sys.Fs.lstat(path)).is_err()}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir("exports")?
+        std.sys.Fs.write_atomic("clock.json",hold_fixture())?
+        let id=880u64
+        for op in ["ripple-in","ripple-out"] {
+            let head=op=="ripple-in"
+            let start=if head {10u64} else {16u64}
+            let frame=if head {14u64} else {15u64}
+            for held in [true,false] {
+                id+=1
+                std.sys.Fs.create_dir(".runtime/media-$id")?
+                let rt=runtime(id)?
+                let source=std.path.join(rt.dir,"source")
+                std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+                std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"ripple")?
+                let cut=Cut{}
+                change(rt,mut cut,Job{seq:1,op:"open"},false)?
+                let original=cut.current.hash.clone()
+                let before=cut.current.info.clone()
+                assert before.frames==72 && before.clips.len()==5
+                let recovery=".runtime/media-proof-last.json"
+                let prior=std.sys.Fs.read_text(recovery) ?? ""
+                let base=Job{seq:6,op:op.clone(),revision:1,frame,clip_id:"B",rate:24,scale:1}
+                let invalid:Vec<Vec<u64>>=[[9],[0],[4,4],[77]]
+                for i in 0..invalid.len() {
+                    let rejected=Job{seq:i+2,ripple_hold:invalid[i].clone(),..base.clone()}
+                    let failed:Option<()>=try change(rt,mut cut,rejected,false)
+                    assert failed.is_none() && !std.sys.Fs.exists(project(rt,i+2))?
+                    assert cut.current.rev==1 && cut.current.hash==original && cut.past.is_empty() && cut.future.is_empty()
+                    assert (std.sys.Fs.read_text(recovery) ?? "")==prior
+                }
+                let request=base.clone()
+                if held {request.ripple_hold=[4]}
+                let job=std.json.decode<Job>(std.json.encode(request))?
+                change(rt,mut cut,job,false)?
+                let after=cut.current.info.clone()
+                let revised=cut.current.hash.clone()
+                assert revised!=original && after.frames==68 && after.audio && after.undo && !after.redo
+                assert after.frame==if head {10u64} else {15u64}
+                assert after.clips.len()==if held {5u64} else {6u64}
+                assert std.json.encode(after.clips[0])==std.json.encode(before.clips[0])
+                let middle=after.clips[1]
+                assert middle.id=="B" && middle.at==10 && middle.frames==6
+                assert middle.offset==if head {14u64} else {10u64}
+                assert after.clips[2].id=="C" && after.clips[2].at==16 && after.clips[2].offset==20
+                let tail=after.clips[after.clips.len()-1]
+                assert tail.id=="tail" && tail.layer==9 && tail.at==64 && tail.frames==4 && tail.offset==0
+                let bed=after.clips[3]
+                if held {
+                    assert std.json.encode(bed)==std.json.encode(before.clips[3])
+                } else {
+                    assert bed.id=="bed" && bed.layer==4 && bed.at==3 && bed.offset==4 && bed.frames==start-3
+                    let right=after.clips[4]
+                    assert right.id!=bed.id && right.layer==4 && right.at==start && right.frames==61-start-4
+                    assert right.offset==start+5 && right.audio && !right.video && right.path==bed.path
+                }
+                change(rt,mut cut,Job{seq:7,op:"undo",revision:6,frame:after.frame},false)?
+                assert cut.current.hash==original && cut.current.info.redo && !cut.current.info.undo
+                change(rt,mut cut,Job{seq:8,op:"redo",revision:7,frame},false)?
+                assert cut.current.hash==revised && !cut.current.info.redo && cut.current.info.undo
+                let saved=export_cut(rt,cut,Job{seq:9,op:"save",revision:8,frame:after.frame},false)?
+                std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+                let reopened=Cut{}
+                change(rt,mut reopened,Job{seq:10,op:"open"},false)?
+                assert reopened.current.hash==revised && reopened.current.info.undo
+                assert std.json.encode(reopened.current.info.clips)==std.json.encode(after.clips)
+                let movie=export_cut(rt,reopened,Job{seq:11,op:"export",revision:10},false)?
+                std.sys.Stdio.eprintln("$op · hold L4 $held · held overrun, base, duplicate and missing track rejected · undo, redo and reopen matched")
+                hold_decode(rt,movie,start,held)?
+            }
+        }
+        assert portable_read("clock.json")?==hold_fixture()
+    }
+}

@@ -1,0 +1,226 @@
+namespace studio
+
+// A drag previews a source frame. Only a completed gesture can enqueue a
+// structural change. The native cut worker owns validation and undo history.
+@derive(Copy)
+priv struct MediaTrim {
+    active:bool=false
+    revision:u64=0
+    session:u64=0
+    index:u64=0
+    original:u64=0
+    removed:u64=0
+    left:bool=false
+    moving:bool=false
+    shifted:bool=false
+    blocked:bool=false
+    destination:u64=0
+    old_layer:u64=0
+}
+
+priv fn media_shortcut(key:i32,ctrl:bool,shift:bool) -> str {
+    if ctrl {
+        return match key {
+            115=>"media-save",122=>if shift {"media-redo"} else {"media-undo"}
+            121=>"media-redo",101=>"media-export",_=>""
+        }
+    }
+    match key {
+        32=>"media-play",63234=>if shift {"media-prev-clip"} else {"media-prev"}
+        63235=>if shift {"media-next-clip"} else {"media-next"}
+        63273=>"media-head",63275=>"media-tail",63232=>"media-layer-up",63233=>"media-layer-down"
+        115=>"media-split",105=>"media-trim-in",111=>"media-trim-out",63272|127=>"media-remove"
+        44=>"media-earlier",46=>"media-later"
+        116=>"media-precision",120=>"media-index",100=>"media-deliver"
+        104=>"media-ripple-hold"
+        117=>"media-track-lock"
+        103=>if shift {"media-group-less"} else {"media-group-more"}
+        102=>if shift {"media-index-prev-use"} else {"media-index-next-use"}
+        109=>"media-mute",61|43=>"media-zoom-in",45=>"media-zoom-out",48=>"media-fit",_=>""
+    }
+}
+
+priv fn media_span(v:Media) -> u64 {
+    if v.span==0 {v.frames} else {std.num.min(v.frames,v.span)}
+}
+
+priv fn media_follow(mut v:Media,center:bool=false) {
+    let span=media_span(v)
+    if span==v.frames {v.first=0;return}
+    v.first=std.num.min(v.first,v.frames-span)
+    if center {v.first=std.num.min(v.frame.saturating_sub(span/2),v.frames-span)}
+    else if v.frame<v.first {v.first=v.frame}
+    else if v.frame>=v.first+span {v.first=v.frame+1-span}
+}
+
+priv fn media_zoom(mut v:Media,op:str) {
+    let old=media_span(v)
+    v.span=match op {
+        "media-zoom-in"=>std.num.min(v.frames,std.num.max(12,(old+1)/2))
+        "media-zoom-out"=>std.num.min(old*2,v.frames)
+        _=>0
+    }
+    if v.span==v.frames {v.span=0}
+    media_follow(mut v,true)
+}
+
+priv fn media_at(s:Studio,m:Mouse) -> u64 {
+    let span=media_span(s.media)
+    if span==0 {return 0}
+    // The last point inside the rail reaches the last frame even at Fit,
+    // just as on the overview and source rails.
+    s.media.first+overview_frame(span,m.area,m.x)
+}
+
+priv fn media_seek(mut v:Media,target:u64) {
+    v.prime_record=false
+    v.playing=false
+    let next=std.num.min(target,v.frames.saturating_sub(1))
+    if next!=v.frame {angle_reposition(mut v.multicam)}
+    v.frame=next
+    v.need=v.frame!=v.seen || v.busy || v.monitor.id.is_none()
+    media_follow(mut v)
+}
+
+// Receipts may be unsorted, with gaps between clips on secondary layers.
+priv fn media_jump(v:Media,forward:bool) -> Option<u64> {
+    let target=if forward {v.frames} else {0u64}
+    let found=false
+    for c in v.cut.clips {
+        if c.layer!=v.layer {continue}
+        if forward && c.at>v.frame && c.at<target {target=c.at;found=true}
+        if !forward && c.at<v.frame && c.at>=target {target=c.at;found=true}
+    }
+    if found {.Some(target)} else {.None}
+}
+
+priv fn media_change_layer(mut v:Media,up:bool) {
+    let next=0u64
+    for id in v.layers {
+        if up && id>v.layer {next=id;break}
+        if !up && id<v.layer {next=id}
+    }
+    if up && next==0 {return}
+    v.playing=false
+    media_select(mut v,next)
+}
+
+priv fn media_can_edit(v:Media) -> bool {
+    !v.shuttle.active && v.frames>0 && v.pending==0 && v.queued.is_none() && (!v.busy || v.op=="seek")
+}
+
+priv fn media_edit_warning(v:Media,op:str) -> str {
+    if op=="undo" {return if v.cut.undo {""} else {"No media edit to undo"}}
+    if op=="redo" {return if v.cut.redo {""} else {"No media edit to redo"}}
+    if op!="remove" && op!="trim-in" && op!="trim-out" && op!="split" {return ""}
+    let lock=track_locked(v,v.layer,true)
+    if lock!="" {return move lock}
+    let .Some(i)=media_selected(v) else {return "Choose a clip at the playhead"}
+    let c=v.cut.clips[i]
+    if op=="remove" && c.layer==0 && v.cut.starts.len()<2 {return "Keep at least one picture clip"}
+    if op=="split" && c.at==v.frame {return "Move inside the clip to split it"}
+    if op=="trim-in" && c.at==v.frame {return "Already at the first frame"}
+    if op=="trim-out" && c.at+c.frames==v.frame+1 {return "Already at the last frame"}
+    if c.layer==0 && op!="split" {
+        let removed=if op=="remove" {c.frames} else if op=="trim-in" {v.frame-c.at} else {c.at+c.frames-1-v.frame}
+        let issue=ripple_end_warning(v,removed)
+        if issue!="" {return issue}
+        for other in v.cut.clips {
+            if other.layer!=0 && other.at>=v.frames.saturating_sub(removed) {
+                return "Shortening the picture would leave a layer outside the cut"
+            }
+        }
+    }
+    ""
+}
+
+priv fn media_cancel_trim(mut s:Studio,mut m:Mouse) {
+    let t=s.media.trim
+    if t.active && t.session==s.media.id && t.revision==s.media.cut.revision {
+        if t.moving {media_select(mut s.media,t.old_layer)}
+        media_seek(mut s.media,t.original)
+    }
+    s.media.trim=MediaTrim {}
+    m.drag=""
+    s.dirty=true
+}
+
+priv fn media_edge_motion(mut s:Studio,mut m:Mouse,release:bool) needs {std.sys.Fs} {
+    let t=s.media.trim
+    if !t.active || t.revision!=s.media.cut.revision || t.session!=s.media.id ||
+        t.index>=s.media.cut.clips.len() || !media_can_edit(s.media) || s.media.err!="" {
+        media_cancel_trim(mut s,mut m)
+        return
+    }
+    let c=s.media.cut.clips[t.index]
+    if c.layer!=s.media.layer {media_cancel_trim(mut s,mut m);return}
+    if t.moving {media_move_motion(mut s,mut m,release);return}
+    if c.frames<2 {media_cancel_trim(mut s,mut m);return}
+    let dx=if t.left {m.x-m.origin_x} else {m.origin_x-m.x}
+    let step=media_span(s.media).to_f64()/std.num.max(1.0,m.area.w.to_f64())
+    let removed=if dx<2.0 {0u64} else {std.num.min(c.frames-1,(dx.to_f64()*step+0.5).to_u64())}
+    if removed!=t.removed {
+        s.media.trim.removed=removed
+        let f=if removed==0 {t.original} else if t.left {c.at+removed} else {c.at+c.frames-1-removed}
+        media_seek(mut s.media,f)
+        s.dirty=true
+    }
+    if !release {return}
+    let op=if t.left {"trim-in"} else {"trim-out"}
+    if removed==0 {media_cancel_trim(mut s,mut m);return}
+    let warning=media_edit_warning(s.media,op)
+    if !warning.is_empty() {
+        media_cancel_trim(mut s,mut m)
+        notify(mut s,warning)
+        return
+    }
+    m.drag=""
+    s.media.trim=MediaTrim {}
+    media_submit(mut s,op)
+}
+
+pub fn media_trim_event(mut s:Studio,mut m:Mouse,ev:ui.engine.HostEvent) -> bool needs {std.sys.Fs} {
+    let kind=ev.kind
+    if s.media.trim.active {
+        if kind==ui.engine.EV_BLUR || kind==ui.engine.EV_RESIZE || kind==ui.engine.EV_QUIT {
+            media_cancel_trim(mut s,mut m)
+            return false
+        }
+        if kind==ui.engine.EV_KEY && ev.a==27 {
+            let moving=s.media.trim.moving
+            media_cancel_trim(mut s,mut m)
+            notify(mut s,if moving {"Move cancelled"} else {"Trim cancelled"})
+        } else if kind==ui.engine.EV_MOVE || kind==ui.engine.EV_UP {
+            m.x=ev.a.to_f32()/16.0
+            m.y=ev.b.to_f32()/16.0
+            media_edge_motion(mut s,mut m,kind==ui.engine.EV_UP)
+        }
+        return true
+    }
+    if kind!=ui.engine.EV_DOWN || m.drag!="" || s.model_open || s.settings_open || s.show_native || !s.show_media {return false}
+    m.x=ev.a.to_f32()/16.0
+    m.y=ev.b.to_f32()/16.0
+    let .Some(cell)=mouse_cell(m) else {return false}
+    let moving=cell.action=="media-move"
+    if !moving && cell.action!="media-edge-in" && cell.action!="media-edge-out" {return false}
+    if !media_can_edit(s.media) || cell.arg>=s.media.cut.clips.len() || m.time_rail.w<=0.0 {return true}
+    let lock=track_locked(s.media,s.media.cut.clips[cell.arg].layer,true)
+    if lock!="" {notify(mut s,lock);return true}
+    if !moving && media_selected(s.media)!=.Some(cell.arg) {return true}
+    if s.focus!="" {s.focus="";s.replace=false;s.cursor=TextCursor {}}
+    m.area=m.time_rail
+    m.origin_x=m.x
+    m.drag=cell.action.clone()
+    s.media.playing=false
+    s.media.err=""
+    let c=s.media.cut.clips[cell.arg]
+    s.media.trim=MediaTrim {active:true,session:s.media.id,revision:s.media.cut.revision,index:cell.arg,
+        original:s.media.frame,left:cell.action=="media-edge-in",moving,destination:c.at,old_layer:s.media.layer}
+    if moving {
+        let at=std.num.clamp(media_at(s,m),c.at,c.at+c.frames-1)
+        media_select(mut s.media,c.layer)
+        media_seek(mut s.media,at)
+    }
+    s.dirty=true
+    true
+}

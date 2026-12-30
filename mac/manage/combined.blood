@@ -1,0 +1,119 @@
+namespace manage
+
+@derive(std.Json)
+priv struct StreamInfo {
+    duration:str,nb_read_frames:str="",r_frame_rate:str="",channels:u64=0,sample_rate:str=""
+}
+@derive(std.Json)
+priv struct MovieInfo {streams:Vec<StreamInfo>}
+@derive(std.Json)
+priv struct RetryInfo {attempt:u64,backend:str}
+
+priv fn verified_pilot(raw:str) -> bool {
+    let .Ok(m)=try std.json.decode<MovieInfo>(raw) else {return false}
+    if m.streams.len()!=2 {return false}
+    let v=m.streams[0]
+    let a=m.streams[1]
+    v.nb_read_frames=="252" && v.r_frame_rate=="24/1" && v.duration=="10.500000" &&
+        a.channels==2 && a.sample_rate=="48000" && a.duration=="10.500000"
+}
+
+priv fn pilot_render(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root=c.root
+    let base="$root/mac/combined"
+    product(c,"nodecheck","nodecheck.main","nodecheck/mac-check")?
+    run(c,"$root/nodecheck/mac-check",["--verify"])?
+    let render=c.clone()
+    setting(mut render.env,"BLOODSHOT_GPU_INFO","1")
+    setting(mut render.env,"BLOODSHOT_SPP","1")
+    setting(mut render.env,"BLOODSHOT_BOUNCES","3")
+    let engine="$root/.engine"
+    for row in [("mac","168","84"),("standin","0","168"),("retry","0","168")] {
+        let name=row.0
+        directory("$base/$name")?
+        let log=execute(render,engine,"$engine/target/bloodline",["--set","project=../mac/pilot/project.json","--fps","24",
+            "--size","640x360","--scale","1","--set","frames=../mac/combined/$name","--set","first=${row.1}","--set","count=${row.2}"],true)?
+        write("$base/$name.log",log)?
+        if name=="mac" {
+            let audio=execute(render,engine,"$engine/target/bloodline",["--set","project=../mac/pilot/project.json","--fps","24","--set","wav=../mac/combined/master.wav"],true)?
+            write("$base/audio.log",audio)?
+        }
+    }
+}
+
+priv fn compare_frames(base:str,range:u64,retry:bool) needs {std.sys.Fs} fails {std.sys.IoError} {
+    for i in 0..range {
+        let dir=if retry {"retry"} else if i<168 {"standin"} else {"mac"}
+        let a=std.sys.Fs.read_regular_bounded_nofollow("$base/stage/$i.bgra",921600)?
+        let b=std.sys.Fs.read_regular_bounded_nofollow("$base/$dir/$i.bgra",921600)?
+        require(a.len()==921600 && a.view_of()==b.view_of(),"Frame $i differs from $dir")?
+    }
+}
+
+priv fn rehearse(c:Context,base:str,tmp:str) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    run(c,"$base/coordinate",["--rehearse"])?
+    write("$base/example-local.json",read("$base/stage/0.json")?)?
+    let file="$base/standin/143.bgra"
+    regular(file)?
+    std.sys.Fs.rename(file,"$tmp/143.bgra")?
+    let outcome=try run(c,"$base/coordinate",["--rehearse"])
+    require(absent(file)?,file)?
+    std.sys.Fs.rename("$tmp/143.bgra",file)?
+    if outcome is .Err(err) {fail err}
+    for i in 0..7u64 {
+        let raw=read("$base/stage/${i*24}.json")?
+        let .Ok(r)=try std.json.decode<RetryInfo>(raw) else {fail std.sys.io(.Invalid,"Missing retry receipt")}
+        require(r.attempt==2 && r.backend=="metalrt","Unexpected retry receipt")?
+    }
+    compare_frames(base,168,true)?
+    run(c,"$base/coordinate",["--rehearse"])?
+    compare_frames(base,252,false)?
+}
+
+priv fn pack_frames(base:str,out:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(out,.CreateNew)?
+    let copied=try {
+        for i in 0..252u64 {
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow("$base/stage/$i.bgra",921600)?
+            require(bytes.len()==921600,"Incomplete frame $i")?
+            std.sys.Fs.write_all(fd,bytes.view_of())?
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    if copied is .Err(e) {fail e}
+    require(std.sys.Fs.lstat(out)?.len==232243200,"Packed frame count")?
+}
+
+priv fn pilot_assemble(c:Context,args:Vec<str>,test_run:bool)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let base="${c.root}/mac/combined"
+    let tmp="$base/assembly.lock"
+    directory("$base/stage")?
+    std.sys.Fs.create_dir_mode(tmp,448)?
+    defer {
+        for file in ["proof.mp4","movie.bgra","master.wav"] {std.sys.Fs.remove("$tmp/$file") ?? ()}
+        std.sys.Fs.remove(tmp) ?? ()
+    }
+    if test_run {rehearse(c,base,tmp)?}
+    else {
+        let mode=args.get(0) ?? "--import"
+        require(mode=="--import" || mode=="--local" || mode=="--auto-offline","Invalid assembly mode")?
+        run(c,"$base/coordinate",if args.is_empty() {["--import"]} else {args.clone()})?
+    }
+    regular("$base/master.wav")?
+    let _=std.sys.Fs.copy_file("$base/master.wav","$tmp/master.wav")?
+    pack_frames(base,"$tmp/movie.bgra")?
+    let name=if test_run {"Mac-rehearsal"} else {execute(c,c.root,"$base/coordinate",["--verify-pack"],true)?.trim().clone()}
+    require(test_run || name=="Combined-offline" || name=="Local-recovery","Invalid verified pack")?
+    run(c,"ffmpeg",["-nostdin","-v","error","-f","rawvideo","-pix_fmt","bgra","-s","640x360","-r","24","-i","$tmp/movie.bgra",
+        "-i","$tmp/master.wav","-map","0:v","-map","1:a","-af","atrim=end_sample=504000","-c:v","libx264","-crf","15","-pix_fmt","yuv420p",
+        "-c:a","aac","-b:a","256k","-movflags","+faststart","$tmp/proof.mp4"])?
+    run(c,"ffmpeg",["-nostdin","-v","error","-xerror","-i","$tmp/proof.mp4","-f","null","-"])?
+    let report=execute(c,c.root,"ffprobe",["-v","error","-count_frames","-show_entries","stream=codec_name,duration,nb_read_frames,r_frame_rate,channels,sample_rate",
+        "-of","json","$tmp/proof.mp4"],true)?
+    require(verified_pilot(report),"Incorrect movie clock or audio")?
+    if test_run {write("$base/decoded.json",report)?}
+    require(absent("$base/$name.mp4")?,"Preserve existing $name.mp4")?
+    std.sys.Fs.rename("$tmp/proof.mp4","$base/$name.mp4")?
+    std.sys.Stdio.write_out("$name.mp4\n")?
+}

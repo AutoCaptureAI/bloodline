@@ -1,0 +1,58 @@
+namespace studio.agent
+
+// Plans receive the brief and static engine examples only, never projects,
+// input files, tool output, credentials, source or permission to run anything.
+@derive(std.Json)
+priv struct ToolProposal {args:Vec<str>,message:str=""}
+
+priv fn creative_payload(brief:str)->str {
+    let info="Propose one Bloodshot CLI operation. Only return JSON {\"args\":[\"command\",\"argument\"],\"message\":\"\"}. Do not invoke any tools. If impossible, return empty args and explain briefly in message.\n"
+    info.push("Use only these commands: ${studio.creative_families()}.\n")
+    info.push("Use in/filename only for exports explicitly named with in/ by the user. Every result must go to out/filename. No other paths. No shell syntax or environment variables. The only example names are celadon, copper_relay and bloodline. Never guess input names. For new films suggest /film instead of a command.\n")
+    info.push("Examples: frame celadon f24 out/frame.png | frames in/demo.mp4 --at 0,24,48 --out out/sheet.png --json | project schema --section time --pretty | project init in/demo.mp4 -o out/edit.json --rate 24 --size 1280x720 | image probe in/frame.png | diff in/a.png in/b.png --out out/diff.png --json | review in/demo.mp4 --around f24 --span 4 --out out/strip.png --json | verify copper_relay --json.\n")
+    info.push("User brief (JSON string)\n${std.json.encode(brief)}")
+    move info
+}
+
+priv fn proposal(answer:str,brief:str)->str fails {Rejected} {
+    let result=std.json.decode<ToolProposal>(answer.trim()) catch {
+        std.json.Bad {..}=>fail Rejected {message:"Expected one Bloodshot proposal. No operation ran."}
+    }
+    if result.args.is_empty() && result.message.len()>0 && result.message.len()<1024 {
+        fail Rejected {message:result.message.clone()}
+    }
+    if !studio.creative_valid(result.args) {fail Rejected {message:"Unsupported tool or path. Nothing ran. Try /bs cli."}}
+    for a in result.args {
+        if a.starts_with("in/") && !brief.split(" ").contains(a) {
+            fail Rejected {message:"Name each input exactly as in/filename in your brief. Nothing ran."}
+        }
+    }
+    "PLAN ${std.json.encode(result.args)}"
+}
+
+priv fn creative_dispatch(id:str,provider:str,plan:bool,minutes:u64=0)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {std.sys.IoError} {
+    if !valid_id(id) || !(std.sys.Fs.lstat(".runtime")?.kind is .Dir) {return 2}
+    let path=".runtime/$id.creative"
+    if std.sys.Fs.exists("$path.reply")? {return 2}
+    let raw=draft_text(path,3072)
+    std.sys.Fs.remove(path) ?? ()
+    let reply=try {
+        if raw.trim().is_empty() {fail Rejected {message:"Empty or oversized Bloodshot operation."}}
+        if plan {
+            let (answer,_)=query_model(provider,creative_payload(raw),"",false,false,minutes)?
+            proposal(answer,raw)?
+        } else {
+            let args=std.json.decode<Vec<str>>(raw) ?? []
+            if !studio.creative_valid(args) {fail Rejected {message:"Invalid Bloodshot operation."}}
+            let result=run_creative(id,args)?
+            "OK $result"
+        }
+    } catch {
+        Rejected {message}=>"ERROR $message"
+        std.sys.IoError {kind,..}=>"ERROR Bloodshot operation failed ($kind). Check the inputs and available storage."
+    }
+    if reply.len()>65535 {reply="ERROR Bloodshot reply exceeded 64 KiB. Check the exports folder."}
+    std.sys.Fs.write_atomic("$path.reply",reply)?
+    if reply.starts_with("ERROR ") {1} else {0}
+}

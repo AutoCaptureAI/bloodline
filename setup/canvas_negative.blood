@@ -1,0 +1,28 @@
+namespace setup
+
+// The Windows link already compiles linux/exr.c. Route the completed
+// Scene3D shutter sum to Bloodshot's ZIP HALF writer before any display
+// transform or UI blend. Keep the stock exclusive-create behavior.
+priv fn windows_negative(mut host:str,src:str,dest:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    check_file("$dest/mac/negative_exr.h")?
+    check_file("$dest/linux/exr.c")?
+    let reference=read("$src/linux/canvas.c")?.replace("\r\n","\n")
+    windows_negative_writer(mut host,reference)?
+}
+
+priv fn windows_negative_writer(mut host:str,reference:str) fails {Problem} {
+    let head="uint64_t bloodshot_canvas_negative("
+    let stub=host_section(host,head,"uint32_t bloodshot_viewer_mouse(")?
+    let export=host_section(reference,head,"extern uint64_t bloodshot_cinema_post_slice(")?
+    require(stub.contains("linear negative capture is unavailable on the Windows canvas") &&
+        export.contains("bs_save_negative(path, n, w, h, frame.film.sum.px") &&
+        host.contains("Negative film;") && host.contains("bool ok = frame.ready && frame.w == w && frame.h == h"),
+        "Unexpected Windows shutter or Bloodshot negative ABI")?
+    // Windows records completion in drawn + ready, the same guard used by
+    // canvas_finish and read_bgra. Linux copies ready into a separate flag.
+    host_change(mut export,"!frame.finished","!frame.drawn || !frame.ready")?
+    let hook="#include \"../linux/negative.h\""
+    host_change(mut host,hook,"$hook\n#include \"../mac/negative_exr.h\"")?
+    host_change(mut host,stub,"$export\n")?
+}

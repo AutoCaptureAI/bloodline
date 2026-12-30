@@ -1,0 +1,127 @@
+namespace studio
+
+priv fn viewer_playback_ready(mut s:Studio,mut sh:ui.Window,action:str,n:u64=0)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Fs,SoundHost,ui.WindowHost} {
+    media_action(mut s,mut sh,action,n)
+    let start=std.sys.Clock.now()
+    loop {
+        media_tick(mut s,mut sh)
+        assert s.media.err=="" && std.sys.Clock.now()-start<20_000_000_000
+        if !s.media.busy && !s.media.need && s.media.queued.is_none() {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:2_000_000})
+    }
+    assert s.media.frame==s.media.seen && !s.media.playing && !s.media.sound.active
+}
+
+priv fn viewer_playback_frame(v:Media,refs:Vec<str>,pinned:bool) {
+    assert v.seen<72 && !v.monitor.id.is_none() && v.monitor.pixels.len()==256*144*4
+    assert std.enc.hex_32(std.crypto.sha256(v.monitor.pixels))==refs[v.seen]
+    assert v.source_view.open==pinned
+    if pinned {
+        assert source_decoded(v) && v.source_view.seen==45 && !v.source_view.monitor.id.is_none()
+        assert std.enc.hex_32(std.crypto.sha256(v.source_view.monitor.pixels))==refs[45]
+    }
+}
+
+priv fn viewer_playback_measure(mut s:Studio,mut sh:ui.Window,refs:Vec<str>,label:str,pinned:bool)
+    needs {std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio,SoundHost,ui.WindowHost} {
+    assert s.media.seen==0 && s.media.frame==0 && s.media.sound.muted && !s.media.busy && !s.media.need
+    viewer_playback_frame(s.media,refs,pinned)
+    let mouse=Mouse {}
+    let changed:Vec<u64>=[0]
+    let times:Vec<u64>=[]
+    let skipped:Vec<u64>=[]
+    let start=std.sys.Clock.now()
+    let last=start
+    let latest=0u64
+    let max_lag=0u64
+    let ticks=0u64
+    media_action(mut s,mut sh,"media-play",0)
+    assert s.media.playing
+    loop {
+        media_tick(mut s,mut sh)
+        let now=std.sys.Clock.now()
+        ticks+=1
+        assert s.media.sound.muted && !s.media.sound.active && s.media.err=="" && now-start<10_000_000_000
+        if s.media.seen!=latest {
+            let n=s.media.seen
+            assert n>latest && n<=s.media.frame
+            for gap in latest+1..n {skipped.push(gap)}
+            latest=n
+            times.push(now-last)
+            last=now
+            changed.push(n)
+            viewer_playback_frame(s.media,refs,pinned)
+        }
+        max_lag=std.num.max(max_lag,s.media.frame.saturating_sub(s.media.seen))
+        if !s.media.playing && !s.media.busy && !s.media.need {break}
+        let ms=monitor_wait(s,mouse,now_ms())
+        std.sys.Clock.sleep(std.time.Duration {ns:ms.to_i64()*1_000_000})
+    }
+    let elapsed=std.sys.Clock.now()-start
+    assert latest==71 && s.media.frame==71 && changed.len()+skipped.len()==72 && !times.is_empty()
+    viewer_playback_frame(s.media,refs,pinned)
+    let n=times.len()
+    let first=times[0]
+    std.sys.Stdio.eprintln("$label intervals_ns=${std.json.encode(times)}")
+    times.sort()
+    std.sys.Stdio.eprintln("$label distinct=${changed.len()} skipped=${std.json.encode(skipped)} elapsed_ns=$elapsed ticks=$ticks max_lag_frames=$max_lag first_ns=$first p50_ns=${times[(n+1)/2-1]} p95_ns=${times[(n*95+99)/100-1]} max_ns=${times[n-1]}")
+}
+
+test "Clock timeline playback with independent source pinned and closed" {
+    provide {std.sys.Host,ui.WindowHost,SoundHost} {
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        let root=std.sys.Fs.resolve(".")?
+        assert private!="" && (std.sys.Env.var("BLOODLINE_PLAYBACK_ROOT") ?? "")==root
+        assert (std.path.file_name(root) ?? "").starts_with("viewer-playback.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for path in ["dist",".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for path in ["dist/mediakit","Reference.mov",".engine/target/project-mac",
+            ".engine/target/project_render",".engine/target/project_varispeed"] {
+            assert std.sys.Fs.lstat(path)?.kind==.File
+        }
+        assert (try std.sys.Fs.lstat(".runtime")).is_err()
+        std.sys.Fs.create_dir(".runtime")?
+        let sh=ui.Window.open(1440.0,900.0,"Clock playback",.Dark,.Headless {scale:.Scale1x})
+        defer sh.close()
+        assert sh.is_open()
+        let s=init_studio(mut sh,true)
+        defer close_images(mut s,mut sh)
+        defer media_close(mut s,mut sh)
+        s.show_media=true
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve("Reference.mov")?
+        viewer_playback_ready(mut s,mut sh,"media-open")
+        assert s.media.frames==72 && s.media.cut.clips.len()==1 && s.media.cut.audio
+        assert s.media.cut.rate==24 && s.media.cut.scale==1
+        if !s.media.sound.muted {viewer_playback_ready(mut s,mut sh,"media-mute")}
+        assert s.media.sound.muted
+        let refs:Vec<str>=[]
+        for i in 0..72u64 {
+            if i!=0 {viewer_playback_ready(mut s,mut sh,"media-next")}
+            assert s.media.seen==i && !s.media.monitor.id.is_none()
+            let hash=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+            assert !refs.contains(hash)
+            refs.push(move hash)
+        }
+        let digest=std.enc.hex_32(std.crypto.sha256(std.json.encode(refs)))
+        std.sys.Stdio.eprintln("72 unique reference seeks · SHA-256 $digest · f45 ${refs[45]}")
+        for pass in 0..5u64 {
+            let pinned=pass==1 || pass==2 || pass==4
+            if pass==1 {
+                viewer_playback_ready(mut s,mut sh,"media-scrub",45)
+                viewer_playback_ready(mut s,mut sh,"media-source-open")
+            }
+            if pass==3 {viewer_playback_ready(mut s,mut sh,"media-source-close")}
+            viewer_playback_ready(mut s,mut sh,"media-head")
+            if pass==4 {
+                viewer_playback_ready(mut s,mut sh,"media-source-open")
+                viewer_playback_ready(mut s,mut sh,"media-source-seek",45)
+            }
+            let names=["record-A","pinned-A","pinned-B","record-B","pinned-after-source"]
+            viewer_playback_measure(mut s,mut sh,refs,names[pass],pinned)
+        }
+        assert s.media.cut.revision==1 && !s.media.cut.undo && !s.media.cut.redo
+        std.sys.Stdio.eprintln("PASS · RGBA verified at every accepted frame · Source held f45 · Studio monitor muted · no transport audio started")
+    }
+}

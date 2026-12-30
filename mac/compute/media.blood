@@ -1,0 +1,188 @@
+namespace helios
+
+priv struct Tools {
+    ffmpeg:str, probe:str, encoder:str, ffhash:str, environment:Vec<str>, smi:str
+}
+priv fn binary(name:str) -> str needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError,Error} {
+    let .Some(file)=std.sys.which(name,.BinaryOnly) else {fail problem("Missing $name on the worker PATH")}
+    std.sys.Fs.resolve(file)?
+}
+
+priv fn tools() -> Tools needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError,Error} {
+    let video=binary("ffmpeg")?
+    let encoder=if std.os.target() is .Windows {"h264_nvenc"}
+        else if std.os.target() is .MacOs {"h264_videotoolbox"} else {"libx264"}
+    let env:Vec<str>=[]
+    for key in ["PATH","HOME","TMPDIR","TEMP","TMP","SystemRoot","WINDIR","USERPROFILE","LOCALAPPDATA","ProgramData","BLOODSHOT_METAL_CACHE"] {
+        if std.sys.Env.var(key) is .Some(v) {env.push("$key=$v")}
+    }
+    env.push("BLOODSHOT_GPU_INFO=1")
+    if std.os.target() is .Windows {env.push("BLOODSHOT_TRACE=wgpu")}
+    Tools {ffmpeg:video.clone(), probe:binary("ffprobe")?, encoder, ffhash:identify(video)?,
+        environment:move env,smi:std.sys.which("nvidia-smi",.BinaryOnly) ?? ""}
+}
+
+priv fn run(exe:str,move args:Vec<str>,t:Tools,seconds:u64=1800) -> std.sys.Output
+    needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let cmd=std.sys.command(exe)
+    cmd.args=move args
+    cmd.env=.Some(t.environment.clone())
+    cmd.timeout_ns=seconds*1000000000
+    let answer=std.sys.Process.run_status(cmd)?
+    if answer.status!=(std.sys.Exit.Code {code:0}) || answer.timed_out {
+        std.sys.Stdio.eprintln(answer.stderr)
+        fail problem("Failed to run $exe (${answer.status})")
+    }
+    move answer
+}
+
+priv struct Movie {width:u64,height:u64,frames:u64,rate:str}
+priv fn field(raw:str,key:str) -> str fails {Error} {
+    for line in raw.lines() {
+        if line.starts_with("$key=") {return line[key.len()+1..line.len()].trim()}
+    }
+    fail problem("Missing video field $key")
+}
+priv fn number(text:str) -> u64 fails {Error} {
+    let v=std.num.parse_u64(text) ?? fail problem("Expected a frame number")
+    if "$v"!=text {fail problem("Expected an unsigned decimal")}
+    v
+}
+priv fn inspect(file:str,t:Tools,decode:bool) -> Movie
+    needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let args:Vec<str>=["-v","error","-protocol_whitelist","file","-f","mov","-enable_drefs","0",
+        "-use_absolute_path","0","-select_streams","v:0","-show_entries",
+        "stream=width,height,nb_frames,nb_read_frames,codec_name,pix_fmt,r_frame_rate,avg_frame_rate,color_transfer",
+        "-of","default=nw=1"]
+    if decode {args.push("-count_frames")}
+    args.push(file.clone())
+    let probe=run(t.probe,move args,t)?
+    let info=probe.stdout
+    let m=Movie {width:number(field(info,"width")?)?,height:number(field(info,"height")?)?,
+        frames:number(field(info,"nb_frames")?)?,rate:field(info,"r_frame_rate")?}
+    let tr=field(info,"color_transfer")?
+    if !probe.stderr.trim().is_empty() || field(info,"codec_name")?!="h264" || field(info,"pix_fmt")?!="yuv420p" ||
+        (tr!="unknown" && tr!="bt709") || field(info,"avg_frame_rate")?!=m.rate ||
+        m.frames==0 || m.frames>90000 || m.width<2 || m.height<2 || m.width>4096 || m.height>4096 ||
+        (decode && number(field(info,"nb_read_frames")?)?!=m.frames) {
+        fail problem("Need intact constant-rate H.264 SDR 4:2:0 video up to 4096 px and 90000 frames")
+    }
+    move m
+}
+
+priv fn input(file:str) -> Vec<str> {
+    ["-nostdin","-hide_banner","-v","error","-xerror","-n","-protocol_whitelist","file",
+        "-f","mov","-enable_drefs","0","-use_absolute_path","0","-i",file.clone(),
+        "-map","0:v:0","-an","-sn","-dn","-map_metadata","-1","-map_chapters","-1"]
+}
+
+// Private index only. No paths, names or edit state go into the queue.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Staged {stamp:str,key:str,bytes:u64,frames:u64}
+
+priv fn cached_video(q:Queue,index:str,stamp:str,frames:u64) -> Option<str> needs {std.sys.Fs} {
+    let raw=small_text(index) ?? return .None
+    let .Ok(s)=try std.json.decode<Staged>(raw) else {return .None}
+    if s.stamp!=stamp || !key_ok(s.key) || s.frames!=frames || s.bytes==0 || s.bytes>4294967296 {return .None}
+    let .Ok(f)=try std.sys.Fs.lstat(path(q.inputs,"${s.key}.mp4")) else {return .None}
+    if f.kind!=.File || f.len!=s.bytes {return .None}
+    .Some(s.key.clone())
+}
+
+priv fn submit_video(q:Queue,key:str,frames:u64) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    for op in ["scenes","proxy"] {submit(q,Job {kind:op.clone(),source:key.clone(),count:frames})?}
+}
+
+priv fn stage(q:Queue,cache:str,file:str,t:Tools,expected:str="") -> str
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let original=std.sys.Fs.resolve(file)?
+    let stamp=source_stamp(original)?
+    if !expected.is_empty() && expected!=stamp {fail problem("Clip changed before staging")}
+    let before=inspect(original,t,false)?
+    let index=path(cache,"$stamp.json")
+    if cached_video(q,index,stamp,before.frames) is .Some(known) {
+        if source_stamp(original)?!=stamp {fail problem("Clip changed during lookup")}
+        submit_video(q,known,before.frames)?
+        std.sys.Stdio.eprintln("video bytes staged 0, ${before.frames} frames · reused without remux")
+        return move known
+    }
+    let scratch=path(cache,"video-${std.sys.Clock.now()}.mp4")
+    let args=input(original)
+    args.append_move(["-c:v","copy","-movflags","+faststart",scratch.clone()])
+    let _=run(t.ffmpeg,move args,t)?
+    defer {std.sys.Fs.remove(scratch) ?? ()}
+    let m=inspect(scratch,t,false)?
+    let key=identify(scratch)?
+    if source_stamp(original)?!=stamp || m.frames!=before.frames || m.rate!=before.rate ||
+        m.width!=before.width || m.height!=before.height {fail problem("Clip changed during staging")}
+    let dest=path(q.inputs,"$key.mp4")
+    // A sender skips the bulk read on reuse. The consuming worker authenticates
+    // the staged bytes by digest before adding a file to its private cache.
+    let sent=0u64
+    if !std.sys.Fs.exists(dest)? {sent=transfer(scratch,dest,key)?}
+    else if std.sys.Fs.stat(dest)?.kind!=.File || std.sys.Fs.stat(dest)?.len!=std.sys.Fs.stat(scratch)?.len {
+        fail problem("Staged movie size mismatch")
+    }
+    if source_stamp(original)?!=stamp {fail problem("Clip changed during transfer")}
+    let saved=Staged {stamp,key:key.clone(),bytes:std.sys.Fs.stat(scratch)?.len,frames:m.frames}
+    std.sys.Fs.write_atomic(index,std.json.encode(saved))?
+    submit_video(q,key,m.frames)?
+    std.sys.Stdio.eprintln("video bytes staged $sent, ${m.frames} frames")
+    move key
+}
+
+priv fn scores(raw:str,frames:u64) -> str fails {Error} {
+    let csv="frame,scene_score\n"
+    let seen=0u64
+    let waiting=false
+    for line in raw.lines() {
+        if line.starts_with("frame:") {
+            if waiting || !line.starts_with("frame:$seen ") {fail problem("Nonconsecutive scene index")}
+            waiting=true
+        } else if line.starts_with("lavfi.scd.score=") {
+            if !waiting {fail problem("Unexpected scene result")}
+            let value=field(line,"lavfi.scd.score")?
+            let score=std.num.parse_f64(value) ?? fail problem("Missing score")
+            if !(score>=0.0 && score<=100.0) {fail problem("Invalid score")}
+            csv.push("$seen,$value\n")
+            seen+=1
+            waiting=false
+        }
+    }
+    if seen!=frames || waiting {fail problem("Scene analysis covered $seen of $frames frames")}
+    move csv
+}
+
+priv fn process_video(j:Job,file:str,out:str,m:Movie,t:Tools) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    if j.first+j.count>m.frames || (j.kind!="review" && j.count!=m.frames) {
+        fail problem("Frame range does not fit the source")
+    }
+    let args=input(file)
+    if j.kind=="scenes" {
+        args.append_move(["-vf","scdet=threshold=12,metadata=mode=print:key=lavfi.scd.score:file=-","-f","null","-"])
+        let report=run(t.ffmpeg,move args,t)?
+        std.sys.Fs.write_atomic(path(out,"scenes.csv"),scores(report.stdout,j.count)?)?
+        return "CPU-scdet"
+    }
+    let proxy=j.kind=="proxy"
+    let filter=if proxy {"scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"}
+        else {"trim=start_frame=${j.first}:end_frame=${j.first+j.count},setpts=PTS-STARTPTS"}
+    let output=path(out,"${j.kind}.mp4")
+    args.append_move(["-vf",filter,"-fps_mode","passthrough","-pix_fmt","yuv420p","-c:v",t.encoder.clone()])
+    if t.encoder=="h264_nvenc" {
+        args.append_move(["-preset",if proxy {"p4"} else {"p7"},"-rc","vbr","-cq",if proxy {"22"} else {"15"},"-b:v","0"])
+    } else if t.encoder=="h264_videotoolbox" {
+        args.append_move(["-allow_sw","0","-q:v",if proxy {"52"} else {"70"}])
+    } else {args.append_move(["-crf",if proxy {"22"} else {"15"}])}
+    args.append_move(["-g",if proxy {"12"} else {"48"},"-movflags","+faststart",output.clone()])
+    let _=run(t.ffmpeg,move args,t)?
+    let check=inspect(output,t,true)?
+    if check.frames!=j.count || (j.count>1 && check.rate!=m.rate) ||
+        (proxy && (check.width>960 || check.height>540)) ||
+        (!proxy && (check.width!=m.width || check.height!=m.height)) {
+        fail problem("Encoded video count, rate or dimensions changed")
+    }
+    t.encoder.clone()
+}

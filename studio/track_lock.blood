@@ -1,0 +1,139 @@
+namespace studio
+
+// Policy comes from the last accepted cut. A click sends an ordinary
+// revision-checked transaction. Never optimistically change lane badges.
+priv fn track_lock_mode(v:Media,layer:u64) -> u64 {
+    if v.cut.full_locks.contains(layer) {2} else if v.cut.position_locks.contains(layer) {1} else {0}
+}
+
+priv fn track_lock_description(p:CutProposal) -> str {
+    match p.value {
+        0=>"Unlock track L${p.layer}"
+        1=>"Lock position · L${p.layer} · Keep clip timing fixed"
+        _=>"Full lock · L${p.layer} · Protect timing and content"
+    }
+}
+
+priv fn track_lock_local(text:str,v:Media) -> Option<CutProposal> {
+    let mode=match text {
+        "unlock track"=>0i64
+        "lock position"|"lock track position"=>1
+        "lock track"|"full lock"=>2
+        _=>return .None
+    }
+    let note=match mode {
+        0=>"Allow changes to timing and content on this track. Undo restores the lock."
+        1=>"Keep clip positions, lengths and cuts fixed. Slips, gain and overlay placement remain editable."
+        _=>"Prevent both timing and content changes on this track. Undo restores the previous lock state."
+    }
+    .Some(CutProposal {op:"track-lock",layer:v.layer,frame:v.frame,value:mode,message:move note})
+}
+
+priv fn track_lock_warning(v:Media,p:CutProposal) -> str {
+    if p.layer!=v.layer || p.frame!=v.frame || p.layer>65535 || v.links_stale ||
+        (p.layer!=0 && !v.layers.contains(p.layer)) {
+        return "Select a current track before changing its lock"
+    }
+    if v.trim_clock.open {return "Close the trim keypad before changing a track lock"}
+    if p.value<0 || p.value>2 {return "Choose a valid track lock mode"}
+    if track_lock_mode(v,p.layer)==p.value.to_u64() {
+        return "Track L${p.layer} already has this lock setting"
+    }
+    ""
+}
+
+priv fn track_locked(v:Media,layer:u64,timing:bool) -> str {
+    let mode=track_lock_mode(v,layer)
+    if mode==2 {return "Track L$layer is fully locked. Unlock the track to edit it."}
+    if mode==1 && timing {return "Track L$layer has a position lock. Unlock the track to change its timing."}
+    ""
+}
+
+// Refuse definite lane edits before a gesture, review or queue entry. The
+// worker additionally compares the complete candidate across every layer,
+// including incidental trims, collisions and the extent of each ripple.
+priv fn track_edit_warning(v:Media,op:str,layer:u64,link:u64) -> str {
+    if v.cut.position_locks.is_empty() && v.cut.full_locks.is_empty() {return ""}
+    match op {
+        "roll"|"slide"|"slip"|"shuttle"=>{
+            let reason=track_locked(v,layer,op!="slip")
+            if reason!="" || layer!=0 || link==0 {return move reason}
+            track_locked(v,link,op!="slip")
+        }
+        "split"|"trim-in"|"trim-out"|"remove"|"move"|"reorder"|"nudge"|"solo-roll"|"solo-slide"=>track_locked(v,layer,true)
+        "gain"|"mute"|"position"|"solo-slip"|"sync-audio"=>track_locked(v,layer,false)
+        "ripple-in"|"ripple-out"|"select"|"append"|"nest"=>track_locked(v,0,true)
+        "smart-insert"|"mark-insert"|"record-insert"|"mark-overwrite"|"record-overwrite"=>{
+            let reason=track_locked(v,0,true)
+            if reason!="" || link==0 {return move reason}
+            track_locked(v,link,true)
+        }
+        "angle"|"switches"|"camera-swap"|"camera-roll"|"camera-roll-preview"=>track_locked(v,0,true)
+        "angle-sound"=>track_locked(v,layer,true)
+        "detach-audio"=>track_locked(v,0,false)
+        _=>""
+    }
+}
+
+priv fn track_proposal_warning(v:Media,p:CutProposal) -> str {
+    if marked_edit(p.op) && route_active(v) {
+        if p.op=="mark-above" || p.op=="smart-insert" {return "Reset the destinations before using Smart or Above"}
+        return route_warning(v,v.route_picture,v.route_sound)
+    }
+    if p.op=="track-lock" {return track_lock_warning(v,p)}
+    if p.op=="selects" && p.value>1000 {return track_locked(v,0,true)}
+    track_edit_warning(v,p.op,p.layer,v.sync_layer)
+}
+
+priv fn track_job_warning(v:Media,j:MediaJob) -> str {
+    if marked_edit(j.op) || j.route_picture!=0 || j.route_sound!=0 {
+        if j.route_picture!=v.route_picture || j.route_sound!=v.route_sound {
+            return "The destinations changed. Review this edit again."
+        }
+        if route_active(v) {
+            if (j.op!="mark-insert" && j.op!="mark-overwrite") || j.layer!=0 ||
+                j.revision!=v.cut.revision || j.value!=if j.route_sound==0 {0u64} else {v.sync_layer} {
+                return "The marked route no longer matches this edit"
+            }
+            return route_warning(v,j.route_picture,j.route_sound)
+        }
+    }
+    if j.op=="track-lock" {
+        if j.value>2 || j.revision!=v.cut.revision {return "The track lock request is out of date"}
+        return track_lock_warning(v,CutProposal {op:"track-lock",frame:j.frame,layer:j.layer,value:j.value.to_i64()})
+    }
+    track_edit_warning(v,j.op,j.layer,j.value)
+}
+
+priv fn track_lock_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let job=MediaJob {seq:s.media.seq+1,op:"track-lock",frame:p.frame,layer:p.layer,
+        value:p.value.to_u64(),revision:s.media.cut.revision}
+    s.media.playing=false
+    s.dirty=true
+    if s.media.busy {s.media.queued=.Some(move job)} else {media_send(mut s,job)}
+    if !s.media.busy && s.media.queued.is_none() {return "Could not send the track lock change"}
+    ""
+}
+
+priv fn track_lock_action(mut s:Studio,arg:u64) needs {std.sys.Fs} {
+    if arg>3 {return}
+    if s.media.director.pending || s.media.director.review || s.media_job.submitting {
+        notify(mut s,"Finish the current review before changing track locks")
+        return
+    }
+    let mode=if arg==0 {(track_lock_mode(s.media,s.media.layer)+1)%3} else {arg%3}
+    let p=CutProposal {op:"track-lock",frame:s.media.frame,layer:s.media.layer,value:mode.to_i64()}
+    let reason=cut_apply(mut s,p)
+    if reason!="" {notify(mut s,reason)}
+}
+
+priv fn track_lock_button(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let mode=track_lock_mode(v,v.layer)
+    let label=match mode {1=>"Position",2=>"Full lock",_=>"Lock"}
+    let tip=match mode {
+        1=>"Position locked · Click for full lock   U"
+        2=>"Fully locked · Click to unlock   U"
+        _=>"Lock position · Keep timing fixed while editing content   U"
+    }
+    button(mut sh,mut m,r,label,"media-track-lock",0,mode!=0,"L${v.layer} · $tip")
+}

@@ -1,0 +1,212 @@
+namespace studio.agent
+
+test "motion direction reaches both editing paths without consuming the brief or changing read-only intent" {
+    let brief="Keep the precision latch rigid and leave the camera still."
+    let (_,plan)=prepare_direction("0\n${std.json.encode(studio.Project {})}\nReview this shot.")?
+    assert plan.contains("READ ONLY") && plan.contains(ANIMATION_DIRECTION)
+    provide {std.sys.MemFs} {
+        let full=brief
+        while full.len()<3000 {full.push("!")}
+        let request=draft_payload(SAMPLE_DRAFT,full)?
+        assert request.ends_with(std.json.encode(full)) && request.contains(ANIMATION_DIRECTION)
+        assert request.contains("planted contacts") && request.contains("Keep rigid parts rigid")
+        assert request.contains("Scene.cuts") && request.contains("shutter")
+        assert request.contains("Smoothstep") && request.contains("Never claim to have rendered")
+    }
+    let refs=draft_targets(draft_words("an arc with anticipation and follow-through"))
+    assert refs.contains("PointTrack.compile") && refs.contains("anticipate_and_snap") && refs.contains("spring_settle")
+}
+
+test "Mac film notes guide drafts to supported effects without file access" {
+    for word in ["Material3D.medium","Material3D.masks","PassReveal3D","Scene3D.cryo_jet","CLEAN","NullScatter","steam_only","baked cloth"] {
+        assert DRAFT_BRIEF.contains(word)
+    }
+    let data="3D\tMesh3D.sphere\tfunction\tpub fn Mesh3D.sphere()\t\nPyro\tScene3D.cryo_jet\tfunction\tpub fn Scene3D.cryo_jet()\t\nIO\tExrPlateSource.open_stream\tfunction\tpub fn ExrPlateSource.open_stream()\t"
+    let refs=draft_reference("sphere cryo stream",data)
+    assert refs.contains("Mesh3D.sphere") && refs.contains("cryo_jet") && !refs.contains("open_stream")
+}
+
+// Text only. These fixtures exercise the review gate without evaluating drafts.
+priv const SAMPLE_DRAFT:str = """
+namespace bloodshot.custom_film
+priv struct Rig {}
+impl bloodshot.Painter for Rig {
+    fn draw(r:Rig,s:bloodshot.Sample,mut st:bloodshot.Stage,mut v:ui.View<bloodshot.PreviewMsg>) {}
+}
+priv fn run() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,ui.WindowHost,bloodshot.Host,bloodshot.TextHost} {
+    let cfg=try {bloodshot.FilmParams.parse(std.os.args())?} catch {u=>return cli.report(u)}
+    try {
+        cfg.apply_cli_overrides()?
+        let seq=bloodshot.Seq.new()
+        seq.seek(1000000000)
+        let scene=bloodshot.Scene<Rig> {title:"Example",duration_ns:1000000000,tl:seq.compile_timeline()?,rig:Rig {}}
+        match cfg.finish()? {
+            .Some(opts)=>bloodshot.run_scene_cli(scene,move opts)
+            .None=>0u8
+        }
+    } catch {_=>1u8}
+}
+pub fn main() -> u8 { provide { bloodshot.FilmHost } { run() } }
+"""
+
+test "native draft validates entry point, namespace, CLI and structural boundaries as data only" {
+    assert checked_source(SAMPLE_DRAFT)?.trim()==SAMPLE_DRAFT.trim()
+    for bad in ["",SAMPLE_DRAFT.replace("custom_film","custom_film.other"),SAMPLE_DRAFT.replace("main()","side()"),
+        SAMPLE_DRAFT.replace("apply_cli_overrides","unused"),SAMPLE_DRAFT.replace("cfg.finish()?","cfg.bad()?"),
+        SAMPLE_DRAFT.replace("run_scene_cli","other"),"$SAMPLE_DRAFT\nnamespace other", "$SAMPLE_DRAFT {",
+        SAMPLE_DRAFT.replace("Example","Unclosed\""), SAMPLE_DRAFT.replace("impl bloodshot.Painter for Rig {","// impl bloodshot.Painter for Rig {")] {
+        assert (try checked_source(bad)).is_err()
+    }
+}
+
+test "native draft rejects direct host operations and disguised calls" {
+    for body in ["std . sys . Fs . read(path)", "std.sys.Process.run(cmd)", "std.sys.Env.var(key)",
+        "std.os.Libc.exit(0)", "extern service Other {}", "unsafe {}", "std.net.socket()",
+        "bloodshot.write_wav_i16(file,data)", "ui.Window.open()", "std.sys.\nProcess.run(cmd)"] {
+        assert (try checked_source(SAMPLE_DRAFT.replace("run() }", "$body run() }"))).is_err()
+    }
+}
+
+test "a socket mesh can be added directly or moved into a rig and drawn" {
+    let rig=SAMPLE_DRAFT.replace("priv struct Rig {}","priv struct Rig {socket: bloodshot.MeshId}")
+    for body in [
+        "let r=Rig {socket: g.add(bloodshot.Mesh3D.ring(1.0,2.0,0.1,0.01,40))} s.instance(r.socket,xf,ink())",
+        "let socket=bloodshot.Mesh3D.lathe(points,48) let r=Rig {socket:g.add(move socket)} stage.scene3d.moving_instance(r.socket,a,b,metal)"
+    ] {
+        let source=rig.replace("run() }","$body run() }")
+        assert checked_source(source)?.trim()==source.trim()
+    }
+}
+
+test "a mesh declaration cannot authorize a socket call or another use" {
+    let rig=SAMPLE_DRAFT.replace("priv struct Rig {}","priv struct Rig {socket: bloodshot.MeshId}")
+    for body in [
+        "socket()", "x.socket // separated\n ()", "let f=x.socket", "std.net.socket()",
+        "s.instance(r.socket(),xf,mat)", "s.instance(r.socket<T>(),xf,mat)",
+        "s.instance(r.socket,xf,mat) s.socket()", "r.socket.send(x)", "Socket(x)",
+        "let socket=other()", "let x=socket", "let r=Rig {socket:g.add(move socket)}",
+        "socket:Other", "socket socket (x)"
+    ] {
+        assert (try checked_source(rig.replace("run() }","$body run() }"))).is_err()
+    }
+    assert (try checked_source(SAMPLE_DRAFT.replace("run() }","s.instance(r.socket,xf,mat) run() }"))).is_err()
+    assert studio.draft_blocked("socket") && !studio.api_name_ok("net.socket")
+}
+
+test "draft feedback identifies the rejected name without echoing the source" {
+    assert DRAFT_BRIEF.contains("cradleRing")
+    for name in ["socket","shell"] {
+        let source=SAMPLE_DRAFT.replace("run() }","$name(private_argument) run() }")
+        let result=checked_source(source) catch {
+            Rejected {message}=>{
+                assert message.contains("'$name'") && !message.contains("private_argument")
+                continue
+            }
+        }
+        assert result.is_empty()
+    }
+}
+
+test "native draft is opt in, pins the model, never grants tools and limits source and brief" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Process.Test} {
+        let cmd=child_command("local/model",false,true)
+        assert !cmd.args.contains("--file") && !cmd.args.contains("--auto")
+        assert cmd.args[cmd.args.len()-1]=="local/model"
+        assert DRAFT_POLICY.contains(r#""effect":"deny""#)
+        let refs="3D\tScene3D.begin\tfunction\tpub fn Scene3D.begin()\tHelp\tpath\t5\nMotion\tSpring\tfunction\tpub fn Spring()\tHelp\tpath\t6"
+        let selected=draft_reference("Add a spring",refs)
+        assert selected.contains("Scene3D.begin") && selected.contains("Spring")
+        let large="a"
+        for _ in 0..18 {large="$large$large"}
+        assert (try draft_payload(large,"Change color")).is_err()
+        assert (try draft_payload(SAMPLE_DRAFT,large)).is_err()
+        assert (try draft_payload(SAMPLE_DRAFT," ")).is_err()
+        assert draft_payload(SAMPLE_DRAFT,"Change color")?.contains("Change color")
+    }
+}
+
+test "native draft failed request clears only its own inputs and leaves any existing artifacts intact" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Process.Test} {
+        assert dispatch_draft("../7","opencode")?==2
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text(".runtime/7.source",SAMPLE_DRAFT)?
+        std.sys.write_text(".runtime/7.prompt","Add a spring")?
+        std.sys.write_text(".runtime/7.draft","Keep this draft")?
+        std.sys.write_text(".runtime/8.prompt","Leave alone")?
+        assert dispatch_draft("7","opencode")?==1
+        assert std.sys.Fs.read_text(".runtime/7.reply")?.starts_with("ERROR ")
+        assert !std.sys.Fs.exists(".runtime/7.source")? && !std.sys.Fs.exists(".runtime/7.prompt")?
+        assert std.sys.Fs.read_text(".runtime/7.draft")?=="Keep this draft"
+        assert std.sys.Fs.read_text(".runtime/8.prompt")?=="Leave alone"
+    }
+}
+
+test "native director finds a type by category and prioritizes named API matches" {
+    let data="Fluids\tLiquid\ttype\tpub struct Liquid\tExample\nFluids\tHostRead\tfunction\tpub fn HostRead() needs {std.sys.Fs}\t\nColor\tPassReveal3D\ttype\tpub struct PassReveal3D\t"
+    let refs=draft_reference("fluids PassReveal3D",data)
+    assert refs.starts_with("pub struct PassReveal3D")
+    assert refs.contains("pub struct Liquid")
+    assert !refs.contains("HostRead")
+}
+
+test "sound effects retain the qualified pinned package name in prompts" {
+    let catalog="Sound effects\taudio.sfx.Track.new\tfunction\tpub fn Track.new() -> Track\tMake a track\tp\t1"
+    let refs=draft_reference("add sound effects",catalog)
+    assert refs.contains("audio.sfx.Track.new") && refs.contains("pub fn Track.new")
+}
+
+test "explicit selection outranks full keyword results and adds typed neighbors" {
+    let data=""
+    for i in 0..240 {data.push("Area\tGlint$i\tfunction\tpub fn Glint$i(v: f32, spread: f32) -> f32\t\n")}
+    data.push("Fire\tScene3D.cryo_jet\tfunction\tpub fn Scene3D.cryo_jet(q: CryoJet3D)\t\n")
+    data.push("Types\tCryoJet3D\ttype\tpub struct CryoJet3D\t\n")
+    data.push("Fire\tHeat\ttype\tpub struct Heat\t\n")
+    let result=draft_reference("Use Bloodshot Scene3D.cryo_jet\nAdd glint",data)
+    assert result.starts_with("// Fire · Scene3D.cryo_jet\npub fn Scene3D.cryo_jet(q: CryoJet3D)\n")
+    assert result.contains("pub struct CryoJet3D") && result.contains("pub struct Heat")
+    assert result.contains("pub fn Glint0")
+    assert draft_reference("Use Bloodshot CryoJet3D\nMake mist",data).starts_with("// Types · CryoJet3D\n")
+}
+
+test "selection requires exact eligible API and a separate brief" {
+    let data="Art\tBrush\ttype\tpub struct Brush\t\nArt\tBrush.safe\tfunction\tpub fn Brush.safe()\t\nArt\tBrush.open\tfunction\tpub fn Brush.open() needs {std.sys.Fs}\t\nArt\tStage.card\tfunction\tpub fn Stage.card()\t\nArt\tGuide\tguide\tExample\t\nArt\tBrush;\tfunction\tbad\t"
+    for name in ["brush","Bru","Brush.safeX","Brush.open","Stage.card","Guide","Brush;"] {
+        assert draft_reference("Use Bloodshot $name\nIllustrate",data)==""
+    }
+    assert draft_reference("Use Bloodshot Brush",data)==""
+    let result=draft_reference("Use Bloodshot Brush\r\nIllustrate",data)
+    assert result.contains("Brush.safe") && !result.contains("Brush.open") && !result.contains("Stage.card")
+}
+
+test "draft phrases rank cross-discipline setup and effect calls before loose signature matches" {
+    let data=""
+    for i in 0..300 {data.push("Other\tItem$i\tfunction\tpub fn Item$i(camera:Camera3D,light:f32)\tlighting\n")}
+    data.push("Fire\tScene3D.cryo_jet\tfunction\tpub fn Scene3D.cryo_jet(q:CryoJet3D)\tUse a shared panel.\tprivate\t6\n")
+    data.push("Lens\tCamera3D.photograph\tfunction\tpub fn Camera3D.photograph()\tMark subject distance.\n")
+    data.push("Type\tStage.animated_text\tfunction\tpub fn Stage.animated_text()\tKinetic labels\n")
+    data.push("SFX\taudio.sfx.Track.new\tfunction\tpub fn Track.new()\tBuild once.\n")
+    data.push("Effects\tgpu.Glow\ttype\tpub struct Glow\tBright core\n")
+    data.push("Lens\tLens.file\tfunction\tpub fn Lens.file()\t\n")
+    let refs=draft_reference("Camera: rack-focus + kinetic TYPE, steam, lighting and FOLEY. Glow!",data)
+    for key in ["Camera3D.photograph","Stage.animated_text","Scene3D.cryo_jet","audio.sfx.Track.new",
+        "gpu.Glow","Use a shared panel."] {assert refs.contains(key)}
+    assert !refs.contains("Lens.file") && !refs.contains("private") && refs.len()<=9400
+    assert refs.find("Stage.animated_text")?<refs.find("Item0")?
+}
+
+test "draft names and docs retain precision across punctuation and UTF-8" {
+    let data="Effects\tLoose\ttype\tpub struct Loose\tglitter on faces\nFX\tBeam\ttype\tpub struct Beam\tA reflected caustic.\nGPU\tStage.animated_text\tfunction\tpub fn Stage.animated_text()\t\n"
+    let refs=draft_reference("A caustic, glitter — use Stage.animated_text()",data)
+    assert refs.starts_with("pub fn Stage.animated_text") && refs.contains("pub struct Beam")
+    assert !draft_targets(draft_words("resolve the mistiming")).contains("Scene3D.mist")
+}
+
+test "the shutter-start camera pose in Celadon is legal but opening resources remains forbidden" {
+    let camera="priv fn lens(open:bloodshot.Camera3D) {let finder=open.finder(1.0)}"
+    let film=SAMPLE_DRAFT.replace("pub fn main", "$camera\npub fn main")
+    assert checked_source(film)?.trim()==film.trim()
+    for blocked in ["open(path)","open // hidden\n (path)","foo . open (path)","foo.open",
+        "open<str>(path)","std.sys.Fs.open(path)","ui.Window.open()","extern service File {}"] {
+        assert (try checked_source(film.replace("run() }", "$blocked run() }"))).is_err()
+    }
+}

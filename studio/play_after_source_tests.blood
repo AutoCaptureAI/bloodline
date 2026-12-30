@@ -1,0 +1,170 @@
+namespace studio
+
+// A source seek reads clip 1 while the record playhead is on clip 2.
+// Keep both cursors on the same revision throughout the handoff.
+priv fn source_play_fixture() -> Studio {
+    let s=dual_view_fixture()
+    s.media.checked=true
+    s.media.cut.pixels_w=2
+    s.media.cut.pixels_h=1
+    s.media.cut.offsets=[2,12,24]
+    move s
+}
+
+test "Play during a source request holds record and audio until the current record frame arrives" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let dir=".runtime/media-7"
+        std.sys.Fs.make_dir_all(dir)?
+        let sh=ui.Window.headless(.Dark)
+        let s=source_play_fixture()
+        source_seek(mut s,14)
+        assert s.media.busy && s.media.source_cold && s.media.seq==10
+        let source=read_local("$dir/request")
+        let mouse=Mouse {}
+        key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:32,b:0,mods:0,t_ns:1})
+        assert s.media.playing && s.media.prime_record
+        // Simulate long scheduling latency with an old playback epoch. An
+        // unguarded clock would run to the tail before the first reply.
+        s.media.started=0
+        s.media.sound.mix="cold"
+        media_tick(mut s,mut sh)
+        assert s.media.playing && s.media.frame==25 && s.media.prime_record
+        assert !s.media.sound.active && s.media.sound.mix=="cold"
+        assert s.media.busy && s.media.seq==10 && read_local("$dir/request")==source
+        source_action(mut s,"media-source-close",0)
+        media_reply(mut s,mut sh,dir,"10\nSOURCE 14 16")
+        assert !s.media.busy && s.media.playing && s.media.prime_record
+        media_tick(mut s,mut sh)
+        let request=std.json.decode<MediaJob>(read_local("$dir/request"))?
+        assert request.op=="seek" && request.frame==25 && request.revision==5 && request.seq==11
+        assert s.media.busy && s.media.op=="seek"
+        media_reply(mut s,mut sh,dir,"10\nFRAME 25")
+        assert s.media.prime_record && s.media.busy && s.media.monitor.pixels.is_empty()
+        media_reply(mut s,mut sh,dir,"11\nFRAME 13")
+        assert s.media.prime_record && s.media.playing && s.media.frame==25 && s.media.seen==25
+        assert s.media.monitor.pixels.is_empty()
+        media_tick(mut s,mut sh)
+        let retry=std.json.decode<MediaJob>(read_local("$dir/request"))?
+        assert retry.op=="seek" && retry.frame==25 && s.media.busy
+        assert s.media.frame==25 && s.media.prime_record && !s.media.sound.active
+    }
+}
+
+test "warm playback starts directly while a closed source still requires one prime including tail rewind" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let dir=".runtime/media-7"
+        std.sys.Fs.make_dir_all(dir)?
+        let sh=ui.Window.headless(.Dark)
+        let s=source_play_fixture()
+        s.media.op="seek"
+        // Window.headless uses handle zero. A nonempty ID here models an
+        // already displayed warm record plate without loading any GPU.
+        s.media.monitor.id=ui.ImageId {raw:1}
+        media_action(mut s,mut sh,"media-play",0)
+        assert s.media.playing && !s.media.prime_record && !s.media.busy && s.media.base==25
+        media_action(mut s,mut sh,"media-play",0)
+        assert !s.media.playing
+        source_action(mut s,"media-source-close",0)
+        s.media.frame=29
+        s.media.seen=29
+        s.media.op="save"
+        s.media.source_cold=true
+        media_action(mut s,mut sh,"media-play",0)
+        assert s.media.playing && s.media.prime_record && s.media.frame==0
+        media_tick(mut s,mut sh)
+        let job=std.json.decode<MediaJob>(read_local("$dir/request"))?
+        assert job.op=="seek" && job.frame==0 && s.media.base==0
+        media_action(mut s,mut sh,"media-play",0)
+        assert !s.media.playing && !s.media.prime_record
+        assert s.media.frame==0 && s.media.source_cold
+        record_presented(mut s.media,0,71000)
+        assert !s.media.playing && !s.media.prime_record && !s.media.source_cold && s.media.seen==0
+    }
+}
+
+test "record scrub, decoder failure, hidden Media and a replacement cut cancel the playback prime" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let dir=".runtime/media-7"
+        std.sys.Fs.make_dir_all(dir)?
+        let sh=ui.Window.headless(.Dark)
+        for action in ["scrub","failure","hide","ready"] {
+            let s=source_play_fixture()
+            s.media.source_cold=true
+            s.media.op="source-view"
+            media_action(mut s,mut sh,"media-play",0)
+            assert s.media.prime_record && s.media.playing
+            media_tick(mut s,mut sh)
+            assert s.media.busy && s.media.op=="seek"
+            if action=="scrub" {
+                media_action(mut s,mut sh,"media-scrub",6)
+                media_reply(mut s,mut sh,dir,"${s.media.seq}\nFRAME 25")
+                assert s.media.frame==6 && s.media.need
+            } else if action=="failure" {
+                // A plate with valid dimensions but one byte missing must
+                // not start playback or silently imply a warm decoder.
+                std.sys.Fs.write("$dir/frame.bgra",[1,2,3,255,4,5,6])?
+                media_reply(mut s,mut sh,dir,"${s.media.seq}\nFRAME 25")
+                assert s.media.err!="" && !s.media.busy
+            } else if action=="hide" {
+                s.show_media=false
+                media_tick(mut s,mut sh)
+            } else {
+                let cut=s.media.cut.clone()
+                cut.revision=s.media.seq+1
+                cut.frame=4
+                s.media.pending=8
+                s.media.op="open"
+                s.media.seq=cut.revision
+                std.sys.Fs.make_dir_all(".runtime/media-8")?
+                assert put_local(".runtime/media-8/current-${cut.revision}",std.json.encode(cut))
+                media_reply(mut s,mut sh,".runtime/media-8","${cut.revision}\nREADY")
+                assert s.media.id==8 && s.media.frame==4 && !s.media.source_cold && !s.media.source_view.open
+            }
+            assert !s.media.playing && !s.media.prime_record
+        }
+    }
+}
+
+test "a pending ordinary seek, an unseen playhead and a warm tail all wait for the current record frame" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let sh=ui.Window.headless(.Dark)
+        for action in ["pending","unseen","need","tail","empty","source","error"] {
+            let s=source_play_fixture()
+            s.media.op="seek"
+            if action!="empty" {s.media.monitor.id=ui.ImageId {raw:1}}
+            if action=="pending" {media_submit(mut s,"seek")}
+            if action=="source" {s.media.source_cold=true}
+            if action=="error" {s.media.err="Previous decode failed"}
+            if action=="unseen" {s.media.seen=24}
+            if action=="need" {s.media.need=true}
+            if action=="tail" {s.media.frame=29;s.media.seen=29}
+            let target=if action=="tail" {0u64} else {25u64}
+            media_action(mut s,mut sh,"media-play",0)
+            assert s.media.playing && s.media.prime_record && s.media.frame==target
+            media_tick(mut s,mut sh)
+            assert s.media.busy && s.media.seq==10 && s.media.frame==target
+            let j=std.json.decode<MediaJob>(read_local(".runtime/media-7/request"))?
+            assert j.frame==target && j.op=="seek" && s.media.source_cold==(action=="source")
+        }
+    }
+}
+
+test "a decoded record frame starts the fractional clock at presentation time exactly once" {
+    let v=source_play_fixture().media
+    v.playing=true
+    v.base=3
+    v.started=9000
+    v.seen=15
+    v.need=true
+    v.prime_record=true
+    v.source_cold=true
+    record_presented(mut v,25,42000)
+    assert v.playing && !v.prime_record && !v.source_cold && !v.need
+    assert v.seen==25 && v.frame==25 && v.base==25 && v.started==42000
+    assert mix_sample(v,42000)==media_offset(v.cut,25)
+    assert mix_sample(v,42020)==media_offset(v.cut,25)+960
+    v.frame=27
+    record_presented(mut v,26,42084)
+    assert v.need && v.seen==26 && v.started==42000 && v.base==25
+}

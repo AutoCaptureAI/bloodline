@@ -1,0 +1,82 @@
+namespace studio
+
+// Drive Studio's ordinary media controls and decoder. Measure through native
+// offscreen draw and compare the actual RGBA pixels, outside the timed loop.
+priv fn visit_footage(mut s:Studio,mut sh:ui.Window,mut m:Mouse,n:u64) -> u64
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let start=std.perf.now_ns()
+    media_action(mut s,mut sh,"media-scrub",n)
+    loop {
+        media_tick(mut s,mut sh)
+        if !s.media.err.is_empty() || std.perf.now_ns()-start>35000000000 {return 0}
+        if !s.media.busy && !s.media.need {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+    }
+    if s.media.seen!=n || s.media.monitor.id.is_none() {return 0}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    (std.perf.now_ns()-start)/1000
+}
+
+priv fn footage_proof(rtx:bool=false) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio,FolderHost} {
+    let sh=ui.Window.open(1360.0,846.0,"Media cache QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    s.show_media=true
+    if rtx {
+        if !clarity_shortcut(s) || !proof_step(mut s,mut sh,"media-open-rtx") ||
+            s.media.frames!=2256 || s.media.cut.clips.len()!=1 || s.media.cut.rate!=24 ||
+            s.media.cut.scale!=1 || s.shared.helios.issued || s.shared.enabled {return 3}
+    } else {
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve("mac/combined/Combined-offline.mp4") ?? ""
+        if s.input.is_empty() || !proof_step(mut s,mut sh,"media-open") || s.media.frames!=252 {return 3}
+    }
+    let reference:Vec<str>=[]
+    let path=if rtx {"$PROOF_DIR/rtx"} else {"$PROOF_DIR/footage"}
+    let prev=s.media.cut.revision
+    std.sys.Stdio.write_out("pass,p50_us,p95_us,hits,frames,bytes,worker_seeks,lan_bytes\n") ?? ()
+    for pass in ["disabled","fill","reuse"] {
+        if pass=="fill" {
+            shared_control(mut s,"shared-enable",0)
+            shared_control(mut s,"shared-preset",1)
+            s.shared.load=shared_local_load()
+        }
+        let samples:Vec<u64>=[]
+        let seq=s.media.seq
+        let hashes=""
+        for i in 0..24u64 {
+            let n=if rtx {1+((i*7)%24)*98} else {1+((i*7)%24)*10}
+            let elapsed=visit_footage(mut s,mut sh,mut m,n)
+            if elapsed==0 {return 4}
+            samples.push(elapsed)
+            let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+            if pass=="disabled" {reference.push(hash.clone())}
+            else if hash!=reference[i] {return 5}
+            hashes.push("$n $hash\n")
+        }
+        if !put_local("$path-$pass.txt",hashes) || !put_local("$path-$pass-us.json",std.json.encode(samples)) {return 6}
+        samples.sort()
+        let cache=s.shared.footage
+        let seeks=s.media.seq-seq
+        std.sys.Stdio.write_out("$pass,${samples[11]},${samples[22]},${cache.hits},${cache.items.len()},${cache.bytes},$seeks,0\n") ?? ()
+        if pass=="reuse" && (seeks!=0 || cache.hits!=24) {return 7}
+    }
+    if !sh.screenshot("$path.png") {return 8}
+    if !proof_step(mut s,mut sh,"media-split") || s.media.cut.revision==prev ||
+        s.shared.footage.hits!=0 || s.shared.footage.items.len()>1 {return 9}
+    if !proof_step(mut s,mut sh,"media-undo") || s.shared.footage.hits!=0 ||
+        s.shared.footage.items.len()>1 {return 10}
+    if visit_footage(mut s,mut sh,mut m,1)==0 ||
+        dispatch.digest(s.media.monitor.pixels.view_of())!=reference[0] {return 11}
+    shared_control(mut s,"shared-purge",0)
+    if s.shared.footage.bytes!=0 || !s.shared.footage.items.is_empty() {return 12}
+    if visit_footage(mut s,mut sh,mut m,71)==0 || s.shared.suspended ||
+        s.shared.footage.items.len()!=1 || s.shared.footage.hits!=0 {return 13}
+    std.sys.Stdio.eprintln("24/24 exact disabled, fill and reuse. Split, undo and cache purge passed.")
+    0
+}

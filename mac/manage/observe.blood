@@ -1,0 +1,60 @@
+namespace manage
+
+// Call in the foreground owner after both child and capture have exited.
+// No subprocesses or connections. A partial capture cannot publish a receipt.
+priv fn logged_digest(log:str,digest:str) -> bool {
+    let lines=0u64
+    for line in log.lines() {
+        if line.starts_with("candidate_sha256=") {
+            if line!="candidate_sha256=$digest" {return false}
+            lines+=1
+        }
+    }
+    lines==1
+}
+
+priv fn file_hash(path:str) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    regular(path)?
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let start=std.sys.Fs.stat_fd(fd)?
+    require(start.kind==.File && start.len>0,path)?
+    let h=std.crypto.Sha256.new()
+    let offset=0u64
+    while offset<start.len {
+        let count=std.num.min(start.len-offset,1048576u64)
+        let bytes=std.sys.Fs.read_exact_at(fd,offset,count)?
+        h.update(bytes.view_of())
+        offset+=count
+    }
+    let end=std.sys.Fs.lstat(path)?
+    require(start.dev==end.dev && start.inode==end.inode && start.inode_hi==end.inode_hi &&
+        start.changed==end.changed && start.len==end.len,path)?
+    std.enc.hex_32(h.finish())
+}
+
+pub fn record_trial_exit(root:str,log:str,child:u8,capture:u8) needs {std.sys.Fs} fails {std.sys.IoError} {
+    require(child==0 && capture==0,"Incomplete trial")?
+    let held="$root/held"
+    let parent="$root/parent.sha256"
+    let pending="$held/mac_pending.json"
+    let final="$held/mac_final.json"
+    require(std.sys.Fs.lstat(root)?.kind==.Dir && std.sys.Fs.lstat(held)?.kind==.Dir && absent(parent)? && absent(final)?,root)?
+    let hash=file_hash(pending)?
+    require(logged_digest(read(log,16777216)?,hash),log)?
+    let result="$hash  mac_final.json\n"
+    for item in ["jobs.csv","origin.txt","video.mp4"] {
+        result.push("${file_hash("$held/$item")?}  $item\n")
+    }
+    let copy=std.sys.CopyOptions {overwrite:.FailIfExists,mode:.Default}
+    let _=std.sys.Fs.copy_file_with(pending,final,copy)?
+    require(file_hash(final)?==hash && file_hash(pending)?==hash,final)?
+    std.sys.Fs.remove(pending)?
+    let temp="$root/parent.sha256.pending"
+    let fd=std.sys.Fs.open(temp,.CreateNew)?
+    defer {std.sys.Fs.remove(temp) ?? ()}
+    let written=try std.sys.Fs.write_all(fd,result)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) {fail e}
+    let _=std.sys.Fs.copy_file_with(temp,parent,copy)?
+}

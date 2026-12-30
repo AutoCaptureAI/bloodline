@@ -1,0 +1,341 @@
+namespace library
+
+priv fn guide(mut rows: Vec<Entry>, root: str, path: str, copy: (str, str))
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let full = ".native-engine/$path"
+    let lines = std.sys.Fs.read_text("$root/$full")?.lines()
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("# ") { continue }
+        let heading = lines[i][2..lines[i].len()].trim().replace("`", "")
+        let category = if path.starts_with("skills/") { "Filmmaking" } else { "Guides" }
+        rows.push(Entry {
+            category, label: copy.0.clone(), kind: "guide", signature: heading
+            summary: copy.1.clone(), path: full.clone(), line: i + 1
+        })
+        return
+    }
+}
+
+priv fn guides(mut rows: Vec<Entry>, root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    guide(mut rows, root, "skills/bloodshot/SKILL.md", ("Bloodshot handbook",
+        "From an idea to a verified shot. Find the right tool, inspect a frame, refine the take and check delivery."))?
+    let guides = [
+        ("first-film", "First film", "Learn the timeline and 2D sound cues with Copper Relay, then model and light Celadon in 3D."),
+        ("direction", "Direction", "Plan an action with beats, spacing, timing curves and springs."),
+        ("iteration", "Live controls", "Use FilmParams, tune a look, inspect a pixel or render several test frames in one pass."),
+        ("camera", "Camera", "Frame the subject, plan a move and choose focus distance, aperture and shutter timing."),
+        ("lighting", "Lighting", "Position and shape light sources, direct reflections and use HDR environments."),
+        ("geometry", "Geometry", "Construct procedural meshes, sculpt surfaces and exchange geometry with glTF."),
+        ("materials", "Materials", "Choose an OpenPBR recipe, author textures and control masks on the surface."),
+        ("graphics", "Motion graphics", "Animate type, vector shapes, graphic panels, layers and effects on Stage."),
+        ("acting", "Characters", "Build performance around a pose, a rig and the timing of speech."),
+        ("simulation", "Simulation", "Inspect simulation models and bake a repeatable action for arbitrary seeks."),
+        ("liquid", "Liquids", "Model wet surfaces, droplets, jets, shallow water and splashes."),
+        ("footage", "Footage", "Track points and planes, stabilize a shot and composite against footage."),
+        ("sound", "Sound", "Tie cues to frame timing, shape effects, mix buses and measure the result."),
+        ("grade", "Color", "Keep track of scene values, viewing transforms, EXR plates and the final grade."),
+        ("rendering", "Rendering", "Diagnose noise, inspect light passes, compare frames and budget distributed renders."),
+        ("qa", "Verification", "Interpret defect reports and compare a decoded movie against the intended picture and sound."),
+        ("engine", "Engine extension", "Trace an API to the responsible module and learn the build and verification rules.")
+    ]
+    for (file, label, summary) in guides {
+        guide(mut rows, root, "skills/bloodshot/references/$file.md", (label.clone(), summary.clone()))?
+    }
+    let manuals = [
+        ("docs/README.md", "Documentation map", "Browse engine packages, capabilities and manuals by task."),
+        ("docs/films.md", "Example films", "Build the included shots, render stills and inspect a delivery."),
+        ("docs/editing.md", "Editing with live takes", "Navigate project preview, apply a reversible edit and cut a procedural take."),
+        ("docs/cloth.md", "Cloth", "Track a moving fabric surface and pin a composite to it."),
+        ("scripts/performance/README.md", "Performance capture", "Explore Bloodshot's performance processing commands."),
+        ("scripts/farm/README.md", "Render farm", "Distribute rendering across compatible Apple Silicon hosts."),
+        ("docs/setup.md", "Platform setup", "Inspect build requirements, native dependencies and backend limitations."),
+        ("ARCHITECTURE.md", "Engine architecture", "Follow an image, soundtrack or verification result through the engine."),
+        ("docs/style.md", "Authoring conventions", "Follow Bloodshot's naming, type and API conventions."),
+        ("docs/GLOSSARY.md", "Vocabulary", "Look up engine terms and their meaning.")
+    ]
+    for (path, label, summary) in manuals { guide(mut rows, root, path, (label.clone(), summary.clone()))? }
+}
+
+priv fn example(mut rows: Vec<Entry>, root: str, name: str, title: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = ".native-engine/src/examples/flagship/$name.blood"
+    let lines = std.sys.Fs.read_text("$root/$path")?.lines()
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("namespace ") { continue }
+        rows.push(Entry {
+            category: "Films", label: title.clone(), kind: "example"
+            signature: "./scripts/bloodshot build $name"
+            summary: clean_comment(lines, i), path: path.clone(), line: i + 1
+        })
+        return
+    }
+}
+
+priv fn project_commands(mut rows: Vec<Entry>, lines: [str]) {
+    let table = false
+    let path = ".native-engine/src/project/cli/dispatch.blood"
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("priv const PROJ_VERBS:") { table = true; continue }
+        if !table { continue }
+        if line == "]" { break }
+        let fields = line.split("\"")
+        if fields.len() != 5 { continue }
+        let label = "project ${fields[1]}"
+        let cmd = "bloodshot $label"
+        let usage = "./scripts/$cmd --help"
+        for source in lines {
+            if source.starts_with("  $cmd ") {
+                usage = "./scripts/${source.trim()}"
+                break
+            }
+        }
+        rows.push(Entry {
+            category: "Project tools", label, kind: "command", signature: usage
+            summary: fields[3].clone(), path: path.clone(), line: i + 1
+        })
+    }
+}
+
+priv fn launcher(mut rows: Vec<Entry>, lines: [str]) {
+    let seen: Set<str> = Set.new()
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("  ./scripts/bloodshot ") { continue }
+        let text = lines[i].trim()
+        let words = text.split_whitespace()
+        if words.len() < 2 { continue }
+        let name = words[1]
+        if seen.contains(name) { continue }
+        let _ = seen.insert(name.clone())
+        let split = text.find("  ") ?? text.len()
+        let raw = text[split..text.len()].trim()
+        if raw.is_empty() && i + 1 < lines.len() && lines[i + 1].starts_with("    ") {
+            raw = lines[i + 1].trim()
+        }
+        let summary = if raw.is_empty() { "Run ./scripts/bloodshot $name --help for details." } else { move raw }
+        rows.push(Entry {
+            category: "Launcher", label: "bloodshot $name", kind: "command"
+            signature: text[0..split].trim(), summary, path: ".native-engine/scripts/bloodshot", line: i + 1
+        })
+    }
+}
+
+priv fn film_attribute(text: str, name: str) -> str {
+    let begin = "$name: \""
+    let pos = text.find(begin) ?? text.len()
+    if pos == text.len() { return "" }
+    let remaining = text[pos + begin.len()..text.len()]
+    let end = remaining.find("\"") ?? 0
+    remaining[0..end].clone()
+}
+
+/// Read only FilmCli. Other tools may interpret an option with the same name differently.
+priv fn film_options(mut rows: Vec<Entry>, lines: [str]) {
+    let active = false
+    for i in 0..lines.len() {
+        if lines[i].starts_with("pub struct FilmCli {") { active=true; continue }
+        if !active { continue }
+        if lines[i]=="}" { break }
+        if !lines[i].trim().starts_with("@cli.Command(") { continue }
+        let attr = lines[i].trim()
+        let next = i+1
+        while next < lines.len() && !attr.ends_with(")") {
+            attr.push(" ")
+            attr.push(lines[next].trim())
+            next += 1
+        }
+        if next >= lines.len() { break }
+        let name = film_attribute(attr,"long")
+        let help = film_attribute(attr,"help")
+        if name.is_empty() || help.is_empty() { continue }
+        let value = film_attribute(attr,"value_name")
+        let arg = if lines[next].trim().ends_with(": bool") {""}
+            else if value.is_empty() {" VALUE"} else {" $value"}
+        let fallback = film_attribute(attr,"default")
+        let summary = if fallback.is_empty() {move help} else {"$help (default: $fallback)"}
+        rows.push(Entry {
+            category:"Film options", label:"--$name", kind:"command"
+            signature:"--$name$arg", summary
+            path:".native-engine/src/host/commands/command.blood", line:i+1
+        })
+    }
+}
+
+priv fn schema_text(value:std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return excerpt(s) }
+    if value is .Object { keys, .. } {
+        if keys.len()==0 {return "{}"}
+        let out=""
+        for i in 0..keys.len() {
+            if i>0 {out.push(", ")}
+            out.push(keys[i])
+        }
+        return excerpt(out.replace("_"," "))
+    }
+    excerpt(value.encode())
+}
+
+priv fn schema_group(section:str) -> str {
+    match section {
+        "ops" => "Edit operations"
+        "effects" => "Clip effects"
+        "generators" => "Generators"
+        _ => "Project schema"
+    }
+}
+
+priv fn fragments(lines:[str], first:u64,end:u64) -> str {
+    let out = ""
+    for i in first..end {
+        let line = lines[i].trim()
+        if !line.starts_with("out.push_str(r#") {continue}
+        let begin = line.find("\"") ?? line.len()
+        let finish = line.rfind("\"") ?? 0
+        if finish > begin {out.push(line[begin+1..finish])}
+    }
+    if out.starts_with("{") {out = out[1..out.len()].clone()}
+    if out.ends_with(",") || out.ends_with("}") {out = out[0..out.len()-1].clone()}
+    "{$out}"
+}
+
+priv fn schema(mut rows: Vec<Entry>, path: str, lines: [str]) fails { std.json.Bad } {
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("    // ") { continue }
+        let key = lines[i][7..lines[i].len()].trim()
+        if key.contains(" ") { continue }
+        let end=i+1
+        while end<lines.len() && !lines[end].starts_with("    // ") {end+=1}
+        let raw=fragments(lines,i+1,end)
+        let tree=std.json.Value.parse(raw)?
+        let .Some(value)=tree.get_view(key) else {continue}
+        let summary=schema_text(value)
+        rows.push(Entry {
+            category: "Project schema", label: key.replace("_", " "), kind: "command"
+            signature: "./scripts/bloodshot project schema --section $key --pretty"
+            summary: if key=="version" {"Project schema version $summary"} else {move summary}
+            path: path.clone(), line: i + 1
+        })
+        if value is .Object {keys,..} {
+            let cursor=i+1
+            for k in 0..keys.len() {
+                let name=keys[k]
+                if name.contains(".") || name.contains(" ") {continue}
+                let .Some(child)=value.get_view(name) else {continue}
+                let sub="$key.$name"
+                let label=sub.replace(".", " / ").replace("_"," ")
+                let preview=if key=="ops" {excerpt(child.encode())} else {schema_text(child)}
+                let j=cursor
+                while j<end && !lines[j].contains("\"$name\":") {j+=1}
+                if j<end {cursor=j}
+                rows.push(Entry {
+                    category: schema_group(key), label, kind: "command"
+                    signature: "./scripts/bloodshot project schema --section $sub --pretty"
+                    summary: preview, path: path.clone(), line: cursor + 1
+                })
+            }
+        }
+    }
+}
+
+priv fn other_verbs(mut rows:Vec<Entry>, lines:[str]) {
+    let verbs=[
+        ("fingerprint","PATH [--canonical | --file]","Report a project revision, canonical JSON or the file digest."),
+        ("frame-at","PATH TIME","Resolve a timestamp to the corresponding frame in a project's timeline."),
+        ("manifest","PATH [--from N] [--to N] [--codec C] [--quality Q] [--linear]","Inspect the inputs to a project render."),
+        ("check","PATH [--hash]","Validate project data and summarize the project and its media."),
+        ("info","PATH [--hash]","Inspect a project summary and optionally include media hashes.")
+    ]
+    for (name,args,summary) in verbs {
+        let token = if name=="check" || name=="info" {"verb != \"$name\""} else {"if verb == \"$name\""}
+        for i in 0..lines.len() {
+            if lines[i].contains(token) {
+                rows.push(Entry {
+                    category:"Project tools", label:"project $name", kind:"command"
+                    signature:"./scripts/bloodshot project $name $args", summary:summary.clone()
+                    path:".native-engine/src/project/cli/dispatch.blood", line:i+1
+                })
+                break
+            }
+        }
+    }
+}
+
+// The scan records one playable note per mapping. Never import paths from the scan.
+priv fn instrument_catalog(mut rows:Vec<Entry>, root:str, folder:str, name:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let path="mac/runtime/instruments/$folder"
+    if !std.sys.Fs.exists("$root/$path.tsv")? {return}
+    let report=std.sys.Fs.read_text("$root/$path.tsv")?
+    for line in report.lines() {
+        let cells=line.split("\t")
+        if cells.len()!=7 || cells[3]!="SIGNAL" {continue}
+        let file=std.path.file_name_in(std.path.host_flavor(),cells[0]) ?? ""
+        if !file.ends_with(".sfz") || file.contains("..") || file.contains("\\") || file.contains(":") ||
+            file.contains("\"") || file.contains("$") || compact(file)!=file {continue}
+        let full="$path/$file"
+        if !(std.sys.Fs.lstat("$root/$full")?.kind is .File) {continue}
+        let mapping=std.sys.Fs.read_regular_bounded_nofollow("$root/$full",1048576)?
+        let text=mapping.to_str() ?? ""
+        let warning=if text.is_empty() || std.text.ascii_lower_str(text).contains("sw_last") {
+            "Keyswitch patch. In Native Film, send a MIDI switch note before playing. Use a separate player per bank. "
+        } else {""}
+        let key=std.num.parse_u64(cells[4]) ?? 128
+        let velocity=std.num.parse_u64(cells[5]) ?? 128
+        if key>127 || velocity>127 {continue}
+        let label=file[0..file.len()-4].clone().replace("-"," ").clone()
+        rows.push(Entry {category:name.clone(),label,kind:"instrument",line:1,path:full.clone(),
+            signature:"bloodshot.load_sfz_bank(\"../$full\")?",
+            summary:"${warning}SFZ instrument · ${cells[1]} regions. Tested MIDI key $key at velocity $velocity. Use in Native Film with audio.SfzPlayer. See OrchestraCheck."})
+    }
+}
+
+priv fn catalog(root: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rows: Vec<Entry> = []
+    guides(mut rows, root)?
+    let mac_path="docs/mac-tools.md"
+    let mac_lines=std.sys.Fs.read_text("$root/$mac_path")?.lines()
+    for i in 0..mac_lines.len() {
+        let line=mac_lines[i]
+        if line.starts_with("# ") {
+            rows.push(Entry {category:"Guides",label:"Mac performance capture and rendering",kind:"guide",
+                signature:"FBX, motion capture, Godot, Three.js, MetalRT and Blender EXR plates",
+                summary:"Inspect trusted rigs, solve landmarks and verify playback with the local Mac tools.",path:mac_path.clone(),line:i+1})
+        }
+        if line.starts_with("    mac/bs performance verify ") || line.starts_with("    mac/bs performance godot-check ") ||
+            line.starts_with("    mac/bs --geometry-candidate verify ") {
+            let label=if line.contains("godot-check") {"Mac · Godot capture check"} else if line.contains("geometry-candidate") {"Mac · MetalRT geometry check"} else {"Mac · Three.js GLB validation"}
+            rows.push(Entry {category:"Mac tools",label,kind:"command",signature:line.trim(),
+                summary:"Test the bundled example locally. Run from the Bloodline source folder.",path:mac_path.clone(),line:i+1})
+        }
+    }
+    example(mut rows, root, "copper_relay", "Copper Relay")?
+    example(mut rows, root, "celadon", "Celadon")?
+    instrument_catalog(mut rows,root,"vpo3","VPO3")?
+    instrument_catalog(mut rows,root,"vsco2-ce","VSCO 2 CE")?
+    let dispatch=std.sys.Fs.read_text("$root/.native-engine/src/project/cli/dispatch.blood")?.lines()
+    project_commands(mut rows, dispatch)
+    other_verbs(mut rows, dispatch)
+    launcher(mut rows, std.sys.Fs.read_text("$root/.native-engine/scripts/bloodshot")?.lines())
+    film_options(mut rows, std.sys.Fs.read_text("$root/.native-engine/src/host/commands/command.blood")?.lines())
+    for part in ["core", "planners", "effects"] {
+        let path = ".native-engine/src/project/schema/schema_$part.blood"
+        schema(mut rows, path, std.sys.Fs.read_text("$root/$path")?.lines())?
+    }
+    let paths: Vec<str> = []
+    source_paths(mut paths, root, ".native-engine/src")?
+    for dep in ["audio","materials","motion","timeline"] {
+        source_paths(mut paths,root,".native-engine/pkg/$dep")?
+    }
+    paths.sort()
+    let api: Vec<Entry> = []
+    for path in paths {
+        index_source(mut api, path, std.sys.Fs.read_text("$root/$path")?.lines())
+    }
+    api.sort_by { a, b =>
+        if a.category != b.category { a.category.cmp(b.category) }
+        else if a.label != b.label { a.label.cmp(b.label) }
+        else { a.path.cmp(b.path) }
+    }
+    for item in move api { rows.push(move item) }
+    move rows
+}

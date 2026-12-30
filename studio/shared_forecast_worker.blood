@@ -1,0 +1,130 @@
+namespace studio
+
+// A local-only prediction. There is no remote command, path, or codec choice.
+// The worker keeps a private plate beside a copy of Studio's current plan.
+priv const FORECAST_RENDER:str=".engine/target/project_render"
+priv const FORECAST_BUILD:str="576d9a71f4021d74d570a6e6752961e98f5182d18dfad832fbd111edd801cf69"
+
+priv struct ForecastJob {
+    media:u64=0,revision:u64=0,sequence:u64=0,origin:u64=0
+    length:u64=0,w:u64=0,h:u64=0,path:str="",direct:ImportClock=ImportClock {}
+    document:str="",edit:Option<PilotStamp>=.None,verified:bool=false
+    stamps:Vec<PilotStamp>=[],positions:Vec<u64>=[],runway:bool=false
+}
+
+priv struct Forecast {
+    rolling_start:u64=0,rolling_base:u64=0
+    marks:RecordMarks=RecordMarks {},anchors:Vec<u64>=[],editing:bool=false,edit_batches:u64=0
+    scenes:SceneBank=SceneBank {}
+    media:u64=0,revision:u64=0,session:u64=0,origin:u64=0,sequence:u64=0
+    after:u64=0,reverse:bool=false,asked:bool=false,token:u64=0
+    plan:ForecastJob=ForecastJob {},received:bool=false,pictures:Vec<Vec<u8>>=[]
+    loaded:u64=0,more_at:u64=0,buffered:bool=false,checked_sample:u64=0
+}
+
+@derive(std.Json)
+priv struct ReadAheadManifest {
+    files:Vec<str>,images:Vec<str>,groups:Vec<str>
+    start:u64,end:u64
+}
+
+priv fn forecast_shape(q:ForecastJob) -> bool {
+    if q.media==0 || q.revision==0 || q.length==0 || q.origin>=q.length ||
+        q.w==0 || q.w>960 || q.h==0 || q.h>540 || q.stamps.len()!=3 ||
+        !q.path.starts_with("/Users/") || q.path.contains("/../") ||
+        q.positions.is_empty() || q.positions.len()>PLAY_BATCH || (!q.runway && q.positions.len()>4) {return false}
+    let horizon=96u64
+    if q.direct.rate!=0 {
+        if !import_job(q) {return false}
+        horizon=play_horizon(q.direct.rate,q.direct.scale)
+    } else if q.runway && (!q.verified || q.edit.is_none() || q.w!=960 || q.h!=540 || q.length!=2256) {return false}
+    for i in 0..q.positions.len() {
+        if q.positions[i]==q.origin || q.positions[i]>=q.length {return false}
+        if q.runway {
+            if q.positions[i]<=q.origin || q.positions[i]-q.origin>horizon ||
+                (i>0 && q.positions[i]<=q.positions[i-1]) {return false}
+        } else {for j in 0..i {if q.positions[i]==q.positions[j] {return false}}}
+    }
+    true
+}
+
+priv fn forecast_current(q:ForecastJob) -> bool needs {std.sys.Fs} {
+    forecast_shape(q) && project_directory(media_dir(q.media)) && clarity_current(q.edit,q.document) &&
+        pilot_same(q.stamps[0],q.path,0) && timeline_fresh(q.direct.timeline) &&
+        pilot_same(q.stamps[1],record_plan_path(q.media,q.revision),1) &&
+        pilot_same(q.stamps[2],FORECAST_RENDER,2)
+}
+
+priv fn forecast_manifest(text:str,q:ForecastJob) -> bool {
+    let .Ok(p)=try std.json.decode<ReadAheadManifest>(text) else {return false}
+    let inputs=if q.direct.timeline.files.is_empty() {p.files.len()==1 && p.files[0]==q.path}
+        else {q.direct.rate!=0 && p.files==q.direct.timeline.files}
+    inputs && p.images.is_empty() && p.groups.is_empty() &&
+        p.start==0 && p.end==q.length && (q.direct.rate==0 || (import_manifest(text,q) ?? false))
+}
+
+// This request uses the ordinary Bloodshot preview protocol in a different
+// process group. Closing the queue or posting a newer task interrupts reads.
+priv fn forecast_read(mut child:std.sys.IoChild,jobs:std.sync.Channel<RangeTask>,
+    q:ForecastJob,n:u64,deadline:u64) -> bool {
+    if interrupted(jobs) || now_ms()>=deadline {return false}
+    if (try child.write_all("$n ${q.w} ${q.h}\n")) is .Err {return false}
+    let line=std.bytes.Bytes.new()
+    let expected="ok $n\n"
+    while line.len()<expected.len() {
+        if interrupted(jobs) || now_ms()>=deadline {return false}
+        let count=child.read_stdout_within(mut line,10000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            std.sys.IoError {..}=>return false
+        }
+        if count==0 || line.len()>expected.len() {return false}
+    }
+    std.bytes.eq(line.view_of(),expected)
+}
+
+priv fn forecast_decode(job:RangeTask,q:ForecastJob,jobs:std.sync.Channel<RangeTask>)
+    -> Option<Vec<Vec<u8>>> needs {std.sys.Fs,std.sys.Process} {
+    if !forecast_in_time(job.queued,now_ms(),1800) ||
+        job.id==0 || job.rev!=q.revision || job.count!=q.positions.len() || job.width!=q.w ||
+        job.target.is_some() || job.pilot.is_some() || job.simulated || !job.snapshot.is_empty() ||
+        interrupted(jobs) || !forecast_current(q) {return .None}
+    let root=std.sys.Fs.resolve(".") ?? ""
+    if root.is_empty() || !project_directory(".runtime") {return .None}
+    let deadline=job.queued+1800
+    let plan=preview_text(record_plan_path(q.media,q.revision),1048576)?
+    if !forecast_manifest(plan,q) || !clarity_verify(q,jobs,job.queued) || now_ms()>=deadline {return .None}
+    let .Ok(renderer)=try std.sys.Fs.read_regular_bounded_nofollow(FORECAST_RENDER,5000000) else {return .None}
+    if dispatch.digest(renderer.view_of())!=FORECAST_BUILD || interrupted(jobs) || !forecast_current(q) {return .None}
+    let dir="$root/.runtime/ahead-${job.id}-${job.session}"
+    if (try std.sys.Fs.create_dir_mode(dir,448)) is .Err {return .None}
+    let manifest="$dir/plan.json"
+    let pixels="$dir/frame.bgra"
+    defer {
+        std.sys.Fs.remove(pixels) ?? ()
+        std.sys.Fs.remove(manifest) ?? ()
+        std.sys.Fs.remove(dir) ?? ()
+    }
+    if !put_local(manifest,plan) {return .None}
+    let stamp=preview_stamp(manifest,0)?
+    let cmd=std.sys.command("$root/$FORECAST_RENDER")
+    cmd.args=[manifest.clone(),"--preview"]
+    cmd.cwd=root.clone()
+    cmd.env=.Some(["HOME=$root/../.state/home","TMPDIR=$root/../.state/tmp/",
+        "CFFIXED_USER_HOME=$root/../.state/home","XDG_CACHE_HOME=$root/../.state/cache",
+        "BLOODSHOT_ROOT=$root/.engine","BLOODSHOT_METAL_CACHE=$root/../.state/cache/metal",
+        "PATH=/usr/bin:/bin","BLOOD_THREADS=1"])
+    if now_ms()>=deadline || interrupted(jobs) {return .None}
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true
+    }) catch {std.sys.IoError {..}=>return .None}
+    defer std.sys.IoChild.abort(move child)
+    let images:Vec<Vec<u8>>=[]
+    for n in q.positions {
+        if !forecast_read(mut child,jobs,q,n,deadline) || !forecast_current(q) ||
+            !transport_same(stamp,manifest) {return .None}
+        let bytes=read_monitor_pixels(pixels,q.w,q.h)?
+        images.push(move bytes)
+    }
+    if now_ms()>=deadline || interrupted(jobs) || !forecast_current(q) {return .None}
+    .Some(move images)
+}

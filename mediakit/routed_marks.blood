@@ -1,0 +1,72 @@
+namespace mediakit
+
+// Zero on both outputs keeps the existing editor semantics. Once routed,
+// zero means omit that component. L0 always remains the marked input.
+priv fn routed(j:Job) -> bool {j.route_picture!=0 || j.route_sound!=0}
+
+priv fn route_target(j:Job,layer:u64) -> bool {
+    layer!=0 && (layer==j.route_picture || layer==j.route_sound)
+}
+
+priv fn validate_route(j:Job) fails {std.sys.IoError} {
+    if !routed(j) {return}
+    if (j.op!="mark-insert" && j.op!="mark-overwrite") || j.route_picture>65535 || j.route_sound>65535 ||
+        j.route_picture==j.route_sound || (j.value!=0 && j.route_sound==0) || j.group_slide {
+        fail std.sys.io(.Invalid,"Choose distinct upper picture and sound tracks for Insert or Overwrite")
+    }
+}
+
+priv fn route_destinations(cut:MediaCut,j:Job) fails {std.sys.IoError} {
+    for c in cut.clips {
+        if !route_target(j,c.layer) {continue}
+        if cut.position_locks.contains(c.layer) || cut.full_locks.contains(c.layer) {
+            fail std.sys.io(.Invalid,"Track L${c.layer} is locked · unlock it to change its timing")
+        }
+        if (c.layer==j.route_picture && !c.video) || (c.layer==j.route_sound && (c.video || !c.audio)) {
+            fail std.sys.io(.Invalid,"Choose a picture layer for video and a sound-only layer for audio")
+        }
+        // A gap is allowed. No content may be silently cropped at the tail.
+        if j.op=="mark-insert" && c.at+c.frames>j.frame && c.at+c.frames>cut.frames-j.duration {
+            fail std.sys.io(.Invalid,"Insert would push L${c.layer} past the end · try Overwrite")
+        }
+    }
+}
+
+// Duplicate before editing a target. This captures the original even when
+// the linked source is also the destination. Do not round-trip gain via
+// the inspector percentage, which loses fractional dB and mute settings.
+priv fn routed_copies(mut plan:PrecisionPlan,ids:Set<str>,cut:MediaCut,picture:MediaClip,j:Job,skip:u64)
+    fails {std.sys.IoError} {
+    route_destinations(cut,j)?
+    checked_source(picture)?
+    if j.route_picture!=0 {
+        smart_copy(mut plan,ids,picture,j,skip,j.route_picture)?
+        let i=plan.clips.len()-1
+        plan.clips[i].gain=0
+        plan.ops.push("{\"op\":\"set\",\"id\":\"${plan.clips[i].id}\",\"fields\":{\"audio\":false}}")
+    }
+    if j.route_sound==0 {return}
+    let sound=if j.value==0 {picture.clone()} else {cut.clips[precision_index(cut,j.value,j.delta.to_u64())?].clone()}
+    if !sound.audio || sound.gain==0 || (j.value!=0 && (sound.video || !same_span(picture,sound))) {
+        fail std.sys.io(.Invalid,"Choose audible embedded sound or link a matching audio edit")
+    }
+    smart_copy(mut plan,ids,sound,j,skip,j.route_sound)?
+    let i=plan.clips.len()-1
+    plan.clips[i].video=false
+    plan.ops.push("{\"op\":\"set\",\"id\":\"${plan.clips[i].id}\",\"fields\":{\"video\":false,\"audio\":true}}")
+}
+
+// Guard the exact inspected rows of every unrelated lane, including muted
+// streams and aliases that are indistinguishable in the timeline display.
+priv fn verify_routed_lanes(v:Version,next:Version,j:Job) fails {std.sys.IoError} {
+    for c in v.info.clips {
+        if route_target(j,c.layer) {continue}
+        let row=v.details.lookup(c.id)
+        if row.is_none() || row!=next.details.lookup(c.id) {
+            fail std.sys.io(.Invalid,"Routed edit changed an unrelated clip")
+        }
+    }
+    if std.json.encode(v.info.logs)!=std.json.encode(next.info.logs) {
+        fail std.sys.io(.Invalid,"Routed edit changed source metadata")
+    }
+}

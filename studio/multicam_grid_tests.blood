@@ -1,0 +1,168 @@
+namespace studio
+
+priv fn grid_eight() -> Studio {
+    let s=pages_fixture(8)
+    s.media.cut.clips[0].path="/take-8.mov"
+    s.media.cut.banked=true
+    s.media.multicam.page=1
+    s.media.seen=s.media.frame
+    move s
+}
+
+priv fn grid_key(mut s:Studio,mut sh:ui.Window,key:i32)
+    needs {std.sys.Fs,ui.WindowHost,SoundHost,std.sys.Process} {
+    let m=Mouse {}
+    key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:key,b:0,mods:0,t_ns:4})
+}
+
+test "camera eight stays visible through native tile controls with absolute sync, audio and picture hits" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=grid_eight()
+        let before=std.json.encode(s.media.cut)
+        let w=1280.0f32
+        let h=720.0f32
+        for cap in [2u64,1,4] {
+            let m=Mouse {}
+            draw_multicam(s,mut sh,mut m,rr(0.0,0.0,w,h))
+            let rect=for c in m.cells {if c.action=="media-cam-grid" && c.arg==cap {break c.r}} else {ui.Rect.zero()}
+            assert rect.w>20.0
+            let a=((rect.x+rect.w*0.5)*16.0).to_i32()
+            let b=((rect.y+rect.h*0.5)*16.0).to_i32()
+            for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+                event(mut s,mut sh,mut m,ui.engine.HostEvent {kind,a,b,mods:0,t_ns:1},mut w,mut h)
+            }
+            assert angle_capacity(s.media.multicam)==cap && s.media.multicam.page==7/cap
+            assert live_camera(s.media)==7 && angle_count(s.media.multicam)==cap
+            assert angle_request(s.media).paths.len()==cap && angle_request(s.media).frames[cap-1]==3
+            m.cells.clear()
+            draw_multicam(s,mut sh,mut m,rr(0.0,0.0,w,h))
+            for i in 0..8u64 {
+                let shown=i>=8-cap
+                assert angle_visible(s.media.multicam,i)==shown
+                assert page_hit(m,"media-cam-cut",i)==shown && page_hit(m,"media-cam-early",i)==shown
+                assert page_hit(m,"media-cam-audio",i)==shown && page_hit(m,"media-cam-browse",i)==shown
+            }
+            assert std.json.encode(s.media.cut)==before && !s.media.playing && s.media.seq==9
+            assert !s.media.busy && s.media.queued.is_none() && s.media.frame==10
+        }
+    }
+}
+
+test "G follows a live camera off page without altering the pass, sound or playback clock" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=grid_eight()
+        s.media.cut.clips[0].path="/take-6.mov"
+        s.media.playing=true
+        s.media.sound.muted=true
+        s.media.started=710
+        s.media.base=8
+        grid_key(mut s,mut sh,52)
+        assert camera_recording(s.media) && live_camera(s.media)==7
+        let pass=std.json.encode(s.media.multicam.live.decisions)
+        grid_key(mut s,mut sh,91)
+        assert s.media.multicam.page==0
+        for cap in [2u64,1,4] {
+            grid_key(mut s,mut sh,103)
+            assert s.media.multicam.capacity==cap && s.media.multicam.page==7/cap
+            assert s.media.playing && s.media.frame==10 && s.media.sound.muted
+            assert s.media.started==710 && s.media.base==8 && s.media.seq==9
+            assert live_job(s.media).is_some() && std.json.encode(s.media.multicam.live.decisions)==pass
+            grid_key(mut s,mut sh,91)
+            assert s.media.multicam.page==7/cap-1
+            let m=Mouse {}
+            draw_multicam(s,mut sh,mut m,rr(0.0,0.0,1000.0,660.0))
+            assert page_hit(m,"media-cam-page",7/cap)
+            grid_key(mut s,mut sh,93)
+            assert s.media.multicam.page==7/cap && live_camera(s.media)==7
+        }
+        grid_key(mut s,mut sh,103)
+        grid_key(mut s,mut sh,103)
+        grid_key(mut s,mut sh,91)
+        s.media.frame=16
+        camera_test_frame(mut s.media,6)
+        grid_key(mut s,mut sh,50)
+        assert live_camera(s.media)==7
+        grid_key(mut s,mut sh,49)
+        assert live_camera(s.media)==6 && s.media.multicam.live.decisions.len()==2
+    }
+}
+
+test "stale replies are rejected after same page resize, rapid return and empty page cancellation" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(4)
+        s.media.multicam.token=9
+        s.media.multicam.seq=13
+        s.media.multicam.pending=true
+        s.media.multicam.sent_revision=7
+        s.media.multicam.sent_version=s.media.multicam.version
+        let dir=media_dir(s.media.id)
+        std.sys.Fs.make_dir_all(dir)?
+        let root=angle_root(s.media.multicam)
+        let late=AngleReply {seq:13,error:"obsolete failure"}
+        angle_resize(mut s.media,2)
+        assert s.media.multicam.page==0 && !angle_current(s.media)
+        angle_resize(mut s.media,4)
+        assert !angle_current(s.media) && angle_receive(mut s.media,mut sh,root,late)
+        assert s.media.multicam.fault=="" && !s.media.multicam.pending
+        s.media.multicam.pending=true
+        s.media.multicam.angles[1].plate.pixels=[1u8,2,3,4]
+        let serial=s.serial
+        angle_page(mut s.media.multicam,1)
+        assert angle_count(s.media.multicam)==0
+        for _ in 0..3u64 {multicam_tick(mut s,mut sh)}
+        assert read_local("$root.stop")=="stop" && s.serial==serial
+        assert !s.media.multicam.pending && s.media.multicam.token==0 && !std.sys.Fs.exists("$root.json")?
+        assert s.media.multicam.angles[1].plate.pixels.is_empty() && angle_receive(mut s.media,mut sh,root,late)
+        assert s.media.multicam.fault=="" && !s.media.multicam.angles[0].ready
+    }
+}
+
+test "new slots, history and closed grids respect capacity while retaining draft assignments" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(5)
+        s.media.cut.banked=true
+        s.media.multicam.open=false
+        s.media.multicam.angles[1].plate.pixels=[1u8,2,3,4]
+        angle_resize(mut s.media,1)
+        multicam_tick(mut s,mut sh)
+        assert !s.media.multicam.open && s.media.multicam.angles[1].plate.pixels.is_empty()
+        multicam_action(mut s,mut sh,"media-cam-open",0)
+        multicam_add(mut s,"/six.mov",5)
+        assert s.media.multicam.page==5 && angle_request(s.media).paths==["/six.mov"]
+        let cut=s.media.cut.clone()
+        cut.camera_offsets[2]=9
+        s.media.op="undo"
+        assert restore_camera_history(mut s.media,mut sh,cut)
+        assert s.media.multicam.capacity==1 && s.media.multicam.page==5
+        assert s.media.multicam.angles[2].shift==9 && s.media.multicam.angles[5].path=="/six.mov"
+        angle_page(mut s.media.multicam,6)
+        assert angle_count(s.media.multicam)==0 && angle_last_page(s.media.multicam)==6
+        angle_page(mut s.media.multicam,7)
+        assert s.media.multicam.page==6
+    }
+}
+
+test "invalid sizes, sessions and empty banks cannot create imaginary cameras" {
+    let s=grid_eight()
+    for n in [0u64,3,5,8,std.u64.MAX] {
+        angle_resize(mut s.media,n)
+        assert s.media.multicam.page==1 && s.media.multicam.capacity==4 && s.media.multicam.version==1
+    }
+    s.media.id+=1
+    angle_resize(mut s.media,1)
+    assert s.media.multicam.capacity==4
+    s.media.multicam=Multicam {}
+    s.media.cut.banked=false
+    angle_resize(mut s.media,1)
+    assert s.media.multicam.angles.is_empty()
+    s.media.cut.banked=true
+    s.media.cut.camera_offsets.clear()
+    angle_resize(mut s.media,1)
+    assert s.media.multicam.angles.is_empty()
+    s.media.multicam=Multicam {capacity:0,page:std.u64.MAX}
+    assert angle_capacity(s.media.multicam)==4 && angle_count(s.media.multicam)==0
+}

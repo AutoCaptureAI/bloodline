@@ -1,0 +1,84 @@
+namespace mediakit
+
+// Text is quoted regardless of content. An apostrophe inside the quotes
+// forces a literal cell for operators spreadsheets may treat as formulas,
+// including space-prefixed and fullwidth versions. All other columns are
+// generated unsigned integers, booleans or an empty duration field.
+priv fn metadata_field(value:str) -> str {
+    let literal=false
+    for ch in value.chars() {
+        if ch<32 {literal=true;break}
+        if ch==32 || ch==160 || ch==0xfeff || ch==0x1680 || (ch>=0x2000 && ch<=0x200f) ||
+           (ch>=0x2028 && ch<=0x202f) || (ch>=0x205f && ch<=0x206f) || ch==0x3000 {continue}
+        literal=ch=='=' || ch=='+' || ch=='-' || ch=='@' || ch==0xff1d || ch==0xff0b ||
+            ch==0xff0d || ch==0xff20 || ch==0x2212 || ch==0xfe62 || ch==0xfe63 || ch==0xfe66 || ch==0xfe6b
+        break
+    }
+    let cell=if literal {"\"'"} else {"\""}
+    cell.push(value.replace("\"","\"\""))
+    cell.push("\"")
+    move cell
+}
+
+priv fn metadata_csv(v:Version) -> str fails {std.sys.IoError} {
+    let info=v.info
+    if v.rev==0 || info.revision!=v.rev || info.rate==0 || info.scale==0 || info.frames==0 ||
+        info.clips.is_empty() || v.names.len()!=info.clips.len() || v.used.len()!=v.names.len() {
+        fail std.sys.io(.Invalid,"Refresh the cut before exporting metadata")
+    }
+    // read_version captures name/source pairs in project order. Timeline
+    // packing sorts the clips separately by track and start frame.
+    let refs:Map<str,str>=Map.new()
+    let known:Set<str>=Set.new()
+    for key in v.sources {let _=known.insert(key.clone())}
+    for i in 0..v.names.len() {
+        let name=v.names[i]
+        let key=v.used[i]
+        if !media_key(name) || !media_key(key) || !known.contains(key) || refs.contains(name) {
+            fail std.sys.io(.Invalid,"Invalid Media clip or source ID")
+        }
+        refs.insert(name.clone(),key.clone())
+    }
+    let logs=log_csv_index(info,known)?
+    let csv="clip_id,source_id,source_name,track,record_in,record_out,source_in,source_out,duration_frames,"
+    csv.push("source_duration_frames,fps_num,fps_den,video,has_audio,gain_percent,nested")
+    if !info.logs.is_empty() {csv.push(log_csv_header())}
+    csv.push("\r\n")
+    let seen:Set<str>=Set.new()
+    for c in info.clips {
+        let .Some(key)=refs.lookup(c.id) else {fail std.sys.io(.Invalid,"Unknown Media clip ID")}
+        if !seen.insert(c.id.clone()) || !disk_link(c.path) || c.frames==0 ||
+            c.frames>info.frames.saturating_sub(c.at) || c.offset>std.u64.MAX-c.frames ||
+            (!c.video && !c.audio) || c.gain>200 {
+            fail std.sys.io(.Invalid,"Invalid Media clip metadata")
+        }
+        let name=std.path.file_name(c.path) ?? ""
+        if name=="" {fail std.sys.io(.Invalid,"Missing source filename")}
+        let id=metadata_field(c.id)
+        let source=metadata_field(key)
+        let file=metadata_field(name)
+        let duration=if c.source_frames==0 {""} else {"${c.source_frames}"}
+        let gain=if c.audio {"${c.gain}"} else {""}
+        csv.push("$id,$source,$file,${c.layer},${c.at},${c.at+c.frames},${c.offset},${c.offset+c.frames},")
+        csv.push("${c.frames},$duration,${info.rate},${info.scale},${c.video},${c.audio},$gain,${c.nested}")
+        if !info.logs.is_empty() {csv.push(log_csv_row(info,logs,key))}
+        csv.push("\r\n")
+        if csv.len()>16_777_216 {fail std.sys.io(.Invalid,"Metadata CSV exceeds 16 MiB")}
+    }
+    move csv
+}
+
+priv fn write_metadata(v:Version,dest:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let csv=metadata_csv(v)?
+    let fd=std.sys.Fs.open(dest,.CreateNew)?
+    let done=false
+    defer {if !done {std.sys.Fs.remove(dest) ?? ()}}
+    let write=try std.sys.Fs.write_all(fd,csv)
+    std.sys.Fs.close(move fd)?
+    if write is .Err(problem) {fail problem}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(dest,csv.len())?
+    if bytes.len()!=csv.len() || (std.text.from_utf8_slice(bytes.view_of()) ?? "")!=csv {
+        fail std.sys.io(.Invalid,"Metadata CSV readback failed")
+    }
+    done=true
+}

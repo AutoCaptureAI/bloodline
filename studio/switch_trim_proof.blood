@@ -1,0 +1,266 @@
+namespace studio
+
+// The Stage reference retains all five original clocks, one continuous
+// master and the original media IDs. Only four picture fields can move.
+priv fn switch_trim_shape(v:Media,paths:Vec<str>,at:u64) -> bool {
+    let c=v.cut
+    if paths.len()!=5 || c.clips.len()!=3 || c.width!=256 || c.height!=144 ||
+        c.cameras!=paths || c.camera_offsets.len()!=5 || !c.banked || c.primary!=paths[0] ||
+        c.rate!=24 || c.scale!=1 || !c.audio || c.frames!=72 || v.frames!=72 ||
+        !v.sound.muted || v.playing || v.seen!=v.frame || v.frame>=72 || v.layer!=0 ||
+        c.starts!=[0u64,at] || c.offsets!=c.starts || at==0 || at>=72 {return false}
+    let slots=camera_slots(v)
+    if slots.len()!=5 {return false}
+    for i in 0..5u64 {
+        if c.camera_offsets[i]!=0 || slots[i].path!=paths[i] || slots[i].shift!=0 {return false}
+    }
+    let a=c.clips[0]
+    let b=c.clips[1]
+    let bed=c.clips[2]
+    a.layer==0 && a.path==paths[0] && a.video && !a.audio && a.gain==0 &&
+        a.at==0 && a.offset==0 && a.frames==at &&
+        b.layer==0 && b.path==paths[2] && b.video && !b.audio && b.gain==0 &&
+        b.at==at && b.offset==at && b.frames==72-at &&
+        bed.id.starts_with("mastercam_") && bed.path==paths[0] && bed.layer==1 &&
+        !bed.video && bed.audio && bed.gain==100 && bed.at==0 && bed.offset==0 && bed.frames==72
+}
+
+priv fn switch_trim_shot(mut s:Studio,mut sh:ui.Window,label:str) -> bool needs {ui.WindowHost} {
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    // Verify the two decoded buffers are actually drawn in outgoing /
+    // incoming order. A correct worker receipt alone cannot prove that.
+    if label=="dismiss" || label.ends_with("-review") {
+        let view=s.media.slip_view
+        if view.plates.len()!=4 {return false}
+        let left= -1.0f32
+        let right= -1.0f32
+        for item in sh.core.fb.images {
+            let r=std.simd.f32x4.to_array(item.rect)
+            if r[2]<120.0 || r[3]<64.0 {continue}
+            if item.image==view.plates[1].id.raw {left=r[0]+r[2]}
+            if item.image==view.plates[2].id.raw {right=r[0]}
+        }
+        if left<0.0 || right<left {return false}
+    }
+    sh.screenshot(".runtime/switch-$label.png")
+}
+
+priv fn switch_trim_hash(d:Display,i:u64,f:u64) -> str {
+    if d.w!=256 || d.h!=144 || !grid_pixels(d,i,f) {return ""}
+    std.enc.hex_32(std.crypto.sha256(d.pixels))
+}
+
+priv fn switch_trim_preview(mut s:Studio,mut sh:ui.Window,at:u64,f:u64,before:str,record:str) -> str
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let t=now_ms()
+    if !bank_wait(mut s,mut sh) {return ""}
+    let v=s.media
+    let view=v.slip_view
+    let .Some(p)=s.media_job.proposal else {return ""}
+    if v.multicam.open || !v.director.review || !direction_matches(s) || v.director.error ||
+        p.op!="camera-roll" || p.layer!=0 || p.frame!=f || p.value!=at.to_i64()-24 ||
+        view.edge!=24 || view.outgoing!=1 || view.incoming!=3 || !switch_ready(v,p) ||
+        view.span.earlier!=23 || view.span.later!=47 ||
+        !view.valid || view.message!="" || view.seq!=v.seq || view.plates.len()!=4 ||
+        view.op!="camera-roll" || view.end!=at || view.delta!=p.value || view.span.error!="" ||
+        view.span.in_frame!=at-1 || view.span.out_frame!=at || view.span.linked ||
+        v.frame!=f || std.json.encode(v.cut)!=before ||
+        std.enc.hex_32(std.crypto.sha256(v.monitor.pixels))!=record {return ""}
+    let left=switch_trim_hash(view.plates[1],0,at-1)
+    let right=switch_trim_hash(view.plates[2],2,at)
+    if left=="" || right=="" || left==right {return ""}
+    std.sys.Stdio.eprintln("Preview ${p.value}f · camera 1 f${at-1} / camera 3 f$at · Record held f$f · ${now_ms()-t}ms")
+    "$left$right"
+}
+
+// The first review crosses the old boundary. Retain its hashes before
+// Dismiss so the negative Local replay can check the same candidate.
+priv fn switch_trim_manual(mut s:Studio,mut sh:ui.Window,before:str,record:str) -> str
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let initial=""
+    for pass in 0..2u64 {
+        if s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+        if !bank_wait(mut s,mut sh,"media-cam-open") || !s.media.multicam.open ||
+            live_camera(s.media)!=2 || !angle_fresh(s.media,2) ||
+            (pass==0 && !switch_trim_shot(mut s,mut sh,"grid")) ||
+            !grid_press(mut s,mut sh,"media-cam-roll",1) {return ""}
+        let first=switch_trim_preview(mut s,mut sh,25,24,before,record)
+        if first=="" || (pass==1 && first!=initial) {return ""}
+        if pass==0 {
+            initial=move first
+            if !grid_press(mut s,mut sh,"media-switch-adjust",3) {return ""}
+            let pair=switch_trim_preview(mut s,mut sh,20,24,before,record)
+            if pair=="" || !put_local(".runtime/switch-20-frames",pair) ||
+                !switch_trim_shot(mut s,mut sh,"dismiss") ||
+                !grid_press(mut s,mut sh,"media-director-cancel",0) || !bank_wait(mut s,mut sh) ||
+                s.media.director.review || s.media.slip_view.valid || s.media.frame!=24 ||
+                std.json.encode(s.media.cut)!=before || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=record {return ""}
+        }
+    }
+    let pair=""
+    for at in [30u64,29,28] {
+        if !grid_press(mut s,mut sh,"media-switch-adjust",if at==30 {2} else {0}) {return ""}
+        pair=switch_trim_preview(mut s,mut sh,at,24,before,record)
+        if pair=="" {return ""}
+    }
+    if !put_local(".runtime/switch-28-frames",pair) {return ""}
+    move pair
+}
+
+priv fn switch_trim_record(mut s:Studio,mut sh:ui.Window,at:u64,pair:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if s.media.frame!=at-1 || pair.len()!=128 {return false}
+    let left=switch_trim_hash(s.media.monitor,0,at-1)
+    if !bank_wait(mut s,mut sh,"media-scrub",at) || s.media.frame!=at {return false}
+    let right=switch_trim_hash(s.media.monitor,2,at)
+    if pair!="$left$right" || !bank_wait(mut s,mut sh,"media-scrub",at-1) ||
+        s.media.frame!=at-1 || left!=switch_trim_hash(s.media.monitor,0,at-1) {return false}
+    std.sys.Stdio.eprintln("Record matches review · f${at-1} $left · f$at $right")
+    true
+}
+
+priv fn switch_trim_edit(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,original:str,label:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let early=label=="early"
+    let manual=label=="manual"
+    let f=if early {23u64} else {24u64}
+    let at=if early {20u64} else {28u64}
+    if !swap_proof_open(mut s,mut sh,original,paths,false,false) || s.media.cut.undo || s.media.cut.redo ||
+        !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f ||
+        !switch_trim_shape(s.media,paths,24) {return 10}
+    let before=std.json.encode(s.media.cut)
+    let id=s.media.id
+    let revision=s.media.cut.revision
+    let record=switch_trim_hash(s.media.monitor,if early {0} else {2},f)
+    if record=="" {return 11}
+    let expected=s.media.cut.clips.clone()
+    expected[0].frames=at
+    expected[1].at=at
+    expected[1].offset=at
+    expected[1].frames=72-at
+    let pair=""
+    if manual {
+        pair=switch_trim_manual(mut s,mut sh,before,record)
+    } else {
+        if !s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+        s.media.director.prompt=if early {"Trim switch -4"} else {"Trim switch +4"}
+        media_action(mut s,mut sh,"media-director-send",0)
+        pair=switch_trim_preview(mut s,mut sh,at,f,before,record)
+        if pair!=read_local(".runtime/switch-$at-frames") {return 12}
+    }
+    if pair=="" || !switch_trim_shot(mut s,mut sh,"$label-review") {return 13}
+    let start=now_ms()
+    if !grid_press(mut s,mut sh,"media-director-apply",0) || !bank_wait(mut s,mut sh) ||
+        s.media.id!=id || s.media.director.error || s.media.director.review || s.media.slip_view.valid ||
+        s.media.cut.revision<=revision || !s.media.cut.undo || s.media.cut.redo ||
+        !switch_trim_shape(s.media,paths,at) || s.media.frame!=at-1 ||
+        std.json.encode(s.media.cut.clips)!=std.json.encode(expected) {return 14}
+    std.sys.Stdio.eprintln("$label · f24 → f$at · focus f${at-1} · ${now_ms()-start}ms · master held")
+    if !switch_trim_record(mut s,mut sh,at,pair) || !switch_trim_shot(mut s,mut sh,"$label-applied") ||
+        !join_save(mut s,mut sh,"switch-$label-cut") || s.media.saved==original || read_local(s.media.saved)=="" {return 15}
+    0
+}
+
+priv fn switch_trim_reopen(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,saved:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let pair=read_local(".runtime/switch-28-frames")
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if s.input=="" || !proof_step(mut s,mut sh,"media-open") || !s.media.cut.undo || s.media.cut.redo ||
+        !switch_trim_shape(s.media,paths,28) || !switch_trim_record(mut s,mut sh,28,pair) ||
+        !switch_trim_shot(mut s,mut sh,"reopen") {return 20}
+    let clips=std.json.encode(s.media.cut.clips)
+    let old=s.media.cut.clips.clone()
+    old[0].frames=24
+    old[1].at=24
+    old[1].offset=24
+    old[1].frames=48
+    if !select_command(mut s,mut sh,"Undo",true) || s.media.cut.undo || !s.media.cut.redo ||
+        !switch_trim_shape(s.media,paths,24) || s.media.frame!=24 || !grid_pixels(s.media.monitor,2,24) ||
+        std.json.encode(s.media.cut.clips)!=std.json.encode(old) {return 21}
+    if !select_command(mut s,mut sh,"Redo",true) || !s.media.cut.undo || s.media.cut.redo ||
+        !switch_trim_shape(s.media,paths,28) || std.json.encode(s.media.cut.clips)!=clips ||
+        !switch_trim_record(mut s,mut sh,28,pair) {return 22}
+    std.sys.Stdio.eprintln("Reopened f27 · Undo original camera 3 f24 · Redo camera 1 f27")
+    0
+}
+
+priv fn switch_trim_exports(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,original:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let manual=read_local(".runtime/switch-manual-cut").trim()
+    if !manual.starts_with("exports/media-") || !manual.ends_with(".json") || manual.contains("..") ||
+        manual==original {return 23}
+    let body=read_local(manual)
+    if body=="" {return 24}
+    let names:Vec<str>=[original.clone()]
+    let reference=""
+    for label in ["manual","local","early"] {
+        let code=if label=="manual" {switch_trim_reopen(mut s,mut sh,paths,manual)}
+            else {switch_trim_edit(mut s,mut sh,paths,original,label)}
+        if code!=0 {return code}
+        let file=read_local(".runtime/switch-$label-cut").trim()
+        if names.contains(file) || file=="" || (label=="local" && read_local(file)!=body) ||
+            (label=="early" && read_local(file)==body) {return 25}
+        names.push(file.clone())
+        let t=now_ms()
+        if !join_save(mut s,mut sh,"switch-$label-master","master") || names.contains(s.media.saved) {return 26}
+        names.push(s.media.saved.clone())
+        if !join_save(mut s,mut sh,"switch-$label-mix","mix") || names.contains(s.media.saved) {return 27}
+        names.push(s.media.saved.clone())
+        let .Ok(wav)=try std.sys.Fs.read_regular_bounded_nofollow(s.media.saved,1_000_000) else {return 28}
+        let hash=std.enc.hex_32(std.crypto.sha256(wav))
+        if wav.len()<864_000 || (label!="manual" && hash!=reference) {return 29}
+        std.sys.Stdio.eprintln("$label · ProRes and WAV in ${now_ms()-t}ms · mix $hash")
+        reference=move hash
+    }
+    if read_local(manual)!=body {return 30}
+    std.sys.Stdio.eprintln("PASS · matching late cuts and earlier review · three identical stereo WAV files")
+    0
+}
+
+pub fn switch_trim_proof(mode:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let original=read_local(".runtime/join-original").trim()
+    if !original.starts_with("exports/media-") || !original.ends_with(".json") || original.contains("..") {return 2}
+    let prior=read_local(original)
+    if prior=="" {return 2}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if hashes.contains(digest) || paths.contains(path) {return 4}
+        paths.push(move path)
+        hashes.push(move digest)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Trim camera switch",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=match mode {
+        "switch-trim"=>switch_trim_edit(mut s,mut sh,paths,original,"manual")
+        "switch-trim-reopen"=>switch_trim_exports(mut s,mut sh,paths,original)
+        _=>return 2
+    }
+    if code!=0 {
+        let v=s.media
+        std.sys.Stdio.eprintln("Switch step $code · f${v.frame} · revision ${v.cut.revision} · ${v.slip_view.op} ${v.slip_view.delta} · ${v.err} ${v.multicam.message} ${v.slip_view.message} ${v.director.description} ${v.director.answer}")
+        return code
+    }
+    for i in 0..5u64 {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 7}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hashes[i] {return 8}
+    }
+    if read_local(original)!=prior {return 9}
+    std.sys.Stdio.eprintln("PASS · $mode · original cut and five Stage movies unchanged")
+    0
+}

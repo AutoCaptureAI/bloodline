@@ -1,0 +1,168 @@
+namespace studio
+
+priv fn resident_fixture() -> ResidentPilot {
+    let stamps:Vec<PilotStamp>=[PilotStamp {slot:0,len:7456480,time:900,changed:904,dev:1,inode:510,inode_hi:0},
+        PilotStamp {slot:1,len:24461,time:915,changed:916,dev:1,inode:511,inode_hi:0},
+        PilotStamp {slot:2,len:310,time:935,changed:935,dev:1,inode:512,inode_hi:0}]
+    let table=ResidentScores {stamp:.Some(stamps[1].clone()),scores:Vec.filled<u64>(252,0)}
+    ResidentPilot {session:8,latest:PilotRequest {media:6,rev:1,frames:252,stamps:move stamps},
+        full:move table,misses:1}
+}
+
+test "resident pilot identity requires the same source, receipt and current revision plan" {
+    let c=resident_fixture()
+    assert resident_identity(c,8,c.latest) && !resident_identity(c,9,c.latest)
+    for index in 0..3u64 {
+        for field in 0..7u64 {
+            let q=c.latest.clone()
+            if field==0 {q.stamps[index].len+=1}
+            if field==1 {q.stamps[index].time+=1}
+            if field==2 {q.stamps[index].inode+=1}
+            if field==3 {q.stamps[index].slot+=1}
+            if field==4 {q.stamps[index].changed+=1}
+            if field==5 {q.stamps[index].dev+=1}
+            if field==6 {q.stamps[index].inode_hi+=1}
+            assert !resident_identity(c,8,q)
+        }
+    }
+    let cut=c.latest.clone()
+    cut.trim=17
+    cut.frames=100
+    assert !resident_identity(c,8,cut)
+    cut.rev+=1
+    cut.stamps[2].inode+=1
+    assert resident_identity(c,8,cut)
+    cut.media+=1
+    assert !resident_identity(c,8,cut)
+}
+
+test "pilot cache refuses an unavailable change timestamp or file number on any input" {
+    let c=resident_fixture()
+    assert resident_cacheable(c.latest)
+    for i in 0..3u64 {
+        let q=c.latest.clone()
+        q.stamps[i].changed=0
+        q.rev+=1
+        assert !resident_cacheable(q) && !resident_identity(c,8,q)
+        q.stamps[i].changed=c.latest.stamps[i].changed
+        q.stamps[i].inode=0
+        assert !resident_cacheable(q)
+        q.stamps[i].inode_hi=1
+        assert resident_cacheable(q)
+    }
+}
+
+test "MemFs without ctime supports fresh validation but never qualifies for pilot RAM" {
+    provide {std.sys.MemFs} {
+        let c=resident_fixture()
+        for i in 0..3u64 {
+            let name="test-$i"
+            std.sys.Fs.write_atomic(name,"fixture")?
+            let .Some(stamp)=pilot_stamp(name,i) else {assert false;return}
+            assert stamp.changed==0 && pilot_same(stamp,name,i) && !pilot_same(stamp,name,i+1)
+            let q=c.latest.clone()
+            q.stamps[i]=stamp.clone()
+            assert !resident_cacheable(q) && !resident_identity(c,8,q)
+            std.sys.Fs.write_atomic(name,"newdata")?
+            assert !pilot_same(stamp,name,i)
+        }
+    }
+}
+
+test "full and trim5 pilot receipts have independent keys and fit in 3992 bytes" {
+    let c=resident_fixture()
+    let request=c.latest.clone()
+    request.rev=2
+    request.trim=5
+    request.frames=247
+    request.stamps[1].len=23989
+    request.stamps[1].inode=655
+    assert resident_identity(c,8,request) && c.trimmed.stamp.is_none() && resident_bytes(c)==2016
+    c.trimmed=ResidentScores {stamp:.Some(request.stamps[1].clone()),scores:Vec.filled<u64>(247,0)}
+    assert resident_identity(c,8,request) && resident_identity(c,8,c.latest) && resident_bytes(c)==3992
+    request.stamps[1].time+=1
+    assert !resident_identity(c,8,request)
+}
+
+test "worker invalidates pilot columns on every existing control interrupt or session change" {
+    let jobs=std.sync.Channel.new<RangeTask>(2)
+    let returns=std.sync.Channel.new<RangePacket>(2)
+    defer std.sync.Channel.release<RangeTask>(move jobs)
+    defer std.sync.Channel.release<RangePacket>(move returns)
+    for op in ["shared-purge","shared-enable","shared-pause","shared-disconnect","shared-revoke","shared-cancel"] {
+        let s=pilot_fixture()
+        let c=resident_fixture()
+        s.shared.width=s.preview_width
+        s.shared.rev=s.revision
+        s.shared.pilot.cache_bytes=resident_bytes(c)
+        shared_control(mut s,op,0)
+        assert s.shared.cancel && s.shared.pilot.cache_bytes==0
+        range_maintenance(mut s,jobs,returns)
+        let .Ok(stop)=jobs.try_recv() else {assert false;return}
+        assert stop.id==0
+        resident_gate(mut c,stop)
+        assert c.session==0 && resident_bytes(c)==0 && c.misses==0
+    }
+    let c=resident_fixture()
+    let job=RangeTask {id:22,session:8,pilot:.Some(c.latest.clone())}
+    resident_gate(mut c,job)
+    assert resident_bytes(c)==2016
+    job.session+=1
+    resident_gate(mut c,job)
+    assert resident_bytes(c)==0
+    jobs.close()
+    returns.close()
+}
+
+test "resource pressure clears marks and queues one interrupt even while the Media tab is hidden" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        for change in 0..3u64 {
+            let s=pilot_fixture()
+            s.show_media=false
+            s.shared.pilot.cache_bytes=2016
+            s.shared.load=SharedLoad {ram_mib:1536,disk_mib:2048,thermal:1}
+            if change==0 {s.shared.load.ram_mib-=1}
+            if change==1 {s.shared.load.disk_mib-=1}
+            if change==2 {s.shared.load.thermal+=1}
+            pilot_tick(mut s,jobs)
+            assert s.shared.cancel && s.shared.pilot.cache_bytes==0 && s.shared.pilot.ticket==0
+            s.shared.cancel=false
+            pilot_tick(mut s,jobs)
+            assert !s.shared.cancel && s.shared.pilot.stage=="pressure"
+            s.shared.load=SharedLoad {ram_mib:1536,disk_mib:2048,thermal:1}
+            pilot_tick(mut s,jobs)
+            assert s.shared.pilot.stage=="" && jobs.len()==0
+        }
+        jobs.close()
+    }
+}
+
+test "missing pilot files cannot be served from resident RAM" {
+    provide {std.sys.MemFs} {
+        let c=resident_fixture()
+        let q=c.latest.clone()
+        let job=RangeTask {id:22,session:8,rev:1,pilot:.Some(q.clone())}
+        let response=range_reply(job)
+        resident_reply(mut c,job,q,mut response)
+        assert response.pilot_failed && !response.pilot_hit && response.pilot_bytes==0
+        assert c.session==0 && resident_bytes(c)==0
+    }
+}
+
+test "cache statistics follow only the outstanding matching ticket" {
+    let s=pilot_fixture()
+    let p=pilot_reply()
+    p.pilot_hits=2
+    p.pilot_misses=1
+    p.pilot_bytes=2016
+    p.pilot_hit=true
+    p.session+=1
+    finish_range(mut s,p.clone())
+    assert s.shared.pilot.cache_hits==0 && s.shared.pilot.cache_bytes==0
+    p.session-=1
+    finish_range(mut s,move p)
+    assert s.shared.pilot.cache_hit && s.shared.pilot.cache_bytes==2016
+    assert s.shared.pilot.cache_hits==2 && s.shared.pilot.cache_misses==1
+}

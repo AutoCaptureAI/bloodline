@@ -1,0 +1,85 @@
+namespace studio.agent
+
+// Summarize only the validated change from original to final project. A
+// provider may repeat an unchanged field or update a part more than once.
+priv fn changed_item(mut out:str,word:str) {
+    if !out.is_empty() {out.push(", ")}
+    out.push(word)
+}
+
+priv fn changed_count(mut out:str,n:u64,word:str) {
+    if n==1 {changed_item(mut out,"1 $word")}
+    else if n>1 {changed_item(mut out,"$n ${word}s")}
+}
+
+priv fn shot_changes(a:studio.Shot,b:studio.Shot) -> str {
+    let out=""
+    if a.name!=b.name {changed_item(mut out,"name")}
+    if a.scene!=b.scene {changed_item(mut out,b.scene)}
+    if a.palette!=b.palette {changed_item(mut out,b.palette)}
+    if a.title!=b.title {changed_item(mut out,"title")}
+    if a.frames!=b.frames {changed_item(mut out,"${b.frames} frames")}
+    if a.actor!=b.actor {changed_item(mut out,"actor")}
+    if a.muted!=b.muted {changed_item(mut out,"mute")}
+    if a.hidden!=b.hidden {changed_item(mut out,"visibility")}
+    let k=0u64
+    let prev=0u64
+    for i in 0..8u64 {
+        let value=studio.param_value(b,i)
+        let label=studio.field_name(i)
+        if studio.param_value(a,i)!=value {changed_item(mut out,"$label $value")}
+        let count=0u64
+        // Both lists are already sorted by parameter and source frame.
+        while k<b.keys.len() && b.keys[k].param==i {
+            let key=b.keys[k]
+            while prev<a.keys.len() && (a.keys[prev].param<i ||
+                  (a.keys[prev].param==i && a.keys[prev].frame<key.frame)) {prev+=1}
+            if prev>=a.keys.len() || a.keys[prev].param!=i || a.keys[prev].frame!=key.frame ||
+               a.keys[prev].value!=key.value {count+=1}
+            k+=1
+        }
+        changed_count(mut out,count,"$label key")
+    }
+    if a.stage.world!=b.stage.world {changed_item(mut out,"world")}
+    if a.stage.yaw!=b.stage.yaw || a.stage.orbit!=b.stage.orbit || a.stage.elevation!=b.stage.elevation {
+        changed_item(mut out,"camera")
+    }
+    let parts=0u64
+    for i in 0..std.num.max(a.stage.parts.len(),b.stage.parts.len()) {
+        if i>=a.stage.parts.len() || i>=b.stage.parts.len() ||
+           std.json.encode(a.stage.parts[i])!=std.json.encode(b.stage.parts[i]) {parts+=1}
+    }
+    let lamps=0u64
+    for i in 0..std.num.max(a.stage.lamps.len(),b.stage.lamps.len()) {
+        if i>=a.stage.lamps.len() || i>=b.stage.lamps.len() ||
+           std.json.encode(a.stage.lamps[i])!=std.json.encode(b.stage.lamps[i]) {lamps+=1}
+    }
+    changed_count(mut out,parts,"part")
+    changed_count(mut out,lamps,"lamp")
+    move out
+}
+
+priv fn applied_note(original:studio.Project,updated:studio.Project) -> str {
+    let note=""
+    let changed=0u64
+    for i in 0..updated.shots.len() {
+        let b=updated.shots[i]
+        let line=""
+        if i>=original.shots.len() {
+            line=if b.scene=="stage" {"Created shot ${i+1} · 3D stage, ${b.stage.parts.len()} parts, ${b.stage.lamps.len()} lamps, ${b.keys.len()} keys, ${b.frames} frames."}
+                else {"Created shot ${i+1} · ${b.scene}, ${b.palette}, ${b.frames} frames."}
+        } else {
+            let a=original.shots[i]
+            if std.json.encode(a)==std.json.encode(b) {continue}
+            let changes=shot_changes(a,b)
+            line=if changes.is_empty() {"Updated shot ${i+1}."} else {"Shot ${i+1} · $changes."}
+        }
+        changed+=1
+        if changed>4 {continue}
+        if !note.is_empty() {note.push("\n")}
+        note.push(line)
+    }
+    if changed>4 {note.push("\nPlus ${changed-4} more.")}
+    if changed>1 {note.push("\n$changed shots changed in one step.")}
+    move note
+}

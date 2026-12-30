@@ -1,0 +1,161 @@
+namespace studio
+
+// Review binds the marks as well as the playhead and revision. A change
+// to the selected clip, either mark, or its sound partner expires approval.
+priv fn record_token(v:Media) -> str {
+    if !record_active(v) {return ""}
+    "${v.record.start ?? 1_000_000_001}:${v.record.end ?? 1_000_000_001}"
+}
+
+priv fn record_target(v:Media,count:u64) -> Option<u64> {
+    if !record_active(v) || count==0 {return .None}
+    if v.record.start is .Some(first) {
+        if v.record.end is .Some(last) && (last<first || last-first+1!=count) {return .None}
+        return .Some(first)
+    }
+    let last=v.record.end?
+    if last+1<count {return .None}
+    .Some(last+1-count)
+}
+
+priv fn record_edit(op:str) -> bool {op=="record-insert" || op=="record-overwrite"}
+
+priv fn smart_token(v:Media) -> str {
+    if !selects_active(v) {return ""}
+    let m=v.selects.marks
+    let .Some(a)=m.start else {return ""}
+    let .Some(z)=m.end else {return ""}
+    "${m.session}:${m.revision}:${m.clip}:$a:$z:${m.full}:${v.sync_layer}:${v.route_picture}:${v.route_sound}:${record_token(v)}:${v.cut.clips[m.clip].id}"
+}
+
+priv fn smart_boundary(v:Media) -> Option<u64> {
+    let i=cut_target(v,CutProposal {layer:0,frame:v.frame})?
+    let c=v.cut.clips[i]
+    let end=c.at+c.frames
+    if v.frame-c.at<=end-v.frame {.Some(c.at)} else {.Some(end)}
+}
+
+priv fn marked_edit(op:str) -> bool {
+    op=="smart-insert" || op=="mark-insert" || op=="mark-overwrite" || op=="mark-above" || record_edit(op)
+}
+
+priv fn marked_phrase(text:str) -> str {
+    match text {
+        "record insert"=>"record-insert"
+        "record overwrite"=>"record-overwrite"
+        "smart insert"=>"smart-insert"
+        "insert at playhead"|"insert marked range"=>"mark-insert"
+        "overwrite at playhead"|"overwrite marked range"=>"mark-overwrite"
+        "place on top"|"place marked range above"=>"mark-above"
+        _=>""
+    }
+}
+
+priv fn smart_warning(v:Media,p:CutProposal) -> str {
+    let lock=track_proposal_warning(v,p)
+    if lock!="" {return move lock}
+    if handles_full(v) {return "Restore marks before a timeline edit"}
+    if !marked_edit(p.op) || p.frame!=v.frame || p.layer!=0 || p.value!=0 || v.layer!=0 ||
+        v.id==0 || v.cut.revision==0 || v.frames!=v.cut.frames || v.frame>=v.frames {
+        return "Choose the base picture at the current playhead"
+    }
+    if !media_can_edit(v) || v.multicam.open || v.browse || v.trim.active {return "Finish the current media operation"}
+    if v.links_stale || v.cut.cameras.len()>1 {return "Choose a direct cut without cameras or links"}
+    let .Some(row)=selects_current(v) else {return "Mark In and Out on one base picture in Selects"}
+    let c=v.cut.clips[v.selects.marks.clip]
+    if c.layer!=0 || !c.video || c.id.is_empty() || row.first>=c.source_frames ||
+        row.frames>c.source_frames-row.first || smart_boundary(v).is_none() {
+        return "Mark a complete range on one direct base picture"
+    }
+    let target=v.frame
+    if record_edit(p.op) {
+        if !record_active(v) {return "Set record In or Out on this timeline first"}
+        let .Some(at)=record_target(v,row.frames) else {return "Set a single record mark or match the source duration"}
+        target=at
+    }
+    if route_active(v) {return route_range_warning(v,p.op,c,target,row.frames)}
+    if p.op=="mark-above" || p.op=="mark-overwrite" || p.op=="record-overwrite" {
+        if row.frames>v.frames-target {return "Choose a shorter range or move the playhead earlier"}
+        if p.op=="mark-above" && v.sync_layer!=0 {return "Unlink separate sound before placing a picture above the cut"}
+    } else if v.frames>1_000_000_000 || row.frames>1_000_000_000-v.frames {return "Insert exceeds the sequence limit"}
+    for clip in v.cut.clips {
+        if p.op=="mark-above" && clip.layer>=65535 {return "No free layer above this cut"}
+        if (p.op=="mark-overwrite" || p.op=="record-overwrite") && v.sync_layer!=0 && clip.layer==v.sync_layer &&
+            clip.at<target+row.frames && target<clip.at+clip.frames && (clip.video || !clip.audio) {
+            return "Choose a sound-only destination for the linked range"
+        }
+        if clip.nested || clip.id.starts_with("anglepic_") || clip.id.starts_with("mastercam_") {
+            return "Choose a direct cut without nested clips or cameras"
+        }
+    }
+    if v.sync_layer!=0 {
+        let .Some(i)=cut_target(v,CutProposal {layer:v.sync_layer,frame:c.at}) else {
+            return "Find the marked sound partner or turn off Audio link"
+        }
+        let a=v.cut.clips[i]
+        if a.video || !a.audio || a.at!=c.at || a.frames!=c.frames ||
+            a.offset>a.source_frames || a.frames>a.source_frames-a.offset {
+            return "Match the marked picture and sound boundaries or turn off Audio link"
+        }
+    }
+    ""
+}
+
+priv fn smart_description(v:Media,p:CutProposal) -> str {
+    let warning=smart_warning(v,p)
+    if !warning.is_empty() {return warning}
+    let .Some(row)=selects_current(v) else {return "Mark In and Out in Selects"}
+    let at=if p.op=="smart-insert" {smart_boundary(v) ?? 0}
+        else if record_edit(p.op) {record_target(v,row.frames) ?? 0} else {v.frame}
+    let source="source f${row.first}–${row.first+row.frames-1}"
+    let target="f$at–${at+row.frames-1}"
+    if route_active(v) {
+        let verb=if p.op=="mark-insert" || p.op=="record-insert" {"Insert"} else {"Overwrite"}
+        return "$verb · ${route_title(v.route_picture,v.route_sound)} · $target · $source"
+    }
+    if p.op=="mark-above" {return "Place $source above all layers · $target · Keep source sound if present"}
+    let sound=if v.sync_layer==0 {""} else {" + audio L${v.sync_layer}"}
+    if p.op=="mark-overwrite" || p.op=="record-overwrite" {return "Overwrite picture$sound · $target with $source · Fixed length"}
+    let name=if p.op=="smart-insert" {"Smart Insert"} else {"Insert"}
+    "$name · $source$sound at f$at · all tracks +${row.frames}f"
+}
+
+// Snapshot both ends of the range when the user approves. No new source
+// path or timeline operation can be supplied through the Director prompt.
+priv fn smart_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let warning=smart_warning(s.media,p)
+    if warning!="" {return warning}
+    let v=s.media
+    let m=v.selects.marks
+    let .Some(first)=m.start else {return "Mark In first"}
+    let .Some(last)=m.end else {return "Mark Out first"}
+    let op=match p.op {
+        "record-insert"=>"mark-insert","record-overwrite"=>"mark-overwrite",_=>p.op.clone()
+    }
+    let target=if record_edit(p.op) {record_target(v,last-first+1) ?? v.frames} else {v.frame}
+    if target>=v.frames {return "Mark the record destination again"}
+    let job=MediaJob {seq:v.seq+1,op:move op,frame:target,revision:v.cut.revision,
+        undo_cursor:if target!=v.frame {v.frame+1} else {0},
+        layer:0,delta:first.to_i64(),duration:last-first+1,
+        value:if route_active(v) && v.route_sound==0 {0} else {v.sync_layer},
+        route_picture:v.route_picture,route_sound:v.route_sound,
+        clip_id:v.cut.clips[m.clip].id.clone(),rate:v.cut.rate,scale:v.cut.scale}
+    s.media.playing=false
+    s.dirty=true
+    if s.media.busy {s.media.queued=.Some(move job)}
+    else {media_send(mut s,job)}
+    if !s.media.busy && s.media.queued.is_none() {return "The worker could not apply the marked range"}
+    ""
+}
+
+priv fn smart_manual(mut s:Studio,op:str="smart-insert") needs {std.sys.Fs} {
+    if !s.show_media || !s.media.selects.open || s.media.director.pending || s.media.director.review ||
+        s.media_job.submitting {
+        notify(mut s,"Finish the current review and open Selects")
+        return
+    }
+    let p=CutProposal {op:op.clone(),frame:s.media.frame,layer:0}
+    let message=smart_description(s.media,p)
+    let warning=smart_apply(mut s,p)
+    notify(mut s,if warning=="" {message.clone()} else {warning.clone()})
+}

@@ -1,0 +1,43 @@
+namespace bloodshot.aspect_fixture
+
+// Four corner swatches and a six-pixel moving white bar on the centerline.
+priv fn chart(w:u64,h:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let rgb=std.bytes.Bytes.with_capacity(w*h*3*12)
+    for f in 0..12u64 {
+        let tick=14+4*f
+        for y in 0..h {
+            for x in 0..w {
+                let color=if y+12>=h/2 && y<h/2+12 {
+                    if x>=tick && x<tick+6 {0xf0f0f0u32} else {0x151515u32}
+                } else if y<h/2 {
+                    if x<w/2 {0xd02e28u32} else {0x2ab430u32}
+                } else {
+                    if x<w/2 {0x2747ceu32} else {0xe6c025u32}
+                }
+                rgb.push_byte((color>>16).to_u8())
+                rgb.push_byte(((color>>8)&255).to_u8())
+                rgb.push_byte((color&255).to_u8())
+            }
+        }
+    }
+    std.sys.Fs.write("target/${w}x$h.rgb",std.bytes.Bytes.into_vec(move rgb))?
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        try {
+            chart(128,128)?
+            chart(90,160)?
+            chart(252,108)?
+            chart(214,132)?
+            chart(127,95)?
+            let tr=audio.sfx.Track.new(bloodshot.ms(500),48000u32)
+            tr.key_tick(250_000_000,-0.22,0.58)
+            bloodshot.write_wav_i16("target/cue.wav",tr.master_clean(-23.0,-3.0))?
+            0u8
+        } catch {
+            std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1u8}
+            bloodshot.Error {detail,..}=>{std.sys.Stdio.eprintln(detail);2u8}
+        }
+    }
+}

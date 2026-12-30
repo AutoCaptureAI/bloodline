@@ -1,0 +1,77 @@
+namespace bank_luma
+
+priv fn y(p:[u8],f:u64,x:u64,r:u64) -> u64 {
+    p[f*55296+r*256+x].to_u64()
+}
+
+priv fn peak_run(p:[u8],f:u64,r:u64) -> (u64,u64) {
+    let sum=0u64
+    for x in 0..5u64 {sum+=y(p,f,x,r)}
+    let best=sum
+    let start=0u64
+    let ties=1u64
+    for x in 1..252u64 {
+        sum=sum-y(p,f,x-1,r)+y(p,f,x+4,r)
+        if sum>best {start=x;ties=1;best=sum} else if sum==best {ties+=1}
+    }
+    (start,ties)
+}
+
+priv fn inspect(s:[u8],v:[u8],a:[u8],b:[u8]) -> u8 needs {std.sys.Stdio} {
+    let bad=0u64
+    let ties=0u64
+    let err=0u64
+    let orig=0u64
+    let total=0u64
+    let maxloss=0i64
+    let lows=255u64
+    let highs=0u64
+    let yerr=0u64
+    for f in 0..72u64 {
+        let src=if f<30 {f} else {f-5}
+        let expected=16+3*src
+        for r in 24..116u64 {
+            let (i,ni)=peak_run(s,src,r)
+            let (j,nj)=peak_run(v,f,r)
+            if i!=expected || j!=expected {bad+=1}
+            if ni!=1 || nj!=1 {ties+=1}
+            total+=1
+            if f==36 {
+                let p=y(v,f,109,r)
+                let q=y(s,src,109,r)
+                maxloss=std.num.max(maxloss,q.to_i64()-p.to_i64())
+                lows=std.num.min(lows,p)
+                highs=std.num.max(highs,p)
+                let k=(f*36864+r*256+109)*3
+                if b[k]<=195 || b[k+1]<=195 || b[k+2]<=195 {yerr+=1}
+
+            }
+        }
+        for x in 0..256u64 {
+            let i=(src*36864+72*256+x)*3
+            let j=(f*36864+72*256+x)*3
+            let white=x>=expected && x<expected+5
+            if (a[i]>195 && a[i+1]>195 && a[i+2]>195)!=white {orig+=1}
+            if (b[j]>195 && b[j+1]>195 && b[j+2]>195)!=white {
+                err+=1
+                std.sys.Stdio.eprintln("Strict mismatch f$f x$x source f$src Y ${y(s,src,x,72)} RGB ${a[i]} ${a[i+1]} ${a[i+2]} review Y ${y(v,f,x,72)} RGB ${b[j]} ${b[j+1]} ${b[j+2]}")
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Mapped rows y24–115 $total expected start failures $bad nonunique $ties · strict RGB y72 reference $orig delivery $err")
+    std.sys.Stdio.eprintln("f36 x109 y24–115 Y $lows to $highs max loss $maxloss strict RGB failures $yerr")
+    if bad!=0 || ties!=0 {return 3}
+    if orig!=0 || err!=0 {return 4}
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let s=std.sys.Fs.read_regular_bounded_nofollow("src.yuv",3981312)?
+        let v=std.sys.Fs.read_regular_bounded_nofollow("mp4.yuv",3981312)?
+        let a=std.sys.Fs.read_regular_bounded_nofollow("src.rgb",7962624)?
+        let b=std.sys.Fs.read_regular_bounded_nofollow("mp4.rgb",7962624)?
+        if s.len()!=3981312 || v.len()!=3981312 || a.len()!=7962624 || b.len()!=7962624 {return 2}
+        inspect(s.view_of(),v.view_of(),a.view_of(),b.view_of())
+    }
+}

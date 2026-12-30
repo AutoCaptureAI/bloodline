@@ -1,0 +1,85 @@
+namespace studio
+
+// This development binary has no pairing data, live approval, or qualified
+// Windows result hashes. Never populate this from a project or peer. Pins and
+// an independently reviewed, byte-exact unit are all required, even after TLS.
+priv struct PreviewPeer {
+    identity:link.Pair
+    authenticated:bool=false
+    limits:dispatch.Hello
+    load:SharedLoad
+    authorized_until:u64
+    first:u64
+    snapshot_hash:str
+    hashes:Vec<str>
+}
+
+priv fn peer_qualified(peer:PreviewPeer,first:u64,n:u64,width:u64,t:u64) -> bool {
+    let h=peer.limits
+    peer.authenticated && peer.identity.approved && !peer.identity.revoked && peer.identity.verified_both &&
+        t<peer.authorized_until && peer.load.sampled_ms<=t && t-peer.load.sampled_ms<=3000 &&
+        first==peer.first && n==peer.hashes.len() && n>0 && n<=h.max_frames &&
+        first>=1500 && n<=24 && first<=1530-n && width==h.width &&
+        h.client==peer.identity.client && h.peer==peer.identity.peer && h.session.is_empty()
+}
+
+// A queued reply may outlive the connection, the approval, or the selected
+// peer. Re-check both local records before giving the editor any pixels.
+priv fn peer_current(lane:PreviewLane,task:RangeTask,t:u64) -> bool {
+    let .Some(was)=task.target else {return false}
+    let .Some(now)=lane.peer else {return false}
+    !lane.revoked && !lane.simulation && !lane.suspended &&
+        peer_qualified(now,task.first,task.count,task.width,t) &&
+        t<was.authorized_until && now.authorized_until==was.authorized_until &&
+        now.identity.local==was.identity.local && now.identity.remote==was.identity.remote &&
+        now.identity.port==was.identity.port &&
+        std.json.encode(now.limits)==std.json.encode(was.limits) &&
+        now.snapshot_hash==was.snapshot_hash && std.json.encode(now.hashes)==std.json.encode(was.hashes)
+}
+
+priv fn paired_range(job:RangeTask,peer:PreviewPeer,jobs:std.sync.Channel<RangeTask>,
+    mut reply:RangePacket) needs {link.MacTLS,std.sys.Fs,std.sys.Clock} fails {link.Error} {
+    if job.simulated || interrupted(jobs) || job.attempt!=1 ||
+        !peer_qualified(peer,job.first,job.count,job.width,now_ms()) ||
+        dispatch.digest(job.snapshot)!=peer.snapshot_hash {fail .Unapproved}
+    let stamp=nodecheck.approved(SHARED_BUILD) ?? ""
+    if stamp.is_empty() {fail .Integrity}
+    let base=preview_text("mac/pilot/project.json",65536) ?? ""
+    let .Ok(cut)=try std.json.decode<Project>(job.snapshot) else {fail .Malformed}
+    if cut.shots.len()!=20 || cut.shots[16].name!="Convergence" || cut.shots[16].scene!="pulse" ||
+        start_frame(cut,16)!=job.first || cut.shots[16].frames!=job.count {fail .Unapproved}
+    if interrupted(jobs) || now_ms()+1500>=peer.authorized_until {fail .Cancelled}
+    let start=now_ms()
+    let hello=peer.limits.clone()
+    hello.threads=std.num.min(hello.threads,job.threads)
+    hello.wall_ms=std.num.min(hello.wall_ms,3000u64)
+    let c=link.open(peer.identity,hello,1500)?
+    defer link.Link.close(move c)
+    if interrupted(jobs) || now_ms()+hello.wall_ms>=peer.authorized_until {fail .Cancelled}
+    let request=link.Request {job:job.id,revision:job.rev,first:job.first,count:job.count,
+        attempt:job.attempt,byte_limit:job.width*(job.width*9/16)*job.count*4}
+    let raw=c.submit_checked(base,job.snapshot,request) {interrupted(jobs)}?
+    if interrupted(jobs) {c.cancel()?;fail .Cancelled}
+    let data=c.collect_checked(peer.hashes) {interrupted(jobs)}?
+    let arrival=now_ms()
+    if interrupted(jobs) || arrival>=peer.authorized_until || (nodecheck.stamp() ?? "")!=stamp {fail .Stale}
+    let unit=c.commit(move data,raw)?
+    if unit.ticket.backend!="wgpu-vulkan" || !dispatch.accept(raw,unit.receipt,peer.hashes) {fail .Integrity}
+    let frames=move unit.frames
+    for frame in mut frames {display_swizzle(mut frame.view_of_mut())}
+    if interrupted(jobs) || now_ms()>=peer.authorized_until {fail .Cancelled}
+    reply.compute_ms=arrival-start
+    reply.receipt=move unit.receipt
+    reply.frames=move frames
+    range_tiles(mut reply,cut)
+    reply.verify_ms=now_ms()-arrival
+}
+
+priv fn deliver_peer(job:RangeTask,peer:PreviewPeer,jobs:std.sync.Channel<RangeTask>,
+    returns:std.sync.Channel<RangePacket>) needs {link.MacTLS,std.sys.Fs,std.sys.Clock} {
+    let p=range_reply(job)
+    paired_range(job,peer,jobs,mut p) catch {
+        e=>{p.problem="Windows preview · $e"}
+    }
+    let _=returns.send(move p)
+}

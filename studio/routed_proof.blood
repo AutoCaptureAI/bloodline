@@ -1,0 +1,258 @@
+namespace studio
+
+// Compare both receipts with the original base and one independent map.
+// The worker can give new clips different identities on a new branch.
+priv fn routed_geometry(v:Media,base:str,inserted:bool) -> bool {
+    let c=v.cut
+    let count=if inserted {3u64} else {1u64}
+    if v.layer!=0 || v.frames!=72 || c.frames!=72 || !c.audio || c.full_locks!=[0u64] ||
+        !c.position_locks.is_empty() || c.clips.len()!=1+2*count || std.json.encode(c.clips[0])!=base {return false}
+    let at=[42u64,45,51]
+    let src=[18u64,24,21]
+    let n=[3u64,6,3]
+    let ids:Vec<str>=[c.clips[0].id.clone()]
+    for lane in 1..3u64 {
+        for i in 0..count {
+            let row=c.clips[1+(lane-1)*count+i]
+            if row.layer!=lane || row.at!=at[i] || row.offset!=src[i] || row.frames!=(if inserted {n[i]} else {6u64}) ||
+                row.path!=c.clips[0].path || row.source_frames!=72 || row.nested || row.position!=c.clips[0].position ||
+                row.id.is_empty() || ids.contains(row.id) || row.video!=(lane==1) ||
+                (lane==1 && row.gain!=0) || (lane==2 && (!row.audio || row.gain!=100)) {return false}
+            ids.push(row.id.clone())
+        }
+    }
+    true
+}
+
+priv fn routed_marks(mut s:Studio,mut sh:ui.Window,insert:bool,local:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let first=if insert {24u64} else {18u64}
+    let target=if insert {45u64} else {42u64}
+    if s.media.route_picture!=1 || s.media.route_sound!=2 || s.media.layer!=0 {return false}
+    if local {
+        for phrase in ["Go to frame $first","Mark In","Go to frame ${first+5}","Mark Out","Go to frame $target"] {
+            if !select_command(mut s,mut sh,phrase,false) {return false}
+        }
+        if !insert && (!select_command(mut s,mut sh,"Set record In",false) ||
+            !select_command(mut s,mut sh,"Go to frame 9",false)) {return false}
+    } else {
+        if !s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+        if !proof_step(mut s,mut sh,"media-scrub",first) ||
+            !proof_step(mut s,mut sh,"media-select-in") ||
+            !proof_step(mut s,mut sh,"media-scrub",first+5) ||
+            !proof_step(mut s,mut sh,"media-select-out") ||
+            !proof_step(mut s,mut sh,"media-scrub",target) {return false}
+        if !insert && (!proof_step(mut s,mut sh,"media-select-record",10) ||
+            !proof_step(mut s,mut sh,"media-scrub",9)) {return false}
+    }
+    let .Some(row)=selects_current(s.media) else {return false}
+    row.first==first && row.frames==6 &&
+        (if insert {s.media.frame==45} else {s.media.frame==9 && record_target(s.media,6)==.Some(42)})
+}
+
+priv fn routed_refusal(mut s:Studio,mut sh:ui.Window) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+    if !proof_step(mut s,mut sh,"media-layer",2) || !proof_step(mut s,mut sh,"media-track-lock",2) ||
+        track_lock_mode(s.media,2)!=2 || !proof_step(mut s,mut sh,"media-layer",0) ||
+        !routed_marks(mut s,mut sh,true,false) {return false}
+    let seq=s.media.seq
+    let dir=media_dir(s.media.id)
+    let raw=read_local("$dir/request")
+    let file="$dir/cut-${s.media.cut.revision}.json"
+    let doc=read_local(file)
+    let state=std.json.encode(s.media.cut)
+    let pixels=std.crypto.sha256(s.media.monitor.pixels)
+    if doc=="" || raw=="" {return false}
+    for local in [false,true] {
+        if local {media_action(mut s,mut sh,"media-director",0)}
+        for insert in [true,false] {
+            let op=if insert {"mark-insert"} else {"mark-overwrite"}
+            let warning=smart_warning(s.media,CutProposal {op:move op,frame:45})
+            if !warning.lower().contains("lock") {return false}
+            if local {
+                command_draft(mut s,if insert {"Insert at playhead"} else {"Overwrite at playhead"})
+                media_action(mut s,mut sh,"media-director-send",0)
+                if !s.media.director.error || s.media.director.pending || s.media.director.review ||
+                    s.media.director.answer!=warning {return false}
+            } else {media_action(mut s,mut sh,if insert {"media-select-insert"} else {"media-select-overwrite"},0)}
+            if s.media.busy || s.media.queued.is_some() || s.media.seq!=seq || s.media.need ||
+                read_local("$dir/request")!=raw || read_local(file)!=doc || std.json.encode(s.media.cut)!=state ||
+                s.media.frame!=45 || s.media.seen!=45 || s.media.layer!=0 ||
+                std.crypto.sha256(s.media.monitor.pixels)!=pixels {return false}
+        }
+    }
+    std.sys.Stdio.eprintln("PASS · A3 full lock blocked insert and overwrite on both lanes via controls and Local · receipt, request, document and pixels unchanged")
+    media_action(mut s,mut sh,"media-director",0)
+    proof_step(mut s,mut sh,"media-undo") && track_lock_mode(s.media,2)==0 && proof_step(mut s,mut sh,"media-layer",0)
+}
+
+priv fn routed_pixels(mut s:Studio,mut sh:ui.Window,hashes:Vec<str>,label:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let frames:Vec<u64>=[41u64,42,44,45,48,50,51,53,54]
+    if hashes.len()!=frames.len() {return false}
+    for i in 0..frames.len() {
+        let f=frames[i]
+        if !proof_step(mut s,mut sh,"media-scrub",f) || s.media.frame!=f ||
+            std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[i] {
+            std.sys.Stdio.eprintln("$label monitor mismatch at f$f")
+            return false
+        }
+    }
+    std.sys.Stdio.eprintln("PASS · $label · exact original monitor pixels at record ${std.json.encode(frames)}")
+    true
+}
+
+// Rebuild the source hashes in a different process. After checking the
+// stored edit, branch from its original base and exercise PR-008 in order.
+priv fn routed_restart(mut s:Studio,mut sh:ui.Window,base:str,hashes:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/routed-cut").trim()
+    if saved.is_empty() {return 40}
+    let original=read_local(saved)
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frame!=45 || s.media.route_picture!=0 ||
+        s.media.route_sound!=0 || !routed_geometry(s.media,base,true) || !routed_pixels(mut s,mut sh,hashes,"new process") {return 41}
+    let accepted=std.json.encode(s.media.cut.clips)
+    if !proof_step(mut s,mut sh,"media-undo") || !routed_geometry(s.media,base,false) ||
+        !proof_step(mut s,mut sh,"media-redo") || accepted!=std.json.encode(s.media.cut.clips) ||
+        !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-undo") ||
+        s.media.cut.clips.len()!=1 || s.media.cut.full_locks!=[0u64] {return 42}
+    for local in [false,true] {
+        if local {
+            if !select_command(mut s,mut sh,"Route V2 A3",true) {return 43}
+        } else {
+            if !s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+            media_action(mut s,mut sh,"media-select-route-picture",next_route(s.media,true))
+            media_action(mut s,mut sh,"media-select-route-sound",next_route(s.media,false))
+        }
+        let first=""
+        for insert in [true,false] {
+            if !routed_marks(mut s,mut sh,false,local) {return 44}
+            let rev=s.media.cut.revision
+            if local {
+                if !select_command(mut s,mut sh,if insert {"Record insert"} else {"Record overwrite"},true) {return 45}
+            } else if !proof_step(mut s,mut sh,if insert {"media-select-record-insert"} else {"media-select-record-overwrite"}) {return 46}
+            if s.media.cut.revision==rev || !routed_geometry(s.media,base,false) || s.media.frame!=42 ||
+                std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[1] {return 47}
+            if insert {first=std.json.encode(s.media.cut.clips)}
+        }
+        let second=std.json.encode(s.media.cut.clips)
+        if second==first || !proof_step(mut s,mut sh,"media-undo") || first!=std.json.encode(s.media.cut.clips) ||
+            !proof_step(mut s,mut sh,"media-redo") || second!=std.json.encode(s.media.cut.clips) ||
+            !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-undo") ||
+            s.media.cut.clips.len()!=1 || original!=read_local(saved) {return 48}
+        if !local {media_action(mut s,mut sh,"media-select-route-clear",0)}
+        std.sys.Stdio.eprintln("PASS · PR-008 · Local=$local · record insert then overwrite f18–23 at f42 · distinct receipts and exact undo/redo")
+    }
+    0
+}
+
+pub fn routed_proof(restart:bool=false) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Routed edit",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 3}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 4}
+    let path="exports/Clock media/Reference.mov"
+    let .Ok(original)=try std.sys.Fs.read_regular_bounded_nofollow(path,2_000_000) else {return 5}
+    let mouse=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(path) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 || !s.media.cut.audio ||
+        s.media.cut.rate!=24*s.media.cut.scale || s.media.cut.clips.len()!=1 {return 6}
+    let hashes:Vec<str>=[]
+    for frame in [41u64,18,20,24,27,29,21,23,54] {
+        if !proof_step(mut s,mut sh,"media-scrub",frame) || s.media.frame!=frame {return 7}
+        let digest=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if hashes.contains(digest) {return 8}
+        hashes.push(move digest)
+    }
+    let base=std.json.encode(s.media.cut.clips[0])
+    if restart {return routed_restart(mut s,mut sh,base,hashes)}
+    if !proof_step(mut s,mut sh,"media-track-lock",2) || s.media.cut.full_locks!=[0u64] {return 9}
+    let start=s.media.cut.revision
+    media_action(mut s,mut sh,"media-selects",0)
+    media_action(mut s,mut sh,"media-select-route-picture",next_route(s.media,true))
+    media_action(mut s,mut sh,"media-select-route-sound",next_route(s.media,false))
+    if s.media.cut.revision!=start || !routed_marks(mut s,mut sh,false,false) {return 10}
+    if !proof_step(mut s,mut sh,"media-select-record-overwrite") || s.media.frame!=42 ||
+        !routed_geometry(s.media,base,false) || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[1] {return 11}
+    if !routed_refusal(mut s,mut sh) {return 12}
+    if !routed_marks(mut s,mut sh,true,false) {return 13}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/routed.png") {return 14}
+    if !proof_step(mut s,mut sh,"media-select-insert") || s.media.frame!=45 ||
+        !routed_geometry(s.media,base,true) || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[3] {return 15}
+    mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/routed-edited.png") || !routed_pixels(mut s,mut sh,hashes,"manual") {return 35}
+    if s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+    if !proof_step(mut s,mut sh,"media-undo") || !routed_geometry(s.media,base,false) ||
+        !proof_step(mut s,mut sh,"media-undo") || s.media.frame!=9 || s.media.cut.clips.len()!=1 ||
+        std.json.encode(s.media.cut.clips[0])!=base {return 16}
+    if !s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+    media_action(mut s,mut sh,"media-select-route-clear",0)
+    if s.media.route_picture!=0 || s.media.route_sound!=0 {return 17}
+
+    let rev=s.media.cut.revision
+    if !select_command(mut s,mut sh,"Route V2 A3",true) || s.media.route_picture!=1 || s.media.route_sound!=2 {return 18}
+    let seq=s.media.seq
+    command_draft(mut s,"Route V2 A3")
+    media_action(mut s,mut sh,"media-director-send",0)
+    if !s.media.director.error || !s.media.director.answer.contains("already") ||
+        s.media.director.review || s.media.director.pending || s.media.seq!=seq || s.media.cut.revision!=rev ||
+        s.media.route_picture!=1 || s.media.route_sound!=2 {return 19}
+    std.sys.Stdio.eprintln("PASS · duplicate route left revision and request sequence unchanged · ${s.media.director.answer}")
+    if !select_command(mut s,mut sh,"Clear routing",true) || s.media.route_picture!=0 || s.media.route_sound!=0 ||
+        !select_command(mut s,mut sh,"Route V2 A3",true) || s.media.cut.revision!=rev {return 20}
+    if !routed_marks(mut s,mut sh,false,true) || !select_command(mut s,mut sh,"Record overwrite",true) ||
+        s.media.frame!=42 || !routed_geometry(s.media,base,false) ||
+        std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[1] {return 21}
+    if !routed_marks(mut s,mut sh,true,true) {return 22}
+    let held=s.media.seq
+    let before=std.json.encode(s.media.cut.clips)
+    command_draft(mut s,"Insert at playhead")
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review || !direction_matches(s) ||
+        s.media.seq!=held || std.json.encode(s.media.cut.clips)!=before {return 23}
+    mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/routed-review.png") {return 24}
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error ||
+        s.media.frame!=45 || !routed_geometry(s.media,base,true) || !routed_pixels(mut s,mut sh,hashes,"Local") {return 25}
+    let result=std.json.encode(s.media.cut.clips)
+    if !select_command(mut s,mut sh,"Undo",true) || before!=std.json.encode(s.media.cut.clips) ||
+        !select_command(mut s,mut sh,"Redo",true) || result!=std.json.encode(s.media.cut.clips) {return 26}
+    if !proof_step(mut s,mut sh,"media-scrub",45) || !select_command(mut s,mut sh,"Save cut",true) ||
+        !s.media.saved.ends_with(".json") || !put_local(".runtime/routed-cut",s.media.saved) {return 27}
+    let json=read_local(s.media.saved)
+    if !json.contains("Clock media/Reference.mov") || json.contains("/Users/") ||
+        json.contains("route_picture") || json.contains("route_sound") || s.media.route_picture!=1 || s.media.route_sound!=2 {return 28}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frame!=45 || s.media.route_picture!=0 || s.media.route_sound!=0 ||
+        !s.media.cut.undo || result!=std.json.encode(s.media.cut.clips) || !routed_geometry(s.media,base,true) ||
+        !routed_pixels(mut s,mut sh,hashes,"reopened") {return 29}
+    if !select_command(mut s,mut sh,"Export WAV",true) || !s.media.saved.ends_with(".wav") ||
+        !put_local(".runtime/routed-mix",s.media.saved) {return 34}
+    if !select_command(mut s,mut sh,"Export MP4",true) || !s.media.saved.ends_with(".mp4") ||
+        !put_local(".runtime/routed-review-movie",s.media.saved) {return 30}
+    if std.os.target_os()==1u8 {
+        if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") {return 35}
+    }
+    if !put_local(".runtime/routed-movie",s.media.saved) {return 36}
+    if !select_command(mut s,mut sh,"Undo",true) || before!=std.json.encode(s.media.cut.clips) ||
+        !select_command(mut s,mut sh,"Redo",true) || result!=std.json.encode(s.media.cut.clips) {return 31}
+    let .Ok(final)=try std.sys.Fs.read_regular_bounded_nofollow(path,2_000_000) else {return 32}
+    if original.view_of()!=final.view_of() {return 33}
+    std.sys.Stdio.eprintln("PASS · V2 muted and A3 at unity · starts [42,45,51] · offsets [18,24,21] · lengths [3,6,3] · locked base and original bytes unchanged")
+    std.sys.Stdio.eprintln("PASS · history before and after reopen · routing cleared on reopen · exported ${read_local(".runtime/routed-movie")}")
+    0
+}

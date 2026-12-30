@@ -1,0 +1,134 @@
+namespace studio
+
+priv fn log_session() -> Studio {
+    let s=Studio {project:initial(),show_media:true}
+    s.media=Media {id:1,frames:72,frame:5,seq:9,busy:true,op:"seek",cut:MediaCut {revision:6,frames:72,
+        rate:24,scale:1,source_ids:["src1","card","src1","clean"],starts:[0,16,37,60],
+        logs:[SourceLog {key:"src1",tags:["Été à Lyon"],camera:"PRIVATE BODY",take:"0001"}
+            SourceLog {key:"card",stars:0,flag:true,favorite:true,tags:["Été à Lyon"]}],
+        clips:[MediaClip {id:"a",video:true,path:"/A/photo.mov",frames:16}
+            MediaClip {id:"b",video:true,path:"/B/photo.mov",frames:21,at:16}
+            MediaClip {id:"again",video:true,path:"/A/photo.mov",frames:23,at:37}
+            MediaClip {id:"c",video:true,path:"/C/photo.mov",frames:12,at:60}]}}
+    move s
+}
+
+test "local logging and manual edits queue the same clip, text and revision without exposing metadata" {
+    provide {std.sys.MemFs} {
+        let commands=["Unrate source","Rate 0","Rate 1","Rate 2","Rate 3","Rate 4","Rate 5",
+            "Favorite source","Unfavorite source","Flag source","Unflag source","Scene 01A","Shot Close Up.",
+            "Take 0007","Reel RÉEL_1","Camera Cam B","Keyword Golden Hour","Remove keyword été à lyon"]
+        for n in 0..commands.len() {
+            let ui=log_session()
+            if n==0 {ui.media.cut.logs[0].stars=0}
+            if n==8 {ui.media.cut.logs[0].favorite=true}
+            if n==10 {ui.media.cut.logs[0].flag=true}
+            let local=log_session()
+            local.media.cut=ui.media.cut.clone()
+            let .Some(p)=cut_local(commands[n],local.media) else {assert false;return}
+            assert p.op=="source-log" && p.value==n.to_i64() && cut_apply(mut local,p)==""
+            source_log_action(mut ui,"media-log",0)
+            if n<=10 {source_log_action(mut ui,"media-log-set",n)}
+            else if n==17 {
+                source_log_action(mut ui,"media-log-remove",0)
+            } else {
+                source_log_action(mut ui,"media-log-field",n)
+                assert ui.focus=="source-log-input"
+                ui.input=p.message.clone()
+                finish_field(mut ui,0)
+            }
+            let .Some(a)=local.media.queued else {assert false;return}
+            let .Some(b)=ui.media.queued else {assert false;return}
+            assert a.clip_id=="a" && a.revision==6 && a.frame==5 && a.value==n && a.path==""
+            if n==17 {assert std.text.eq_fold(a.log_text,b.log_text)}
+            else {assert std.json.encode(a)==std.json.encode(b)}
+            if n==13 {assert a.log_text=="0007"}
+            if n==12 {assert a.log_text=="Close Up."}
+            if n==14 {assert a.log_text=="RÉEL_1"}
+            let context=cut_context(ui.media)
+            assert !context.contains("PRIVATE BODY") && !context.contains("Lyon")
+        }
+    }
+}
+
+test "source discovery wraps by record use across folders and distinguishes unrated from zero" {
+    provide {std.sys.MemFs} {
+        let s=log_session()
+        let saved=std.json.encode(s.media.cut)
+        for prompt in ["Next keyword été à lyon","Next rating 0","Next flagged","Next favorite"] {
+            s.media.frame=5
+            let .Some(p)=cut_local(prompt,s.media) else {assert false;return}
+            assert p.op=="source-find" && cut_apply(mut s,p)=="" && s.media.frame==16
+            assert cut_apply(mut s,p)!=""
+        }
+        for f in [37u64,60,0] {
+            let .Some(p)=cut_local("Next unrated",s.media) else {assert false;return}
+            assert cut_apply(mut s,p)=="" && s.media.frame==f
+        }
+        s.media.frame=38
+        let .Some(key)=cut_local("Next keyword Été à Lyon",s.media) else {assert false;return}
+        assert cut_apply(mut s,key)=="" && s.media.frame==0
+        assert std.json.encode(s.media.cut)==saved && s.media.queued.is_none()
+    }
+}
+
+test "stale field edits and malformed requests cannot change another take" {
+    provide {std.sys.MemFs} {
+        let s=log_session()
+        source_log_action(mut s,"media-log",0)
+        source_log_action(mut s,"media-log-field",13)
+        assert s.input=="0001"
+        s.input="125"
+        s.media.frame=27
+        finish_field(mut s,0)
+        assert s.media.queued.is_none() && s.focus==""
+        source_log_action(mut s,"media-log-field",11)
+        s.input="4"
+        source_log_action(mut s,"media-log-cancel",0)
+        assert s.media.queued.is_none() && s.input=="" && s.focus==""
+        source_log_action(mut s,"media-log-field",11)
+        s.input="4"
+        source_log_action(mut s,"media-log-set",1)
+        let .Some(j)=s.media.queued else {assert false;return}
+        assert j.value==11 && j.log_text=="4" && j.clip_id=="b"
+        for phrase in ["Rate 6","Rate -1","Rate 3 and undo","Camera","Keyword","Take 1\nShot 2","Remove keyword"] {
+            assert cut_local(phrase,s.media).is_none()
+        }
+        assert !cut_contract(CutProposal {op:"source-log",value:7,message:"untrusted"})
+        assert !cut_contract(CutProposal {op:"source-log",value:18,message:"unexpected"})
+        assert !cut_contract(CutProposal {op:"source-find",value:3})
+    }
+}
+
+test "source labels use local typed input and all inspector hit targets fit compact and large panels" {
+    provide {std.sys.MemFs,ui.WindowHost,SoundHost,std.sys.Process.Test} {
+        let s=log_session()
+        let sh=ui.Window.headless(.Dark)
+        let m=Mouse {}
+        s.remote=true
+        media_action(mut s,mut sh,"media-log",0)
+        assert s.media.log_open
+        for page in [0u64,1] {
+            media_action(mut s,mut sh,"media-log-page",page)
+            for h in [225.0f32,350.0,575.0] {
+                m=Mouse {}
+                draw_log_inspector(s,mut sh,mut m,rr(0.0,0.0,244.0,h))
+                assert m.cells.len()>=6
+                for cell in m.cells {
+                    let r=cell.r
+                    assert r.x>=0.0 && r.y>=0.0 && r.w>0.0 && r.h>0.0
+                    assert r.x+r.w<=244.0 && r.y+r.h<=h
+                }
+            }
+        }
+        media_action(mut s,mut sh,"media-log-page",0)
+        media_action(mut s,mut sh,"media-log-field",13)
+        assert s.focus=="source-log-input" && !s.media.director.open
+        insert_text(mut s,"0009",20,true,false)
+        draw_log_inspector(s,mut sh,mut m,rr(0.0,0.0,244.0,225.0))
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:13,b:0,mods:0,t_ns:25})
+        let .Some(job)=s.media.queued else {assert false;return}
+        assert job.op=="source-log" && job.value==13 && job.log_text=="0009"
+        assert s.focus=="" && s.media_job.id==0 && s.media.director.prompt==""
+    }
+}

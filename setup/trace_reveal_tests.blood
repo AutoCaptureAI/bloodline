@@ -1,0 +1,50 @@
+namespace setup
+
+test "Pass reveal has per-exposure state and runs after all trace filters" {
+    let header="  struct Fire *fire;\n} Scene;"
+    let prepare="const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {"
+    let render="  if ((error=pt_shafts(&e))) goto done;\n  for (size_t j=0;j<n;j++) {"
+    let canvas="uint64_t bloodshot_canvas_arm_base("
+    let stub="// Pass reveal-pulse compositing\nuint64_t bloodshot_canvas_pass_reveal()\n// Hardware MetalRT sphere clouds"
+    reveal_hooks(mut header,mut prepare,mut render,mut canvas,mut stub)?
+    assert header.contains("float reveal[20]")
+    assert prepare.contains("memset(s->reveal,0,sizeof s->reveal);")
+    assert render.starts_with("  if ((error=pt_shafts(&e))) goto done;")
+    assert render.contains("if (s->reveal[7] && (error=pt_bloodline_reveal(&e,s->reveal))) goto done;")
+    assert canvas.contains("bloodline_reveal_state(p,n)") && canvas.contains("if (!frame.film.traced)")
+    assert canvas.contains("memset(frame.film.scene.reveal,0")
+    assert !stub.contains("bloodshot_canvas_pass_reveal")
+    assert (try reveal_hooks(mut header,mut prepare,mut render,mut canvas,mut stub)).is_err()
+}
+
+test "Pass reveal guards the verifier and still capture and rejects partial upstream changes" {
+    let audit="    st.stage.scene3d.patch.check()?"
+    let capture="    current.patch.check()?"
+    reveal_validate(mut audit,mut capture)?
+    assert audit.contains("bloodline_reveal_check(st.stage.scene3d)?")
+    assert capture.contains("bloodline_reveal_check(current)?")
+    assert (try reveal_bridge("","")).is_err()
+}
+
+test "Direct pass reveal validates the packet and uses the same cached sensor as beauty" {
+    let reference=r#"uint64_t bloodshot_pathtrace_control(float *out, uint64_t len) {
+  static _Thread_local Scene sensor;
+  if (!e) e = pt_render(&sensor, w, h, NULL, out);
+}
+uint64_t bloodshot_pathtrace_linear(void);
+uint64_t bloodshot_pathtrace_linear_reveal(void) {
+  if (nr != 0u) return 0;
+  return bloodshot_pathtrace_control();
+}
+uint64_t bloodshot_pathtrace_linear_spheres(void);"#
+    reveal_direct(mut reference,"/* packet validation */")?
+    assert reference.starts_with("/* packet validation */static uint64_t bloodline_linear_control(")
+    assert reference.contains("if (!e && reveal) memcpy(sensor.reveal,reveal,sizeof sensor.reveal);")
+    assert reference.contains("bloodline_reveal_state(reveal,nr);\n  if (!state) return 0;")
+    assert reference.contains("h,control,out,len,NULL);")
+    assert reference.contains("h,0,out,len,state==2 ? reveal : NULL);")
+    assert reference.contains("uint64_t bloodshot_pathtrace_linear(void);")
+    assert reference.ends_with("uint64_t bloodshot_pathtrace_linear_spheres(void);")
+    assert (try reveal_direct(mut reference,"")).is_err()
+    assert (try reveal_packet_guard("")).is_err()
+}

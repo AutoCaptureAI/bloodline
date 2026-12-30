@@ -1,0 +1,127 @@
+namespace helios
+
+// Local IPC only. The Studio request and result stay in the Mac's private
+// runtime. Only Job and the video-only remux go in the exchange directory.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Selection {
+    folder:str, source:str, stamp:str, frames:u64, first:u64, count:u64
+}
+@derive(std.Json)
+priv struct Notice {
+    reused:u64=0
+    state:str, stamp:str, cuts:Vec<u64>=[], encoder:str="", name:str=""
+}
+
+priv fn source_stamp(file:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let f=std.sys.Fs.lstat(file)?
+    if f.kind!=.File || f.len==0 {fail problem("Invalid source")}
+    fingerprint("$file|${f.len}|${f.modified.ns}|${f.changed.ns}|${f.dev}|${f.inode}|${f.inode_hi}")
+}
+
+priv fn cut_list(csv:str,count:u64) -> Vec<u64> fails {Error} {
+    let rows=csv.lines()
+    if rows.len()!=count+1 || rows[0]!="frame,scene_score" {fail problem("Bad cut count")}
+    let cuts:Vec<u64>=[]
+    for n in 0..count {
+        let item=rows[n+1].split(",")
+        if item.len()!=2 || item[0]!="$n" {fail problem("Bad frame index")}
+        let score=std.num.parse_f64(item[1]) ?? fail problem("Bad change score")
+        if !(score>=0.0 && score<=100.0) {fail problem("Bad change score")}
+        if score>=12.0 && n>0 && cuts.len()<512 {cuts.push(n)}
+    }
+    move cuts
+}
+priv fn notice(id:str,n:Notice) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(".runtime/compute-$id.result",std.json.encode(n))?
+}
+priv fn sample_request(s:Selection) -> bool {
+    s.source=="@celadon" && s.stamp=="celadon" && s.frames==120 && s.first==0 && s.count==120 && !s.folder.is_empty()
+}
+
+// A fixed sample uses only the executable already available on the worker.
+// The editor cannot pass a path to the worker or cause a local clip upload.
+priv fn editor_sample(id:str,s:Selection,request:str,raw:str)
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    if !sample_request(s) || std.sys.Fs.stat(s.folder)?.kind!=.Dir {fail problem("Invalid sample or queue")}
+    let q=open_queue(s.folder)?
+    let j=Job {kind:"film",source:"celadon",count:120}
+    let dest=path(q.results,j.id())
+    submit(q,j)?
+    notice(id,Notice {state:"queued",stamp:"celadon"})?
+    let until=clock_ms()+600000
+    while !std.sys.Fs.exists(dest)? {
+        if clock_ms()>=until {fail problem("Celadon worker timed out")}
+        if !std.sys.Fs.exists(request)? {return}
+        std.sys.Clock.sleep(std.time.millis(750))
+    }
+    let r=check_result(q,j,false)?
+    let root=directory("exports/Helios")?
+    let name="celadon-$id.mp4"
+    let tmp=path(root,".$id.mp4")
+    let _=transfer(path(dest,"film.mp4"),tmp,r.hashes[0])?
+    let t=tools()?
+    let m=inspect(tmp,t,true)?
+    let sound=run(t.probe,["-v","error","-select_streams","a","-show_entries",
+        "stream=codec_name","-of","default=nw=1",tmp.clone()],t)?
+    if m.frames!=120 || m.width!=1920 || m.height!=1080 || m.rate!="60/1" || !sound.stdout.trim().is_empty() ||
+        !sound.stderr.trim().is_empty() || small_text(request)?!=raw || std.sys.Fs.exists(path(root,name))? {
+        fail problem("Sample result did not match the request")
+    }
+    std.sys.Fs.rename(tmp,path(root,name))?
+    notice(id,Notice {state:"ready",stamp:"celadon",encoder:r.backend.clone(),name})?
+}
+priv fn editor(id:str) needs {std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,Error} {
+    let request=".runtime/compute-$id.request"
+    let raw=small_text(request)?
+    let s=std.json.decode<Selection>(raw) ?? fail problem("Malformed local selection")
+    if s.folder=="@timeline" {review_timeline(id,s,request,raw)?;return}
+    if s.folder=="@paired" {paired_compute(id,s,request,raw)?;return}
+    if s.source=="@celadon" {editor_sample(id,s,request,raw)?;return}
+    if s.folder.is_empty() || !s.source.starts_with("/Users/") || s.source.contains("/../") ||
+        source_stamp(s.source)?!=s.stamp || s.frames==0 || s.frames>90000 ||
+        s.first>=s.frames || s.count>s.frames-s.first {fail problem("Selection changed")}
+    // A missing mount must never turn into a newly-created local queue.
+    if std.sys.Fs.stat(s.folder)?.kind!=.Dir {fail problem("Queue is offline")}
+    let t=tools()?
+    let q=open_queue(s.folder)?
+    let scratch=directory(".runtime/helios-stage")?
+    let m=inspect(s.source,t,false)?
+    if m.frames!=s.frames {fail problem("Unmatched clip length")}
+    let key=stage(q,scratch,s.source,t,s.stamp)?
+    let video=if s.count==0 {Job {kind:"proxy",source:key.clone(),count:m.frames}}
+        else {Job {kind:"review",source:key.clone(),first:s.first,count:s.count}}
+    if s.count!=0 {submit(q,video)?}
+    let analysis=Job {kind:"scenes",source:key,count:m.frames}
+    notice(id,Notice {state:"queued",stamp:s.stamp.clone()})?
+    let until=clock_ms()+600000
+    while clock_ms()<until {
+        if !std.sys.Fs.exists(request)? {return}
+        if std.sys.Fs.exists(path(q.results,video.id()))? && std.sys.Fs.exists(path(q.results,analysis.id()))? {
+            let result=check_result(q,video,false)?
+            let scenes=check_result(q,analysis,false)?
+            let table=path(path(q.results,analysis.id()),"scenes.csv")
+            let data=std.sys.Fs.read_regular_bounded_nofollow(table,2097152)?
+            if fingerprint(data.view_of())!=scenes.hashes[0] {fail problem("Scene result changed")}
+            let cuts=cut_list(data.to_str() ?? fail problem("Bad score text"),m.frames)?
+            let file=path(path(q.results,video.id()),"${video.kind}.mp4")
+            let root=directory("exports/Helios")?
+            let name="${video.kind}-$id.mp4"
+            let tmp=path(root,".$id.mp4")
+            if source_stamp(s.source)?!=s.stamp {fail problem("Source changed")}
+            let _=transfer(file,tmp,result.hashes[0])?
+            let output=inspect(tmp,t,true)?
+            if output.frames!=video.count || (video.count>1 && output.rate!=m.rate) ||
+                (s.count==0 && (output.width>960 || output.height>540)) ||
+                (s.count!=0 && (output.width!=m.width || output.height!=m.height)) ||
+                source_stamp(s.source)?!=s.stamp || small_text(request)?!=raw {fail problem("Rejected result")}
+            if std.sys.Fs.exists(path(root,name))? {fail problem("Existing output")}
+            std.sys.Fs.rename(tmp,path(root,name))?
+            notice(id,Notice {state:"ready",stamp:s.stamp.clone(),cuts:move cuts,encoder:result.backend.clone(),name})?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(750))
+    }
+    fail problem("Timed out waiting for a worker")
+}

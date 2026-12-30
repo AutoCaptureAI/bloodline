@@ -1,0 +1,65 @@
+namespace nodecheck
+
+priv const ASSETS_DIGEST:str="3f21e478ba94f783169f99e984de46ac5e2de4c48bbe20c6c0d7a015dd2ca56a"
+priv const LENGTH:u64=1776
+priv const DRAFT:str="bloodline-draft-v1"
+priv const HD:str="bloodline-hd-v1"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Request {
+    version:u64,kind:str,job:str,attempt:u64,revision:u64
+    project_sha256:str,assets_sha256:str,profile:str
+    first:u64,count:u64,fps:u64,width:u64,height:u64
+}
+
+@derive(std.Json)
+priv struct Plan {
+    status:str,job:str,attempt:u64,revision:u64,profile:str
+    project_sha256:str,assets_sha256:str
+    frames:Vec<u64>,frame_bytes:u64,total_bytes:u64
+}
+
+priv fn reject_reason(r:Request) -> str {
+    if r.version!=1 || r.kind!="preview_range" {return "unsupported_job"}
+    if r.job.is_empty() || r.job.len()>64 {return "invalid_id"}
+    for c in r.job.chars() {
+        if !((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='-' || c=='_') {
+            return "invalid_id"
+        }
+    }
+    if r.attempt==0 || r.revision==0 || r.attempt>4294967295 || r.revision>9007199254740991 {return "invalid_identity"}
+    if r.project_sha256!=PROJECT_DIGEST {return "project_mismatch"}
+    if r.assets_sha256!=ASSETS_DIGEST {return "asset_mismatch"}
+    let draft=r.profile==DRAFT && r.width==640 && r.height==360
+    let hd=r.profile==HD && r.width==1280 && r.height==720
+    if r.fps!=24 || !(draft || hd) {return "unsupported_profile"}
+    if r.first>=LENGTH || r.count==0 || r.count>24 || r.count>LENGTH-r.first {return "invalid_range"}
+    ""
+}
+
+priv fn plan(r:Request) -> Option<Plan> {
+    if reject_reason(r)!="" {return .None}
+    let frames:Vec<u64>=[]
+    for i in 0..r.count {frames.push(r.first+i)}
+    let size=r.width*r.height*4
+    .Some(Plan {status:"validated_offline",job:r.job.clone(),attempt:r.attempt,revision:r.revision,
+        profile:r.profile.clone(),project_sha256:r.project_sha256.clone(),assets_sha256:r.assets_sha256.clone(),
+        frames:move frames,frame_bytes:size,total_bytes:size*r.count})
+}
+
+priv fn fixture(first:u64,count:u64,hd:bool) -> Request {
+    Request {version:1,kind:"preview_range",job:"premiere-$first-$count",attempt:1,revision:7,
+        project_sha256:PROJECT_DIGEST,assets_sha256:ASSETS_DIGEST,first,count,fps:24,
+        profile:if hd {HD} else {DRAFT},width:if hd {1280} else {640},height:if hd {720} else {360}}
+}
+
+test "absolute frames and bounded output sizes" {
+    let .Some(a)=plan(fixture(888,12,false)) else {assert false;return}
+    assert a.frames[0]==888 && a.frames[11]==899 && a.total_bytes==11059200
+    let .Some(b)=plan(fixture(1752,24,true)) else {assert false;return}
+    assert b.frames[23]==1775 && b.total_bytes==88473600
+    assert plan(fixture(1775,2,true)).is_none()
+    assert plan(fixture(std.u64.MAX,1,false)).is_none()
+    assert plan(fixture(0,0,false)).is_none() && plan(fixture(0,25,false)).is_none()
+}

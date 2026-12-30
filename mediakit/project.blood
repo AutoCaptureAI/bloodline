@@ -1,0 +1,638 @@
+namespace mediakit
+
+@derive(std.Json)
+priv struct MediaClip {
+    source_frames: u64 = 0
+    id: str = ""
+    path: str = ""
+    layer: u64 = 0
+    at: u64 = 0
+    offset: u64 = 0
+    frames: u64 = 0
+    audio: bool = false
+    video: bool = true
+    gain: u64 = 100
+    nested: bool = false
+    position: u64 = 0
+    canvas_fill: bool = false
+}
+
+@derive(std.Json)
+priv struct MediaCut {
+    rtx_profiles:u64=0
+    canvas_copy:bool=false
+    canvas_fitted:bool=false
+    banked:bool=false
+    position_locks:Vec<u64>=[]
+    full_locks:Vec<u64>=[]
+    logs:Vec<SourceLog>=[]
+    source_ids:Vec<str>=[]
+    unused:u64=0
+    revision: u64 = 0
+    path: str = ""
+    primary: str = ""
+    cameras: Vec<str> = []
+    camera_offsets: Vec<i64> = []
+    codec: str = ""
+    audio: bool = false
+    rate: u64 = 0
+    scale: u64 = 1
+    width: u64 = 0
+    height: u64 = 0
+    pixels_w: u64 = 0
+    pixels_h: u64 = 0
+    frames: u64 = 0
+    frame: u64 = 0
+    starts: Vec<u64> = []
+    offsets: Vec<u64> = []
+    clips: Vec<MediaClip> = []
+    layer: u64 = 0
+    undo: bool = false
+    redo: bool = false
+}
+
+priv struct Version {
+    details:Map<str,str>=Map.new()
+    used:Vec<str>=[]
+    rev: u64 = 0
+    hash: str = ""
+    links: Vec<MediaLink> = []
+    names: Vec<str> = []
+    sources: Vec<str> = []
+    info: MediaCut = MediaCut {}
+}
+
+priv struct Cut {
+    switch_review:SwitchApproval=SwitchApproval {}
+    recovery_started:bool=false
+    current: Version = Version {}
+    past: Vec<Bookmark> = []
+    future: Vec<Bookmark> = []
+}
+
+priv fn project(rt: Runtime, rev: u64) -> str {
+    std.path.join(rt.dir, "cut-$rev.json")
+}
+
+priv fn preview_size(w: u64, h: u64) -> (u64,u64) {
+    if w == 0 || h == 0 { return (0,0) }
+    let ratio = std.num.min(1.0, std.num.min(960.0 / w.to_f64(), 540.0 / h.to_f64()))
+    (std.num.max(2, (w.to_f64() * ratio / 2.0).to_u64() * 2),
+     std.num.max(2, (h.to_f64() * ratio / 2.0).to_u64() * 2))
+}
+
+priv fn local_media(path: str, allow_cut: bool) -> bool {
+    if !disk_link(path) { return false }
+    let ext = path.lower()
+    ext.ends_with(".mp4") || ext.ends_with(".mov") || ext.ends_with(".m4v") || ext.ends_with(".mkv") ||
+        (allow_cut && ext.ends_with(".json"))
+}
+
+priv fn source_path(rt:Runtime) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let note=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(rt.dir,"source"),131_072)?
+    (std.text.from_utf8_slice(note.view_of()) ?? "").trim()
+}
+
+priv fn import_source(rt: Runtime, out: str, folder:str="",fixed:str="") -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let path = if fixed.is_empty() {source_path(rt)?} else {fixed.clone()}
+    if path.lower().ends_with(".edl") {
+        edl_open(rt,path,folder,out)?
+        return ""
+    }
+    if !local_media(path, true) { fail std.sys.io(.Invalid, "Paste the full path to a movie or saved cut on a local drive") }
+    if !std.sys.Fs.exists(path)? { fail std.sys.io(.NotFound, "File not found. Check the full path.") }
+    if path.lower().ends_with(".json") {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,16_777_216)?
+        verify_collection(rt,path,bytes.view_of())?
+        let body = portable_open(std.text.from_utf8_slice(bytes.view_of()) ?? "",path,folder)?
+        let _=check_sources(body)?
+        std.sys.Fs.write_atomic(out, body)?
+        return ""
+    }
+    if folder!="" {fail std.sys.io(.Invalid,"Choose a saved cut to reconnect its media")}
+    let probe = invoke(rt, ["probe", path.clone()])?
+    let sources = std.json.Cursor.new(probe).field("sources")?
+    let .Some(first) = sources.next_elem()? else { fail std.sys.io(.Invalid, "No video source found") }
+    if !first.field("video")?.as_bool()? { fail std.sys.io(.Invalid, "No video stream found") }
+    let rate = first.field("rate")?.as_str()?
+    let size = first.field("display_size")?
+    let .Some(x) = size.next_elem()? else { fail std.sys.io(.Invalid, "Video width missing") }
+    let w = x.as_u64()?
+    let .Some(y) = size.next_elem()? else { fail std.sys.io(.Invalid, "Video height missing") }
+    let h = y.as_u64()?
+    if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
+        fail std.sys.io(.Invalid, "Use even video dimensions for H.264 export")
+    }
+    invoke(rt, ["init", path, "--rate", rate, "--size", "${w}x$h", "-o", out.clone()])?
+}
+
+/// Native project operations use absolute sequence coordinates. Base edits
+/// ripple on the picture track. Overlay edits leave their neighbors anchored.
+priv fn edit_op(v: Version, j: Job) -> (str,u64) fails { std.sys.IoError } {
+    if is_precision(j.op) {return precision_edit(v,j)?}
+    let f = j.frame
+    let .Some(clip) = selected(v.info,j.layer,f) else { fail std.sys.io(.Invalid, "Choose a frame inside this layer") }
+    let id=std.json.encode(clip.id)
+    let left=clip.at
+    let right=left+clip.frames
+    let ripple=if j.layer==0 {"true"} else {"false"}
+    if j.op=="move" {return move_operations(v,j,clip)?}
+    if j.op=="gain" {return (audio_gain_op(clip,j.value)?,f)}
+    if j.op=="split" {
+        if f==left {fail std.sys.io(.Invalid,"Select a frame inside the clip to split")}
+        let next=j.seq
+        let prefix=if clip.nested {"nestpart"} else if clip.id.starts_with("anglepic_") {"anglepic_part"}
+            else if clip.id.starts_with("mastercam_") {"mastercam_part"} else {"part"}
+        while v.names.contains("$prefix$next") {next+=1}
+        return ("[{\"op\":\"split\",\"id\":$id,\"at\":$f,\"new_id\":\"$prefix$next\"}]",f)
+    }
+    let removed:u64=0
+    let target=f
+    let action=""
+    if j.op=="trim-in" {
+        if f==left {fail std.sys.io(.Invalid,"Already at the first frame of this clip")}
+        action="{\"op\":\"trim\",\"id\":$id,\"start\":$f,\"ripple\":$ripple}"
+        removed=f-left
+        if j.layer==0 {target=left}
+    } else if j.op=="trim-out" {
+        if f+1==right {fail std.sys.io(.Invalid,"Already at the last frame of this clip")}
+        action="{\"op\":\"trim\",\"id\":$id,\"end\":${f+1},\"ripple\":$ripple}"
+        removed=right-f-1
+    } else if j.op=="remove" {
+        if j.layer==0 && v.info.starts.len()<=1 {fail std.sys.io(.Invalid,"Keep at least one base clip")}
+        action="{\"op\":\"remove\",\"id\":$id,\"ripple\":$ripple}"
+        removed=clip.frames
+        target=left
+    } else {fail std.sys.io(.Invalid,"Unknown operation")}
+    let ops="["
+    if j.layer==0 {
+        let end=v.info.frames-removed
+        for c in v.info.clips {
+            if c.layer==0 || c.at+c.frames<=end {continue}
+            if c.at>=end {fail std.sys.io(.Invalid,"Remove layer ${c.layer} before shortening the base past its start")}
+            ops.push("{\"op\":\"trim\",\"id\":${std.json.encode(c.id)},\"end\":$end,\"ripple\":false},")
+        }
+    }
+    ops.push("$action]")
+    (move ops,target)
+}
+
+priv fn read_version(rev: u64, inspected: str, plan: str, frame: u64) -> Version
+    fails { std.json.Bad, std.sys.IoError } {
+    let doc = std.json.Cursor.new(inspected)
+    let render = std.json.Cursor.new(plan)
+    let w = render.field("width")?.as_u64()?
+    let h = render.field("height")?.as_u64()?
+    let rate = render.field("rate_num")?.as_u64()?
+    let scale = render.field("rate_den")?.as_u64()?
+    let length = doc.field("frames")?.as_u64()?
+    if rate == 0 || scale == 0 || rate > 1_000_000_000 || scale > 1_000_000_000 || length == 0 || length > 1_000_000_000 || w < 2 || h < 2 {
+        fail std.sys.io(.Invalid, "Unsupported video size, duration or timebase")
+    }
+    let dims = preview_size(w, h)
+    let info = MediaCut {
+        revision: rev
+        rate, scale, width:w, height:h, pixels_w:dims.0, pixels_h:dims.1
+        frames:length, frame:std.num.min(frame, length-1)
+    }
+    let clips=doc.field("project")?.field("clips")?
+    let sources=doc.field("sources")?
+    let refs=doc.field("project")?.field("media")?
+    let keys:Vec<str>=[]
+    while refs.next_field()? is .Some(field) {keys.push(field.key_str()?)}
+    let names:Vec<str>=[]
+    let details:Map<str,str>=Map.new()
+    let used:Vec<str>=[]
+    let first=""
+    while clips.next_elem()? is .Some(row) {
+        used.push(row.field("src")?.as_str()?)
+        let clip=read_clip(row,sources,w,h,rate,scale)?
+        if (clip.id.starts_with("anglepic_") || row.field("src")?.as_str()?.starts_with("bl_picture_")) &&
+            !row.bool_or("audio",true)? {
+            clip.audio=false
+            clip.gain=0
+        }
+        if clip.layer==0 && clip.at==0 {first=row.field("src")?.as_str()?}
+        details.insert(clip.id.clone(),std.enc.hex_32(std.crypto.sha256(row.raw()?)))
+        names.push(clip.id.clone())
+        info.clips.push(move clip)
+    }
+    pack_timeline(mut info)?
+    read_source_logs(mut info,doc.field("project")?,names,used)?
+    read_camera_bank(mut info,doc.field("project")?.field("media")?)?
+    info.path=info.clips[0].path.clone()
+    info.codec=sources.field(first)?.str_or("video_codec","composition")?
+    Version {details:move details,rev,hash:doc.field("revision")?.as_str()?,names:move names,sources:move keys,used:move used,info:move info}
+}
+
+priv fn change(rt: Runtime, mut cut: Cut, request: Job, layers: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    // The submitted playhead may be on either side of a camera switch.
+    // Only the internal Roll operates at the outgoing clip's last frame.
+    let switching=request.op=="camera-roll"
+    let approval=cut.switch_review.clone()
+    cut.switch_review=SwitchApproval {}
+    let j=if switching {switch_roll_job(cut.current,request)?} else {request.clone()}
+    if switching {
+        check_switch_approval(approval,cut.current,request)?
+        bank_files(cut.current.info.cameras)?
+    }
+    validate_route(j)?
+    let bank=bank_request(cut.current,j)?
+    if !bank.is_empty() {
+        let paths:Vec<str>=[]
+        for c in bank {paths.push(c.path.clone())}
+        bank_files(paths)?
+    }
+    let rev = j.seq
+    // Only a marked record edit may target a different frame from the
+    // reviewed playhead. One-based here leaves zero for older clients.
+    if j.undo_cursor!=0 && ((j.op!="mark-insert" && j.op!="mark-overwrite") ||
+        j.undo_cursor>cut.current.info.frames) {fail std.sys.io(.Invalid,"Invalid edit return frame")}
+    let target = j.frame
+    let expected=""
+    let layer=if j.op=="open" {0u64} else {j.layer}
+    if j.seq==0 || j.seq>=2_000_000_000 || j.seq<=cut.current.rev {
+        fail std.sys.io(.Invalid,"Start a new session before continuing")
+    }
+    if j.op!="open" && cut.current.rev==0 {fail std.sys.io(.Invalid,"Open a movie first")}
+    let locks=if j.op=="track-lock" {change_locks(cut.current,j)?} else {lane_locks(cut.current.info)}
+    let guarded=switching || has_locks(cut.current.info) || j.op=="track-lock" || routed(j) || !bank.is_empty()
+    let candidate=project(rt,rev)
+    if guarded {
+        if j.revision!=cut.current.rev {fail std.sys.io(.Invalid,"The track locks changed. Select the edit again.")}
+        require_new_candidate(candidate)?
+    }
+    let accepted=false
+    defer {if guarded && !accepted {std.sys.Fs.remove(candidate) ?? ()}}
+    if j.op == "open" {
+        if cut.current.rev != 0 { fail std.sys.io(.Invalid, "Start a new session") }
+        if j.path=="@bloodline-rtx-review-21" {open_rtx_review(rt,project(rt,rev))?}
+        else if j.path.starts_with("@bloodline-rtx-copy/") {open_rtx_copy(rt,project(rt,rev),j.path)?}
+        else {let _ = import_source(rt, project(rt, rev),j.path)?}
+    } else if j.op=="relink" {
+        portable_relink(rt,cut.current,j.path,project(rt,rev))?
+    } else if j.op=="prune" {
+        if j.revision!=cut.current.rev || j.layer!=0 || j.frame>=cut.current.info.frames ||
+            cut.current.info.unused==0 {fail std.sys.io(.Invalid,"No unused media on this revision")}
+        if prune_sources(rt,cut.current,project(rt,rev))?!=cut.current.info.unused {
+            fail std.sys.io(.Invalid,"Source list changed. Reopen the cut.")
+        }
+    } else if j.op=="camera-swap" {
+        expected=write_camera_swap(rt,cut.current,j,project(rt,rev))?
+    } else if j.op=="source-log" {
+        expected=write_source_log(rt,cut.current,j,project(rt,rev))?
+    } else if j.op == "refresh" || j.op=="track-lock" {
+        expected=cut.current.hash.clone()
+        restore_snapshot(rt,cut.current.rev,rev)?
+    } else if j.op == "undo" || j.op == "redo" {
+        let stack = if j.op == "undo" {cut.past.len()} else {cut.future.len()}
+        if stack == 0 { fail std.sys.io(.Invalid, "No further history") }
+        // Never reuse a visible revision, even after undo, refresh or redo.
+        // Old proposals must remain stale when the same clip comes back.
+        let previous=if j.op=="undo" {cut.past[stack-1].clone()} else {cut.future[stack-1].clone()}
+        locks=previous.locks.clone()
+        restore_snapshot(rt,previous.rev,rev)?
+        expected=previous.hash.clone()
+        layer=previous.layer
+        target=previous.frame
+    } else {
+        let detach=detach_op(rt,cut.current,j)?
+        if detach=="" {verify_links(cut.current.links,true)?}
+        if j.op=="comp" && !layers {fail std.sys.io(.Invalid,"Update Bloodshot tools to enable linked cuts")}
+        let ops=""
+        if j.op=="comp" || j.op=="append" || j.op=="overlay" || j.op=="nest" || j.op=="bed" {
+            let append=j.op=="append" || j.op=="nest"
+            layer=if append {0} else {level_after(cut.current.info)}
+            if append {target=cut.current.info.frames}
+            ops=insert_ops(rt,cut.current,j,layer,target)?
+        } else if j.op=="smart-insert" || j.op=="mark-insert" || j.op=="mark-overwrite" || j.op=="mark-above" {
+            layer=0
+            if j.op=="mark-above" {layer=level_after(cut.current.info)}
+            let inserted=smart_insert(cut.current,j)?
+            ops=inserted.0.clone()
+            target=inserted.1
+        } else if j.op=="select" {
+            layer=0
+            target=cut.current.info.frames
+            ops=select_apply(rt,cut.current,j)?
+        } else if j.op=="angle-sound" {
+            ops=angle_sound_apply(rt,cut.current,j)?
+        } else if j.op=="angle" {
+            layer=0
+            ops=angle_apply(rt,cut.current,j)?
+        } else if j.op=="switches" {
+            layer=0
+            ops=switch_apply(rt,cut.current,j)?
+        } else if j.op=="detach-audio" {
+            let split=separate_audio(cut.current,j)?
+            ops=split.0.clone()
+            layer=split.1
+        } else if j.op=="position" {
+            let .Some(clip)=selected(cut.current.info,j.layer,j.frame) else {fail std.sys.io(.Invalid,"No overlay at this frame")}
+            ops=edit_position(rt,cut.current.info,clip,j.value)?
+        } else {
+            let op=edit_op(cut.current,j)?
+            target=op.1
+            ops=op.0.clone()
+            if detach!="" {
+                let prefix=ops[0..ops.len()-1].clone()
+                ops="$prefix,$detach]"
+            }
+            if j.op=="remove" {layer=0}
+        }
+        if !bank.is_empty() && j.op!="angle-sound" {ops=bank_operations(rt,cut.current,j,bank,ops)?}
+        // Live decisions can exceed Windows' command line limit. Give
+        // Bloodshot one operation file and one guarded revision to publish.
+        let file=std.path.join(rt.dir,"switches-$rev.json")
+        let batch=j.op=="switches" || ops.len()>12_000
+        if batch {
+            std.sys.Fs.write_atomic(file,ops)?
+            ops=file.clone()
+        }
+        let _=invoke(rt,["apply",project(rt,cut.current.rev),"--base",cut.current.hash.clone(),
+            "--ops",ops,"-o",project(rt,rev)])?
+        if batch {std.sys.Fs.remove(file) ?? ()}
+        if j.op=="detach-audio" && !cut.current.info.logs.is_empty() {
+            expected=restore_split_logs(rt,cut.current,j)?
+        }
+    }
+    let path=project(rt,rev)
+    let payload=portable_read(path)?
+    let links=check_sources(payload)?
+    if cut.current.info.canvas_fitted && j.op!="open" && j.op!="undo" && j.op!="redo" {
+        check_canvas_edit(portable_read(project(rt,cut.current.rev))?,payload)?
+    }
+    if !links.is_empty() && !layers {fail std.sys.io(.Invalid,"Update Bloodshot tools to enable linked cuts")}
+    let report = invoke(rt, ["validate", path.clone(), "--preflight"])?
+    if !std.json.Cursor.new(report).field("ok")?.as_bool()? { fail std.sys.io(.Invalid, "Preflight failed") }
+    let inspected = invoke(rt, ["inspect", path.clone()])?
+    let plan = invoke(rt, ["manifest", path])?
+    let next = read_version(rev, inspected, plan, target)?
+    next.info.canvas_copy=payload.len()<=2_097_152 && canvas_eligible(payload)
+    next.info.canvas_fitted=canvas_has_fit(payload)?
+    if expected!="" && expected!=next.hash {fail std.sys.io(.Invalid,"History changed on disk. Reopen the saved cut.")}
+    verify_links(links,true)?
+    next.links=move links
+    if j.op!="open" {verify_track_change(cut.current,mut next,locks)?}
+    next.info.unused=unused_count(next)
+    if j.op=="prune" && (next.info.unused!=0 || std.json.encode(next.info.clips)!=std.json.encode(cut.current.info.clips)) {
+        fail std.sys.io(.Invalid,"Cleanup changed the edit. Keep the original cut.")
+    }
+    if is_precision(j.op) {verify_precision(cut.current.info,next.info,j)?}
+    if switching {verify_switch_roll(rt,cut.current,next,j,payload)?}
+    if j.op=="detach-audio" {verify_separation(cut.current.info,next.info,j)?}
+    if j.op=="move" {verify_move(cut.current.info,next.info,j)?}
+    if j.op=="smart-insert" || j.op=="mark-insert" || j.op=="mark-overwrite" || j.op=="mark-above" {
+        verify_smart_insert(cut.current.info,next.info,j)?
+        if routed(j) {verify_routed_lanes(cut.current,next,j)?}
+    }
+    if j.op=="select" {verify_select(cut.current.info,next.info,j)?}
+    if j.op=="camera-swap" {verify_camera_swap(cut.current,next,j)?}
+    if j.op=="angle-sound" {verify_angle_sound(rt,cut.current,next,j)?}
+    if j.op=="angle" {verify_angle(cut.current.info,next.info,j)?}
+    if j.op=="switches" {verify_switches(cut.current,next.info,j)?}
+    verify_bank(next,bank)?
+    next.info.layer=layer
+    if j.op=="open" && j.path.is_empty() {resume_history(rt,mut cut,mut next)}
+    if j.op=="open" && j.path.is_empty() {next.info.rtx_profiles=rtx_profiles(rt,next)}
+    let changing=cut.current.rev!=0 && j.op!="refresh"
+    next.info.undo=if !changing {!cut.past.is_empty()} else {j.op!="undo" || cut.past.len()>1}
+    next.info.redo=if !changing {!cut.future.is_empty()} else {j.op=="undo" || (j.op=="redo" && cut.future.len()>1)}
+    if switching {check_switch_approval(approval,cut.current,request)?}
+    // Stage both receipts under this revision before committing recovery.
+    // If any write fails, the active manifest and live undo stacks survive.
+    std.sys.Fs.write_atomic(std.path.join(rt.dir, "plan-$rev.json"),plan)?
+    std.sys.Fs.write_atomic(std.path.join(rt.dir, "current-$rev"),std.json.encode(next.info))?
+    // A new import must never displace the preceding edited cut. Persist the
+    // accepted revision before acknowledging a mutation, including undo/redo.
+    if cut.current.rev != 0 && j.op!="refresh" {
+        let audit = std.sys.Fs.exists(std.path.join(rt.dir,"proof"))?
+        let recovery = if audit {".runtime/media-proof-last.json"} else {".runtime/media-last.json"}
+        let data = std.sys.Fs.read_regular_bounded_nofollow(project(rt,rev),16_777_216)?
+        if !cut.recovery_started {preserve_previous_cut(rt,audit,cut.current.rev)?}
+        std.sys.Fs.write_atomic(recovery,data.view_of()) catch {
+            std.sys.IoError {..} => fail std.sys.io(.Invalid,"Could not save recovery. Check free space and retry the edit.")
+        }
+        cut.recovery_started=true
+    }
+    if cut.current.rev != 0 && j.op!="refresh" {
+        let entry=Bookmark {locks:lane_locks(cut.current.info),rev:cut.current.rev,hash:cut.current.hash.clone(),layer:j.layer,
+            frame:if j.undo_cursor!=0 {j.undo_cursor-1} else {std.num.min(request.frame,cut.current.info.frames-1)}}
+        if j.op == "undo" {
+            cut.future.push(move entry)
+            let _ = cut.past.pop() ?? Bookmark {}
+        } else {
+            cut.past.push(move entry)
+            if j.op == "redo" { let _ = cut.future.pop() ?? Bookmark {} } else { cut.future.clear() }
+        }
+    }
+    let replaced=cut.current.rev
+    cut.current = move next
+    accepted=true
+    if replaced!=0 {
+        std.sys.Fs.remove(std.path.join(rt.dir,"plan-$replaced.json")) ?? ()
+        std.sys.Fs.remove(std.path.join(rt.dir,"current-$replaced")) ?? ()
+    }
+}
+
+priv fn check_revision(rt: Runtime, version: Version, path: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    verify_links(version.links,true)?
+    let _=check_sources(portable_read(path)?)?
+    let report = invoke(rt, ["validate",path.clone(),"--preflight"])?
+    let doc = std.json.Cursor.new(report)
+    if !doc.field("ok")?.as_bool()? || doc.field("revision")?.as_str()? != version.hash ||
+        doc.field("frames")?.as_u64()? != version.info.frames {
+        fail std.sys.io(.Invalid, "The project changed on disk. Reopen the saved cut.")
+    }
+}
+
+priv fn correct_output(report: str, cut: MediaCut, movie: bool, master:bool=false) -> bool fails { std.json.Bad } {
+    let sources = std.json.Cursor.new(report).field("sources")?
+    let .Some(file) = sources.next_elem()? else { return false }
+    if file.field("width")?.as_u64()? != cut.width || file.field("height")?.as_u64()? != cut.height ||
+        !file.field("video")?.as_bool()? { return false }
+    let codec = file.field("video_codec")?.as_str()?
+    if !movie { return codec == "png" && file.field("frames")?.as_u64()? == 1 }
+    if master {
+        if codec!="prores" || file.field("pixel_format")?.as_str()?!="yuv422p10le" {return false}
+        if cut.audio && (file.field("audio_codec")?.as_str()?!="pcm_s24le" ||
+            file.field("sample_rate")?.as_u64()?!=48000) {return false}
+    } else if codec!="h264" {return false}
+    let rate = file.field("rate")?.as_str()?.split("/")
+    if rate.len() != 2 { return false }
+    let numerator = number(rate[0])
+    let denominator = number(rate[1])
+    numerator > 0 && denominator > 0 && numerator <= 1_000_000_000 && denominator <= 1_000_000_000 &&
+        numerator*cut.scale == denominator*cut.rate &&
+        file.field("frames")?.as_u64()? == cut.frames && (!cut.audio || file.field("audio")?.as_bool()?)
+}
+
+priv fn use_canvas(info:MediaCut,job:Job,layers:bool) -> bool {
+    if !layers {return false}
+    if job.op=="still" {return layered(info,job.frame)}
+    if job.op=="export" {
+        for clip in info.clips {
+            if clip.layer>0 && clip.video {return true}
+        }
+    }
+    false
+}
+
+// Reserve the final name exclusively, including against dangling links.
+// Replace only that reservation with a completely finalized file.
+priv fn publish_result(dest:str,publish:str,history:str="",stage:Option<std.sys.Stat>=.None) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(publish,.CreateNew)?
+    let done=false
+    let owned=""
+    defer {
+        if !done {
+            if owned!="" {std.sys.Fs.remove(owned) ?? ()}
+            std.sys.Fs.remove(publish) ?? ()
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    if history!="" {
+        // History is private, but its path might already belong to a prior
+        // save. Claim a fresh file and clean up only what we created.
+        let path=history_path(publish)
+        let sidecar=std.sys.Fs.open(path,.CreateNew)?
+        owned=path.clone()
+        let write=try std.sys.Fs.write_all(sidecar,history)
+        std.sys.Fs.close(move sidecar)?
+        if write is .Err(problem) {fail problem}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,history.len())?
+        if !std.bytes.eq(bytes.view_of(),history) {fail std.sys.io(.Invalid,"History readback failed")}
+    }
+    if stage.is_some() && review_stat(dest,REVIEW_MOVIE_CAP)!=stage {
+        fail std.sys.io(.Invalid,"Review changed before publication")
+    }
+    std.sys.Fs.rename(dest,publish)?
+    done=true
+}
+
+priv fn export_cut(rt: Runtime, cut: Cut, job: Job, layers:bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let record=ReviewRecord {}
+    issue_export(rt,cut,job,layers,mut record)?
+}
+
+priv fn issue_export(rt:Runtime,cut:Cut,job:Job,layers:bool,mut record:ReviewRecord) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    if cut.current.rev == 0 { fail std.sys.io(.Invalid, "Open a movie first") }
+    let ext = match job.op {
+        "export"|"crf0"=>"mp4","master"=>"mov","still"=>"png","save"|"canvas-fit"|"canvas-fill"=>"json","edl"=>"edl","metadata"=>"csv","mix"=>"wav"
+        _=>fail std.sys.io(.Invalid,"Unsupported delivery format")
+    }
+    let file = "media-${rt.id}-${job.seq}.$ext"
+    std.sys.Fs.make_dir_all("exports")?
+    if std.sys.Fs.lstat("exports")?.kind!=.Dir {fail std.sys.io(.Invalid,"Choose a local exports directory")}
+    let publish = std.path.join(std.sys.Fs.resolve("exports")?, file)
+    let dest = std.path.join(rt.dir, file)
+    if std.sys.Fs.exists(publish)? || std.sys.Fs.exists(dest)? { fail std.sys.io(.Exists, "Output already exists") }
+    let source = project(rt, cut.current.rev)
+    let prior_doc=review_stat(source,16777216)
+    let verified_copy=false
+    let published=false
+    defer {if verified_copy && !published {std.sys.Fs.remove(dest) ?? ()}}
+    if job.op=="export" && !review_missing(std.path.join(rt.dir,"stop")) {
+        fail std.sys.io(.Invalid,"Review cancelled")
+    }
+    check_revision(rt, cut.current, source)?
+    let next=ReviewRecord {}
+    let history=""
+    if canvas_export_op(job.op) {
+        history=write_canvas_export(rt,cut,job,source,dest,publish)?
+    } else if job.op=="mix" {
+        write_mix(rt,cut.current,dest)?
+    } else if job.op=="metadata" {
+        write_metadata(cut.current,dest)?
+    } else if job.op=="edl" {
+        if cut.current.info.canvas_fitted {fail std.sys.io(.Invalid,"EDL cannot represent fitted pictures")}
+        edl_check(invoke(rt,["inspect",source.clone()])?,cut.current)?
+        let text=edl_export(cut.current.info)?
+        std.sys.Fs.write_atomic(dest,text)?
+        if portable_read(dest)?!=text {fail std.sys.io(.Invalid,"EDL readback failed")}
+    } else if job.op == "save" {
+        portable_save(rt,cut.current,source,dest,publish)?
+        history=encode_history(rt,cut,job)?
+    } else {
+        let master=job.op=="master"
+        let exact=job.op=="crf0"
+        let args: Vec<str> = if master || exact {
+            for c in cut.current.info.clips {
+                if c.video && c.layer>0 && (!master || std.os.target_os()!=1u8 || !c.canvas_fill ||
+                    c.nested || cut.current.info.cameras.len()>1 || !cut.current.links.is_empty()) {
+                    fail std.sys.io(.Invalid,"Choose Review movie for layered pictures.")
+                }
+            }
+            if master {["render",source.clone(),"--engine","ffmpeg","--codec","prores","-o",dest.clone()]}
+            else {["render",source.clone(),"--engine","ffmpeg","--codec","h264","--quality","0","-o",dest.clone()]}
+        } else if job.op == "export" { ["render",source.clone(),"-o",dest.clone()] }
+            else { ["still",source.clone(),"--at","f${job.frame}","-o",dest.clone()] }
+        // Use the same sampler and color pipeline as native overlay preview.
+        args.push("--base")
+        args.push(cut.current.hash.clone())
+        if use_canvas(cut.current.info,job,layers) {args.push("--engine");args.push("metal")}
+        let input:Option<ReviewInput>=if job.op=="export" && args.len()==6 {review_input(rt,cut.current,source,job.review_epoch)} else {.None}
+        let reused=false
+        let remixed=false
+        if input is .Some(expected) {
+            if prior_doc!=.Some(expected.doc) {fail std.sys.io(.Invalid,"Working cut changed during preflight")}
+            if expected.epoch!=record.epoch || record.marker!=.Some(expected.marker) {record=ReviewRecord {}}
+            reused=review_copy(rt,record,expected.header,job.seq,dest)?
+            if !reused {remixed=review_remix(rt,record,expected,job.seq,dest)?}
+        }
+        verified_copy=reused || remixed
+        if !reused && !remixed {
+            let result = invoke_review(rt, move args)?
+            let receipt=std.json.Cursor.new(result)
+            if !receipt.field("ok")?.as_bool()? || receipt.field("revision")?.as_str()?!=cut.current.hash ||
+                std.sys.Fs.stat(dest)?.len == 0 {
+                fail std.sys.io(.Invalid, "Bloodshot could not finalize the export")
+            }
+        }
+        let report = invoke(rt, ["probe",dest.clone()])?
+        if !correct_output(report, cut.current.info, job.op == "export" || master || exact,master)? {
+            fail std.sys.io(.Invalid, "Output differs from the preflighted sequence")
+        }
+        if job.op=="export" {
+            if input is .Some(expected) {
+                let check=review_receipt(dest,expected.header,job.seq)
+                if (remixed && check.is_none()) || !review_current(rt,expected,source) || !review_policy(rt) ||
+                    (reused && ((check ?? ReviewRecord {}).sha!=record.sha)) {
+                    record=ReviewRecord {}
+                    std.sys.Fs.remove(dest) ?? ()
+                    fail std.sys.io(.Invalid,"Review changed during export. Retry with the current cut.")
+                }
+                next=check ?? ReviewRecord {}
+                next.epoch=expected.epoch
+                next.marker=.Some(expected.marker)
+                if next.seq>0 && !expected.sound.picture.is_empty() {
+                    next.picture=expected.sound.picture.clone()
+                    next.mix=std.enc.hex_32(std.crypto.sha256(expected.sound.json))
+                }
+            }
+            if reused {std.sys.Stdio.eprintln("Review reused verified movie")}
+            else if remixed {std.sys.Stdio.eprintln("Review recomputed sound, reused verified video")}
+            else {std.sys.Stdio.eprintln("Review rendered")}
+        }
+    }
+    verify_links(cut.current.links,true)?
+    if job.op=="export" {
+        let revoked=next.seq>0 && (review_epoch(rt)!=next.epoch || review_stat(std.path.join(rt.dir,"review-active"),20)!=next.marker)
+        if !review_missing(std.path.join(rt.dir,"stop")) || (verified_copy && revoked) ||
+            (next.seq>0 && review_stat(dest,REVIEW_MOVIE_CAP)!=next.stage) {
+            record=ReviewRecord {}
+            std.sys.Fs.remove(dest) ?? ()
+            fail std.sys.io(.Invalid,"Review cancelled or changed before publication")
+        }
+        if revoked {next=ReviewRecord {}}
+    }
+    publish_result(dest,publish,history,next.stage)?
+    published=true
+    if job.op=="export" {record=move next}
+    "exports/$file"
+}

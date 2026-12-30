@@ -1,0 +1,22 @@
+namespace setup
+
+test "Windows stamp staging updates only mip addressing, leaving layer and word packing intact" {
+    provide { std.sys.MemFs } {
+        dir("scratch/src/linux/stamp")?
+        let path = "scratch/src/linux/stamp/abi.hlsl.inc"
+        let tail = "    return info.z+(offset+layer*dims.x*dims.y+p.y*dims.x+p.x)*abiWords(id);"
+        let before = "uint abiAddress(...) {\n$STAMP_PRIOR_DIMS\n$tail\n}\n"
+        std.sys.write_text(path, before.replace("\n", "\r\n"))?
+        windows_stamp_fields("scratch")?
+        let after = read(path)?
+        assert after == "uint abiAddress(...) {\n$STAMP_LEVEL_DIMS\n$tail\n}\n"
+        assert after.contains("uint2 prior=abiSize(id,j);")
+        assert after.contains("offset+=layers*prior.x*prior.y;")
+        assert after.contains("uint2 dims=abiSize(id,lod);")
+        assert (try { windows_stamp_fields("scratch")?; false } catch { Problem { .. } => true, _ => ? })
+        assert read(path)? == after
+        std.sys.write_text(path, "$before$before")?
+        assert (try { windows_stamp_fields("scratch")?; false } catch { Problem { .. } => true, _ => ? })
+        assert read(path)? == "$before$before"
+    }
+}

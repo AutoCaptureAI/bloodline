@@ -1,0 +1,57 @@
+namespace studio
+
+test "instrument Director consumes only exact local requests and protects project edits" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        let original=std.json.encode(s.project)
+        let rev=s.revision
+        s.prompt="use instrument Brass"
+        s.lib.push(Entry {category:"VPO3",label:"Brass Horn",kind:"instrument",signature:"",summary:"",path:"mac/runtime/instruments/vpo3/Horn.sfz",line:"1"})
+        assert !instrument_direct(mut s,"please use instrument Brass")
+        assert instrument_direct(mut s,"use instrument")
+        assert instrument_direct(mut s,"use instrument Brass")
+        assert s.status.starts_with("No exact") && s.prompt!=""
+        assert instrument_direct(mut s,"use instrument ../../secret.wav")
+        assert s.status.starts_with("No exact")
+        assert instrument_direct(mut s,"USE INSTRUMENT Brass Horn")
+        assert s.status.starts_with("No safe")
+        s.lib.push(s.lib[0].clone())
+        assert instrument_direct(mut s,"use instrument Brass Horn")
+        assert s.status.starts_with("Ambiguous")
+        assert std.json.encode(s.project)==original && s.revision==rev && !s.library
+    }
+}
+
+test "instrument sampler follows local SFZ control and inline regions and refuses escapes" {
+    provide {std.sys.MemFs} {
+        let dir="mac/runtime/instruments/vsco2-ce"
+        let file="$dir/Horn.sfz"
+        let wav="$dir/Brass/Horn A#2.wav"
+        std.sys.Fs.make_dir_all("$dir/Brass")?
+        std.sys.write_text(wav,"RIFF0000WAVE___________________________________________")?
+        std.sys.write_text(file,"<control>\ndefault_path=Brass\\\n<region>\nsample=Horn A#2.wav\n")?
+        assert instrument_sample(file)==wav
+        std.sys.write_text(file,"// sample=ignored.wav\n<region> sample=Brass\\Horn A#2.wav pitch_keycenter=A2")?
+        assert instrument_sample(file)==wav
+        for bad in ["../outside.wav","Brass/../Brass/Horn A#2.wav","/tmp/source.wav","file:///tmp/music.wav","Brass/music.mp3"] {
+            std.sys.write_text(file,"sample=$bad")?
+            assert instrument_sample(file)==""
+        }
+        assert instrument_sample("/tmp/fake.sfz")==""
+    }
+}
+
+test "instrument selection preserves an unrelated brief and keeps the project intact" {
+    let s=Studio {project:initial()}
+    let original=std.json.encode(s.project)
+    s.prompt="Future lighting brief"
+    s.attach_frame=true
+    s.lib.push(Entry {category:"VSCO",label:"BassoonSus",kind:"instrument",signature:"",summary:"",path:"mac/runtime/instruments/vsco2-ce/BassoonSus.sfz",line:"1"})
+    instrument_selected(mut s,0,"use instrument BassoonSus")
+    assert s.library && s.focus=="library" && s.query=="BassoonSus" && s.results[s.lib_pick]==0
+    assert s.prompt=="Future lighting brief" && s.attach_frame
+    s.prompt="use instrument BassoonSus"
+    instrument_selected(mut s,0,"use instrument BassoonSus")
+    assert s.prompt=="" && !s.attach_frame
+    assert std.json.encode(s.project)==original
+}

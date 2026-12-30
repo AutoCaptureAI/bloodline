@@ -1,0 +1,61 @@
+namespace mediakit
+
+test "track lock changes validate ownership, time, sorted membership and disjointness" {
+    let v=trim_fixture()?
+    v.info.full_locks=[4,8]
+    v.info.position_locks=[6]
+    let j=Job {op:"track-lock",seq:18,revision:17,layer:4,value:1,frame:13}
+    let first=change_locks(v,j)?
+    assert first.position.len()==2 && first.position[0]==4 && first.position[1]==6
+    assert first.full.len()==1 && first.full[0]==8 && v.info.full_locks.contains(4)
+    let second=change_locks(v,Job {layer:0,value:2,..j.clone()})?
+    assert second.full.len()==3 && second.full[0]==0 && second.full[1]==4 && second.full[2]==8
+    for invalid in [Job {seq:17,..j.clone()},Job {revision:2,..j.clone()},Job {frame:30,..j.clone()},
+        Job {layer:2,..j.clone()},Job {layer:65536,..j.clone()},Job {value:2,..j.clone()},Job {value:3,..j.clone()},
+        Job {group_slide:true,..j.clone()},Job {delta:1,..j.clone()},Job {op:"position",..j.clone()}] {
+        assert (try change_locks(v,invalid)).is_err()
+    }
+    for policy in [TrackLocks {position:[0,4],full:[4]},TrackLocks {position:[4,0]},TrackLocks {full:[4,4]},
+        TrackLocks {position:[5]},TrackLocks {full:[65536]}] {assert !valid_locks(v.info,policy)}
+    let old=std.json.decode<SavedHistory>(r#"{"current":"old","frame":3,"layer":0,"past":[],"future":[]}"#)?
+    assert old.locks.full.is_empty() && old.locks.position.is_empty()
+}
+
+test "locks block unaddressed lane changes, raw host row differences and a combined history unlock plus edit" {
+    let v=trim_fixture()?
+    v.info.position_locks=[4]
+    let next=v.clone()
+    next.info.clips[4].offset+=1
+    verify_locked_rows(v,next)?
+    for i in 0..7u64 {
+        let changed=next.clone()
+        if i==0 {changed.info.clips[4].frames-=1}
+        if i==1 {changed.info.clips[4].at+=1}
+        if i==2 {changed.info.clips[4].layer=3}
+        if i==3 {changed.info.clips[4].id="renamed"}
+        if i==4 {changed.info.clips.push(MediaClip {layer:4,id:"new"})}
+        if i==5 {changed.info.clips.push(changed.info.clips[4].clone())}
+        if i==6 {let _=changed.info.clips.swap_remove(4)?}
+        assert (try verify_locked_rows(v,changed)).is_err()
+    }
+    v.info.position_locks.clear()
+    v.info.full_locks=[4]
+    for c in v.info.clips {v.details.insert(c.id.clone(),"same")}
+    next=v.clone()
+    verify_locked_rows(v,next)?
+    next.details.insert("B","different exact gain or alias")
+    assert (try verify_locked_rows(v,next)).is_err()
+    next=v.clone()
+    next.hash="changed"
+    assert (try verify_track_change(v,mut next,TrackLocks {})).is_err()
+}
+
+test "trim comparison uses the same lock boundaries before decoding" {
+    let v=slip_fixture()?
+    v.info.position_locks=[4]
+    assert (try slip_review(v,trim_job("slide-preview",1,4))).is_err()
+    let _=slip_review(v,trim_job("slip-preview",1,4))?
+    install_locks(mut v.info,TrackLocks {full:[4]})
+    assert (try slip_review(v,trim_job("slip-preview",1,4))).is_err()
+    let _=slip_review(v,trim_job("slip-preview",1,0))?
+}

@@ -1,0 +1,24 @@
+namespace setup
+
+test "Windows card capture keeps plate and shutter around the projected PNG pass" {
+    let raw = "    capture_plate(scene)?\n    if stage.cards.params.len() > 4 {\n        fail err(ErrorKind.Host, \"projected lens cards require Metal\")\n        Host.canvas_cards(stage.cards.params)\n    }\n    if Host.canvas_arm_base(\n"
+    let actual = raw.clone()
+    card_capture(mut actual)?
+    assert actual.starts_with("    capture_plate(scene)?")
+    assert actual.contains("bloodline_card_stack(scene, stage.cards.params.view_of(), spec, mut sh)?")
+    assert !actual.contains("Host.canvas_cards")
+    assert actual.ends_with("    if Host.canvas_arm_base(\n")
+    assert (try card_capture(mut actual)).is_err()
+    let changed = raw.replace("canvas_cards","other")
+    assert (try card_capture(mut changed)).is_err()
+}
+
+test "Windows card verifier keeps Scene3D checks and rejects drift" {
+    let before="    st.stage.scene3d.patch.check()?"
+    let bad="$before\n$before"
+    assert (try card_audit(mut bad)).is_err()
+    let actual=before.clone()
+    card_audit(mut actual)?
+    assert actual.starts_with(before)
+    assert actual.contains("bloodline_check_cards(scene.card_sources.view_of(), st.stage.cards.params.view_of())?")
+}

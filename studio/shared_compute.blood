@@ -1,0 +1,377 @@
+namespace studio
+
+// IPC lives on this Mac. No path in the editor event loop is on the share.
+priv struct Exchange {
+    film:FilmRange=FilmRange {},checked:bool=false
+    issued:u64=0,credited:u64=0
+    link:u64=0,waiting:bool=false,sent:bool=false,refused:bool=false
+    folder:str="", status:str="", stamp:str="", cuts:Vec<u64>=[], ticket:u64=0, poll:u64=0
+    owner:u64=0, revision:u64=0, requested:u64=0, dialog:u64=0, output:str="", sample:bool=false
+}
+@derive(std.Json)
+priv struct ExchangeClip {
+    folder:str,source:str,stamp:str,frames:u64,first:u64,count:u64
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ExchangeReply {
+    reused:u64=0
+    state:str,stamp:str,cuts:Vec<u64>,encoder:str,name:str
+}
+
+priv fn exchange_stamp(file:str,f:PilotStamp) -> str {
+    dispatch.digest("$file|${f.len}|${f.time}|${f.changed}|${f.dev}|${f.inode}|${f.inode_hi}")
+}
+
+priv fn single_video(v:Media) -> bool {
+    if v.busy || v.need || v.playing || v.id==0 || v.cut.revision==0 ||
+        v.frame>=v.frames || v.frames>90000 || !v.err.is_empty() || v.links_stale ||
+        !v.offline.is_empty() || !v.cut.primary.starts_with("/Users/") {return false}
+    if clarity_saved(v) {return true}
+    import_shape(v) && v.cut.clips.len()==1 && v.cut.offsets[0]==0
+}
+
+priv fn exchange_folder_ok(folder:str) -> bool {
+    folder.starts_with("/") && folder.len()>1 && folder.len()<4096 && !folder.contains("\n") &&
+        !folder.contains("\r") && folder.trim()==folder && !folder.contains("/../") && !folder.ends_with("/..")
+}
+
+priv fn exchange_dialog(mut s:Studio) needs {std.sys.Fs,ui.desktop.Host} {
+    let action=s.exchange.dialog
+    s.exchange.dialog=0
+    if !s.settings_open || !s.shared.page || s.exchange.ticket!=0 {return}
+    if action==3 && !s.exchange.output.is_empty() {
+        let file=std.sys.Fs.resolve("exports/Helios/${s.exchange.output}") ?? ""
+        if file.is_empty() || (try ui.desktop.reveal_file(file)) is .Err {notify(mut s,"Cannot reveal the movie")}
+        return
+    }
+    if action!=1 && action!=2 {return}
+    let folder=""
+    if action==1 {
+        let pick=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            title:.Some("Choose a private work folder available to both computers"),
+            prompt:.Some("Use queue"),can_choose_files:false,can_choose_directories:true
+        })
+        let .Ok(choice)=pick else {notify(mut s,"Folder picker unavailable");return}
+        let .Some(paths)=choice else {return}
+        if paths.len()!=1 || !exchange_folder_ok(paths[0]) {notify(mut s,"Choose a dedicated private folder");return}
+        folder=paths[0].clone()
+    }
+    if !put_local(".runtime/compute-folder",folder) {notify(mut s,"Cannot save the folder choice");return}
+    s.exchange=Exchange {folder:move folder}
+    s.dirty=true
+}
+
+priv fn compute_available(s:Studio) -> bool {
+    s.pc.online && s.pc.active!=0 && s.pc.paired && s.pc.want && !s.pc.closing &&
+        !s.pc.confirm && s.shared.enabled && !s.shared.revoked && !s.shared.simulation
+}
+
+// Finder can launch Studio with only system directories on PATH. Keep the
+// media tool search local to this helper, independent of the calling shell.
+priv fn exchange_command(root:str,id:u64) -> std.sys.Command {
+    let cmd=std.sys.command("dist/helios")
+    cmd.args=["editor","$id"]
+    cmd.env=.Some(["PATH=/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=$root/../.state/home","TMPDIR=$root/../.state/tmp/","BLOOD_THREADS=3"])
+    move cmd
+}
+
+priv fn exchange_error(id:u64) -> str needs {std.sys.Fs} {
+    let log=preview_text(".runtime/compute-$id.log",1024) ?? ""
+    match log.trim() {
+        "Missing ffmpeg on the worker PATH"=>"Mac helper could not find FFmpeg"
+        "Missing ffprobe on the worker PATH"=>"Mac helper could not find FFprobe"
+        "Movie verification failed"=>"Returned movie failed verification"
+        _=>"Job unsuccessful · see compute-$id.log"
+    }
+}
+
+priv fn exchange_submit(mut s:Studio,review:bool,sample:bool=false,paired:bool=false) needs {std.sys.Fs,std.sys.Process} {
+    let v=s.media
+    if preparation_busy(s.preparation) || s.exchange.ticket!=0 || !s.settings_open || !s.shared.page || (!sample && !s.show_media) ||
+        (!sample && !single_video(v)) || (paired && (!compute_available(s) || s.pc.job!=0)) ||
+        (!paired && s.exchange.folder.is_empty()) {return}
+    let target=if paired {"@paired"} else {s.exchange.folder.clone()}
+    let code=if sample {"celadon"} else {
+        let .Some(stamp)=pilot_stamp(v.cut.primary,0) else {return}
+        exchange_stamp(v.cut.primary,stamp)
+    }
+    let first=if review {v.frame} else {0u64}
+    let count=if review {std.num.min(v.frames-first,120u64)} else {0u64}
+    let request=if sample {ExchangeClip {folder:target.clone(),source:"@celadon",
+        stamp:"celadon",first:0,count:120,frames:120}} else {
+        ExchangeClip {folder:target.clone(),source:v.cut.primary.clone(),
+            stamp:code.clone(),first,count,frames:v.frames}
+    }
+    exchange_start(mut s,request,sample,paired)
+}
+
+priv fn exchange_start(mut s:Studio,request:ExchangeClip,sample:bool,paired:bool) needs {std.sys.Fs,std.sys.Process} {
+    let id=std.perf.now_ns()
+    let file=".runtime/compute-$id.request"
+    let .Ok(image)=try std.sys.Fs.read_regular_bounded_nofollow("dist/helios",4000000) else {
+        s.exchange.status="Compute helper missing"
+        s.dirty=true
+        return
+    }
+    let root=std.sys.Fs.resolve(".") ?? ""
+    if root.is_empty() || dispatch.digest(image.view_of())!=COMPUTE_IMAGE || !put_local(file,std.json.encode(request)) ||
+        !spawn_logged(exchange_command(root,id),".runtime/compute-$id.log") {
+        s.exchange.status="Could not start the local helper"
+        s.dirty=true
+        return
+    }
+    s.exchange=Exchange {folder:s.exchange.folder.clone(),sample,link:if paired {s.pc.active} else {0u64},
+        status:if sample {"Requesting Celadon…"} else {"Preparing video on this Mac…"},
+        owner:s.media.id,revision:s.media.cut.revision,stamp:request.stamp.clone(),ticket:id,requested:now_ms()}
+    s.dirty=true
+}
+
+priv fn exchange_accept(reply:ExchangeReply,stamp:str,frames:u64,id:u64) -> bool {
+    if stamp.is_empty() || reply.stamp!=stamp || reply.state!="ready" || reply.cuts.len()>512 ||
+        (reply.encoder!="h264_nvenc" && reply.encoder!="h264_videotoolbox" && reply.encoder!="libx264") ||
+        (reply.name!="review-$id.mp4" && reply.name!="proxy-$id.mp4") {return false}
+    let prev=0u64
+    for n in reply.cuts {
+        if n<=prev || n>=frames {return false}
+        prev=n
+    }
+    true
+}
+priv fn exchange_current(s:Studio) -> bool {
+    if !s.exchange.film.slug.is_empty() {return film_current(s)}
+    s.exchange.sample || (s.media.id==s.exchange.owner && s.media.cut.revision==s.exchange.revision)
+}
+
+priv fn exchange_tick(mut s:Studio) needs {std.sys.Fs} {
+    let id=s.exchange.ticket
+    if id==0 {return}
+    let paired=s.exchange.link!=0
+    let native= !s.exchange.film.slug.is_empty()
+    if native {
+        film_guard(mut s)
+        if s.exchange.ticket==0 {return}
+    }
+    if paired && (s.exchange.refused || !s.pc.want || !s.pc.online || s.pc.active!=s.exchange.link ||
+        !s.pc.paired || s.pc.closing || !s.shared.enabled || s.shared.revoked) {
+        s.exchange.ticket=0
+        s.exchange.waiting=false
+        s.exchange.status=if s.exchange.refused {"Job declined · check the Windows job permission and worker status."}
+            else {"PC disconnected · job stopped"}
+        std.sys.Fs.remove(".runtime/compute-$id.request") ?? ()
+        s.dirty=true
+        return
+    }
+    if paired && !s.exchange.sent && !exchange_current(s) {
+        s.exchange.ticket=0
+        s.exchange.waiting=false
+        s.exchange.status="Edit changed · nothing sent"
+        std.sys.Fs.remove(".runtime/compute-$id.request") ?? ()
+        s.dirty=true
+        return
+    }
+    if paired && s.preparation.render && s.preparation.ticket==id && s.exchange.checked &&
+        s.exchange.issued>s.exchange.credited && s.pc.job==0 {
+        let ticket=id+s.exchange.issued-1
+        let dir=".runtime/peer-$ticket"
+        if s.exchange.issued!=s.exchange.credited+1 || !preparation_same(s) || !preparation_fresh(s.preparation) ||
+            !project_directory(dir) || !put_local("$dir/accepted","${s.exchange.stamp},$ticket") {
+            preparation_stop(mut s,"Cut or range changed · review stopped")
+            return
+        }
+        s.exchange.credited=s.exchange.issued
+    }
+    if (!paired && (s.media.playing || s.playing)) || now_ms()<s.exchange.poll {return}
+    s.exchange.poll=now_ms()+if s.preparation.render || s.quiet.ticket==id {100u64} else {500u64}
+    let file=".runtime/compute-$id.result"
+    let text=preview_text(file,16384) ?? ""
+    let elapsed=now_ms().saturating_sub(s.exchange.requested)
+    if text.is_empty() && elapsed<120000 {return}
+    let r=std.json.decode<ExchangeReply>(text) ?? ExchangeReply {state:"error",stamp:"",cuts:[],encoder:"",name:""}
+    if paired && r.state=="range" && elapsed<1210000 && cut_advance(mut s,r) {return}
+    if paired && !s.preparation.render && r.state=="paired" && r.stamp==s.exchange.stamp && elapsed<1210000 {
+        if !s.exchange.sent {s.exchange.waiting=true}
+        let step=preview_text(".runtime/peer-$id/step",64) ?? ""
+        let label=match step {
+            "run"=>if s.exchange.sample {"Rendering Celadon on Helios"} else {"Processing on Helios"}
+            "upload"=>"Sending silent video"
+            "return"=>"Receiving and checking files"
+            _=>"Waiting for Helios"
+        }
+        let status="$label · ${elapsed/1000}s"
+        if status!=s.exchange.status {s.exchange.status=status.clone();s.dirty=true}
+        return
+    }
+    if r.state=="queued" && now_ms().saturating_sub(s.exchange.requested)<660000 {
+        s.exchange.status="Queued · waiting for verified results"
+        s.dirty=true
+        return
+    }
+    // The local helper can finish verification one tick before the paired
+    // transport acknowledges completion. Require both for batch publication.
+    if paired && (s.preparation.ticket==id || native) && r.state=="ready" && s.pc.job!=0 && elapsed<1210000 {return}
+    if native {
+        std.sys.Fs.remove(".runtime/compute-$id.request") ?? ()
+        film_accept(mut s,r,id,elapsed)
+        return
+    }
+    s.dirty=true
+    s.exchange.ticket=0
+    s.exchange.waiting=false
+    s.exchange.status=match r.state {
+        "too_large"=>"Clip exceeds 256 MiB · use a shorter source or a folder queue."
+        "format"=>"Use a constant-rate SDR H.264 movie in MP4 or MOV."
+        "changed"=>"Clip changed · choose the source again."
+        _=>exchange_error(id)
+    }
+    std.sys.Fs.remove(".runtime/compute-$id.request") ?? ()
+    if s.preparation.ticket==id {
+        if r.state=="ready" && (!paired || s.pc.job==0) {preparation_accept(mut s,r,id,elapsed)}
+        return
+    }
+    if s.exchange.sample {
+        if r.state=="ready" && r.stamp=="celadon" && r.name=="celadon-$id.mp4" &&
+            (r.encoder=="NVIDIA-wgpu" || r.encoder=="MetalRT") && r.cuts.is_empty() {
+            s.exchange.output=r.name.clone()
+            s.exchange.status="${r.encoder} · Celadon · 120 frames · 1080p60 · ${elapsed/1000}s"
+            notify(mut s,"Celadon ready in exports/Helios")
+        }
+        return
+    }
+    if s.media.id!=s.exchange.owner || s.media.cut.revision!=s.exchange.revision {
+        s.exchange.status="Edit changed · no preview hints applied"
+        return
+    }
+    let .Some(f)=pilot_stamp(s.media.cut.primary,0) else {return}
+    let key=exchange_stamp(s.media.cut.primary,f)
+    if key!=s.exchange.stamp || !exchange_accept(r,key,s.media.frames,id) {return}
+    s.exchange.cuts=move r.cuts
+    s.exchange.output=r.name.clone()
+    s.exchange.status="${r.encoder} · ${s.exchange.cuts.len()} cuts · exports/Helios/${r.name}"
+    notify(mut s,"Worker video ready in exports/Helios")
+}
+
+// Advisory positions only. A bad prediction still requires a normal local decode.
+priv fn exchange_hints(s:Studio,back:bool) -> Vec<u64> {
+    if !s.shared.footage.direct.timeline.files.is_empty() {return preparation_hints(s,back)}
+    let x=s.exchange
+    let v=s.media
+    let c=s.shared.footage
+    if x.cuts.is_empty() || x.owner!=v.id || x.revision!=v.cut.revision || c.stamps.len()!=3 ||
+        exchange_stamp(c.path,c.stamps[0])!=x.stamp {return []}
+    let result:Vec<u64>=[]
+    for i in 0..x.cuts.len() {
+        let n=if back {x.cuts[x.cuts.len()-1-i]} else {x.cuts[i]}
+        if (if back {n<v.frame} else {n>v.frame}) && n<v.frames && !forecast_contains(c,n) {result.push(n)}
+        if result.len()==2 {break}
+    }
+    move result
+}
+
+priv fn exchange_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,x:f32,t:f32,w:f32) {
+    let q=s.exchange
+    pc_heading(mut sh,x,t+31.0,"Helios work queue",SKY)
+    if q.ticket==0 {
+        button(mut sh,mut m,rr(x+w-140.0,t+12.0,140.0,31.0),"Choose queue","shared-queue",1)
+        if !q.folder.is_empty() {
+            button(mut sh,mut m,rr(x+w-236.0,t+12.0,88.0,31.0),"Unlink","shared-queue",2)
+        }
+    }
+    let label=if q.folder.is_empty() {"Choose a private folder shared with your worker. No clip is sent until you select a job."} else {q.folder.clone()}
+    txt(mut sh,label,x,t+62.0,w,12.5,SOFT)
+    let ready=s.show_media && single_video(s.media)
+    let multi=s.show_media && !s.media.playing && timeline_shape(s.media)
+    let source=if ready {media_name(s.media.cut.primary)} else if multi {media_name(s.media.path)} else {"Pause an eligible movie or cut in Media."}
+    txt(mut sh,source,x,t+89.0,w,14.0,INK,2)
+    txt(mut sh,"Prepare and Review share the full silent video. Celadon sends only a render request.",x,t+114.0,w,12.0,SOFT)
+    if ready && !q.folder.is_empty() && q.ticket==0 {
+        button(mut sh,mut m,rr(x,t+135.0,147.0,33.0),"Prepare video","shared-compute",0,true,"Queue a 540p proxy and cut analysis")
+        button(mut sh,mut m,rr(x+158.0,t+135.0,144.0,33.0),"Render review","shared-compute",1,false,"Also render a full-size source excerpt")
+    }
+    if !q.folder.is_empty() && q.ticket==0 {
+        if multi {button(mut sh,mut m,rr(x,t+135.0,164.0,33.0),"Review sources","shared-prepare",0)}
+        let start=if ready {314.0f32} else if multi {176.0f32} else {0.0f32}
+        button(mut sh,mut m,rr(x+start,t+135.0,144.0,33.0),"Render Celadon","shared-compute",2,false,"Queue the worker’s own 120-frame Bloodshot sample")
+    }
+    if !q.output.is_empty() && q.ticket==0 {
+        button(mut sh,mut m,rr(x+w-105.0,t+135.0,105.0,33.0),"Show file","shared-queue",3)
+    }
+    txt(mut sh,q.status,x,t+183.0,w,12.0,if q.ticket!=0 {GOLD} else {SKY})
+}
+
+// Offline UI check only. A separate worker services this local test directory.
+priv fn exchange_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,sample:bool) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"Queue check",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    s.compute_page=2
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    s.show_media=true
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-clarity-max",0)==0 {return 4}
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",516)==0 {return 5}
+    s.settings_open=true
+    s.shared.page=true
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/unlinked.png") {return 6}
+    s.exchange.folder=if sample {"../evidence/film-queue"} else {"../evidence/test-queue"}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/queue.png") {return 6}
+    exchange_submit(mut s,!sample,sample)
+    if s.exchange.ticket==0 {return 7}
+    let until=now_ms()+120000
+    while s.exchange.ticket!=0 && now_ms()<until {
+        exchange_tick(mut s)
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Stdio.eprintln(s.exchange.status)
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    let proof=if sample {"film"} else {"returned"}
+    if !sh.screenshot("$PROOF_DIR/$proof.png") {return 8}
+    if s.exchange.ticket!=0 || !s.exchange.output.starts_with(if sample {"celadon-"} else {"review-"}) ||
+        s.media.frame!=516 || s.media.seen!=516 || s.media.playing {return 9}
+    0
+}
+
+priv fn compute_controls(s:Studio,mut sh:ui.Window,mut m:Mouse,l:f32,t:f32,w:f32) {
+    if s.quiet.id!=0 {quiet_dashboard(s,mut sh,mut m,l,t,w);return}
+    let a=s.exchange
+    let connected=compute_available(s)
+    let ready=connected && a.ticket==0 && s.pc.job==0
+    let media=s.show_media && single_video(s.media)
+    let multi=s.show_media && !s.media.playing && timeline_shape(s.media)
+    let file=if media {media_name(s.media.cut.primary)} else if multi {media_name(s.media.path)} else {"Pause an eligible movie or cut in Media."}
+    let x=l+21.0
+    let row=w-42.0
+    fill(mut sh,rr(l,t,w,92.0),0x101116,11.0,LINE)
+    txt(mut sh,"Bloodshot render",x,t+27.0,row-211.0,16.0,INK,2)
+    txt(mut sh,"Celadon    ·    120 frames    ·    1080p60    ·    No footage leaves this Mac",x,t+58.0,row-209.0,13.0,SOFT)
+    if ready {
+        button(mut sh,mut m,rr(x+row-175.0,t+26.0,175.0,39.0),"Render Celadon","shared-direct",2,true,"Render a fresh movie on the RTX and verify the return on this Mac")
+    } else if !connected {txt(mut sh,"Connect Helios first",x+row-175.0,t+46.0,175.0,13.0,SUB,2,2)}
+    fill(mut sh,rr(l,t+102.0,w,102.0),0x101116,11.0,LINE)
+    txt(mut sh,if multi {"Timeline proxies and scene analysis"} else {"Video processing"},x,t+125.0,row-316.0,16.0,INK,2)
+    txt(mut sh,file,x,t+151.0,row-316.0,12.5,SOFT)
+    if ready && media {
+        button(mut sh,mut m,rr(x+row-301.0,t+119.0,144.0,37.0),"Prepare video","shared-direct",0,false,"Send the video track for scene analysis and a 540p proxy")
+        button(mut sh,mut m,rr(x+row-149.0,t+119.0,149.0,37.0),"Render review","shared-direct",1,false,"Prepare and encode up to 120 frames from the playhead")
+    }
+    if ready && multi {
+        button(mut sh,mut m,rr(x+row-323.0,t+119.0,138.0,37.0),"Render cut","shared-prepare",3,false,"Review a silent 1080p24 straight cut using a segment-capable worker")
+        button(mut sh,mut m,rr(x+row-175.0,t+119.0,175.0,37.0),"Review sources","shared-prepare",0,false,"See the full list before sending any video")
+    }
+    let help=if multi {"Review up to 8 original videos. Each silent track is sent once per batch, starting at the playhead."}
+        else {"Both video actions send the entire silent video track to Helios. Allow video jobs on Windows first. Limit 256 MiB."}
+    txt(mut sh,help,x,t+181.0,row,12.0,SOFT)
+    let msg=if !a.status.is_empty() && (a.link!=0 || a.status.contains("helper") || (multi && a.ticket==0)) {a.status.clone()} else if a.ticket!=0 {"Folder queue in use"}
+        else if connected {"Ready · You can keep editing during a render."}
+        else {"Connect above to use the PC. Local previews keep running independently."}
+    txt(mut sh,msg,l+2.0,t+238.0,w-136.0,13.0,if a.ticket!=0 {GOLD} else {SKY},2)
+    if !a.output.is_empty() && a.link!=0 && a.ticket==0 {
+        button(mut sh,mut m,rr(l+w-124.0,t+219.0,124.0,36.0),"Show file","shared-queue",3)
+    }
+}

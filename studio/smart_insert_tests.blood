@@ -1,0 +1,67 @@
+namespace studio
+
+priv fn smart_session() -> Studio {
+    let s=precision_session()
+    s.media.selects.marks=SelectMarks {session:7,revision:5,clip:1,start:.Some(12),end:.Some(14)}
+    s.media.sync_layer=3
+    move s
+}
+
+test "Smart Insert manual and offline requests agree on both marks, the playhead and linked sound" {
+    provide {std.sys.MemFs} {
+        let s=smart_session()
+        let local=s.clone()
+        s.media.selects.open=true
+        smart_manual(mut s)
+        let .Some(a)=s.media.queued else {assert false;return}
+        assert a.op=="smart-insert" && a.clip_id=="two" && a.path=="" && a.seq==10 && a.revision==5
+        assert a.frame==15 && a.layer==0 && a.value==3 && a.delta==12 && a.duration==3
+        let .Some(p)=cut_local("Smart insert",local.media) else {assert false;return}
+        assert cut_warning(local.media,p)=="" && cut_description(local.media,p).contains("at f10")
+        assert cut_apply(mut local,p)==""
+        let .Some(b)=local.media.queued else {assert false;return}
+        assert std.json.encode(a)==std.json.encode(b)
+    }
+}
+
+test "Smart Insert keeps marks fixed while seeking and refuses stale or mismatched clips and sound" {
+    let s=smart_session()
+    let key=smart_token(s.media)
+    assert key!="" && smart_boundary(s.media)==.Some(10)
+    s.media.frame=16
+    assert key==smart_token(s.media) && smart_boundary(s.media)==.Some(20)
+    let p=CutProposal {op:"smart-insert",frame:16}
+    assert smart_warning(s.media,p)==""
+    s.media.selects.marks.end=.Some(15)
+    assert key!=smart_token(s.media)
+    s.media.selects.marks.clip=0
+    assert smart_warning(s.media,p)!=""
+    s.media.selects.marks.clip=1
+    s.media.selects.marks.revision=4
+    assert smart_warning(s.media,p)!=""
+    s.media.selects.marks.revision=5
+    s.media.sync_layer=4
+    assert smart_warning(s.media,p)!=""
+    s.media.sync_layer=3
+    s.media.cut.clips[3].at=11
+    assert smart_warning(s.media,p)!=""
+    s.media.sync_layer=0
+    assert smart_warning(s.media,p)==""
+    s.media.selects.marks.end=.Some(21)
+    assert smart_warning(s.media,p)!=""
+}
+
+test "Changing marks during Smart Insert review requires fresh approval" {
+    provide {std.sys.MemFs} {
+        let s=smart_session()
+        s.media.busy=false
+        s.media.director.open=true
+        s.media_job=direction_snapshot(s)
+        direction_intent(mut s,CutProposal {op:"smart-insert",frame:15})
+        assert s.media.director.review
+        s.media.selects.marks.end=.Some(15)
+        direction_commit(mut s)
+        assert !s.media.director.review && !s.media.busy && s.media.director.error
+        assert !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}

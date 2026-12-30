@@ -1,0 +1,124 @@
+namespace studio
+
+// The marked timeline coordinates never move outside their clip. The full
+// range is a temporary source-space view with an exact restore anchor.
+pub struct SelectHandles {
+    session:u64=0
+    revision:u64=0
+    clip:u64=0
+    id:str=""
+    source:str=""
+    path:str=""
+    layer:u64=0
+    at:u64=0
+    offset:u64=0
+    frames:u64=0
+    capacity:u64=0
+    rate:u64=0
+    scale:u64=0
+    start:u64=0
+    end:u64=0
+}
+
+priv fn handles_full(v:Media) -> bool {
+    v.selects.marks.full && selects_active(v)
+}
+
+priv fn handle_anchor(v:Media) -> Option<SelectHandles> {
+    if !selects_active(v) || v.cut.revision==0 || v.frames==0 || v.frames>1_000_000_000 ||
+        v.frames!=v.cut.frames || !valid_edit_rate(v.cut) || v.links_stale {return .None}
+    let m=v.selects.marks
+    let a=m.start?
+    let z=m.end?
+    let c=v.cut.clips[m.clip]
+    if !c.video || c.nested || c.path.len()>4096 || !dropped_movie(c.path) || c.source_frames>1_000_000_000 ||
+        !alignment_range(v,c) || a>z || a<c.at || z>=c.at+c.frames {return .None}
+    let key=""
+    if !v.cut.source_ids.is_empty() {
+        if v.cut.source_ids.len()!=v.cut.clips.len() || v.cut.source_ids[m.clip].is_empty() {return .None}
+        key=v.cut.source_ids[m.clip].clone()
+    }
+    .Some(SelectHandles {session:m.session,revision:m.revision,clip:m.clip,id:c.id.clone(),source:move key,
+        path:c.path.clone(),layer:c.layer,at:c.at,offset:c.offset,frames:c.frames,capacity:c.source_frames,
+        rate:v.cut.rate,scale:v.cut.scale,start:a,end:z})
+}
+
+priv fn handle_matches(v:Media,h:SelectHandles) -> bool {
+    let old=v.selects.handles
+    h.session==old.session && h.revision==old.revision && h.clip==old.clip &&
+        h.id==old.id && h.source==old.source && h.path==old.path && h.layer==old.layer &&
+        h.at==old.at && h.offset==old.offset && h.frames==old.frames && h.capacity==old.capacity &&
+        h.rate==old.rate && h.scale==old.scale && h.start==old.start && h.end==old.end
+}
+
+priv fn handle_range(v:Media,row:SelectRange) -> Option<SelectRange> {
+    if !handles_full(v) {return .None}
+    let h=handle_anchor(v)?
+    if !handle_matches(v,h) || row.path!=h.path || row.first!=h.offset+(h.start-h.at) ||
+        row.frames!=h.end-h.start+1 || row.rate!=h.rate || row.scale!=h.scale {return .None}
+    let name=if v.selects.name.trim().is_empty() {"Take ${v.selects.bin.ranges.len()+1} · full source"} else {row.name.clone()}
+    let full=SelectRange {name:move name,path:h.path.clone(),first:0,frames:h.capacity,rate:h.rate,scale:h.scale}
+    if !select_range_ok(full) {return .None}
+    .Some(move full)
+}
+
+priv fn handles_warning(v:Media,expand:bool) -> str {
+    if !media_can_edit(v) || v.playing || v.browse || v.trim.active || v.multicam.open {
+        return "Pause and finish the current edit first"
+    }
+    if !selects_active(v) {return "Mark a range or locate a saved select first"}
+    if expand==handles_full(v) {
+        return if expand {"Already showing the full source"} else {"Expand the select first"}
+    }
+    let .Some(h)=handle_anchor(v) else {return "Use a direct picture with known source bounds on the current cut"}
+    if !expand && !handle_matches(v,h) {return "The source or marks changed. Clear them and mark again."}
+    if expand && h.end-h.start+1==h.capacity {return "These marks already cover the whole source"}
+    if expand && selects_current(v).is_none() {return "Check both marks and the select name"}
+    ""
+}
+
+priv fn change_handles(mut v:Media,expand:bool) -> str {
+    let warning=handles_warning(v,expand)
+    if warning!="" {return warning}
+    let .Some(h)=handle_anchor(v) else {return "Mark a complete source range first"}
+    let first=h.offset+(h.start-h.at)
+    let last=h.offset+(h.end-h.at)
+    v.selects.marks.full=expand
+    v.selects.confirming=false
+    if expand {
+        let tip="Full source f0–${h.capacity-1} · ${h.capacity} frames · Restore returns to f$first–$last"
+        v.selects.handles=move h
+        return move tip
+    }
+    v.selects.handles=SelectHandles {}
+    "Restored source f$first–$last · ${last-first+1} frames"
+}
+
+priv fn handles_click(mut s:Studio) {
+    if !s.show_media || !s.media.selects.open || s.media.director.pending ||
+        s.media.director.review || s.media_job.submitting {return}
+    let expand= !handles_full(s.media)
+    let result=change_handles(mut s.media,expand)
+    notify(mut s,result)
+}
+
+priv fn handles_button(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let full=handles_full(v)
+    let tip=handles_warning(v,!full)
+    if tip=="" {
+        if handle_anchor(v) is .Some(h) {
+            let a=h.offset+(h.start-h.at)
+            let z=h.offset+(h.end-h.at)
+            tip=if full {"Restore source f$a–$z · Keep the timeline and saved bin"}
+                else {"Expand to f0–${h.capacity-1} · ${a}f before and ${h.capacity-z-1}f after"}
+        }
+    }
+    button(mut sh,mut m,r,if full {"Restore"} else {"Expand"},"media-select-handles",0,full,tip)
+}
+
+priv fn handles_label(v:Media,mut sh:ui.Window,r:ui.Rect) {
+    let text="Clear stale marks"
+    if handle_anchor(v) is .Some(h) && handle_matches(v,h) {text="Full source · f0–${h.capacity-1}"}
+    fill(mut sh,r,FIELD,5.0,LINE)
+    txt(mut sh,text,r.x+5.0,r.y+r.h*0.5,r.w-10.0,11.8,SKY,2,1)
+}

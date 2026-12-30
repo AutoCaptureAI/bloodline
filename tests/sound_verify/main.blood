@@ -1,0 +1,101 @@
+namespace sound_verify
+
+// A 72f Clock movie has 2,000 samples per frame and a visible cut at
+// picture f30. The later SOUND switch has its own boundary at f36.
+priv fn source_sample(i:u64,switch_at:u64) -> u64 {
+    if i<switch_at {i} else {i-10_000}
+}
+
+test "the audio jump is independent of the earlier picture boundary" {
+    assert source_sample(60_000,72_000)==60_000
+    assert source_sample(71_999,72_000)==71_999 && source_sample(72_000,72_000)==62_000
+    assert source_sample(106_000,72_000)==96_000 && source_sample(143_999,72_000)==133_999
+}
+
+@derive(Copy)
+priv struct Pulse {first:u64=0,second:u64=0,count:u64=0,peak48:i64=0}
+
+priv fn cues(pcm:[u8],ch:u64) -> Pulse {
+    let pulse=Pulse {}
+    let last=0u64
+    for i in 0..144_000u64 {
+        let raw=std.bytes.load_i16_le(pcm,i*4+ch*2).to_i64()
+        let level=if raw<0 { -raw} else {raw}
+        if i>=96_000-32 && i<98_000+32 {pulse.peak48=std.num.max(pulse.peak48,level)}
+        if level<328 {continue}
+        if pulse.count==0 || i-last>=4800 {
+            if pulse.count==0 {pulse.first=i}
+            if pulse.count==1 {pulse.second=i}
+            pulse.count+=1
+        }
+        last=i
+    }
+    pulse
+}
+
+priv fn near(a:u64,b:u64) -> bool {a<=b+32 && b<=a+32}
+
+priv fn valid(before:Pulse,after:Pulse) -> bool {
+    before.count==2 && after.count==2 && before.peak48>=1024 && after.peak48<328 &&
+        near(before.first,48_000) && near(before.second,96_000) &&
+        near(after.first,48_000) && near(after.second,106_000) &&
+        near(before.first,after.first) && near(before.second+10_000,after.second)
+}
+
+test "reject duplicate and unswitched AAC pulses even when the desired pulse is present" {
+    let a=Pulse {first:48003,second:96005,count:2,peak48:15000}
+    let b=Pulse {first:48002,second:106005,count:2}
+    assert valid(a,b) && !valid(a,a)
+    b.count=3
+    assert !valid(a,b)
+    b.count=2
+    b.peak48=328
+    assert !valid(a,b)
+}
+
+priv fn compare(base:[u8],mix:[u8],ref:[u8],delivery:[u8],cut:u64) -> u8 needs {std.sys.Stdio} {
+    if base.len()!=864_000 || mix.len()!=864_000 || ref.len()!=576_000 ||
+        delivery.len()!=576_000 || cut<5 || cut>=72 {return 2}
+    let failures=0u64
+    for i in 0..144_000u64 {
+        let expected=source_sample(i,cut*2000)
+        let bad=for byte in 0..6u64 {
+            if base[expected*6+byte]!=mix[i*6+byte] {break true}
+        } else {false}
+        if bad {
+            if failures<3 {std.sys.Stdio.eprintln("Unexpected PCM24 pair $i · expected original pair $expected")}
+            failures+=1
+        }
+    }
+    std.sys.Stdio.eprintln("Sound f$cut · 144000 stereo PCM24 pairs · $failures mismatches")
+    let audio=true
+    for ch in 0..2u64 {
+        let before=cues(ref,ch)
+        let after=cues(delivery,ch)
+        let ok=valid(before,after)
+        std.sys.Stdio.eprintln("AAC ch $ch · ${after.count} pulses · ${before.first},${before.second} → ${after.first},${after.second} · f48 peak ${after.peak48} · accepted $ok")
+        if !ok {audio=false}
+    }
+    if failures!=0 || !audio {return 3}
+    std.sys.Stdio.eprintln("PASS · held prefix, shifted tail, f24 and f53 cues, no duplicate f48")
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()==4 && args[0]=="stage" {
+            let original=std.sys.Fs.read_regular_bounded_nofollow(args[1],576_000)?
+            let selected=std.sys.Fs.read_regular_bounded_nofollow(args[2],576_000)?
+            let output=std.sys.Fs.read_regular_bounded_nofollow(args[3],576_000)?
+            return stage_mix(original.view_of(),selected.view_of(),output.view_of())
+        }
+        if args.len()!=4 && args.len()!=5 {return 1}
+        let base=std.sys.Fs.read_regular_bounded_nofollow(args[0],864_000)?
+        let mix=std.sys.Fs.read_regular_bounded_nofollow(args[1],864_000)?
+        let ref=std.sys.Fs.read_regular_bounded_nofollow(args[2],576_000)?
+        let aac=std.sys.Fs.read_regular_bounded_nofollow(args[3],576_000)?
+        let cut=if args.len()==5 {std.num.parse_u64(args[4]) ?? 0} else {36u64}
+        compare(base.view_of(),mix.view_of(),ref.view_of(),aac.view_of(),cut)
+    }
+}

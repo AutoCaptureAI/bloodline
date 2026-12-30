@@ -1,0 +1,285 @@
+namespace studio
+
+// The reader checks receipts and converts Draft BGRA to display-ready RGBA.
+// Texture handles remain on the UI thread. 1800 Draft frames fit in 1600 MiB.
+priv const DRAFT_LIMIT:u64=1600*1024*1024
+priv const HOT_LIMIT:u64=352*1024*1024
+priv const HOT_FILE:u64=4*1024*1024
+priv const HOT_PAGE:u64=48
+
+priv struct HotCell { payload:Vec<u8>=[], tried:bool=false }
+priv struct HotCache {
+    id:u64=0
+    draft:bool=false
+    partial:bool=false
+    available:u64=0
+    epoch:u64=0
+    bytes:u64=0
+    cells:Vec<HotCell>=[]
+    loaded:u64=0
+    rolling:bool=false
+    busy:bool=false
+    resume:u64=0
+    last:u64=0
+}
+
+@derive(Copy)
+priv struct HotRequest {
+    id:u64, epoch:u64, count:u64, first:u64=0, length:u64=0, draft:bool=false
+    originals:bool=false, partial:bool=false
+}
+
+priv struct HotPacket {
+    id:u64, epoch:u64, index:u64=0, payload:Vec<u8>=[]
+    end:bool=false, invalid:bool=false
+}
+
+priv struct HotSource {
+    id:u64, epoch:u64, count:u64, draft:bool=false, originals:bool=false
+    raw:PreviewReceipt, jpg:PreviewReceipt
+    original:PreviewStamp, proxies:PreviewStamp
+}
+
+priv fn hot_current(src:HotSource) -> bool needs {std.sys.Fs} {
+    transport_same(src.original,PREVIEW_RECEIPT) && project_directory(".runtime/${src.id}") &&
+        (src.draft || src.originals || (transport_same(src.proxies,TRANSPORT_LEASE) && project_directory(".runtime/${src.id}/transport")))
+}
+
+priv fn hot_source(plan:HotRequest) -> Option<HotSource> needs {std.sys.Fs} {
+    let count=plan.count
+    if plan.id==0 || count==0 || count>FULL_TAKE || !project_directory(".runtime") ||
+        !project_directory(".runtime/.receipts") {return .None}
+    let original=preview_stamp(PREVIEW_RECEIPT,0)?
+    let .Ok(raw)=try std.json.decode<PreviewReceipt>(preview_text(PREVIEW_RECEIPT,262144)?) else {return .None}
+    if raw.id!=plan.id ||
+        (raw.files.len()!=count+1 && raw.files.len()!=count+2) || raw.files[0].slot!=2 ||
+        (raw.files.len()==count+2 && raw.files[1].slot!=7) {return .None}
+    let raw_only=plan.draft || plan.originals
+    let proxies=if raw_only {original} else {preview_stamp(TRANSPORT_LEASE,0)?}
+    let jpg=if raw_only {PreviewReceipt {id:plan.id,files:[]}} else {
+        let .Ok(items)=try std.json.decode<PreviewReceipt>(preview_text(TRANSPORT_LEASE,262144)?) else {return .None}
+        if items.id!=plan.id || items.files.len()!=count {return .None}
+        move items
+    }
+    let source=HotSource {id:plan.id,epoch:plan.epoch,count,draft:plan.draft,originals:plan.originals,raw:move raw,jpg:move jpg,original,proxies}
+    if !hot_current(source) {return .None}
+    .Some(move source)
+}
+
+priv fn hot_read(src:HotSource,i:u64) -> Option<Vec<u8>> needs {std.sys.Fs} {
+    let n=src.count
+    if i>=n {return .None}
+    let origin=src.raw.files[src.raw.files.len()-n+i]
+    if src.draft {
+        let path=".runtime/${src.id}/$i.bgra"
+        if origin.slot!=100+i || origin.len!=921600 || !transport_same(origin,path) {return .None}
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,origin.len) else {return .None}
+        if raw.len()!=origin.len || !transport_same(origin,path) {return .None}
+        let rgba=std.bytes.Bytes.into_vec(move raw)
+        display_swizzle(mut rgba.view_of_mut())
+        return .Some(move rgba)
+    }
+    let item=src.jpg.files[i]
+    if origin.slot!=100+i || origin.len!=3686400 || item.slot!=i || item.len==0 ||
+        item.len>HOT_FILE || item.time<origin.time {return .None}
+    let folder=".runtime/${src.id}"
+    let file="$folder/transport/$i.jpg"
+    if !transport_same(origin,"$folder/$i.bgra") || !transport_same(item,file) {return .None}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(file,item.len) else {return .None}
+    if data.len()!=item.len || !transport_same(item,file) {return .None}
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn hot_invalid(id:u64,epoch:u64) -> HotPacket {
+    HotPacket {id,epoch,invalid:true,end:true}
+}
+
+// Keep the same lease across pages. A clipped or replaced lease resets the
+// consumer, even after a complete take is resident and no pages are needed.
+priv fn transport_reader(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channel<HotPacket>,caller:u64)
+    needs {std.sys.Fs} {
+    // PoolTasks may run an exhausted fork inline. Never park the UI there.
+    if std.perf.thread_id()==caller {packets.close();return}
+    let source:Option<HotSource>=.None
+    loop {
+        let plan=match requests.recv_timeout(500000000) {
+            .Ok(item)=>item
+            .Err(.Closed)=>return
+            .Err(.Timeout)=>{
+                if source is .Some(current) && !hot_current(current) {
+                    if packets.send(hot_invalid(current.id,current.epoch)) is .Err {return}
+                    source=.None
+                }
+                continue
+            }
+        }
+        if plan.id==0 {source=.None;continue}
+        if !(source is .Some(saved) && saved.id==plan.id && saved.epoch==plan.epoch) {
+            source=hot_source(plan)
+        }
+        let .Some(src)=source else {
+            if packets.send(hot_invalid(plan.id,plan.epoch)) is .Err {return}
+            continue
+        }
+        if !hot_current(src) || src.count!=plan.count || src.draft!=plan.draft {
+            if packets.send(hot_invalid(plan.id,plan.epoch)) is .Err {return}
+            source=.None
+            continue
+        }
+        for k in 0..plan.length {
+            if requests.is_closed() {return}
+            if requests.len()!=0 {break}
+            let index=(plan.first+k)%plan.count
+            let payload=hot_read(src,index) ?? []
+            let packet=HotPacket {id:plan.id,epoch:plan.epoch,index,payload:move payload,end:k+1==plan.length}
+            if packets.send(move packet) is .Err {return}
+        }
+    }
+}
+
+priv fn reset_hot(mut hot:HotCache,id:u64,n:u64,draft:bool=false) {
+    let epoch=hot.epoch+1
+    hot=HotCache {id,epoch,draft,cells:Vec.filled<HotCell>(n,HotCell {})}
+}
+
+priv fn accept_hot(mut hot:HotCache,move packet:HotPacket,playhead:u64,time:u64,budget:u64=HOT_LIMIT) {
+    let n=hot.cells.len()
+    if hot.id==0 || hot.id!=packet.id || hot.epoch!=packet.epoch || n==0 {return}
+    if packet.invalid {
+        let draft=hot.draft
+        reset_hot(mut hot,packet.id,n,draft)
+        hot.resume=time+1200
+        return
+    }
+    if packet.end {hot.busy=false}
+    let i=packet.index
+    if i>=n || hot.cells[i].tried || packet.payload.len()>HOT_FILE {return}
+    // Larger packs roll forward without evicting the upcoming page.
+    if hot.bytes+packet.payload.len()>budget {
+        hot.rolling=true
+        for back in 1..n+1 {
+            let old=(playhead%n+n-back)%n
+            if hot.cells[old].payload.is_empty() {continue}
+            hot.bytes-=hot.cells[old].payload.len()
+            hot.cells[old]=HotCell {}
+            hot.loaded-=1
+            if hot.bytes+packet.payload.len()<=budget {break}
+        }
+    }
+    if hot.bytes+packet.payload.len()>budget {return}
+    hot.bytes+=packet.payload.len()
+    hot.cells[i]=HotCell {payload:move packet.payload,tried:true}
+    hot.loaded+=1
+    hot.last=time
+}
+
+priv fn next_hot(hot:HotCache,frame:u64,time:u64) -> Option<HotRequest> {
+    let n=hot.cells.len()
+    if hot.busy || hot.id==0 || n==0 || time<hot.resume || hot.loaded==n {return .None}
+    let horizon=if hot.rolling {std.num.min(64u64,n)} else {n}
+    for ahead in 0..horizon {
+        let first=(frame%n+ahead)%n
+        if hot.cells[first].tried {continue}
+        let length=1u64
+        while length<HOT_PAGE && ahead+length<horizon && !hot.cells[(first+length)%n].tried {length+=1}
+        return .Some(HotRequest {id:hot.id,epoch:hot.epoch,count:n,first,length,draft:hot.draft})
+    }
+    .None
+}
+
+priv fn pump_transport(mut s:Studio,requests:std.sync.Channel<HotRequest>,packets:std.sync.Channel<HotPacket>) {
+    if packets.is_closed() {return}
+    let draft=loaded_width(s)==640
+    let eligible=(draft || s.preview_width==1280) && s.preview_count==0 && s.preview_id!=0
+    let n=if eligible {total(s.project)} else {0u64}
+    let id=if n>0 && n<=FULL_TAKE {s.preview_id} else {0u64}
+    if id!=s.hot.id || (id!=0 && (n!=s.hot.cells.len() || s.hot.draft!=draft)) {
+        reset_hot(mut s.hot,id,if id==0 {0} else {n},draft)
+        if id==0 {let _=requests.try_send(HotRequest {id:0,epoch:0,count:0})}
+    }
+    let t=now_ms()
+    // A bounded, nonblocking drain also releases stale packets on project switches.
+    for _ in 0..12 {
+        let .Ok(packet)=packets.try_recv() else {break}
+        accept_hot(mut s.hot,move packet,s.frame,t,if draft {DRAFT_LIMIT} else {HOT_LIMIT})
+    }
+    if foreground_media(s) {return}
+    if next_hot(s.hot,s.frame,t) is .Some(plan) && requests.try_send(plan) is .Ok {s.hot.busy=true}
+}
+
+priv fn hot_pending(hot:HotCache,id:u64,frame:u64) -> bool {
+    hot.id==id && frame<hot.cells.len() && !hot.cells[frame].tried &&
+        hot.busy && hot.last!=0 && now_ms().saturating_sub(hot.last)<180
+}
+
+priv fn hot_picture(mut d:Display,mut sh:ui.Window,hot:HotCache,id:u64,frame:u64) -> bool needs {ui.WindowHost} {
+    if id==0 || hot.id!=id || frame>=hot.cells.len() || hot.cells[frame].payload.is_empty() {return false}
+    if hot.draft {
+        if hot.cells[frame].payload.len()!=921600 {return false}
+        let plate=image.Image {w:640,h:360,pixels:hot.cells[frame].payload.clone()}
+        return display_frame(mut d,mut sh,".runtime/$id/$frame.bgra",move plate,.None,false)
+    }
+    let .Ok(img)=try image.jpeg_decode(hot.cells[frame].payload.view_of(),image.Caps {max_pixels:921600},8) else {return false}
+    if img.w!=1280 || img.h!=720 {return false}
+    display_frame(mut d,mut sh,".runtime/$id/transport/$frame.jpg",move img,.None,false)
+}
+
+priv fn run_transport_window() -> u8 needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,
+    std.sys.Process,std.sys.Env,std.sys.Fs,ui.desktop.Host,std.tasks.Tasks,link.MacTLS} {
+    std.sys.Fs.make_dir_all(".runtime") catch { std.sys.IoError {..} => {alert_user("Bloodline needs write access to its folder. Extract the whole app to a writable location.");return 3} }
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/editor") catch {
+        std.sys.IoError {..} => {alert_user("Could not lock the workspace. Check write access to .runtime.");return 3}
+    } else {alert_user("This copy of Bloodline is already open. Switch to its existing window to continue editing.");return 0}
+    defer std.sys.Fs.Lock.release(move lock)
+    let requests=std.sync.Channel.new<HotRequest>(1)
+    let packets=std.sync.Channel.new<HotPacket>(8)
+    defer std.sync.Channel.release<HotRequest>(move requests)
+    defer std.sync.Channel.release<HotPacket>(move packets)
+    let plans=std.sync.Channel.new<HotRequest>(1)
+    let frames=std.sync.Channel.new<HotPacket>(4)
+    defer std.sync.Channel.release<HotRequest>(move plans)
+    defer std.sync.Channel.release<HotPacket>(move frames)
+    let jobs=std.sync.Channel.new<RangeTask>(2)
+    let returns=std.sync.Channel.new<RangePacket>(2)
+    defer std.sync.Channel.release<RangeTask>(move jobs)
+    defer std.sync.Channel.release<RangePacket>(move returns)
+    let desk=std.sync.Channel.new<DeskCommand>(2)
+    let desk_events=std.sync.Channel.new<DeskEvent>(20)
+    defer std.sync.Channel.release<DeskCommand>(move desk)
+    defer std.sync.Channel.release<DeskEvent>(move desk_events)
+    if std.tasks.Tasks.width()<5 || helios_build() {desk.close();desk_events.close()}
+    let commands=std.sync.Channel.new<u64>(1)
+    let events_link=std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release<u64>(move commands)
+    defer std.sync.Channel.release<str>(move events_link)
+    if !helios_build() || std.tasks.Tasks.width()<5 || !helios_window(HELIOS_START,helios_wall_ms()/1000,true) {
+        commands.close()
+        events_link.close()
+    }
+    if std.tasks.Tasks.width()<2 {packets.close();frames.close();returns.close();return run_window(requests,packets,plans,frames,jobs,returns,commands,events_link,desk,desk_events)}
+    let caller=std.perf.thread_id()
+    scope {
+        let reader=fork {transport_reader(requests,packets,caller)}
+        let decoder=fork {hd_reader(plans,frames,caller)}
+        let ranges=fork {range_worker(jobs,returns,caller)}
+        let service=fork {helios_worker(false,caller,commands,events_link)}
+        let pc=fork {desk_worker(caller,desk,desk_events)}
+        let result=run_window(requests,packets,plans,frames,jobs,returns,commands,events_link,desk,desk_events)
+        desk.close()
+        desk_events.close()
+        commands.close()
+        events_link.close()
+        jobs.close()
+        returns.close()
+        plans.close()
+        frames.close()
+        requests.close()
+        packets.close()
+        let _=std.tasks.Task.join(move service)
+        let _=std.tasks.Task.join(move pc)
+        let _=std.tasks.Task.join(move ranges)
+        let _=std.tasks.Task.join(move reader)
+        let _=std.tasks.Task.join(move decoder)
+        result
+    }
+}

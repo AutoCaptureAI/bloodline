@@ -1,0 +1,45 @@
+namespace helios
+
+// Walk only the bounded paths declared by a validated manifest. Extra files
+// (including hidden files) or unexpected directories force a clean package.
+priv fn take_inventory(root:str,m:TakeManifest) needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    let folders:Vec<str>=[root.clone(),"$root/engine"]
+    let files:Vec<str>=["$root/take.json","$root/film.blood"]
+    for a in m.assets {
+        let path=root.clone()
+        let parts=a.name.split("/")
+        for i in 0..parts.len()-1 {
+            path.push("/${parts[i]}")
+            if !folders.contains(path) {folders.push(path.clone())}
+        }
+        files.push("$root/${a.name}")
+    }
+    let count=0u64
+    for path in folders {
+        if std.sys.Fs.lstat(path)?.kind!=.Dir {fail problem("Unexpected package folder")}
+        for entry in std.sys.Fs.list(path)? {
+            let name="$path/${entry.name}"
+            if !folders.contains(name) && !files.contains(name) {fail problem("Unexpected package entry")}
+            count+=1
+        }
+    }
+    if count+1!=folders.len()+files.len() {fail problem("Incomplete package")}
+}
+
+priv fn take_previous(p:TakeRequest) -> TakeReceipt needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    if !take_slug(p.slug) || std.sys.Fs.lstat(".runtime")?.kind!=.Dir ||
+        std.sys.Fs.lstat("exports")?.kind!=.Dir {fail problem("No previous package")}
+    let id=std.num.parse_u64(take_text(".runtime/take-last-${p.slug}",32)?) ?? fail problem("Invalid package ID")
+    let dir=".runtime/take-$id"
+    if id==0 || std.sys.Fs.lstat(dir)?.kind!=.Dir {fail problem("No previous receipt")}
+    let old=std.json.decode<TakeReceipt>(take_text("$dir/ready",65536)?) ?? fail problem("Invalid receipt")
+    let m=old.take
+    let root=take_root(p.slug,id)
+    if old.reused!=0 || old.binary!=p.binary || p.slug!=m.slug || p.sets!=m.sets || p.source!=m.source ||
+        std.sys.Fs.lstat(root)?.kind!=.Dir || take_text("$root/take.json",65536)?!=std.json.encode(m) {
+        fail problem("Take inputs changed")
+    }
+    let stamps=take_check(m,root,true)?
+    take_inventory(root,m)?
+    TakeReceipt {take:m.clone(),stamps:move stamps,binary:p.binary.clone(),reused:id}
+}

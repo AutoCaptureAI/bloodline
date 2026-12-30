@@ -1,0 +1,255 @@
+namespace worker
+
+/// Requests arrive as a finished project snapshot followed by a small .job receipt.
+/// Only a canonical decimal stem can enter a path or an argument.
+@derive(Copy, Eq)
+priv enum Op { Still, Scrub, Save, Preview, Range, Wave, Verify, Render, Layout, Scout, Params, Strip, Stop }
+
+@derive(Copy, Eq)
+priv enum Quality { Authored, Draft, Fine }
+
+@derive(Copy, Eq)
+priv enum Trace { Cpu, Auto, Wgpu }
+
+@derive(Copy)
+priv struct Job {
+    id: u64
+    frame: u64 = 0
+    width: u32 = 960
+    fps: u32 = 24
+    total: u64 = 0
+    source_frames: u64 = 0
+    alternate_range: bool = false
+    overview: bool = false
+    input_len: u64 = std.u64.MAX
+    input_time: i64 = 0
+    input_inode: u64 = 0
+    shot: u32 = 0
+    op: Op
+    quality: Quality = .Authored
+    trace: Trace = .Cpu
+    trace_stamp: Option<Stamp> = .None
+    traced: bool = false
+    transient: bool = false
+}
+
+priv struct Issue { description: str }
+
+priv fn problem(text: str) -> Issue {
+    Issue { description: text.clone() }
+}
+
+priv fn number(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20 { return .None }
+    let value = std.num.parse_u64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if "$value" != raw { return .None }
+    .Some(value)
+}
+
+priv fn job_id(name: str) -> Option<u64> {
+    if !name.ends_with(".job") { return .None }
+    number(name[0..name.len() - 4])
+}
+
+priv fn parse_job(id: u64, raw: str) -> Job fails { Issue } {
+    let fields = raw.trim().lines()
+    if fields.is_empty() { fail problem("Empty work request") }
+    let op: Op = match fields[0].trim() {
+        "still" => .Still
+        "scrub" => .Scrub
+        "save" => .Save
+        "preview" => .Preview
+        "range" => .Range
+        "wave" => .Wave
+        "verify" => .Verify
+        "render" => .Render
+        "layout" => .Layout
+        "scout" => .Scout
+        "params" => .Params
+        "strip" => .Strip
+        "stop" => .Stop
+        _ => fail problem("Unknown work request")
+    }
+    if op == .Stop && fields.len() <= 4 { return Job { id, op } }
+    // Keep the original three-line and transient quality tickets unchanged.
+    let count = fields.len()
+    let alternate = op == .Range && count == 6 && fields[5].trim() == "slot=1"
+    if alternate { count -= 1 }
+    let fps: u32 = 24
+    if count >= 5 && fields[count-1].trim().starts_with("fps=") {
+        if op != .Verify && op != .Render { fail problem("Only verify and render accept a delivery rate") }
+        fps = match fields[count-1].trim() {
+            "fps=24" => 24
+            "fps=60" => 60
+            _ => fail problem("Choose 24 or 60 fps for delivery")
+        }
+        count -= 1
+    }
+    let transient = (count == 4 || count == 5) && fields[3].trim() == "transient"
+    if count != 3 && !transient { fail problem("Expected operation, frame and width") }
+    let quality: Quality = .Authored
+    let overview = op == .Wave && transient && count == 5 && fields[4] == "peaks-v1"
+    if count == 5 && op != .Range && !overview {
+        if op != .Save && op != .Render && op != .Still { fail problem("This operation does not accept a quality line") }
+        quality = match fields[4].trim() {
+            "draft" => .Draft
+            "fine" => .Fine
+            _ => fail problem("Choose draft or fine, or omit the quality line")
+        }
+    }
+    let .Some(frame) = number(fields[1].trim()) else { fail problem("Invalid frame number") }
+    let .Some(width) = number(fields[2].trim()) else { fail problem("Invalid picture width") }
+    if op == .Range {
+        if !transient || count != 5 { fail problem("Range playback needs a transient ticket and count=N") }
+        let request = range_request(id, frame, width, fields[4].trim())?
+        return Job { alternate_range: alternate, ..request }
+    }
+    if width != 640 && width != 960 && width != 1280 && width != 1920 {
+        fail problem("Choose a 640, 960, 1280 or 1920 pixel width")
+    }
+    if op == .Still && quality != .Authored && (quality != .Fine || !fine_width(width.to_u32())) {
+        fail problem("Viewport refinement requires fine quality and a width of 960 or 1280")
+    }
+    // Only an explicit 1280 preview opts into HD. Older clients also used
+    // 960 and 1920 for their 640-wide playback requests.
+    let draft = op == .Scrub || (op == .Preview && width != 1280)
+    Job { id, op, frame, transient, quality, fps, overview, width: if draft { 640 } else { width.to_u32() } }
+}
+
+priv fn delivery_fps(j: Job) -> u64 {
+    if j.op == .Verify || j.op == .Render { j.fps.to_u64() } else { 24 }
+}
+
+/// Bloodshot covers the whole cut with ceil(duration * fps) samples. Round
+/// once for the sequence, never for individual shots or trimmed fragments.
+priv fn output_frames(j: Job, source: u64) -> u64 {
+    (source * delivery_fps(j) + 23) / 24
+}
+
+priv fn interactive(j: Job) -> bool { j.op == .Still || j.op == .Scrub }
+
+priv fn fine_width(width: u32) -> bool { width == 960 || width == 1280 }
+
+priv fn refinement(j: Job) -> bool { j.op == .Still && j.transient && fine_width(j.width) && j.quality == .Fine }
+
+priv fn traced_scene(name: str, hidden: bool) -> bool {
+    !hidden && (name == "relic" || name == "stage" || name == "optic" || name == "emo")
+}
+
+priv fn base(id: u64) -> str { ".runtime/$id" }
+
+/// The parameter inspector follows the half-open global picture clock. An
+/// authored offset changes the sampled pose, never the selected shot index.
+@derive(Copy)
+priv struct Timeline {
+    total: u64 = 0
+    selected: u32 = 0
+    active_trace: bool = false
+    any_trace: bool = false
+    range_trace: bool = false
+}
+
+priv fn project_clock(raw: str, frame: u64, range_count: u64 = 0) -> Timeline fails { std.json.Bad, Issue } {
+    let project = std.json.Cursor.new(raw)
+    let shots = project.field("shots")?
+    let clock = Timeline {}
+    let index: u32 = 0
+    while (shots.next_elem()?) is .Some(shot) {
+        let duration = shot.field("frames")?.as_u64()?
+        if duration == 0 || duration > 86400 - clock.total {
+            fail problem("Use positive shot lengths and a sequence of at most one hour")
+        }
+        let traced = traced_scene(shot.str_or("scene", "")?, shot.bool_or("hidden", false)?)
+        if frame >= clock.total && frame < clock.total + duration {
+            clock.selected = index
+            clock.active_trace = traced
+        }
+        clock.any_trace = clock.any_trace || traced
+        if traced && range_count > 0 && frame < clock.total + duration && clock.total.saturating_sub(frame) < range_count {
+            clock.range_trace = true
+        }
+        clock.total += duration
+        index += 1
+    }
+    if clock.total == 0 { fail problem("Add a shot before rendering") }
+    clock
+}
+
+priv fn project_frames(raw: str) -> u64 fails { std.json.Bad, Issue } {
+    project_clock(raw, 0)?.total
+}
+
+priv fn bind_frame(j: Job, clock: Timeline) -> Job fails { Issue } {
+    if j.op == .Range {
+        if j.total == 0 || j.total > MAX_PREVIEW || j.total > clock.total.saturating_sub(j.frame) {
+            fail problem("Requested playback range extends beyond the ${clock.total}-frame timeline")
+        }
+        return Job { shot: clock.selected, traced: clock.range_trace, source_frames: clock.total, ..j }
+    }
+    if (j.op is .Still | .Scrub | .Layout | .Save | .Params) && j.frame >= clock.total {
+        fail problem("Frame ${j.frame} is outside the ${clock.total}-frame timeline")
+    }
+    let traced = if j.op is .Render | .Preview | .Strip { clock.any_trace } else { clock.active_trace }
+    Job { shot: clock.selected, traced, ..j }
+}
+
+priv fn compact(message: str) -> str {
+    let clean = message.trim().replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if clean.len() <= 210 { return clean }
+    let end = clean.floor_char_boundary(207)
+    "${clean[0..end]}..."
+}
+
+/// Deliberately fail closed. A zero process status, no reported findings,
+/// a complete frame count and a positive verifier verdict are all required.
+priv fn verify_summary(json: str, success: bool, expected: u64) -> str fails { std.json.Bad, Issue } {
+    let doc = std.json.Cursor.new(json)
+    let frames = doc.field("frames")?.as_u64()?
+    let clean = doc.field("clean")?.as_bool()?
+    let total = doc.field("findings")?.field("total")?.as_u64()?
+    if frames != expected { fail problem("Bloodshot checked $frames of $expected expected frames") }
+    if clean && success && total == 0 { return "CLEAN · $frames frames" }
+    if (doc.opt_field("first_defect")?) is .Some(first) {
+        let at = first.field("frame")?.as_u64()?
+        let rule = first.field("rule")?.as_str()?
+        let detail = first.str_or("detail", "")?
+        fail problem("Frame $at · $rule · $detail")
+    }
+    if total == 0 { fail problem("Bloodshot did not confirm verification") }
+    fail problem("Bloodshot found $total issues · inspect the verification report")
+}
+
+priv fn engine_args(j: Job, snapshot: str, destination: str) -> Vec<str> {
+    if j.op == .Scrub { return ["--take-source", "640x360", destination.clone(), snapshot.clone()] }
+    let w = j.width
+    let h = w * 9 / 16
+    let scale = if w == 1920 { "2" } else { "1" }
+    let rate = delivery_fps(j)
+    let result: Vec<str> = ["--set", "project=$snapshot", "--fps", "$rate", "--size", "${w}x$h", "--scale", move scale]
+    if j.traced && (j.op == .Render || j.op == .Save) {
+        result.push("--shutter-samples")
+        result.push("1")
+    }
+    let flags: Vec<str> = match j.op {
+        .Wave => ["--set", "wav=$destination"]
+        .Verify => ["--lint", "--json"]
+        .Still => ["--still", destination.clone(), "--at", "f${j.frame}"]
+        .Save => ["--still", destination.clone(), "--at", "f${j.frame}", "--match-render"]
+        .Preview => [
+            "--set", "frames=$destination", "--set", "first=0", "--set", "count=${j.total}",
+            "--set", "wav=../${base(j.id)}.wav"
+        ]
+        .Range => [
+            "--set", "frames=$destination/source", "--set", "first=${j.frame}", "--set", "count=${j.total}",
+            "--set", "wav=$destination/mix.wav"
+        ]
+        .Render => ["--backend", "ffmpeg", "--render", destination.clone()]
+        .Layout => ["--dump-layout", "f${j.frame}", "--json"]
+        .Scout => ["--scout"]
+        .Params => ["--set", "shot=${j.shot}", "--params", "--json"]
+        .Strip => ["--strip", destination.clone()]
+        .Stop | .Scrub => []
+    }
+    result.append_move(move flags)
+    result
+}

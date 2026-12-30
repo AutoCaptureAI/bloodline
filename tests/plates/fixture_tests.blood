@@ -1,0 +1,137 @@
+namespace plateqa
+
+// Build a client packet separately from the server parser. Client requests
+// carry the magic prefix. Server replies start directly with the envelope.
+priv fn request_packet(sequence:bool) -> Vec<u8> {
+    let b:Vec<u8>=[]
+    b.push_str("BKU1")
+    b.push(if sequence {0x1au8} else {0x0fu8})
+    b.push(1)
+    b.push_u16_le(0)
+    b.push_u32_le(41)
+    b.push_u32_le(0)
+    string(mut b,"one-time-token")
+    string(mut b,"bloodlineqa")
+    if sequence {
+        b.push_bytes([0u8,0,0])
+        for value in [2u32,1,2,64,32,100,16] {b.push_u32_le(value)}
+        b.push_bytes([0u8,0,1,0,1])
+        string(mut b,"Cam")
+        b.push(1)
+        string(mut b,"Scene")
+        b.push_u32_le(1)
+        string(mut b,"beauty")
+        b.push_bytes([0u8,1])
+    } else {
+        b.push_bytes([1u8,1])
+        string(mut b,"Cam")
+    }
+    let n=(b.len()-16).to_u32()
+    b.put_u32_le(12,n)
+    move b
+}
+
+test "BKU1 authenticates the session token and checks request structure before dispatch" {
+    for sequence in [false,true] {
+        let packet=request_packet(sequence)
+        let r=parse(packet.clone(),"one-time-token")?
+        assert r.id==41 && r.sequence==sequence && r.digest!=sequence
+        if sequence {assert r.frames==[1u32,2]}
+        assert (try parse(packet.clone(),"incorrect")) is .Err(_)
+        for index in [0u64,4,5,6,7,12,16,packet.len()-1] {
+            let changed=packet.clone()
+            changed[index]=255
+            assert (try parse(move changed,"one-time-token")) is .Err(_)
+        }
+        for i in 0..packet.len() {
+            let partial=packet.view_of()[0..i].to_vec()
+            assert (try parse(move partial,"one-time-token")) is .Err(_)
+        }
+        packet.push(0)
+        let n=(packet.len()-16).to_u32()
+        packet.put_u32_le(12,n)
+        assert (try parse(move packet,"one-time-token")) is .Err(_)
+    }
+}
+
+test "SessionInfo, heartbeats and RenderSequence have matching ids and generation fences" {
+    let info=parse(request_packet(false),"one-time-token")?
+    let seq=parse(request_packet(true),"one-time-token")?
+    let heart=envelope(0x81,41,[])
+    assert heart==[129u8,0,0,0,41,0,0,0,0,0,0,0]
+    let auth=denied(41)
+    assert auth[0]==128 && auth[4]==41
+    let root="C:\\run"
+    for generation in [1u64,2] {
+        let session=reply(info,root,101,generation,"normal")
+        assert session[0]==143 && std.bytes.load_u32_le(session.view_of(),4)==41
+        assert std.bytes.load_u32_le(session.view_of(),8).to_u64()==session.len()-12
+        assert std.bytes.load_u32_le(session.view_of(),27)==101
+        assert std.bytes.load_u64_le(session.view_of(),31)==generation
+        let data=reply(seq,root,101,generation,"normal")
+        assert data[0]==154 && std.bytes.load_u32_le(data.view_of(),4)==41
+        assert std.bytes.load_u32_le(data.view_of(),8).to_u64()==data.len()-12
+        let n=std.bytes.load_u32_le(data.view_of(),12).to_u64()
+        let fence=16+n
+        assert std.bytes.eq(session.view_of()[session.len()-n..],data.view_of()[16..fence])
+        assert std.bytes.load_u64_le(data.view_of(),fence)==generation
+        let cursor=fence+20
+        assert std.bytes.load_u32_le(data.view_of(),fence+8)==0
+        assert std.bytes.load_u32_le(data.view_of(),fence+12)==2
+        assert std.bytes.load_u32_le(data.view_of(),fence+16)==2
+        for f in 1..3u32 {
+            assert std.bytes.load_u32_le(data.view_of(),cursor)==f
+            let len=std.bytes.load_u32_le(data.view_of(),cursor+4).to_u64()
+            cursor+=8
+            assert std.bytes.eq(data.view_of()[cursor..cursor+len],"$root\\g${generation}f$f.exr")
+            cursor+=len
+            assert data[cursor]==0
+            cursor+=1
+        }
+        assert cursor==data.len()
+        let changed=reply(seq,root,101,generation,"mismatch")
+        assert std.bytes.load_u64_le(changed.view_of(),fence)!=generation
+        let wrong=reply(seq,root,101,generation,"wrong-id")
+        assert std.bytes.load_u32_le(wrong.view_of(),4)!=41
+    }
+}
+
+test "producer fault modes isolate generation changes from digest, frame and path errors" {
+    let info=parse(request_packet(false),"one-time-token")?
+    let render=parse(request_packet(true),"one-time-token")?
+    let normal=reply(render,"C:\\run",101,1,"normal")
+    let retained=reply(render,"C:\\run",101,2,"same-digest")
+    let fence=16+std.bytes.load_u32_le(normal.view_of(),12).to_u64()
+    assert std.bytes.load_u64_le(retained.view_of(),fence)==2
+    assert std.bytes.eq(normal.view_of()[0..fence],retained.view_of()[0..fence])
+    assert std.bytes.eq(normal.view_of()[fence+8..],retained.view_of()[fence+8..])
+    let changed=reply(render,"C:\\run",101,2,"late-change")
+    assert !std.bytes.eq(normal.view_of()[16..fence],changed.view_of()[16..fence])
+    for mode in ["wrong-digest","wrong-frame","missing","mismatch","wrong-id"] {
+        assert reply(info,"C:\\run",101,1,mode)==reply(info,"C:\\run",101,1,"normal")
+        assert reply(render,"C:\\run",101,1,mode)!=normal
+    }
+    assert reply(info,"C:\\run",101,1,"wrong-scene")!=reply(info,"C:\\run",101,1,"normal")
+}
+
+test "test plates use bounded little endian scanline offsets and four distinct linear colors" {
+    for color in 1..5u64 {
+        let plate=solid(color)
+        let bytes=plate.view_of()
+        assert std.bytes.load_u32_le(bytes,0)==20000630 && std.bytes.load_u32_le(bytes,4)==2
+        let table=bytes.len()-32*528
+        for y in 0..32u64 {
+            let offset=std.bytes.load_u64_le(bytes,table+y*8)
+            assert offset==table+256+y*520
+            assert std.bytes.load_u32_le(bytes,offset).to_u64()==y
+            assert std.bytes.load_u32_le(bytes,offset+4)==512
+            assert std.bytes.load_u16_le(bytes,offset+8)==0x3c00
+            let blue=std.bytes.load_u16_le(bytes,offset+136)
+            let green=std.bytes.load_u16_le(bytes,offset+264)
+            let red=std.bytes.load_u16_le(bytes,offset+392)
+            assert (blue==0x3c00)==(color==3)
+            assert (green==0x3c00)==(color==2 || color==4)
+            assert (red==0x3c00)==(color==1 || color==4)
+        }
+    }
+}

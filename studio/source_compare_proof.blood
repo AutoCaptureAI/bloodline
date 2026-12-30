@@ -1,0 +1,264 @@
+namespace studio
+
+// The reference frames come from the unedited movie in another media
+// session. Neither side of the comparison is the oracle for the other.
+priv fn comparison_pixels(mut s:Studio,mut sh:ui.Window,reference:Vec<str>,source:u64,record:u64,visible:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let start=now_ms()
+    loop {
+        media_tick(mut s,mut sh)
+        let v=s.media
+        let view=v.source_view
+        if !view.open || v.err!="" || view.frame!=source || v.frame!=record || now_ms()>start+15_000 {
+            std.sys.Stdio.eprintln("Wait for source $source and record $record · open ${view.open} · source ${view.frame}/${view.seen} · record ${v.frame}/${v.seen} · ${v.err}")
+            return false
+        }
+        if view.ready && view.seen==source && v.seen==record && !v.busy && !v.need {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:10_000_000})
+    }
+    let a=s.media.source_view.monitor
+    let b=s.media.monitor
+    let left=std.enc.hex_32(std.crypto.sha256(a.pixels))
+    let right=std.enc.hex_32(std.crypto.sha256(b.pixels))
+    if a.id.is_none() || b.id.is_none() || left!=reference[source] || right!=reference[visible] {
+        std.sys.Stdio.eprintln("Mismatch · source f$source $left · record f$record expected f$visible got $right")
+        return false
+    }
+    true
+}
+
+// Hit the actual rail in each rendered layout. Traverse both directions
+// and finish on the opening frame without moving the timeline cursor.
+priv fn comparison_drag(mut s:Studio,mut sh:ui.Window,reference:Vec<str>) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let mouse=Mouse {}
+    let w=1440.0f32
+    let h=900.0f32
+    let kinds=[ui.engine.EV_DOWN,ui.engine.EV_MOVE,ui.engine.EV_UP]
+    let frames=[27u64,51,45]
+    for i in 0..frames.len() {
+        draw_studio(mut s,mut sh,mut mouse,w,h)
+        let rail=ui.Rect.zero()
+        for cell in mouse.cells {if cell.action=="media-source-scrub" {rail=cell.r;break}}
+        if rail.w<72.0 || rail.h<1.0 {return false}
+        let x=rail.x+(frames[i].to_f32()+0.5)*rail.w/72.0
+        let y=rail.y+rail.h*0.5
+        let ev=ui.engine.HostEvent {kind:kinds[i],a:(16.0*x).to_i32(),b:(16.0*y).to_i32(),mods:0,t_ns:i+1}
+        event(mut s,mut sh,mut mouse,ev,mut w,mut h)
+        if (mouse.drag=="")!=(i==2) || !comparison_pixels(mut s,mut sh,reference,frames[i],45,24) {return false}
+    }
+    std.sys.Stdio.eprintln("PASS · host drag f27, f51, f45 · fixed record f45 and exact pixels on each rail")
+    true
+}
+
+priv fn comparison_edit(v:Media,reference:Vec<str>,base:str,insert:bool) -> bool {
+    let at=if insert {[42u64,45,48,54]} else {[42u64,45,48,51]}
+    let offset=if insert {[18u64,49,24,21]} else {[18u64,49,27,21]}
+    let length=if insert {[3u64,3,6,3]} else {[3u64,3,3,3]}
+    if v.frame!=45 || v.seen!=45 || v.layer!=0 || v.frames!=72 || v.cut.clips.len()!=9 ||
+        v.cut.full_locks!=[0u64] || v.source_view.open || v.source_view.ready ||
+        std.json.encode(v.cut.clips[0])!=base || std.enc.hex_32(std.crypto.sha256(v.monitor.pixels))!=reference[49] {return false}
+    for i in 0..8u64 {
+        let c=v.cut.clips[i+1]
+        if c.layer!=1+i/4 || c.at!=at[i%4] || c.offset!=offset[i%4] || c.frames!=length[i%4] ||
+            c.video!=(i<4) || c.path!=v.cut.clips[0].path ||
+            (i<4 && c.gain!=0) || (i>=4 && (!c.audio || c.gain!=100)) {return false}
+    }
+    true
+}
+
+priv fn comparison_button(mut s:Studio,mut sh:ui.Window,local:bool,action:str,phrase:str,arg:u64=0) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if local {select_command(mut s,mut sh,phrase,false)} else {proof_step(mut s,mut sh,action,arg)}
+}
+
+priv fn comparison_capture(mut s:Studio,mut sh:ui.Window,name:str) -> bool needs {ui.WindowHost} {
+    let mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    sh.screenshot(".runtime/$name.png")
+}
+
+priv fn comparison_marks(mut s:Studio,mut sh:ui.Window,reference:Vec<str>,local:bool,insert:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !local && !s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+    if !comparison_button(mut s,mut sh,local,"media-scrub","Go to frame 45",45) {return false}
+    let rev=s.media.cut.revision
+    let before=std.json.encode(s.media.cut.clips)
+    if !comparison_button(mut s,mut sh,local,"media-source-open","Source viewer") ||
+        !comparison_pixels(mut s,mut sh,reference,45,45,24) {return false}
+    if !local && insert && !comparison_drag(mut s,mut sh,reference) {return false}
+    if insert {
+        if !comparison_button(mut s,mut sh,local,"media-source-next","Source next") ||
+            !comparison_pixels(mut s,mut sh,reference,46,45,24) ||
+            !comparison_button(mut s,mut sh,local,"media-source-prev","Source previous") ||
+            !comparison_pixels(mut s,mut sh,reference,45,45,24) ||
+            !comparison_button(mut s,mut sh,local,"media-source-close","Close source") ||
+            s.media.source_view.open || s.media.source_view.ready || s.media.frame!=45 ||
+            !comparison_button(mut s,mut sh,local,"media-source-open","Source viewer") ||
+            !comparison_pixels(mut s,mut sh,reference,45,45,24) {return false}
+        std.sys.Stdio.eprintln("PASS · Local=$local · isolated f45 ${reference[45]} · composite f45 uses f24 ${reference[24]} · next, previous, close, reopen")
+    }
+    if !comparison_button(mut s,mut sh,local,"media-select-record","Set record In",10) ||
+        !comparison_button(mut s,mut sh,local,"media-source-seek","Source frame 49",49) ||
+        !comparison_pixels(mut s,mut sh,reference,49,45,24) ||
+        !comparison_button(mut s,mut sh,local,"media-source-in","Source In") ||
+        !comparison_button(mut s,mut sh,local,"media-source-seek","Source frame 51",51) ||
+        !comparison_pixels(mut s,mut sh,reference,51,45,24) ||
+        !comparison_button(mut s,mut sh,local,"media-source-out","Source Out") {return false}
+    if insert {
+        if !comparison_button(mut s,mut sh,local,"media-scrub","Go to frame 47",47) ||
+            !comparison_pixels(mut s,mut sh,reference,51,47,26) ||
+            !comparison_button(mut s,mut sh,local,"media-select-record","Set record Out",11) {return false}
+        let .Some(pair)=record_range(s.media) else {return false}
+        let .Some(full)=selects_current(s.media) else {return false}
+        if pair.0!=45 || pair.1!=47 || full.first!=49 || full.frames!=3 || record_target(s.media,3)!=.Some(45) {return false}
+        if !local && !comparison_capture(mut s,mut sh,"source-compare") {return false}
+        if !comparison_button(mut s,mut sh,local,"media-select-record","Clear record marks",14) ||
+            record_active(s.media) || s.media.record.start.is_some() || s.media.record.end.is_some() ||
+            !comparison_pixels(mut s,mut sh,reference,51,47,26) {return false}
+        let .Some(kept)=selects_current(s.media) else {return false}
+        if std.json.encode(kept)!=std.json.encode(full) ||
+            !comparison_button(mut s,mut sh,local,"media-scrub","Go to frame 45",45) ||
+            !comparison_button(mut s,mut sh,local,"media-select-record","Set record In",10) {return false}
+        std.sys.Stdio.eprintln("PASS · PR-007 · Local=$local · cleared record f45–47 alone and preserved source f49–51")
+    }
+    if !comparison_button(mut s,mut sh,local,"media-scrub","Go to frame 46",46) ||
+        !comparison_pixels(mut s,mut sh,reference,51,46,25) {return false}
+    let .Some(mark)=selects_current(s.media) else {return false}
+    s.media.cut.revision==rev && std.json.encode(s.media.cut.clips)==before &&
+        mark.first==49 && mark.frames==3 && mark.path==s.media.cut.clips[0].path &&
+        record_target(s.media,3)==.Some(45) && s.media.route_picture==1 && s.media.route_sound==2
+}
+
+pub fn source_compare_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    run_source_comparison(false)
+}
+
+pub fn source_compare_reopen() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    run_source_comparison(true)
+}
+
+// A fresh process must recover the last overwrite without relying on the
+// original routing preferences, viewer state or the previous monitor cache.
+priv fn comparison_recover(mut s:Studio,mut sh:ui.Window,base:str,reference:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !comparison_edit(s.media,reference,base,false) || !s.media.cut.undo ||
+        s.media.route_picture!=0 || s.media.route_sound!=0 {return 25}
+    let final=std.json.encode(s.media.cut.clips)
+    if !select_command(mut s,mut sh,"Source viewer",false) ||
+        !comparison_pixels(mut s,mut sh,reference,45,45,49) ||
+        !select_command(mut s,mut sh,"Close source",false) {return 26}
+    if !select_command(mut s,mut sh,"Undo",true) || !routed_geometry(s.media,base,true) ||
+        s.media.frame!=46 || !s.media.cut.redo ||
+        !select_command(mut s,mut sh,"Source viewer",false) ||
+        !comparison_pixels(mut s,mut sh,reference,46,46,25) ||
+        !select_command(mut s,mut sh,"Close source",false) {return 27}
+    if !select_command(mut s,mut sh,"Redo",true) || !comparison_edit(s.media,reference,base,false) ||
+        std.json.encode(s.media.cut.clips)!=final || !select_command(mut s,mut sh,"Source viewer",false) ||
+        !comparison_pixels(mut s,mut sh,reference,45,45,49) ||
+        !select_command(mut s,mut sh,"Go to frame 48",false) ||
+        !comparison_pixels(mut s,mut sh,reference,45,48,27) ||
+        !select_command(mut s,mut sh,"Close source",false) {return 28}
+    std.sys.Stdio.eprintln("PASS · new process · full lock on V1 · f45 original and f49 composite · undo f46/f25 · redo f45/f49 · f48 resumed f27")
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") ||
+        !put_local(".runtime/source-compare-movie",s.media.saved) {return 29}
+    if !select_command(mut s,mut sh,"Export WAV",true) || !s.media.saved.ends_with(".wav") ||
+        !put_local(".runtime/source-compare-mix",s.media.saved) {return 30}
+    if std.json.encode(s.media.cut.clips)!=final || s.media.cut.full_locks!=[0u64] {return 31}
+    std.sys.Stdio.eprintln("PASS · Local ProRes and WAV · ${read_local(".runtime/source-compare-movie")} · ${s.media.saved}")
+    0
+}
+
+priv fn run_source_comparison(restart:bool) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(if restart {".runtime/source-compare-cut"} else {".runtime/routed-cut"}).trim()
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" ||
+        !saved.starts_with("exports/media-") || !saved.ends_with(".json") || saved.contains("..") {return 2}
+    let original=read_local(saved)
+    if !original.contains("Clock media/Reference.mov") {return 3}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Source and record",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 4}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 5}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve("exports/Clock media/Reference.mov") ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 || s.media.cut.clips.len()!=1 ||
+        !s.media.cut.audio || s.media.cut.rate!=24*s.media.cut.scale {return 6}
+    let base=std.json.encode(s.media.cut.clips[0])
+    let reference:Vec<str>=[]
+    for _ in 0..72u64 {reference.push("")}
+    for f in [24u64,25,26,27,45,46,49,51] {
+        if !proof_step(mut s,mut sh,"media-scrub",f) || s.media.frame!=f {return 7}
+        let hash=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if reference.contains(hash) {return 8}
+        reference[f]=move hash
+    }
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frame!=45 {return 9}
+    if restart {
+        let status=comparison_recover(mut s,mut sh,base,reference)
+        if read_local(saved)!=original {return 32}
+        return status
+    }
+    if !routed_geometry(s.media,base,true) ||
+        std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=reference[24] {return 9}
+    let before=std.json.encode(s.media.cut.clips)
+    for local in [false,true] {
+        if local {
+            if !select_command(mut s,mut sh,"Route V2 A3",true) {return 10}
+        } else {
+            media_action(mut s,mut sh,"media-selects",0)
+            media_action(mut s,mut sh,"media-select-route-picture",next_route(s.media,true))
+            media_action(mut s,mut sh,"media-select-route-sound",next_route(s.media,false))
+        }
+        for insert in [true,false] {
+            if !comparison_marks(mut s,mut sh,reference,local,insert) {return 11}
+            let rev=s.media.cut.revision
+            if local {
+                command_draft(mut s,if insert {"Record insert"} else {"Record overwrite"})
+                if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+                    !direction_matches(s) || s.media.cut.revision!=rev || !comparison_pixels(mut s,mut sh,reference,51,46,25) ||
+                    std.json.encode(s.media.cut.clips)!=before {return 12}
+                if !insert && !comparison_capture(mut s,mut sh,"source-compare-review") {return 13}
+                if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error {return 14}
+            } else if !proof_step(mut s,mut sh,if insert {"media-select-record-insert"} else {"media-select-record-overwrite"}) {return 15}
+            if rev==s.media.cut.revision || !comparison_edit(s.media,reference,base,insert) {return 16}
+            if !proof_step(mut s,mut sh,"media-scrub",48) ||
+                std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=reference[if insert {24u64} else {27u64}] {return 17}
+            std.sys.Stdio.eprintln("PASS · Local=$local · insert=$insert · source f49–51 at record f45 · base locked · f48 matched resumed material")
+            if local && !insert {break}
+            if s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+            if local {
+                if !select_command(mut s,mut sh,"Undo",true) {return 18}
+            } else if !proof_step(mut s,mut sh,"media-undo") {return 19}
+            if std.json.encode(s.media.cut.clips)!=before || s.media.frame!=46 ||
+                std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=reference[25] {return 20}
+        }
+        if !local {
+            if !s.media.selects.open {media_action(mut s,mut sh,"media-selects",0)}
+            media_action(mut s,mut sh,"media-select-route-clear",0)
+        }
+    }
+    let after=std.json.encode(s.media.cut.clips)
+    if !proof_step(mut s,mut sh,"media-scrub",45) || !select_command(mut s,mut sh,"Save cut",true) ||
+        !s.media.saved.ends_with(".json") || s.media.saved==saved || !put_local(".runtime/source-compare-cut",s.media.saved) {return 21}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || !comparison_edit(s.media,reference,base,false) ||
+        std.json.encode(s.media.cut.clips)!=after || s.media.route_picture!=0 || s.media.route_sound!=0 {return 22}
+    if !select_command(mut s,mut sh,"Undo",true) || std.json.encode(s.media.cut.clips)!=before ||
+        !select_command(mut s,mut sh,"Redo",true) || std.json.encode(s.media.cut.clips)!=after ||
+        !comparison_edit(s.media,reference,base,false) || read_local(saved)!=original {return 23}
+    if !select_command(mut s,mut sh,"Source viewer",false) || !comparison_pixels(mut s,mut sh,reference,45,45,49) ||
+        !comparison_capture(mut s,mut sh,"source-compare-reopened") {return 24}
+    std.sys.Stdio.eprintln("PASS · saved and reopened · undo and redo · original document unchanged · f45 base f45 vs composite f49")
+    0
+}

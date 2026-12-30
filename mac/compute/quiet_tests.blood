@@ -1,0 +1,89 @@
+namespace helios
+
+priv fn quiet_test_plan() -> QuietPlan {QuietPlan {stamp:QUIET_KEY,binary:fingerprint("binary"),first:5,count:24}}
+
+test "the tail claim adapts to relative throughput and never reserves a cached or out of range frame" {
+    let p=quiet_test_plan()
+    let slots:[bool;240]=[false;240]
+    let probe=QuietProgress {}
+    assert quiet_claim(mut probe,slots,p,true) && probe.count==3
+    let a=QuietProgress {local_ms:1000,remote_ms:400,round:4}
+    let b=QuietProgress {local_ms:400,remote_ms:1000,round:4}
+    assert quiet_claim(mut a,slots,p,true) && quiet_claim(mut b,slots,p,true)
+    assert a.count==12 && b.count==5 && a.first+a.count==29 && b.first+b.count==29
+    assert !quiet_claim(mut b,slots,p,true)
+    slots[24]=true
+    slots[28]=true
+    let r=QuietProgress {}
+    assert quiet_claim(mut r,slots,p,false) && r.first==25 && r.count==3
+    let m=TakeManifest {version:1,slug:p.slug.clone(),source:QUIET_SOURCE,frames:240,sets:[],assets:[],key:QUIET_KEY}
+    let w=QuietWork {film:move m,dir:"",raw:"",origin:"",key:"",plan:p.clone(),state:r.clone(),done:slots}
+    assert quiet_pick(w)==5
+    for i in 5..24u64 {w.done[i]=true}
+    assert quiet_pick(w)==90000
+    w.state.count=0
+    w.state.failed=true
+    assert quiet_pick(w)==25 && !quiet_claim(mut w.state,w.done,w.plan,false)
+}
+
+test "a tiny interval stays local unless only the PC has headroom" {
+    let p=quiet_test_plan()
+    let slots:[bool;240]=[false;240]
+    let a=QuietProgress {}
+    p.first=239
+    assert !quiet_valid(p)
+    p.count=1
+    assert !quiet_claim(mut a,slots,p,true)
+    assert quiet_claim(mut a,slots,p,false) && a.first==239 && a.count==1
+    p.count=0
+    assert !quiet_valid(p)
+    p.count=240
+    p.first=std.u64.MAX
+    assert !quiet_valid(p)
+    p.first=0
+    p.stamp=fingerprint("different take")
+    assert !quiet_valid(p)
+}
+
+test "only full rate clean results qualify for background rendering" {
+    assert quiet_clean(r#"{"clean":true,"frames":240,"findings":{"total":0}}"#)?
+    assert !quiet_clean(r#"{"clean":true,"frames":96,"findings":{"total":0}}"#)?
+    assert !quiet_clean(r#"{"clean":true,"frames":240,"findings":{"total":1}}"#)?
+    assert !quiet_clean(r#"{"clean":false,"frames":240,"findings":{"total":0}}"#)?
+}
+
+test "native receipts bind frame, render recipe, backend, bytes and renderer" {
+    let t=Tools {ffmpeg:"",probe:"",encoder:"",ffhash:"one",environment:[],smi:""}
+    let p=quiet_test_plan()
+    let a=quiet_namespace(p,t)
+    p.first=2
+    assert a==quiet_namespace(p,t)
+    p.binary=fingerprint("other binary")
+    assert a!=quiet_namespace(p,t)
+    let b=quiet_namespace(p,t)
+    t.ffhash="two"
+    assert b!=quiet_namespace(p,t)
+    let tag=quiet_receipt(a,0,"mac","123")
+    assert tag!=quiet_receipt(a,1,"mac","123") && tag!=quiet_receipt(a,0,"pc","123")
+    assert tag!=quiet_receipt(b,0,"mac","123") && tag!=quiet_receipt(a,0,"mac","124")
+}
+
+test "cached timeline segments survive reordering, never a trim, new movie or changed encoder" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let clip=ReviewPiece {slot:2,first:80,count:10}
+        let k=review_key("stamp",clip,"mac","version")
+        std.sys.Fs.write_atomic("clip","checked")?
+        review_save(k,"clip",fingerprint("checked"))
+        clip.slot=1
+        assert k==review_key("stamp",clip,"mac","version")
+        assert review_reuse(k,"copy") && small_text("copy")?=="checked"
+        assert !review_reuse(review_key("new",clip,"mac","version"),"bad")
+        assert !review_reuse(review_key("stamp",clip,"nvenc","version"),"bad")
+        assert !review_reuse(review_key("stamp",clip,"mac","new"),"bad")
+        clip.first=81
+        assert !review_reuse(review_key("stamp",clip,"mac","version"),"bad")
+        std.sys.Fs.write_atomic("$REVIEW_CACHE/0.mp4","changed")?
+        assert !review_reuse(k,"bad") && !std.sys.Fs.exists("bad")?
+    }
+}

@@ -1,0 +1,319 @@
+namespace studio
+
+// The director may propose one reviewed operation on an already open cut.
+// The caller supplies no path, clip identifier, script, operation list or file name.
+@derive(std.Json)
+pub struct CutProposal {
+    pub op:str=""
+    pub frame:u64=0
+    pub layer:u64=0
+    pub value:i64=0
+    pub message:str=""
+}
+
+priv fn cut_contract(p:CutProposal) -> bool {
+    if p.frame>1_000_000_000 || p.layer>1_000_000_000 || p.message.len()>1024 {return false}
+    for ch in p.message.chars() {
+        if ch<32 || ch==127 || (ch>=0x2028 && ch<=0x202e) || (ch>=0x2066 && ch<=0x2069) {return false}
+    }
+    if solo_op(p.op) {return p.layer==0 && p.value!=0 && p.value>= -10000 && p.value<=10000}
+    if source_log_op(p.op) {return source_log_contract(p)}
+    if (p.op=="camera-cut" || p.op=="camera-grid") && p.layer!=0 {return false}
+    if p.op=="camera-audio" && p.layer>65535 {return false}
+    if media_tool_allowed(p.op,p.value) {return true}
+    match p.op {
+        "camera-roll"=>p.layer==0 && p.value!=0 && p.value>= -10000 && p.value<=10000
+        "canvas-fit"|"canvas-fill"=>p.value>0 && canvas_dimensions(p.layer,p.value.to_u64())
+        "camera-swap"=>p.layer>=1 && p.layer<=8 && p.value>=1 && p.value<=8 && p.layer!=p.value.to_u64()
+        "route"=>p.layer<=65535 && p.value>=0 && p.value<=65535 && p.layer!=p.value.to_u64()
+        "route-clear"=>p.layer==0 && p.value==0
+        "track-lock"=>p.layer<=65535 && p.value>=0 && p.value<=2
+        "shuttle"=>p.layer==0 && (p.value==1 || p.value== -1)
+        "selects"=>select_contract(p.value)
+        "smart-insert"|"mark-insert"|"mark-overwrite"|"mark-above"|"record-insert"|"record-overwrite"=>p.value==0 && p.layer==0
+        "gain"=>p.value>=0 && p.value<=200
+        "position"=>p.value>=0 && p.value<=4
+        "roll"|"slip"|"slide"|"nudge"=>p.value>= -10000 && p.value<=10000 && p.value!=0
+        "ripple-in"|"ripple-out"|"detach-audio"|"prune"=>p.value==0 && p.layer==0
+        "sync-audio"=>p.value==0 && p.layer>0
+        "align-audio"=>p.value==0
+        "reorder"=>p.value== -1 || p.value==1
+        "move"=>p.value>=0 && p.value<=1_000_000_000
+        "seek"|"layer"|"split"|"trim-in"|"trim-out"|"remove"|"mute"|"undo"|"redo"|"summary"=>p.value==0
+        _=>false
+    }
+}
+
+priv fn cut_read_reply(raw:str) -> Option<CutProposal> fails {std.json.Bad} {
+    let object=std.json.Cursor.new(raw)
+    if object.raw()?.len()!=raw.trim().len() {return .None}
+    let expected:Vec<str>=["op","frame","layer","value","message"]
+    let keys:Vec<str>=[]
+    while object.next_field()? is .Some(field) {
+        let key=field.key_str()?
+        if keys.contains(key) || !expected.contains(key) {return .None}
+        keys.push(move key)
+    }
+    if keys.len()!=5 {return .None}
+    let p=std.json.decode<CutProposal>(raw)?
+    // Lock policy belongs to manual controls and reviewed Local commands.
+    if p.op=="track-lock" || !cut_contract(p) {return .None}
+    .Some(move p)
+}
+
+pub fn cut_parse(raw:str) -> Option<CutProposal> {
+    if raw.len()>8192 || raw.is_empty() {return .None}
+    cut_read_reply(raw) ?? .None
+}
+
+priv fn cut_target(v:Media,p:CutProposal) -> Option<u64> {
+    for i in 0..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        if c.layer==p.layer && c.at<=p.frame && p.frame-c.at<c.frames {return .Some(i)}
+    }
+    .None
+}
+
+priv fn cut_destination(v:Media,p:CutProposal,index:u64) -> Option<u64> {
+    let clip=v.cut.clips[index]
+    if p.op=="move" {return .Some(p.value.to_u64())}
+    if p.op=="nudge" {
+        if clip.layer==0 {return .None}
+        let start=clip.at.to_i64()+p.value
+        if start<0 {return .None}
+        return .Some(start.to_u64())
+    }
+    if p.op=="reorder" && clip.layer==0 {
+        for other in v.cut.clips {
+            if other.layer!=0 {continue}
+            if p.value==1 && other.at==clip.at+clip.frames {return .Some(clip.at+other.frames)}
+            if p.value== -1 && other.at+other.frames==clip.at {return .Some(other.at)}
+        }
+    }
+    .None
+}
+
+priv fn cut_shortening(c:MediaClip,p:CutProposal) -> u64 {
+    if c.layer!=0 {return 0}
+    match p.op {
+        "remove"=>c.frames
+        "trim-in"=>p.frame-c.at
+        "trim-out"=>c.at+c.frames-1-p.frame
+        _=>0
+    }
+}
+
+pub fn cut_warning(v:Media,p:CutProposal) -> str {
+    if !cut_contract(p) {return "Unsupported Media Director command or value"}
+    if v.id==0 || v.frames==0 || v.cut.frames!=v.frames || v.cut.revision==0 {return "Open a movie or cut first"}
+    if p.frame>=v.frames {return "Choose a frame from 0 to ${v.frames-1}"}
+    if canvas_op(p.op) {return canvas_warning(v,p)}
+    if p.op!="route" && p.op!="camera-swap" && p.layer!=0 && !v.layers.contains(p.layer) {
+        return "Layer ${p.layer} is not in this cut"
+    }
+    if p.op=="summary" {return ""}
+    if !media_can_edit(v) || v.browse || v.trim.active {return "Finish the current edit first"}
+    if v.multicam.open || v.selects.open {return "Return to the cut to apply this change"}
+    if p.op=="camera-roll" {return switch_warning(v,p)}
+    if p.op=="camera-swap" {return swap_director_warning(v,p)}
+    if p.op=="route" || p.op=="route-clear" {return routing_change_warning(v,p)}
+    let lock=track_proposal_warning(v,p)
+    if lock!="" || p.op=="track-lock" {return move lock}
+    if p.op=="shuttle" {return shuttle_warning(v,p)}
+    if media_tool_allowed(p.op,p.value) {return media_tool_warning(v,p)}
+    if p.op=="layer" {
+        if p.frame!=v.frame {return "Select a layer at the playhead"}
+        return ""
+    }
+    if p.op=="seek" {return ""}
+    if p.op=="undo" || p.op=="redo" {return media_edit_warning(v,p.op)}
+    if v.links_stale {return "Refresh linked pictures before editing"}
+    if p.op=="selects" {return select_warning(v,p)}
+    if solo_op(p.op) {return solo_warning(v,p)}
+    if marked_edit(p.op) {return smart_warning(v,p)}
+    if p.op=="align-audio" {return align_warning(v,p)}
+    if p.op=="prune" {
+        if p.frame!=v.frame || media_has_links(v.cut) {return "Choose the current frame of a cut without linked projects"}
+        return if v.cut.unused>0 {""} else {"No unused sources to remove"}
+    }
+    let .Some(i)=cut_target(v,p) else {return "No clip on L${p.layer} at f${p.frame}"}
+    let clip=v.cut.clips[i]
+    if precision_op(p.op) {return precision_warning(v,p,i)}
+    if p.op=="sync-audio" {
+        let .Some(d)=audio_correction(v,p.frame,p.layer) else {return "Select separated audio over its original picture"}
+        if d==0 {return "Audio and picture already match"}
+        if d< -10000 || d>10000 {return "Offset exceeds a 10000-frame slip"}
+        return precision_warning(v,CutProposal {op:"slip",layer:p.layer,frame:p.frame,value:d},i)
+    }
+    if p.op=="detach-audio" {
+        if clip.id=="" || !clip.video || !clip.audio || clip.gain==0 {return "Choose a base clip with audible sound"}
+        return ""
+    }
+    if p.op=="gain" || p.op=="mute" {
+        if !clip.audio {return "Choose a clip with sound"}
+        if p.value.to_u64()==clip.gain {return "The clip is already at ${clip.gain}%"}
+    }
+    if p.op=="position" {
+        if clip.layer==0 || !clip.video {return "Choose a picture overlay to reposition"}
+        if p.value.to_u64()==clip.position {return "The overlay is already in that position"}
+    }
+    if p.op=="move" || p.op=="nudge" || p.op=="reorder" {
+        if clip.id.is_empty() {return "Reopen this cut to move clips"}
+        if p.op=="nudge" && clip.layer==0 {return "Reorder picture clips at their cut points"}
+        if p.op=="reorder" && clip.layer>0 {return "Nudge upper layers by a number of frames"}
+        let .Some(to)=cut_destination(v,p,i) else {return "Already at the edge of this track"}
+        if to==clip.at || to>v.frames.saturating_sub(clip.frames) {return "Choose another start inside this cut"}
+        let (actual,blocked)=media_drop(v,i,to)
+        if blocked {return "Choose a free interval on this layer"}
+        if actual!=to {return "Choose a cut point on the main picture track"}
+    }
+    if p.op=="remove" && clip.layer==0 && v.cut.starts.len()<2 {return "Keep at least one picture clip"}
+    if (p.op=="split" || p.op=="trim-in") && p.frame==clip.at {return "Choose a frame after the clip starts"}
+    if p.op=="trim-out" && p.frame+1==clip.at+clip.frames {return "Already at the last frame"}
+    let removed=cut_shortening(clip,p)
+    if removed>0 {
+        let warning=ripple_end_warning(v,removed)
+        if warning!="" {return warning}
+        for c in v.cut.clips {
+            if c.layer!=0 && c.at>=v.frames.saturating_sub(removed) {
+                return "Shortening the picture would leave another layer outside the cut"
+            }
+        }
+    }
+    ""
+}
+
+// Generate the confirmation from the operation itself. Provider-supplied
+// prose cannot disguise the target, the layer or the edit being requested.
+pub fn cut_description(v:Media,p:CutProposal) -> str {
+    if !cut_contract(p) {return "Unsupported command"}
+    if p.op=="camera-roll" {return switch_caption(v,p)}
+    if canvas_op(p.op) {return canvas_description(p)}
+    if p.op=="route" || p.op=="route-clear" {return routing_description(p)}
+    if p.op=="track-lock" {return track_lock_description(p)}
+    if p.op=="selects" {return select_description(p.value)}
+    if solo_op(p.op) {return solo_description(v,p)}
+    if marked_edit(p.op) {return smart_description(v,p)}
+    if p.op=="shuttle" {return shuttle_description(p)}
+    if p.op=="camera-cut" {return camera_description(v,p)}
+    if p.op=="camera-swap" {return "Swap cameras ${p.layer} and ${p.value} · keep picture and sound"}
+    if p.op=="camera-audio" {return sound_description(v,p)}
+    if media_tool_allowed(p.op,p.value) {return tool_description(p)}
+    let layer="L${p.layer}"
+    if p.op=="summary" {return "Timeline summary"}
+    if p.op=="align-audio" {return align_description(v,p)}
+    if p.op=="prune" {return "Remove ${v.cut.unused} unused source references · Keep all files"}
+    if p.op=="undo" {return "Undo last media edit"}
+    if p.op=="redo" {return "Redo last media edit"}
+    if p.op=="seek" {return "Seek to f${p.frame} · $layer"}
+    if p.op=="layer" {return "Select $layer at f${p.frame}"}
+    let .Some(i)=cut_target(v,p) else {return "No clip at f${p.frame} · $layer"}
+    let c=v.cut.clips[i]
+    let range="$layer · f${c.at}–${c.at+c.frames-1}"
+    if precision_op(p.op) {return precision_description(v,p,c,range)}
+    if p.op=="sync-audio" {
+        let .Some(delta)=audio_correction(v,p.frame,p.layer) else {return "No matching picture"}
+        return "Slip audio by $delta frames to match picture · $range"
+    }
+    if p.op=="detach-audio" {return "Separate all audible base clips onto a new audio track"}
+    let title=match p.op {
+        "split"=>"Split $layer at f${p.frame}"
+        "trim-in"=>"Trim in to f${p.frame} · $range"
+        "trim-out"=>"Trim out through f${p.frame} · $range"
+        "remove"=>"Remove clip · $range"
+        "mute"=>"Mute clip · $range"
+        "gain"=>"Set gain to ${p.value}% · $range"
+        "position"=>{
+            let where_=["top right","top left","bottom left","bottom right","full frame"]
+            "Place ${where_[p.value.to_u64()]} · $range"
+        }
+        "nudge"|"move"|"reorder"=>{
+            let .Some(to)=cut_destination(v,p,i) else {return "No valid destination · $range"}
+            let verb=if p.op=="reorder" {"Reorder"} else {"Move"}
+            "$verb $layer · f${c.at} → f$to"
+        }
+        _=>return "Unsupported command"
+    }
+    let removed=cut_shortening(c,p)
+    if removed>0 {
+        let end=v.frames.saturating_sub(removed)
+        let affected=0u64
+        for row in v.cut.clips {
+            if row.layer>0 && row.at+row.frames>end {affected+=1}
+        }
+        title.push(" · ripple −$removed")
+        if affected>0 {title.push(" · trim $affected upper")}
+    }
+    move title
+}
+
+// Use the existing single-slot Media mailbox. Only navigation commits its
+// playhead immediately. A cut edit keeps the old view until READY, including
+// on preflight failure, cancelled seek or a rejected worker write.
+pub fn cut_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    if !s.show_media || s.settings_open || s.show_native || s.model_open {return "Return to Media first"}
+    let warning=cut_warning(s.media,p)
+    if warning!="" {return warning}
+    if canvas_op(p.op) {return canvas_apply(mut s,p)}
+    if p.op=="camera-roll" {
+        if !s.media_job.submitting || !direction_matches(s) || !same_switch(s) || !switch_ready(s.media,p) {
+            return "Review both angles before trimming this switch."
+        }
+        return switch_apply(mut s,p)
+    }
+    if p.op=="route" || p.op=="route-clear" {return set_route(mut s,p.layer,p.value.to_u64())}
+    if p.op=="camera-swap" {return swap_director_apply(mut s,p)}
+    if p.op=="track-lock" {return track_lock_apply(mut s,p)}
+    if media_tool_allowed(p.op,p.value) {return apply_media_tool(mut s,p)}
+    if p.op=="selects" {return apply_saved_select(mut s,p)}
+    if solo_op(p.op) {return solo_apply(mut s,p)}
+    if marked_edit(p.op) {return smart_apply(mut s,p)}
+    if p.op=="align-audio" {return apply_alignment(mut s,p)}
+    if p.op=="sync-audio" {
+        let .Some(delta)=audio_correction(s.media,p.frame,p.layer) else {return "No matching picture"}
+        return cut_apply(mut s,CutProposal {op:"slip",frame:p.frame,layer:p.layer,value:delta})
+    }
+    if p.op=="summary" {return ""}
+    if p.op=="seek" || p.op=="layer" {
+        media_select(mut s.media,p.layer)
+        media_seek(mut s.media,p.frame)
+        if media_span(s.media)<s.media.frames {media_follow(mut s.media,true)}
+        s.dirty=true
+        return ""
+    }
+    let old_frame=s.media.frame
+    let old_layer=s.media.layer
+    s.media.frame=p.frame
+    s.media.layer=p.layer
+    defer {s.media.frame=old_frame;s.media.layer=old_layer}
+    let reason=media_edit_warning(s.media,p.op)
+    if reason!="" {return reason}
+    let seq=s.media.seq
+    s.media.playing=false
+    s.dirty=true
+    if precision_op(p.op) || p.op=="detach-audio" {
+        let .Some(i)=media_selected(s.media) else {return "Choose a clip first"}
+        let job=MediaJob {seq:seq+1,op:p.op.clone(),frame:p.frame,layer:p.layer,
+            rate:s.media.cut.rate,scale:s.media.cut.scale,delta:p.value,
+            revision:s.media.cut.revision,clip_id:s.media.cut.clips[i].id.clone(),
+            group_slide:p.op=="slide" && p.layer==0 && !s.media.slip_ids.is_empty(),
+            slip_ids:if (p.op=="slip" || p.op=="slide") && p.layer==0 {s.media.slip_ids.clone()} else {[]},
+            ripple_hold:if p.op=="ripple-in" || p.op=="ripple-out" {s.media.ripple_hold.clone()} else {[]},
+            value:if p.value==0 || p.layer!=0 {0} else {s.media.sync_layer}}
+        if s.media.busy {s.media.queued=.Some(move job)} else {media_send(mut s,job)}
+    } else if p.op=="move" || p.op=="nudge" || p.op=="reorder" {
+        let .Some(i)=media_selected(s.media) else {return "Select a clip to move"}
+        let .Some(to)=cut_destination(s.media,p,i) else {return "Choose a different destination"}
+        media_commit_move(mut s,i,to)
+    } else {
+        let op=match p.op {
+            "split"=>"split","trim-in"=>"trim-in","trim-out"=>"trim-out","remove"=>"remove","prune"=>"prune"
+            "gain"|"mute"=>"gain","position"=>"position","undo"=>"undo","redo"=>"redo"
+            _=>return "Unsupported command"
+        }
+        media_submit(mut s,op,p.value.to_u64())
+    }
+    if s.media.seq==seq && s.media.queued.is_none() {return "Media worker did not accept this edit"}
+    if !s.media.busy && s.media.queued.is_none() {return "Media worker could not receive this edit"}
+    ""
+}

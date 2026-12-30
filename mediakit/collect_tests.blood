@@ -1,0 +1,55 @@
+namespace mediakit
+
+test "collection recognition tolerates ordinary project files and catches missing manifests" {
+    let sha="01ab89cd01ab89cd01ab89cd01ab89cd01ab89cd01ab89cd01ab89cd01ab89cd"
+    let asset="assets/$sha.mov"
+    assert collection_asset(asset)
+    assert !collection_asset("assets/clip.mov")
+    assert !collection_asset("assets/$sha")
+    assert !collection_asset("assets/$sha/.mov")
+    assert !collection_asset("assets/${sha.replace("a","z")}.mov")
+    assert !collection_layout(saved_snapshot_fixture())?
+    assert collection_layout(saved_snapshot_fixture().replace("/Volumes/Media/Films/main.mp4",asset))?
+    assert !collection_manifest(r#"{"version":1,"assets":[],"project":"other.json"}"#)?
+    assert collection_manifest(r#"{"version":1,"source_revision":"from","assets":[]}"#)?
+}
+
+test "collection inspector permits direct audio and video but refuses child projects before packaging" {
+    collection_direct(saved_snapshot_fixture())?
+    let linked:Option<()>=try collection_direct(link_fixture())
+    assert linked.is_none()
+    let extra:Option<()>=try collection_direct(r#"{"media":{"src1":"/disk/video.mp4","scene":{"type":"comp","path":"/disk/shot.json"}}}"#)
+    assert extra.is_none()
+}
+
+test "collection verifier binds publication to source revision, destination and exact file hashes" {
+    let request=CollectionRequest {path:"/disk/project.json",project_hash:"project-bytes",manifest_hash:"manifest-bytes",base:"original"}
+    let valid=r#"{"ok":true,"verified":true,"project":"/disk/project.json","revision":"portable","source_revision":"original","project_sha256":"project-bytes","manifest_sha256":"manifest-bytes","unique_assets":2,"bytes":1073741824}"#
+    assert collection_receipt(valid,request)?=="portable"
+    for altered in [
+        valid.replace("original","stale")
+        valid.replace("project-bytes","altered")
+        valid.replace("manifest-bytes","altered")
+        valid.replace("project.json","other.json")
+        valid.replace("portable","")
+        valid.replace("\"verified\":true","\"verified\":false")
+        valid.replace("\"ok\":true","\"ok\":false")
+        valid.replace("1073741824","1073741825")
+        valid.replace("assets\":2","assets\":0")
+        "{}"
+    ] {
+        let result:Option<str>=try collection_receipt(altered,request)
+        assert result.is_none()
+    }
+}
+
+test "collection must reject stale actions before any work or publication" {
+    provide {std.sys.Host} {
+        let rt=Runtime {root:"",dir:"",target:"",env:[],id:0}
+        let cut=Cut {current:Version {rev:7,hash:"revision"}}
+        let rejected:Option<str>=try collect_cut(rt,cut,Job{seq:20,op:"collect",revision:6})
+        assert rejected.is_none()
+        let wrong:Option<str>=try collect_cut(rt,cut,Job{seq:20,op:"export",revision:7})
+        assert wrong.is_none()
+    }
+}

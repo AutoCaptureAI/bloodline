@@ -1,0 +1,83 @@
+namespace setup
+
+// Assemble the two upstream hosts in a disposable copy of the pinned sources.
+// Keep the Windows D3D UI readback and shutter. Reuse Bloodshot's own linear
+// exposure, path tracer, camera packets, display transform and grain on top.
+priv fn host_section(body:str,start:str,finish:str) -> str fails {Problem} {
+    let .Some(i)=(try body.find(start)).ok() else {fail Problem {detail:"Missing Bloodshot host anchor $start"}}
+    let .Some(n)=(try body[i..body.len()].find(finish)).ok() else {fail Problem {detail:"Missing Bloodshot host boundary $finish"}}
+    require(n>0,"Empty Bloodshot host section $start")?
+    body[i..i+n].clone()
+}
+priv fn host_change(mut host:str,old:str,next:str) fails {Problem} {
+    let parts=host.split(old)
+    require(parts.len()==2,"Expected one Bloodshot host anchor $old")?
+    host=host.replace(old,next)
+}
+priv fn windows_shader(mut shader:str,reference:str) fails {Problem} {
+    host_change(mut shader,"glass:vec4f,","glass:vec4f, stock:vec4f,")?
+    let binding="@group(0) @binding(5) var<storage,read> filtered:array<vec4f>;"
+    host_change(mut shader,binding,"$binding\n@group(0) @binding(6) var<storage,read> plate:array<vec4f>;")?
+    let finish=host_section(reference,"fn lattice(","fn resolve(")?
+    host_change(mut shader,"fn resolve(","$finish\nfn resolve(")?
+    let stage=host_section(reference,"    if((p.flags&128u)!=0u){","    dst[id.y*p.stride+id.x]=finish_display")?
+    host_change(mut shader,"    dst[id.y*p.stride+id.x]=finish_display","${stage}    dst[id.y*p.stride+id.x]=finish_display")?
+}
+priv fn windows_camera(mut host:str,reference:str) fails {Problem} {
+    let prelude="#include \"../gpu/cinema_abi.h\""
+    host_change(mut host,prelude,"$prelude\n#include \"../linux/negative.h\"\n#include \"../gpu/pathtrace_overrides.h\"")?
+    host_change(mut host,"gpu.canvas, gpu.filtered, gpu.sum","gpu.canvas, gpu.filtered, gpu.plate, gpu.sum")?
+    host_change(mut host,"output, params, canvas, filtered;","output, params, canvas, filtered, plate;")?
+    host_change(mut host,"float grade[16], layer[16], lens[16];","float grade[16], layer[16], lens[16], stock[4];")?
+    host_change(mut host,"bool drawn, ready, high, grade, read_layer;","bool drawn, ready, high, grade, read_layer;\n  Negative film;")?
+    let hook="static uint64_t fail(const char *msg) {"
+    host_change(mut host,hook,"int bloodline_exposing_plate(void) { return frame.film.active; }\n$hook")?
+    let grow=host_section(reference,"  if (gpu.device == d && gpu.w == w && gpu.h == h)","  if (!(frame.params.flags & BS_CANVAS_FIRST))")?
+    host_change(mut host,"  if (gpu.device == d && gpu.w == w && gpu.h == h)\n    return true;\n",grow)?
+    let allocate=host_section(reference,"  gpu.plate = buffer(d, frame.film.active","  gpu.filtered = buffer(")?
+    host_change(mut host,"  gpu.filtered = buffer(","${allocate}  gpu.filtered = buffer(")?
+    host_change(mut host,"if (!gpu.pipeline || !gpu.warp","if (!gpu.plate || !gpu.pipeline || !gpu.warp")?
+    let develop=host_section(reference,"  bool print = frame.film.active","  wgpuQueueWriteBuffer(q, gpu.params")?
+    host_change(mut host,"  WGPUQueue q = wgpuDeviceGetQueue(device);\n",develop)?
+    host_change(mut host,"gpu.params, gpu.canvas, gpu.filtered,","gpu.params, gpu.canvas, gpu.filtered, gpu.plate,")?
+    host_change(mut host,".nbufs = 5",".nbufs = 6")?
+    host_change(mut host,"  frame.params.flags = blur ?","  frame.film.traced = false;\n  frame.params.flags = blur ?")?
+    let arm="  const uint32_t prev_w = frame.w, prev_h = frame.h;"
+    host_change(mut host,arm,"  const char *plate_error = bs_expose(&frame.film,w,h,frame.params.flags,frame.params.weight,NULL);\n  if (plate_error) return fail(plate_error);\n$arm")?
+    let flag=host_section(reference,"  memset(frame.params.stock, 0, sizeof frame.params.stock);","  frame.params.flags = flags;")?
+    flag=flag.replace("flags |= BS_CANVAS_FILM","frame.params.flags |= BS_CANVAS_FILM")
+    host_change(mut host,"  if (!frame.grade)\n    memcpy(frame.params.grade,","${flag}  if (!frame.grade)\n    memcpy(frame.params.grade,")?
+    require(host.split("frame.params.flags & 39u").len()==3,"Unexpected layer or HUD flags")?
+    host=host.replace("frame.params.flags & 39u","frame.params.flags & (39u | BS_CANVAS_FILM)")
+    let stub=host_section(host,"// Scene3D is a separate linear plate.","uint64_t bloodshot_canvas_negative(")?
+    let prepare=host_section(reference,"// Snapshot the pose","uint64_t bloodshot_canvas_exr_plate(")?
+    let camera=host_section(reference,"uint64_t bloodshot_canvas_scene3d(","uint32_t bloodshot_viewer_mouse(")?
+    // Only the Linux host has nested child targets. Windows always submits
+    // to its own thread-local root.
+    host_change(mut prepare,"  if (selected) return fail(\"a project precomp cannot stage Scene3D geometry\");\n","")?
+    host_change(mut host,stub,"\n$prepare\n$camera\n")?
+}
+priv fn patch_canvas(src:str,dest:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let output=std.sys.Fs.resolve("$dest/win")?
+    let original=std.sys.Fs.resolve(".engine/src/win")?
+    require(!std.text.eq_fold(original,output),"Use a staging workspace for the native host")?
+    let host=read("$src/win/canvas.c")?.replace("\r\n","\n")
+    let shader=read("$src/win/shutter.wgsl.inc")?.replace("\r\n","\n")
+    windows_shader(mut shader,read("$src/linux/shutter.wgsl.inc")?.replace("\r\n","\n"))?
+    windows_camera(mut host,read("$src/linux/canvas.c")?.replace("\r\n","\n"))?
+    windows_negative(mut host,src,dest)?
+    windows_tables(mut host,src,dest)?
+    windows_plates(mut host,src,dest)?
+    windows_adjustments(mut host,mut shader,src,dest)?
+    windows_routes(mut host,mut shader,src,dest)?
+    windows_children(mut host,src,dest)?
+    // The unmodified D3D12 headless host clears alpha to one. That makes
+    // even an empty graphics layer completely cover the traced exposure.
+    let driver="$dest/../pkg/ui/win/d3d12_win.c"
+    let ui_source=read(driver)?.replace("\r\n","\n")
+    let clear="if (g->surf.kind == UI_WIN_SURFACE_DCOMP && !use_offscreen) {"
+    host_change(mut ui_source,clear,"extern int bloodline_exposing_plate(void);\n    if (bloodline_exposing_plate() || (g->surf.kind == UI_WIN_SURFACE_DCOMP && !use_offscreen)) {")?
+    std.sys.write_text(driver,ui_source)?
+    std.sys.write_text("$output/canvas.c",host)?
+    std.sys.write_text("$output/shutter.wgsl.inc",shader)?
+}

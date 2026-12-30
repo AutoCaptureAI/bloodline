@@ -1,0 +1,122 @@
+namespace plateqa
+
+priv const SESSION:str="bloodlineqa"
+priv struct Problem {reason:str}
+priv fn require(ok:bool,why:str) fails {Problem} {if !ok {fail Problem {reason:why.clone()}}}
+
+priv struct Request {
+    id:u32
+    sequence:bool=false
+    digest:bool=false
+    frames:Vec<u32>=[]
+}
+priv struct Cursor {data:Vec<u8>, at:u64=0}
+
+priv fn Cursor.u8val(mut cur:Cursor) -> u8 fails {Problem} {
+    require(cur.at<cur.data.len(),"missing byte")?
+    cur.at+=1
+    cur.data[cur.at-1]
+}
+
+priv fn Cursor.word(mut cur:Cursor) -> u32 fails {Problem} {
+    require(cur.at+4<=cur.data.len(),"missing integer")?
+    cur.at+=4
+    std.bytes.load_u32_le(cur.data.view_of(),cur.at-4)
+}
+
+priv fn Cursor.flag(mut cur:Cursor) -> bool fails {Problem} {
+    let b=cur.u8val()?
+    require(b<2,"invalid boolean")?
+    b==1
+}
+
+priv fn Cursor.text(mut cur:Cursor) -> str fails {Problem} {
+    let n=cur.word()?.to_u64()
+    require(n<=cur.data.len()-cur.at,"truncated string")?
+    cur.at+=n
+    std.text.from_utf8_slice(cur.data.view_of()[cur.at-n..cur.at]) ?? ""
+}
+
+// Accept only the two operations the native plate bridge should send.
+// Never use a request string as a filename or an operation to run.
+priv fn parse(move raw:Vec<u8>,token:str) -> Request fails {Problem} {
+    let c=Cursor {data:move raw}
+    require(c.word()?==0x31554b42,"expected BKU1 magic")?
+    let op=c.u8val()?
+    require(op==0x0f || op==0x1a,"unknown operation")?
+    require(c.u8val()?==1 && c.u8val()?==0 && c.u8val()?==0,"auth flags or reserved bytes")?
+    let id=c.word()?
+    require(id!=0 && c.word()?.to_u64()+16==c.data.len(),"invalid envelope")?
+    require(!token.is_empty() && c.text()?==token,"authentication failed")?
+    require(c.text()?==SESSION,"wrong session")?
+    let r=Request {id,sequence:op==0x1a}
+    if !r.sequence {
+        r.digest=c.flag()?
+        require(c.flag()? && c.text()?=="Cam","missing SessionInfo camera")?
+    } else {
+        require(!c.flag()? && !c.flag()? && !c.flag()?,"expected explicit frames")?
+        let n=c.word()?.to_u64()
+        require(n>=1 && n<=2,"wrong frame count")?
+        for _ in 0..n {
+            let frame=c.word()?
+            require((frame==1 || frame==2) && !r.frames.contains(frame),"invalid frame number")?
+            r.frames.push(frame)
+        }
+        require(c.word()?==64 && c.word()?==32 && c.word()?==100,"expected 64x32 at 100 percent")?
+        let _=c.word()?
+        require(c.u8val()?<=1 && c.u8val()?<=4,"unsupported engine or device")?
+        let fmt=c.u8val()?
+        require(fmt==1 || fmt==2,"expected OpenEXR")?
+        let _=c.flag()?
+        require(c.flag()? && c.text()?=="Cam" && c.flag()? && c.text()?=="Scene","wrong camera or scene")?
+        require(c.word()?==1 && c.text()?=="beauty","expected the beauty pass")?
+        require(!c.flag()? && c.flag()?,"invalid destination or cache settings")?
+    }
+    require(c.at==c.data.len(),"trailing bytes")?
+    move r
+}
+
+priv fn string(mut b:Vec<u8>,text:str) {b.push_u32_le(text.len().to_u32());b.push_str(text)}
+priv fn envelope(code:u8,id:u32,body:[u8]) -> Vec<u8> {
+    let packet:Vec<u8>=[]
+    packet.push_u32_le(code.to_u32())
+    packet.push_u32_le(id)
+    packet.push_u32_le(body.len().to_u32())
+    packet.push_bytes(body)
+    move packet
+}
+
+priv fn denied(id:u32) -> Vec<u8> {
+    let b:Vec<u8>=[]
+    for word in ["AUTH_ERROR","Test session rejected this token","Restart the local fixture"] {string(mut b,word)}
+    envelope(0x80,id,b.view_of())
+}
+
+priv fn reply(r:Request,root:str,pid:u32,generation:u64,mode:str) -> Vec<u8> {
+    let version=if mode=="same-digest" {1u64} else {generation}
+    let digest=if version==1 {"fixture-red-green"} else {"fixture-blue-yellow"}
+    let b:Vec<u8>=[]
+    if !r.sequence {
+        string(mut b,SESSION)
+        b.push_u32_le(pid)
+        b.push_u64_le(generation)
+        string(mut b,if mode=="wrong-scene" {"Other"} else {"Scene"})
+        string(mut b,"$root\\fixture.blend")
+        b.push(0)
+        b.push(if r.digest {1u8} else {0u8})
+        if r.digest {string(mut b,digest)}
+        return envelope(0x8f,r.id,b.view_of())
+    }
+    string(mut b,if mode=="wrong-digest" {"changed"} else {digest.clone()})
+    b.push_u64_le(if mode=="mismatch" {generation+1} else {generation})
+    b.push_u32_le(0)
+    b.push_u32_le(r.frames.len().to_u32())
+    b.push_u32_le(r.frames.len().to_u32())
+    for f in r.frames {
+        b.push_u32_le(if mode=="wrong-frame" {3u32} else {f})
+        let path=if mode=="missing" {"$root\\missing.exr"} else {"$root\\g${version}f$f.exr"}
+        string(mut b,path)
+        b.push(0)
+    }
+    envelope(0x9a,if mode=="wrong-id" {r.id ^ 1u32} else {r.id},b.view_of())
+}

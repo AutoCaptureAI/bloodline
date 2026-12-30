@@ -1,0 +1,170 @@
+namespace studio
+
+// This fixture measures decoded pixels before splitting the source. The
+// expected edit below does not call any grouping or placement helper.
+priv fn group_slide_pixels(mut s:Studio,mut sh:ui.Window,reference:Vec<str>,route:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let records:Vec<u64>=[20u64,21,36,37,52,53,64,29]
+    if reference.len()!=records.len() {return false}
+    for i in 0..records.len() {
+        if !proof_step(mut s,mut sh,"media-scrub",records[i]) ||
+            s.media.frame!=records[i] || s.media.seen!=records[i] ||
+            std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=reference[i] {
+            std.sys.Stdio.eprintln("Mismatch · $route record f${records[i]}")
+            return false
+        }
+    }
+    std.sys.Stdio.eprintln("PASS · $route · 8 original source hashes matched at ${std.json.encode(records)}")
+    true
+}
+
+// Exercise the same validation on damaged local state. Stop before dispatch
+// if a broken group could degrade into an ordinary one-shot edit.
+priv fn group_slide_refusals(mut s:Studio,ids:Vec<str>) -> bool needs {std.sys.Fs,std.sys.Stdio} {
+    let seq=s.media.seq
+    let snapshot=std.json.encode(s.media.cut)
+    let context=cut_context(s.media)
+    if !context.contains("\"group_size\":2") || context.contains(ids[0]) || context.contains(ids[1]) ||
+        context.contains("Skyline.mov") {return false}
+    let request=r#"{"op":"slide","frame":24,"layer":0,"value":5,"message":""}"#
+    if cut_parse(request.replace("\"op\"","\"slip_ids\":[\"B\",\"C\"],\"op\"")).is_some() ||
+        cut_parse(request.replace("\"op\"","\"group_slide\":true,\"op\"")).is_some() {return false}
+    for d in [ -15i64,15] {
+        if cut_warning(s.media,CutProposal {op:"slide",frame:24,value:d})!="" {return false}
+    }
+    let a=s.media.cut.clips[0].id.clone()
+    let b=ids[0]
+    let c=ids[1]
+    let d=s.media.cut.clips[3].id.clone()
+    let e=s.media.cut.clips[4].id.clone()
+    let bad:Vec<Vec<str>>=[[b.clone()],[b.clone(),b.clone()],[c.clone(),b.clone()],
+        [b.clone(),"missing"],[b.clone(),d.clone()],[c.clone(),d.clone()],[a,b.clone()],[b.clone(),c.clone(),d,e]]
+    for damaged in bad {
+        s.media.slip_ids=damaged.clone()
+        let p=CutProposal {op:"slide",frame:24,value:5}
+        if cut_warning(s.media,p)=="" || cut_apply(mut s,p)=="" || s.media.busy ||
+            s.media.seq!=seq || s.media.queued.is_some() || std.json.encode(s.media.cut)!=snapshot {return false}
+    }
+    s.media.slip_ids=ids.clone()
+    std.sys.Stdio.eprintln("PASS · 8 invalid groups rejected · ±15f available · private IDs excluded · 2 forged fields rejected")
+    true
+}
+
+priv fn group_slide_review(mut s:Studio,mut sh:ui.Window,group:Vec<str>,original:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !select_command(mut s,mut sh,"Group 2 clips",true) || s.media.slip_ids!=group {return false}
+    let rev=s.media.cut.revision
+    let seq=s.media.seq
+    command_draft(mut s,"Slide +5")
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        s.media.director.error || s.media.slip_view.valid || !direction_matches(s) ||
+        s.media_job.slip_ids!=group || s.media.seq!=seq || s.media.cut.revision!=rev ||
+        std.json.encode(s.media.cut.clips)!=original {return false}
+    let .Some(p)=s.media_job.proposal else {return false}
+    std.sys.Stdio.eprintln("Reviewed without a worker edit · ${s.media.director.description}")
+    p.op=="slide" && p.layer==0 && p.frame==24 && p.value==5
+}
+
+pub fn group_slide_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Slide group",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 3}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 4}
+    let mouse=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve("exports/Clock media/Skyline.mov") ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=96 || s.media.cut.audio ||
+        s.media.cut.rate!=24*s.media.cut.scale || s.media.cut.clips.len()!=1 {return 5}
+    let reference:Vec<str>=[]
+    for source in [20u64,16,31,32,47,53,64,24] {
+        if !proof_step(mut s,mut sh,"media-scrub",source) || s.media.frame!=source {return 6}
+        let hash=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if reference.contains(hash) {return 7}
+        reference.push(move hash)
+    }
+    for f in [16u64,32,48,64] {
+        if !proof_step(mut s,mut sh,"media-scrub",f) || !proof_step(mut s,mut sh,"media-split") {return 8}
+    }
+    if !proof_step(mut s,mut sh,"media-scrub",24) || s.media.cut.clips.len()!=5 ||
+        s.media.cut.starts!=[0u64,16,32,48,64] || s.media.cut.offsets!=[0u64,16,32,48,64] {return 9}
+    let before=std.json.encode(s.media.cut.clips)
+    let ids:Vec<str>=[s.media.cut.clips[1].id.clone(),s.media.cut.clips[2].id.clone()]
+    let after=s.media.cut.clips.clone()
+    after[0].frames=21
+    after[1].at=21
+    after[2].at=37
+    after[3].at=53
+    after[3].offset=53
+    after[3].frames=11
+    let expected=std.json.encode(after)
+    let rev=s.media.cut.revision
+    if !s.media.precision {media_action(mut s,mut sh,"media-precision",0)}
+    if s.media.preview_trims {media_action(mut s,mut sh,"media-precision-preview",0)}
+    media_action(mut s,mut sh,"media-precision-step",0)
+    media_action(mut s,mut sh,"media-group-more",0)
+    if s.media.step!=5 || s.media.slip_ids!=ids {return 10}
+    if !group_slide_refusals(mut s,ids) {return 29}
+    let initial=s.media.seq
+    for d in [ -16i64,16] {
+        let problem=cut_apply(mut s,CutProposal {op:"slide",value:d,frame:24})
+        if problem.is_empty() || s.media.busy || s.media.queued.is_some() || s.media.seq!=initial ||
+            s.media.cut.revision!=rev || std.json.encode(s.media.cut.clips)!=before {return 11}
+        std.sys.Stdio.eprintln("Rejected $d frames without a write · $problem")
+    }
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/group-slide-manual.png") {return 12}
+    if !proof_step(mut s,mut sh,"media-precision-slide",1) || s.media.frame!=29 ||
+        s.media.frames!=96 || s.media.cut.revision==rev || !s.media.slip_ids.is_empty() ||
+        std.json.encode(s.media.cut.clips)!=expected {return 13}
+    if !group_slide_pixels(mut s,mut sh,reference,"manual") {return 14}
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=before ||
+        !proof_step(mut s,mut sh,"media-scrub",24) {return 15}
+
+    // Authorization covers the exact ordered selection. Changing it under
+    // an open proposal must invalidate Apply even at the same frame and cut.
+    let old=s.media.cut.revision
+    if !group_slide_review(mut s,mut sh,ids,before) {return 16}
+    let seq=s.media.seq
+    media_action(mut s,mut sh,"media-group-more",0)
+    if s.media.slip_ids.len()!=3 || direction_matches(s) || s.media.frame!=24 {return 17}
+    if !proof_step(mut s,mut sh,"media-director-apply") || !s.media.director.error ||
+        s.media.director.review || s.media.seq!=seq || s.media.cut.revision!=old ||
+        std.json.encode(s.media.cut.clips)!=before {return 18}
+    std.sys.Stdio.eprintln("PASS · stale two-shot review refused after adding a third shot at the same cursor")
+    media_action(mut s,mut sh,"media-group-clear",0)
+    if !s.media.slip_ids.is_empty() || !group_slide_review(mut s,mut sh,ids,before) {return 19}
+    mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/group-slide.png") {return 20}
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error ||
+        s.media.director.pending || s.media.director.review || s.media.cut.revision==old ||
+        s.media.frame!=29 || s.media.frames!=96 || !s.media.slip_ids.is_empty() ||
+        std.json.encode(s.media.cut.clips)!=expected {return 21}
+    if !group_slide_pixels(mut s,mut sh,reference,"Local") {return 22}
+    if !select_command(mut s,mut sh,"Undo",true) || std.json.encode(s.media.cut.clips)!=before ||
+        !select_command(mut s,mut sh,"Redo",true) || std.json.encode(s.media.cut.clips)!=expected {return 23}
+    if !proof_step(mut s,mut sh,"media-scrub",29) || !select_command(mut s,mut sh,"Save cut",true) ||
+        !s.media.saved.ends_with(".json") || !put_local(".runtime/group-slide-cut",s.media.saved) {return 24}
+    let raw=read_local(s.media.saved)
+    if !raw.contains("Clock media/Skyline.mov") || raw.contains("/Users/") ||
+        raw.contains("slip_ids") || raw.contains("group_slide") {return 25}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frame!=29 || !s.media.cut.undo ||
+        s.media.frames!=96 || std.json.encode(s.media.cut.clips)!=expected ||
+        !group_slide_pixels(mut s,mut sh,reference,"reopen") {return 26}
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") ||
+        !put_local(".runtime/group-slide-movie",s.media.saved) {return 27}
+    if !select_command(mut s,mut sh,"Undo",true) || std.json.encode(s.media.cut.clips)!=before ||
+        !select_command(mut s,mut sh,"Redo",true) || std.json.encode(s.media.cut.clips)!=expected {return 28}
+    std.sys.Stdio.eprintln("PASS · starts [0,21,37,53,64] · offsets [0,16,32,53,64] · 96 frames · cursor f29")
+    std.sys.Stdio.eprintln("PASS · reopened Local ProRes · ${read_local(".runtime/group-slide-movie")} · one saved undo and redo")
+    0
+}

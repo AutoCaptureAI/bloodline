@@ -1,0 +1,195 @@
+namespace studio
+
+priv fn pages_fixture(n:u64) -> Studio {
+    let s=Studio {project:initial(),show_media:true,media:multicam_fixture()}
+    for i in 3..n {
+        s.media.cut.cameras.push("/take-${i+1}.mov")
+        s.media.cut.camera_offsets.push(-i.to_i64())
+    }
+    s.media.multicam=angle_seed(s.media)
+    for i in 0..s.media.multicam.angles.len() {
+        s.media.multicam.angles[i].duration=200
+        camera_test_frame(mut s.media,i)
+    }
+    move s
+}
+
+priv fn page_hit(m:Mouse,action:str,arg:u64) -> bool {
+    for cell in m.cells {if cell.action==action && cell.arg==arg {return true}}
+    false
+}
+
+test "the full first page can add a fifth take and the second page uses absolute camera IDs" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(4)
+        let m=Mouse {}
+        let r=rr(0.0,0.0,1280.0,720.0)
+        draw_multicam(s,mut sh,mut m,r)
+        assert page_hit(m,"media-cam-browse",4) && page_hit(m,"media-cam-page",1)
+        multicam_action(mut s,mut sh,"media-cam-page",1)
+        assert angle_request(s.media).paths.is_empty()
+        multicam_action(mut s,mut sh,"media-cam-page",0)
+        multicam_action(mut s,mut sh,"media-cam-browse",4)
+        assert s.media.browse && s.media.browse_value==4
+        s.media.browse=false
+        multicam_add(mut s,"/five.mov",4)
+        assert s.media.multicam.page==1 && angle_count(s.media.multicam)==1
+        assert angle_request(s.media).paths==["/five.mov"]
+        multicam_add(mut s,"/FIVE.mov",5)
+        assert s.media.multicam.angles.len()==5
+        m.cells.clear()
+        draw_multicam(s,mut sh,mut m,r)
+        assert page_hit(m,"media-cam-browse",5) && page_hit(m,"media-cam-cut",4)
+        assert !page_hit(m,"media-cam-cut",0) && page_hit(m,"media-cam-early",4)
+        for i in 5..9u64 {multicam_add(mut s,"/extra-$i.mov",i)}
+        assert s.media.multicam.angles.len()==8
+        multicam_action(mut s,mut sh,"media-cam-browse",8)
+        assert !s.media.browse
+        m.cells.clear()
+        draw_multicam(s,mut sh,mut m,r)
+        assert page_hit(m,"media-cam-cut",7) && !page_hit(m,"media-cam-browse",8)
+    }
+}
+
+test "angle eight and an unknown program have different identities and offset clocks" {
+    let s=pages_fixture(9)
+    assert s.media.multicam.angles.len()==8
+    assert angle_request(s.media).frames==[13u64,8u64,10u64,7u64]
+    angle_page(mut s.media.multicam,1)
+    assert angle_request(s.media).frames==[6u64,5u64,4u64,3u64]
+    assert angle_job(s.media,7).is_none() && angle_job(s.media,1).is_none()
+    angle_sync(mut s.media,1,"media-cam-early")
+    assert angle_source(s.media,1)==8
+    s.media.multicam.angles[7].ready=true
+    let .Some(job)=angle_job(s.media,7) else {assert false;return}
+    assert job.path=="/take-8.mov" && job.value==3 && job.bank==camera_bank_wire(s.media)
+    s.media.cut.clips[0].path="/take-8.mov"
+    assert angle_program(s.media)==7
+    s.media.cut.clips[0].path="/unknown.mov"
+    assert angle_program(s.media)==8
+}
+
+test "a page switch while recording preserves decisions and maps keys to visible cameras" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(8)
+        let m=Mouse {}
+        let ev=ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:50,b:0,mods:0,t_ns:1}
+        s.media.playing=true
+        key_event(mut s,mut sh,mut m,ev)
+        assert camera_recording(s.media) && live_camera(s.media)==1
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:93,..ev})
+        assert s.media.multicam.page==1 && s.media.playing && live_camera(s.media)==1
+        s.media.frame=12
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:49,..ev})
+        assert live_camera(s.media)==1
+        camera_test_frame(mut s.media,4)
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:49,..ev})
+        assert live_camera(s.media)==4
+        s.media.frame=16
+        camera_test_frame(mut s.media,7)
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:52,..ev})
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:91,..ev})
+        assert s.media.multicam.page==0 && live_camera(s.media)==7 && s.media.playing
+        let .Some(job)=live_job(s.media) else {assert false;return}
+        assert job.op=="switches" && job.bank==camera_bank_wire(s.media)
+        let cuts=std.json.decode<Vec<CameraDecision>>(job.path)?
+        assert cuts.len()==3 && cuts[1].value==8 && cuts[2].value==9
+        assert cuts[2].path=="/take-8.mov" && s.media.cut.clips[0].audio && !s.media.busy
+    }
+}
+
+test "obsolete decoder responses cannot overwrite another page or a new sync" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        for stale in ["flip","back","revision","sync","session","seq","token","current"] {
+            let s=pages_fixture(5)
+            angle_page(mut s.media.multicam,1)
+            s.media.multicam.seq=6
+            s.media.multicam.token=2
+            s.media.multicam.pending=true
+            s.media.multicam.sent_page=1
+            s.media.multicam.sent_frame=10
+            s.media.multicam.sent_revision=7
+            s.media.multicam.sent_version=s.media.multicam.version
+            let root=angle_root(s.media.multicam)
+            if stale=="flip" || stale=="back" {angle_page(mut s.media.multicam,0)}
+            if stale=="back" {angle_page(mut s.media.multicam,1)}
+            if stale=="revision" {s.media.cut.revision+=1}
+            if stale=="sync" {angle_sync(mut s.media,4,"media-cam-late")}
+            if stale=="session" {s.media.id+=1}
+            if stale=="seq" {s.media.multicam.seq+=1}
+            if stale=="token" {s.media.multicam.token+=1}
+            let reply=AngleReply {seq:6,errors:["offline"],durations:[112u64]}
+            assert angle_receive(mut s.media,mut sh,root,reply)
+            assert s.media.multicam.pending==(stale=="session" || stale=="seq" || stale=="token")
+            assert s.media.multicam.angles[0].duration==200 && s.media.multicam.angles[0].fault==""
+            assert (s.media.multicam.angles[4].duration==112)==(stale=="current")
+            assert (s.media.multicam.angles[4].fault=="offline")== (stale=="current")
+        }
+    }
+}
+
+test "camera replacement invalidates only the changed tile and discards its old decoder reply" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(8)
+        multicam_action(mut s,mut sh,"media-cam-page",1)
+        for i in 4..8u64 {s.media.multicam.angles[i].ready=true}
+        s.media.multicam.seq=9
+        s.media.multicam.pending=true
+        s.media.multicam.sent_frame=10
+        s.media.multicam.sent_version=s.media.multicam.version
+        s.media.multicam.sent_revision=7
+        s.media.multicam.sent_page=1
+        let root=angle_root(s.media.multicam)
+        let original=camera_bank_wire(s.media)
+        multicam_add(mut s,"/other.mov",0)
+        multicam_add(mut s,"/TAKE-7.mov",5)
+        assert camera_bank_wire(s.media)==original && s.media.multicam.angles[5].ready
+        multicam_action(mut s,mut sh,"media-cam-browse",5)
+        assert s.media.browse && s.media.browse_value==5
+        s.media.browse=false
+        multicam_add(mut s,"/other.mov",5)
+        assert s.media.multicam.angles.len()==8 && s.media.multicam.page==1
+        assert camera_bank_wire(s.media)!=original && angle_request(s.media).paths[1]=="/other.mov"
+        assert angle_source(s.media,5)==10 && angle_job(s.media,5).is_none()
+        assert s.media.multicam.angles[4].ready && angle_job(s.media,4).is_some()
+        let reply=AngleReply {seq:9,durations:[1,2,3,4],errors:["old","old","old","old"]}
+        assert angle_receive(mut s.media,mut sh,root,reply) && !s.media.multicam.pending
+        assert s.media.multicam.angles[5].duration==0 && s.media.multicam.angles[5].fault==""
+        assert s.media.multicam.angles[6].duration==200 && angle_source(s.media,6)==4
+        s.media.playing=true
+        camera_take(mut s.media,6)
+        multicam_add(mut s,"/ignored.mov",6)
+        assert camera_recording(s.media) && s.media.multicam.angles[6].path=="/take-7.mov"
+    }
+}
+
+test "page and offsets survive frame navigation, repeated choices and reopening the same session" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=pages_fixture(6)
+        media_action(mut s,mut sh,"media-cam-page",1)
+        media_action(mut s,mut sh,"media-cam-early",4)
+        let version=s.media.multicam.version
+        let bank=camera_bank_wire(s.media)
+        media_action(mut s,mut sh,"media-cam-page",1)
+        media_action(mut s,mut sh,"media-cam-page",2)
+        assert s.media.multicam.version==version
+        media_action(mut s,mut sh,"media-next",0)
+        assert s.media.frame==11 && s.media.multicam.page==1 && angle_source(s.media,4)==6
+        media_action(mut s,mut sh,"media-cam-close",0)
+        media_action(mut s,mut sh,"media-cam-open",0)
+        assert s.media.multicam.page==1 && s.media.multicam.version==version+1
+        assert angle_request(s.media).frames==[6u64,6u64]
+        media_action(mut s,mut sh,"media-cam-page",0)
+        media_action(mut s,mut sh,"media-cam-page",1)
+        assert s.media.multicam.version==version+3 && camera_bank_wire(s.media)==bank
+        s.media.id+=1
+        media_action(mut s,mut sh,"media-cam-open",0)
+        assert s.media.multicam.page==0 && s.media.multicam.session==s.media.id
+        assert angle_source(s.media,4)==7
+    }
+}

@@ -1,0 +1,175 @@
+namespace mediakit
+
+@derive(Copy)
+priv struct MixLength {samples:u64,wav:u64}
+
+// The engine rounds the project boundary to the nearest sample (ties to
+// even), then pads to the ceiling for reimport. Split before multiplying.
+// The pinned host fingerprints a whole WAV in RAM. Bound it to 30 minutes.
+priv fn mix_length(cut:MediaCut) -> MixLength fails {std.sys.IoError} {
+    if cut.frames==0 || cut.frames>1_000_000_000 || cut.rate==0 || cut.rate>1_000_000_000 ||
+        cut.scale==0 || cut.scale>1_000_000_000 {
+        fail std.sys.io(.Invalid,"Invalid audio duration or timebase")
+    }
+    let ticks=cut.frames*cut.scale
+    if ticks>1800*cut.rate {fail std.sys.io(.Invalid,"WAV mix export supports cuts up to 30 minutes")}
+    let rem=ticks%cut.rate*48000
+    let base=ticks/cut.rate*48000+rem/cut.rate
+    let fraction=rem%cut.rate
+    let up=fraction*2>cut.rate || (fraction*2==cut.rate && base%2!=0)
+    let samples=if up {base+1} else {base}
+    if samples<19200 {fail std.sys.io(.Invalid,"WAV mix needs at least 400 ms of audio")}
+    MixLength {samples,wav:if fraction==0 {base} else {base+1}}
+}
+
+// Require the exact format and payload size before reading sample data.
+// Accept classic PCM and the stereo WAVE_FORMAT_EXTENSIBLE PCM subtype.
+priv fn mix_header(data:[u8],total:u64,wav:u64) -> bool {
+    if data.len()<44 || total<data.len() || std.bytes.load_u32_le(data,0)!=0x46464952 ||
+        std.bytes.load_u32_le(data,4).to_u64()+8!=total || std.bytes.load_u32_le(data,8)!=0x45564157 {return false}
+    let pos=12u64
+    let format=false
+    while pos+8<=data.len() {
+        let tag=std.bytes.load_u32_le(data,pos)
+        let size=std.bytes.load_u32_le(data,pos+4).to_u64()
+        pos+=8
+        if tag==0x61746164 {return format && size>0 && size%6==0 && size/6==wav && pos+size==total}
+        if pos+size>data.len() {return false}
+        if tag==0x20746D66 {
+            if format || size<16 || std.bytes.load_u16_le(data,pos+2)!=2 ||
+                std.bytes.load_u32_le(data,pos+4)!=48000 || std.bytes.load_u32_le(data,pos+8)!=288000 ||
+                std.bytes.load_u16_le(data,pos+12)!=6 || std.bytes.load_u16_le(data,pos+14)!=24 {return false}
+            let code=std.bytes.load_u16_le(data,pos)
+            format=(code==1 && size==16) || (code==65534 && size==40 &&
+                std.bytes.load_u16_le(data,pos+16)==22 && std.bytes.load_u16_le(data,pos+18)==24 &&
+                std.bytes.load_u32_le(data,pos+20)==3 && std.bytes.load_u32_le(data,pos+24)==1 &&
+                std.bytes.load_u32_le(data,pos+28)==0x00100000 && std.bytes.load_u32_le(data,pos+32)==0xAA000080 &&
+                std.bytes.load_u32_le(data,pos+36)==0x719B3800)
+            if !format {return false}
+        }
+        pos+=size+size%2
+    }
+    false
+}
+
+priv fn verify_mix(path:str,length:MixLength,expected:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    let st=std.sys.Fs.stat_fd(fd)?
+    let size=length.wav*6
+    if st.kind!=.File || st.len<size+44 || st.len>size+65536 {
+        fail std.sys.io(.Invalid,"Unexpected WAV size")
+    }
+    let hash=std.crypto.Sha256.new()
+    let offset=0u64
+    while offset<st.len {
+        let chunk=std.bytes.Bytes.new()
+        let take=std.num.min(65536,st.len-offset)
+        if std.sys.Fs.read_at(fd,offset,take,mut chunk)?!=take {fail std.sys.io(.Invalid,"Incomplete WAV read")}
+        let data=chunk.view_of()
+        if offset==0 && !mix_header(data,st.len,length.wav) {
+            fail std.sys.io(.Invalid,"Expected stereo 48 kHz 24-bit PCM WAV")
+        }
+        std.crypto.Sha256.update(mut hash,data)
+        offset+=take
+    }
+    if length.wav!=length.samples {
+        let tail=std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd,st.len-6,6,mut tail)?!=6 || !std.bytes.eq(tail.view_of(),b"\0\0\0\0\0\0") {
+            fail std.sys.io(.Invalid,"Invalid fractional-frame WAV padding")
+        }
+    }
+    if std.enc.hex_32(std.crypto.Sha256.finish(mut hash))!=expected ||
+        std.sys.Fs.stat_fd(fd)?!=st || std.sys.Fs.lstat(path)?!=st {
+        fail std.sys.io(.Invalid,"The WAV changed during verification")
+    }
+}
+
+@derive(Copy)
+priv struct MixMeter {level:f64,peak:f64}
+
+priv fn mix_meter(report:str,v:Version,length:MixLength) -> MixMeter fails {std.sys.IoError,std.json.Bad} {
+    let doc=std.json.Cursor.new(report)
+    let range=doc.field("range")?.decode<Vec<u64>>()?
+    if !doc.field("ok")?.as_bool()? || doc.field("revision")?.as_str()?!=v.hash ||
+        doc.field("stage")?.as_str()?!="pre_encode" || range.len()!=2 || range[0]!=0 || range[1]!=v.info.frames ||
+        doc.field("samples")?.as_u64()?!=length.samples || doc.field("ceiling_dbtp")?.as_f64()?!=0.0 {
+        fail std.sys.io(.Invalid,"Unexpected mix revision or range")
+    }
+    if doc.field("status")?.as_str()?!="ok" {
+        fail std.sys.io(.Invalid,"WAV mix needs measurable audio. Check clip levels, mutes and duration.")
+    }
+    let level=doc.field("integrated_lufs")?.as_f64()?
+    let peak=doc.field("true_peak_dbtp")?.as_f64()?
+    if !std.f64.is_finite(level) || !std.f64.is_finite(peak) || peak>0.0 {
+        fail std.sys.io(.Invalid,"Check mix levels and lower peaks to 0 dBTP or below")
+    }
+    MixMeter {level,peak}
+}
+
+priv fn mix_receipt(report:str,v:Version,length:MixLength,input:MixMeter,wav:str) -> str
+    fails {std.sys.IoError,std.json.Bad} {
+    let output=mix_meter(report,v,length)?
+    let doc=std.json.Cursor.new(report)
+    let guard=doc.field("ops")?.index(0)?
+    if guard.field("op")?.as_str()?!="guard" || guard.field("revision")?.as_str()?!=v.hash ||
+        doc.field("wav_samples")?.as_u64()?!=length.wav || doc.field("master_out")?.as_str()?!=wav {
+        fail std.sys.io(.Invalid,"Unexpected WAV receipt")
+    }
+    if doc.field("target_lufs")?.as_f64()?!=input.level || doc.field("input_lufs")?.as_f64()?!=input.level ||
+        doc.field("input_dbtp")?.as_f64()?!=input.peak || doc.field("gain_db")?.as_f64()?!=0.0 ||
+        !std.bytes.eq(doc.field("limiter_db")?.raw()?,b"null") || std.f64.abs(output.level-input.level)>0.05 {
+        fail std.sys.io(.Invalid,"The host would change mix levels. Check peaks and clip gains.")
+    }
+    doc.field("sha256")?.as_str()?
+}
+
+// Extend the host's per-master input check across the separate measuring
+// pass. A different recording can have the same loudness and peak.
+priv fn mix_sources(cut:MediaCut) -> Vec<std.sys.Stat> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let seen=Set.new<str>()
+    let stamps:Vec<std.sys.Stat>=[]
+    for clip in cut.clips {
+        if !clip.audio || !seen.insert(clip.path.clone()) {continue}
+        let st=std.sys.Fs.stat(clip.path)?
+        if st.kind!=.File {fail std.sys.io(.Invalid,"Expected a local audio source")}
+        stamps.push(st)
+    }
+    move stamps
+}
+
+// Loudness does not have --base. Guard the private snapshot with a dry run,
+// verify both receipts against the same revision and discard replacement ops.
+priv fn write_mix(rt:Runtime,v:Version,dest:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    if v.rev==0 || v.info.revision!=v.rev || v.hash.is_empty() || (std.path.parent(dest) ?? "")!=rt.dir ||
+        !dest.ends_with(".wav") {fail std.sys.io(.Invalid,"Expected a current Media cut and private WAV output")}
+    let length=mix_length(v.info)?
+    let original=project(rt,v.rev)
+    let data=std.sys.Fs.read_regular_bounded_nofollow(original,16_777_216)?
+    let sources=mix_sources(v.info)?
+    let temp=std.r#test.TempDir.new_in(rt.dir,"mix")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let source=temp.join("cut.json")?
+    let wav=temp.join("mix.wav")?
+    std.sys.Fs.write_atomic(source,data.view_of())?
+    let ops="[{\"op\":\"guard\",\"revision\":${std.json.encode(v.hash)}}]"
+    let check=invoke(rt,["apply",source.clone(),"--base",v.hash.clone(),"--ops",ops,"--dry-run","--compact"])?
+    let reply=std.json.Cursor.new(check)
+    if !reply.field("ok")?.as_bool()? || !reply.field("dry_run")?.as_bool()? || reply.field("base")?.as_str()?!=v.hash ||
+        reply.field("revision")?.as_str()?!=v.hash || reply.field("frames")?.as_u64()?!=v.info.frames {
+        fail std.sys.io(.Invalid,"The mix revision changed. Reopen the cut.")
+    }
+    let report=invoke(rt,["loudness",source.clone(),"--ceiling","0"])?
+    let input=mix_meter(report,v,length)?
+    if input.level< -70.0 || input.level> -5.0 {
+        fail std.sys.io(.Invalid,"WAV mix needs a level between -70 and -5 LUFS")
+    }
+    let master=invoke(rt,["loudness",source,"--ceiling","0","--target",std.json.encode(input.level),"--master-out",wav.clone()])?
+    let digest=mix_receipt(master,v,length,input,wav)?
+    verify_mix(wav,length,digest)?
+    let after=std.sys.Fs.read_regular_bounded_nofollow(original,16_777_216)?
+    if !std.bytes.eq(data.view_of(),after.view_of()) {fail std.sys.io(.Invalid,"The cut changed during mix export")}
+    if mix_sources(v.info)?!=sources {fail std.sys.io(.Invalid,"An audio source changed during mix export")}
+    publish_result(wav,dest)?
+}

@@ -1,0 +1,137 @@
+namespace mediakit
+
+// Keep both reels tiny. Repeating Bloodshot's 72-frame clock gives enough
+// frames on A to straddle a minute without a high-resolution render.
+priv fn edl_real_reel(rt:Runtime,label:str,count:u64,offset:u64,rate:u64)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let parts:Vec<str>=[]
+    let clock=std.json.encode(std.sys.Fs.resolve("Reference.mov")?)
+    let span=if rate==60000 {174u64} else {87u64}
+    for i in 0..count {
+        parts.push("{\"id\":\"take$i\",\"track\":0,\"src\":\"src1\",\"at\":${span*i},\"in\":$offset,\"duration\":$span}")
+    }
+    let input="{\"version\":1,\"size\":[64,36],\"rate\":\"${rate}/1001\",\"media\":{\"src1\":$clock},"
+    input.push("\"clips\":[${std.text.join(parts,",")}]}")
+    let path=std.sys.Fs.resolve("reels/$label.json")?
+    let movie=std.sys.Fs.resolve("reels/$label.mp4")?
+    std.sys.Fs.write_atomic(path,input)?
+    let _=invoke(rt,["render",path,"-o",movie])?
+}
+
+// Compare both *decoded* streams independently of container metadata.
+priv fn edl_decoded(movie:str) -> str needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-v","error","-xerror","-nostdin","-threads","1","-i",movie.clone(),
+        "-map","0:v:0","-map","0:a:0","-c:v","rawvideo","-threads","1","-c:a","pcm_s16le",
+        "-f","streamhash","-hash","sha256","-"]
+    cmd.timeout_ns=30_000_000_000
+    let result=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"DF decode failed · ${output.stderr}")
+        _=>?
+    }
+    result.stdout.trim()
+}
+
+test "Native drop-frame EDL rejects conflicting reels and skipped labels then conforms A B A" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_EDL_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("edl-media.")
+        assert (std.path.parent(root) ?? "")==std.path.join(std.sys.Env.var("BL_PRIVATE") ?? "","tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        assert std.sys.Fs.lstat("Reference.mov")?.kind==.File
+        for path in [".runtime","exports","reels"] {assert !std.sys.Fs.exists(path)?}
+        for path in [".runtime",".runtime/media-826","exports","reels"] {std.sys.Fs.create_dir(path)?}
+        let rt=runtime(826)?
+        let rate=number(std.sys.Env.var("BLOODLINE_EDL_NUMERATOR") ?? "30000")
+        assert rate==30000 || rate==60000
+        let fast=rate==60000
+        edl_real_reel(rt,"Take A",21,0,rate)?
+        edl_real_reel(rt,"Take B",1,2,rate)?
+        let body=r#"{"version":1,"size":[64,36],"rate":"30000/1001","media":{"src1":"Take A.mp4","other":"Take B.mp4"},"clips":[
+            {"id":"long_take","src":"src1","track":0,"at":0,"in":1,"duration":1799,"audio":true},
+            {"id":"insert_07","src":"other","track":0,"at":1799,"in":2,"duration":6,"audio":false},
+            {"id":"return_03","src":"src1","track":0,"at":1805,"in":1799,"duration":14,"audio":true}
+        ]}"#
+        if fast {body=body.replace("30000/1001","60000/1001").replace("1799","3599").replace("1805","3605")}
+        std.sys.Fs.write_atomic("reels/df.json",body)?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("reels/df.json")?)?
+        let initial=Cut{}
+        change(rt,mut initial,Job{seq:1,op:"open"},false)?
+        let out=export_cut(rt,initial,Job{seq:2,op:"edl",revision:1},false)?
+        let text=portable_read(out)?
+        assert text.starts_with("TITLE: BLOODLINE\r\nFCM: DROP FRAME\r\n")
+        if fast {
+            assert text.contains("001  R0000001 AA/V  C        00:00:00;01 00:01:00;04 00:00:00;00 00:00:59;59")
+            assert text.contains("002  R0000002 V     C        00:00:00;02 00:00:00;08 00:00:59;59 00:01:00;09")
+            assert text.contains("003  R0000001 AA/V  C        00:00:59;59 00:01:00;17 00:01:00;09 00:01:00;23")
+        } else {
+            assert text.contains("001  R0000001 AA/V  C        00:00:00;01 00:01:00;02 00:00:00;00 00:00:59;29")
+            assert text.contains("002  R0000002 V     C        00:00:00;02 00:00:00;08 00:00:59;29 00:01:00;07")
+            assert text.contains("003  R0000001 AA/V  C        00:00:59;29 00:01:00;15 00:01:00;07 00:01:00;21")
+        }
+        assert !text.contains(root)
+        let folder=std.sys.Fs.resolve("reels")?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(out)?)?
+        let restored=Cut{}
+        change(rt,mut restored,Job{seq:3,op:"open",path:folder.clone()},false)?
+        assert restored.current.info.frames==rate*60/1000+19 && restored.current.info.rate==rate && restored.current.info.scale==1001
+        assert std.json.encode(initial.current.info.clips)==std.json.encode(restored.current.info.clips)
+        let second=export_cut(rt,restored,Job{seq:4,op:"edl",revision:3},false)?
+        assert portable_read(second)?==text
+        let first_movie=export_cut(rt,initial,Job{seq:5,op:"export",revision:1},false)?
+        let conformed=export_cut(rt,restored,Job{seq:6,op:"export",revision:3},false)?
+        assert std.sys.Fs.lstat(first_movie)?.len>0 && std.sys.Fs.lstat(conformed)?.len>0
+        let decoded=edl_decoded(first_movie)?
+        assert decoded.contains("0,v,SHA256=") && decoded.contains("1,a,SHA256=")
+        assert edl_decoded(conformed)?==decoded
+        let saved=export_cut(rt,restored,Job{seq:7,op:"save",revision:3},false)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+        let reopened=Cut{}
+        change(rt,mut reopened,Job{seq:8,op:"open"},false)?
+        assert restored.current.hash==reopened.current.hash && edl_export(reopened.current.info)?==text
+        assert reopened.current.info.clips[0].id=="long_take"
+        assert reopened.current.info.clips[1].id=="insert_07"
+        assert reopened.current.info.clips[2].id=="return_03"
+
+        // A second real reel with the same basename is ambiguous even if
+        // the two source paths are different and both pass preflight.
+        std.sys.Fs.create_dir("reels/other")?
+        let _=std.sys.Fs.copy_file("reels/Take B.mp4","reels/other/Take A.mp4")?
+        std.sys.Fs.write_atomic("reels/conflict.json",body.replace("Take B.mp4","other/Take A.mp4"))?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("reels/conflict.json")?)?
+        let duplicate=Cut{}
+        change(rt,mut duplicate,Job{seq:9,op:"open"},false)?
+        let conflict:Option<str>=try export_cut(rt,duplicate,Job{seq:10,op:"edl",revision:9},false)
+        assert conflict.is_none() && !std.sys.Fs.exists("exports/media-826-10.edl")?
+
+        let _=std.sys.Fs.copy_file("Reference.mov","reels/Wrong.mov")?
+        let first=if fast {"00:01:00;04"} else {"00:01:00;02"}
+        let too_long=if fast {"00:00:02;51 00:00:02;57"} else {"00:00:02;23 00:00:02;29"}
+        let rev=11u64
+        for bad in [
+            text.replace("002  R0000002","002  R0000001")
+            text.replace("003  R0000001","003  R0000003")
+            text.replace(first,"00:01:00;01")
+            text.replace("insert_07","return_03")
+            text.replace("Take B.mp4","Take A.mp4")
+            text.replace("Take B.mp4","Wrong.mov")
+            text.replace("00:00:00;02 00:00:00;08",too_long)
+        ] {
+            assert bad!=text
+            let file=std.sys.Fs.resolve("reels/bad-$rev.edl")?
+            std.sys.Fs.write_atomic(file,bad)?
+            std.sys.Fs.write_atomic(source,file)?
+            let candidate=Cut{}
+            let invalid:Option<()>=try change(rt,mut candidate,Job{seq:rev,op:"open"},false)
+            assert invalid.is_none() && candidate.current.rev==0 && !std.sys.Fs.exists(project(rt,rev))?
+            rev+=1
+        }
+        assert portable_read(out)?==text && portable_read("reels/df.json")?==body
+        check_revision(rt,restored.current,project(rt,3))?
+    }
+}

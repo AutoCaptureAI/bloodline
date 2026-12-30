@@ -1,0 +1,94 @@
+namespace setup
+
+// The CPU and GPU share Bloodshot's density profile. Only the ray mask,
+// field lookup and value syntax need adapting for the WGSL batch.
+priv fn cold_gpu_field(metal:str) -> str fails {Problem} {
+    let d=host_section(metal,"    bool shell = f.hi.w==2;","// Integrate each light chord")?
+    host_change(mut d,"bool shell = f.hi.w==2;","let shell=f.hi.w==2.;")?
+    host_change(mut d,"float h = length(c.xyz), u = c.w;","var h=length(c.xyz); let u=c.w;")?
+    host_change(mut d,"float turb = f.medium.z, tear = f.medium.w;","let turb=f.medium.z; let tear=f.medium.w;")?
+    host_change(mut d,"float n = 0, fine = 0;","var n=0.; var fine=0.;")?
+    host_change(mut d,"float rc = max(r,fp), rs = max(outer,fp);","let rc=max(r,fp); let rs=max(outer,fp);")?
+    host_change(mut d,"(shell ? p-f.origin.xyz : p)","select(p,p-f.origin.xyz,shell)")?
+    host_change(mut d,"float sheath","var sheath")?
+    d=d.replace("float3 ","let ").replace("float ","let ").replace("plasma_noise(","noise(").replace(" return 0;"," {return 0.;}")
+    let body=r#"
+struct ColdRay {start:f32, end:f32, mask:u32,}
+fn coldClip(lo:vec3f,hi:vec3f,r:Ray,end:f32,pad:f32)->vec2f {
+    let d=select(r.d,vec3f(1.e-24),abs(r.d)<vec3f(1.e-24));
+    let a=(lo-r.o-pad)/d;
+    let b=(hi-r.o+pad)/d;
+    return vec2f(max(0.,peak(min(a,b))),min(end,-peak(-max(a,b))));
+}
+fn coldPad(lo:vec3f,hi:vec3f,r:Ray,pitch:f32,width:f32)->f32 {
+    let dist=length(max(abs(lo-r.o),abs(hi-r.o)));
+    return 1.5*(width+pitch*dist)/max(.05,1.-1.5*pitch);
+}
+fn coldRay(r:Ray,end:f32,pitch:f32,width:f32)->ColdRay {
+    var q=ColdRay(end,0.,0u);
+    if(cam.coldLow.w>1.) {
+        let pad=coldPad(cam.coldLow.xyz,cam.coldHigh.xyz,r,pitch,width);
+        let box=coldClip(cam.coldLow.xyz,cam.coldHigh.xyz,r,end,pad);
+        if(box.y<=box.x) {return q;}
+    }
+    for(var i=0u;i<u32(cam.coldLow.w);i++) {
+        let f=cam.fields[i];
+        var skirt=0.;
+        if(f.hi.w==1.) {skirt=coldPad(f.lo.xyz,f.hi.xyz,r,pitch,width);}
+        let chord=coldClip(f.lo.xyz,f.hi.xyz,r,end,skirt);
+        if(chord.y<=chord.x) {continue;}
+        q.mask|=1u<<i;
+        q.start=min(q.start,chord.x);
+        q.end=max(q.end,chord.y);
+    }
+    return q;
+}
+fn coldAxis(f:ColdField,t:f32)->vec3f {
+    return t*(f.axis.xyz+(1.-t)*f.bend.xyz);
+}
+fn coldCoord(f:ColdField,p:vec3f)->vec4f {
+    let v=p-f.origin.xyz;
+    let d=f.axis.xyz;
+    var t=dot(v,d)/dot(d,d);
+    if(f.hi.w==2.) {return vec4f(v-t*d,t);}
+    let b=f.bend.xyz;
+    if(any(b!=vec3f(0))) {
+        let m=.5*d+.25*b;
+        let n=d-m;
+        let u=.5*saturate(dot(v,m)/max(dot(m,m),1.e-12));
+        let w=.5+.5*saturate(dot(v-m,n)/max(dot(n,n),1.e-12));
+        let a0=v-coldAxis(f,u);
+        let a1=v-coldAxis(f,w);
+        t=select(w,u,dot(a0,a0)<dot(a1,a1));
+        for(var k=0u;k<3u;k++) {
+            let tangent=d+(1.-2.*t)*b;
+            let delta=v-coldAxis(f,t);
+            let h=dot(tangent,tangent)+2.*dot(delta,b);
+            if(h>1.e-12) {t=saturate(t+clamp(dot(delta,tangent)/h,-.25,.25));}
+        }
+    } else {t=saturate(t);}
+    return vec4f(v-coldAxis(f,t),t);
+}
+fn coldStep(q:ColdRay,p:vec3f,footprint:f32,limit:f32)->f32 {
+    var ds=limit;
+    for(var bits=q.mask;bits!=0u;bits&=bits-1u) {
+        let f=cam.fields[countTrailingZeros(bits)];
+        let gap=peak(max(f.lo.xyz-p,p-f.hi.xyz))-1.5*footprint;
+        if(gap>ds) {continue;}
+        if(gap>1.e-5) {ds=gap; continue;}
+        let c=coldCoord(f,p);
+        var h=length(c.xyz);
+        var radius=max(footprint,f.origin.w+.18*c.w*f.bend.w);
+        if(f.hi.w==2.) {
+            h=max(0.,abs(h-f.origin.w)-f.axis.w*(1.+5.*f.medium.w));
+            radius=f.axis.w;
+        }
+        ds=min(ds,max(gap,.4*max(radius,h)));
+    }
+    return ds;
+}
+fn coldDensity(f:ColdField,p:vec3f,c:vec4f,fp:f32,time:f32,detail:bool)->f32 {
+"#
+    body.push(d)
+    move body
+}

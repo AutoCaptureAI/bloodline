@@ -1,0 +1,98 @@
+namespace studio
+
+// All addresses are in the sequence clock. Source OUT is the final displayed
+// frame. Handle lengths always refer to the original edit, even on rejection.
+priv struct SlipPreview {
+    error:str=""
+    in_frame:u64=0
+    out_frame:u64=0
+    earlier:u64=0
+    later:u64=0
+    sound_in:u64=0
+    sound_out:u64=0
+    linked:bool=false
+    before:Option<u64>=.None
+    after:Option<u64>=.None
+}
+
+// Called only after checking the full clip against the source. Match the
+// worker's maximum source offset even on media longer than the timeline.
+priv fn slip_tail(c:MediaClip) -> u64 {
+    std.num.min(1_000_000_000,c.source_frames-c.frames)-c.offset
+}
+
+priv fn slip_preview(v:Media,p:CutProposal) -> SlipPreview {
+    if p.op!="slip" || p.frame>=v.frames || v.frames>1_000_000_000 || v.frames!=v.cut.frames ||
+        v.cut.revision==0 || !valid_edit_rate(v.cut) || v.links_stale {
+        return SlipPreview {error:"Select a frame in the current cut to preview a slip"}
+    }
+    if p.layer>1_000_000_000 || (p.layer!=0 && !v.layers.contains(p.layer)) {
+        return SlipPreview {error:"Select a layer in the current cut"}
+    }
+    let .Some(index)=cut_target(v,p) else {return SlipPreview {error:"Select a clip to slip"}}
+    let c=v.cut.clips[index]
+    if !alignment_range(v,c) || (!c.video && !c.audio) || (c.layer==0 && !c.video) {
+        return SlipPreview {error:"Refresh the clip to verify its source handles"}
+    }
+    let preview=SlipPreview {earlier:c.offset,later:slip_tail(c),in_frame:c.offset,out_frame:c.offset+c.frames-1}
+    let end=c.at+c.frames
+    let coupled=c.layer==0 && v.sync_layer!=0
+    if coupled && (v.sync_layer>1_000_000_000 || !v.layers.contains(v.sync_layer)) {
+        return SlipPreview {error:"Select a current audio link or turn it off"}
+    }
+    for i in 0..v.cut.clips.len() {
+        if i==index {continue}
+        let other=v.cut.clips[i]
+        if other.layer!=c.layer && (!coupled || other.layer!=v.sync_layer) {continue}
+        if other.at>=v.frames || other.frames==0 || other.frames>v.frames-other.at {
+            return SlipPreview {error:"Invalid clip boundaries. Reopen the cut."}
+        }
+        let stop=other.at+other.frames
+        if other.layer!=c.layer {
+            if other.at>=end || stop<=c.at {continue}
+            // A linked recorder may have a different source and offset.
+            // The worker needs a single audio-only clip with matching cuts.
+            if preview.linked || other.video || !other.audio || other.at!=c.at || stop!=end || other.id==c.id {
+                return SlipPreview {error:"Match the audio boundaries or turn off the audio link"}
+            }
+            if !alignment_range(v,other) {
+                return SlipPreview {error:"Refresh linked audio to verify its source handles"}
+            }
+            preview.linked=true
+            preview.sound_in=other.offset
+            preview.sound_out=other.offset+other.frames-1
+            preview.earlier=std.num.min(preview.earlier,other.offset)
+            preview.later=std.num.min(preview.later,slip_tail(other))
+            continue
+        }
+        if stop<c.at || other.at>end {continue}
+        if other.offset>1_000_000_000 || (other.source_frames!=0 &&
+            (other.offset>=other.source_frames || other.frames>other.source_frames-other.offset)) {
+            return SlipPreview {error:"Refresh the adjacent source frames"}
+        }
+        if stop==c.at && preview.before.is_none() {preview.before=.Some(other.offset+other.frames-1)}
+        else if other.at==end && preview.after.is_none() {preview.after=.Some(other.offset)}
+        else {return SlipPreview {error:"Resolve overlapping clips on the selected layer"}}
+    }
+    if coupled && !preview.linked {return SlipPreview {error:"The linked audio track has a gap here"}}
+
+    // Zero requests an inspection. Keep requested deltas exact and check
+    // both bounds before adding any signed value.
+    if p.value< -preview.earlier.to_i64() || p.value>preview.later.to_i64() {
+        let left=p.value<0
+        let audio=preview.linked && if left {preview.earlier<c.offset} else {preview.later<slip_tail(c)}
+        let which=if audio {"Linked audio"} else {"Source"}
+        let limit=if left {"${preview.earlier}f earlier"} else {"${preview.later}f later"}
+        preview.error="$which limit · $limit"
+    } else if p.value< -10000 || p.value>10000 {
+        preview.error="Slip at most 10000 frames per edit"
+    } else {
+        preview.in_frame=(preview.in_frame.to_i64()+p.value).to_u64()
+        preview.out_frame=preview.in_frame+c.frames-1
+        if preview.linked {
+            preview.sound_in=(preview.sound_in.to_i64()+p.value).to_u64()
+            preview.sound_out=preview.sound_in+c.frames-1
+        }
+    }
+    move preview
+}

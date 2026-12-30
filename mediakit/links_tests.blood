@@ -1,0 +1,77 @@
+namespace mediakit
+
+priv fn link_fixture() -> str {
+    r#"{"version":1,"size":[1280,720],"rate":"24","media":{"src1":"/Volumes/Media/main.mp4","child":{"type":"comp","path":"/Volumes/Media/video/scene.json"}},"clips":[{"id":"base","src":"src1","track":0,"at":0,"in":0,"duration":40,"audio":true},{"id":"overlay","src":"child","track":1,"at":10,"in":2,"duration":20,"audio":false}]}"#
+}
+
+priv fn rejected_link(raw:str)->bool {
+    let accepted:Option<SavedCut>=try saved_cut(raw,true)
+    accepted.is_none()
+}
+
+test "linked picture is opt-in, local, secondary, cannot carry sound or recurse" {
+    let raw=link_fixture()
+    assert rejected(raw)
+    let cut=saved_cut(raw,true)?
+    assert cut.linked.len()==1 && cut.linked[0]=="child"
+    assert cut.time.frames==40 && cut.time.clips[1].video
+    assert !rejected_link(raw.replace(",\"audio\":false",""))
+    for change in ["\"audio\":true","\"video\":false","\"gain_db\":3"] {
+        assert rejected_link(raw.replace("\"audio\":false",change))
+    }
+    for path in [r#"\\server\film.json"#,r#"/Volumes/Media/.Runtime/current.json"#,r#"/Volumes/Media/movie.mp4"#,
+                 r#"/Volumes/Media/AUX.json"#,r#"/Volumes/Media/a/../b.json"#,r#"/Volumes/Media/work/cut.json:hide.json"#] {
+        assert !linked_path(path)
+    }
+    assert rejected_link(raw.replace("\"track\":1","\"track\":0"))
+    assert rejected_link(raw.replace("child","camref_2_0"))
+    assert rejected_link(raw.replace("scene.json","scene.exe"))
+    assert rejected_link(raw.replace("\"comp\"","\"comp\",\"foreign\":1"))
+    assert rejected_link(raw.replace("\"src\":\"child\"","\"src\":\"src1\""))
+    assert rejected_link(raw.replace("\"comp\"","\"generator\""))
+}
+
+test "only the last picture reference removes an underlying composition" {
+    let raw=link_fixture()
+    assert detach_source(raw,"overlay")?=="child"
+    assert detach_source(raw,"base")?==""
+    let shared=raw.replace("]}",r#",{"id":"another","src":"child","track":2,"at":0,"in":0,"duration":3,"audio":false}]}"#)
+    assert !rejected_link(shared)
+    assert detach_source(shared,"overlay")?==""
+    assert detach_source(shared,"another")?==""
+}
+
+test "short and windowed monitoring exclude the child timeline and preserve base sound" {
+    let raw=link_fixture()
+    for count in [0u64,20u64] {
+        let audio=monitor_slice(raw,0,count)?
+        assert !audio.contains("child") && !audio.contains("scene.json")
+        let cut=saved_cut(audio)?
+        assert cut.time.clips.len()==1
+        assert cut.time.frames==(if count==0 {40u64} else {20u64})
+        assert std.json.Cursor.new(audio).field("clips")?.index(0)?.field("audio")?.as_bool()?
+    }
+}
+
+test "same length child replacement with identical file metadata blocks publication" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.write_atomic("child.json","1234")?
+        let stamp=link_stamp("child.json")?
+        let valid=MediaLink {path:"child.json",stamp,digest:std.crypto.sha256(b"1234")}
+        let changed=MediaLink {path:"child.json",stamp,digest:std.crypto.sha256(b"1235")}
+        verify_links([valid],true)?
+        verify_links([changed.clone()])?
+        assert (try verify_links([changed],true)) is .Err(_)
+    }
+}
+
+test "canvas exports stay gated by layer capability and active picture" {
+    let cut=saved_cut(link_fixture(),true)?.time
+    assert !use_canvas(cut,Job {op:"still",frame:10},false)
+    assert use_canvas(cut,Job {op:"still",frame:10},true)
+    assert !use_canvas(cut,Job {op:"still",frame:9},true)
+    assert !use_canvas(cut,Job {op:"save"},true)
+    assert use_canvas(cut,Job {op:"export"},true)
+    cut.clips[1].video=false
+    assert !use_canvas(cut,Job {op:"export"},true)
+}

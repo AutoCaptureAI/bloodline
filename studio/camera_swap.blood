@@ -1,0 +1,107 @@
+namespace studio
+
+// Slot numbers are one-based at the review and worker boundaries. Only
+// the grid and its hit cells use zero-based indices.
+priv fn reference_angle(v:Media,i:u64) -> bool {
+    if i>=v.multicam.angles.len() {return false}
+    if v.cut.primary=="" {i==0} else {v.multicam.angles[i].path==v.cut.primary}
+}
+
+// Use the stored alignment, even where a separate master has another In
+// point. A directory edit never captures a playhead-dependent clock.
+priv fn saved_bank_wire(c:MediaCut) -> str {
+    if !c.banked || !valid_bank_receipt(c) {return ""}
+    let bank:Vec<BankSlot>=[]
+    for i in 0..c.cameras.len() {
+        bank.push(BankSlot {path:c.cameras[i].clone(),shift:c.camera_offsets[i]})
+    }
+    std.json.encode(bank)
+}
+
+priv fn swap_setup_warning(v:Media) -> str {
+    let cut=v.cut
+    if !cut.banked || !valid_bank_receipt(cut) || cut.cameras.len()<2 {
+        return "Cut picture first to register the cameras."
+    }
+    if v.layer!=0 {return "Choose the base picture track."}
+    if v.id==0 || cut.revision==0 || v.seq<cut.revision || v.seq>=1_999_999_999 ||
+        v.frames!=cut.frames || v.frame>=v.frames || v.frames>1_000_000_000 || cut.rate==0 || cut.scale==0 ||
+        v.playing || camera_recording(v) || v.prime_record || v.busy || v.need || v.seen!=v.frame ||
+        v.links_stale || v.err!="" || v.browse || v.trim.active || !media_can_edit(v) {
+        return "Pause and wait for the current picture."
+    }
+    let lock=track_locked(v,0,true)
+    if lock!="" {return move lock}
+    if v.multicam.open || !v.multicam.angles.is_empty() {
+        if v.multicam.session!=v.id {return "Reopen Multicam for this cut."}
+        let dirty="Camera setup changed. Restore it or cut picture first."
+        if v.multicam.angles.len()!=cut.cameras.len() {return dirty}
+        for i in 0..v.multicam.angles.len() {
+            if !bank_slot_matches(v.multicam.angles[i],cut,i) {return dirty}
+        }
+    }
+    for key in cut.source_ids {
+        if key.starts_with("bl_cam_v1_") {return "A clip uses a camera slot as a source."}
+    }
+    ""
+}
+
+priv fn swap_logged(cut:MediaCut,n:u64) -> bool {
+    if n==0 || n>cut.camera_offsets.len() {return true}
+    let key="bl_cam_v1_${cut.cameras.len()}_${n}_${cut.camera_offsets[n-1]}"
+    for row in cut.logs {if row.key==key {return true}}
+    false
+}
+
+priv fn swap_choices(v:Media) -> Vec<u64> {
+    if swap_setup_warning(v)!="" {return []}
+    let slots:Vec<u64>=[]
+    for i in 0..v.cut.cameras.len() {
+        if !swap_logged(v.cut,i+1) {slots.push(i+1)}
+    }
+    if slots.len()<2 {return []}
+    move slots
+}
+
+priv fn swap_warning(v:Media,a:u64,b:u64) -> str {
+    let issue=swap_setup_warning(v)
+    if issue!="" {return move issue}
+    if a==0 || b==0 || a==b || a>v.cut.cameras.len() || b>v.cut.cameras.len() {
+        return "Choose two different registered cameras."
+    }
+    if swap_logged(v.cut,a) || swap_logged(v.cut,b) {return "A source log uses this camera slot."}
+    ""
+}
+
+priv fn swap_job(v:Media,a:u64,b:u64) -> Option<MediaJob> {
+    if swap_warning(v,a,b)!="" {return .None}
+    .Some(MediaJob {op:"camera-swap",seq:v.seq+1,frame:v.frame,layer:0,value:a,duration:b,
+        bank:saved_bank_wire(v.cut),revision:v.cut.revision,rate:v.cut.rate,scale:v.cut.scale})
+}
+
+priv fn current_swap_job(v:Media,j:MediaJob) -> bool {
+    let .Some(expected)=swap_job(v,j.value,j.duration) else {return false}
+    std.json.encode(expected)==std.json.encode(j)
+}
+
+// Reject a malformed success before invalidating plates, moving controls
+// or exposing a different set of numbered shortcuts.
+priv fn valid_swap_receipt(v:Media,next:MediaCut) -> bool {
+    if v.op!="camera-swap" {return true}
+    let prior=v.cut
+    let a=v.swap_a
+    let b=v.swap_b
+    if !prior.banked || !next.banked || !valid_bank_receipt(prior) || !valid_bank_receipt(next) ||
+        a==0 || b==0 || a==b || a>prior.cameras.len() || b>prior.cameras.len() ||
+        prior.cameras.len()!=next.cameras.len() || prior.primary!=next.primary ||
+        next.frame!=v.frame || prior.width!=next.width || prior.height!=next.height ||
+        prior.rate!=next.rate || prior.scale!=next.scale || prior.frames!=next.frames ||
+        prior.starts!=next.starts || prior.offsets!=next.offsets || prior.source_ids!=next.source_ids ||
+        std.json.encode(prior.clips)!=std.json.encode(next.clips) ||
+        std.json.encode(prior.logs)!=std.json.encode(next.logs) {return false}
+    for i in 0..next.cameras.len() {
+        let k=if i+1==a {b-1} else if i+1==b {a-1} else {i}
+        if prior.cameras[k]!=next.cameras[i] || prior.camera_offsets[k]!=next.camera_offsets[i] {return false}
+    }
+    true
+}

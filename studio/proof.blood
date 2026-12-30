@@ -1,0 +1,10 @@
+namespace studio.proof
+pub fn main() -> u8 {
+    provide {ui.WindowHost,std.sys.Host,studio.SoundHost} {
+        let args=std.os.args()
+        let mode=args.get(0) ?? "studio"
+        let w=std.num.parse_u64(args.get(1) ?? "1360") ?? 1360
+        let h=std.num.parse_u64(args.get(2) ?? "846") ?? 846
+        studio.capture_ui(mode,"docs/art/$mode.png",w.to_f32(),h.to_f32())
+    }
+}

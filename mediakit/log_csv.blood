@@ -1,0 +1,32 @@
+namespace mediakit
+
+// Index once by source ID, independent of both timeline and media order.
+priv fn log_csv_index(info:MediaCut,known:Set<str>) -> Map<str,u64> fails {std.sys.IoError} {
+    let index:Map<str,u64>=Map.new()
+    for i in 0..info.logs.len() {
+        let row=info.logs[i]
+        if !known.contains(row.key) || index.contains(row.key) || row.stars< -1 || row.stars>5 {
+            fail std.sys.io(.Invalid,"Invalid logged source or rating")
+        }
+        index.insert(row.key.clone(),i)
+    }
+    move index
+}
+
+priv fn log_csv_header() -> str {",stars,favorite,flag,scene,shot,take,reel,camera,keywords_json"}
+
+priv fn log_csv_row(info:MediaCut,index:Map<str,u64>,key:str) -> str {
+    let .Some(i)=index.lookup(key) else {return ",,,,,,,,,"}
+    let r=info.logs[i]
+    let cells=","
+    if r.stars>=0 {cells.push("${r.stars}")}
+    cells.push(",${r.favorite},${r.flag}")
+    for value in [r.scene,r.shot,r.take,r.reel,r.camera] {
+        cells.push(",")
+        cells.push(metadata_field(value))
+    }
+    // Arrays round trip commas, quotes and separate multi-word keywords.
+    cells.push(",")
+    cells.push(metadata_field(std.json.encode(r.tags)))
+    move cells
+}

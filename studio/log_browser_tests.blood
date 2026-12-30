@@ -1,0 +1,114 @@
+namespace studio
+
+priv fn log_browser_session() -> Studio {
+    let s=Studio {project:initial(),show_media:true}
+    let a=SourceLog {key:"a",scene:"001",shot:"Wide",take:"007",camera:"Équipe A"}
+    let b=SourceLog {key:"b",shot:"wide",take:"02",camera:"équipe a",..a.clone()}
+    let c=SourceLog {key:"c",scene:"1",take:"01",..a.clone()}
+    let d=SourceLog {key:"d",take:"7",camera:"Équipe AB",..a.clone()}
+    let e=SourceLog {key:"e",shot:"Wide B",take:"09",camera:"B",..a.clone()}
+    let f=SourceLog {key:"f",camera:"B",..a.clone()}
+    let overlay=SourceLog {key:"upper",take:"05",..a.clone()}
+    let sound=SourceLog {key:"sound",take:"06",..a.clone()}
+    s.media=Media {id:1,frames:90,frame:5,seq:9,busy:true,op:"seek",layers:[2],log_open:true,
+        cut:MediaCut {revision:6,frames:90,rate:24,scale:1,
+            source_ids:["a","b","a","c","b","d","e","f","nest","upper","sound","a"],
+            starts:[0,10,20,30,40,50,60,70,80],logs:[a,b,c,d,e,f,overlay,sound]}}
+    for i in 0..9u64 {
+        s.media.cut.clips.push(MediaClip {id:"clip$i",video:true,path:"/demo.mov",frames:10,at:i*10,nested:i==8})
+    }
+    s.media.cut.clips.push(MediaClip {id:"banner",layer:2,video:true,frames:15,at:6})
+    s.media.cut.clips.push(MediaClip {id:"bed",layer:2,audio:true,frames:9,at:24})
+    s.media.cut.clips.push(MediaClip {id:"overlay",layer:2,video:true,frames:11,at:42})
+    move s
+}
+
+test "camera and take arrows and reviewed Local phrases use one seek with no project mutation" {
+    provide {std.sys.MemFs,ui.WindowHost,SoundHost,std.sys.Process.Test} {
+        let sh=ui.Window.headless(.Dark)
+        let m=Mouse {}
+        let seed=log_browser_session()
+        let saved=std.json.encode(seed.media.cut)
+        draw_log_inspector(seed,mut sh,mut m,rr(0.0,0.0,244.0,225.0))
+        let frames=[10u64,30,10,50]
+        for n in 11..15u64 {
+            let manual=log_browser_session()
+            let local=log_browser_session()
+            let phrase=log_browse_name(n.to_i64())
+            let found=false
+            for cell in m.cells {
+                if cell.action!="media-log-next" || cell.arg!=n {continue}
+                assert !found && cell.hint==phrase
+                found=true
+                media_action(mut manual,mut sh,cell.action,cell.arg)
+            }
+            let .Some(p)=cut_local(phrase,local.media) else {assert false;return}
+            assert found && p.op=="source-find" && p.value==n.to_i64() && p.message==""
+            assert source_log_description(p)==phrase && cut_apply(mut local,p)==""
+            assert manual.media.frame==frames[n-11] && local.media.frame==manual.media.frame
+            assert manual.media.queued.is_none() && local.media.queued.is_none()
+            assert std.json.encode(local.media.cut)==saved && std.json.encode(manual.media.cut)==saved
+            assert cut_apply(mut local,p)!=""
+        }
+    }
+}
+
+test "browser groups by source using text identity and wraps on the selected picture layer" {
+    provide {std.sys.MemFs} {
+        let s=log_browser_session()
+        for target in [10u64,30,0,10] {
+            source_log_action(mut s,"media-log-next",11)
+            assert s.media.frame==target
+        }
+        for target in [0u64,30,10,0] {
+            source_log_action(mut s,"media-log-next",12)
+            assert s.media.frame==target
+        }
+        for target in [10u64,50,0,10] {
+            source_log_action(mut s,"media-log-next",13)
+            assert s.media.frame==target
+        }
+        s.media.layer=2
+        source_log_action(mut s,"media-log-next",13)
+        assert s.media.frame==42 && s.media.layer==2
+        source_log_action(mut s,"media-log-next",12)
+        assert s.media.frame==6 && s.media.layer==2
+        source_log_action(mut s,"media-log-field",13)
+        assert s.input=="05"
+        s.input="008"
+        source_log_action(mut s,"media-log-apply",0)
+        let .Some(job)=s.media.queued else {assert false;return}
+        assert job.clip_id=="banner" && job.layer==2 && job.log_text=="008" && job.value==13
+        assert job.op=="source-log" && job.revision==6
+    }
+}
+
+test "browser declines malformed or incomplete groups, audio-only clips, nesting and stale requests" {
+    for bad in 0..14u64 {
+        let s=log_browser_session()
+        let take=bad!=1 && bad!=12
+        match bad {
+            0=>s.media.cut.logs[0].scene=""
+            1=>s.media.cut.logs[0].camera=""
+            2=>s.media.cut.logs[0].shot=""
+            3=>s.media.cut.logs[0].take=""
+            4=>s.media.cut.source_ids=[]
+            5=>s.media.cut.clips[1].at=9
+            6=>s.media.cut.clips[3].frames=std.u64.MAX
+            7=>s.media.cut.logs[1].key="a"
+            8=>s.media.frame=80
+            9=>{s.media.layer=2;s.media.frame=24}
+            10=>s.media.links_stale=true
+            11=>s.media.cut.logs[0].scene="Other"
+            12=>s.media.cut.logs[0].camera="different"
+            _=>s.media.cut.clips[1].frames=0
+        }
+        let n=if take {13i64} else {11i64}
+        let jump=log_browse(s.media,n)
+        assert jump.clip.is_none() && jump.error!=""
+        let .Some(p)=cut_local(log_browse_name(n),s.media) else {assert false;return}
+        assert cut_warning(s.media,p)!=""
+    }
+    assert !cut_contract(CutProposal {op:"source-find",value:11,message:"fake"})
+    assert !cut_contract(CutProposal {op:"source-find",value:15})
+}

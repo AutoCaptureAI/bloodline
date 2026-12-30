@@ -1,0 +1,74 @@
+namespace mediakit
+
+@timeout(ms:120000)
+test "camera cuts preserve logged lead and original master with and without a prior audio split" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_BANK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("camera-bank.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir("exports")?
+        let _=std.sys.Fs.copy_file("Reference.mov","exports/Other.mov")?
+        let movie=std.sys.Fs.resolve("Reference.mov")?
+        let other=std.sys.Fs.resolve("exports/Other.mov")?
+        let raw=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","take":"Reference.mov"},
+            "clips":[{"id":"A","src":"take","track":0,"at":0,"in":0,"duration":48,"gain_db":-3.875}],
+            "events":{"take":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,"tags":["evening"],"meta":{"custom":"retain","take":"002"}}]}}"#
+        let original=raw.replace("Reference.mov",movie)
+        std.sys.Fs.write_atomic("exports/logged.json",original)?
+        let bank:Vec<BankCamera>=[BankCamera {path:movie.clone(),shift:0},BankCamera {path:other.clone(),shift:2}]
+        for n in 0..2u64 {
+            let id=991+n
+            std.sys.Fs.create_dir(".runtime/media-$id")?
+            let rt=runtime(id)?
+            let source=std.path.join(rt.dir,"source")
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("exports/logged.json")?)?
+            std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"bank")?
+            let cut=Cut {}
+            change(rt,mut cut,Job {seq:1,op:"open"},false)?
+            assert !cut.current.info.banked
+            let before=std.path.join(rt.dir,"before.wav")
+            let after=std.path.join(rt.dir,"after.wav")
+            let _=monitor_bounce(rt,project(rt,1),before)?
+            if n==1 {
+                change(rt,mut cut,Job {seq:2,revision:1,op:"detach-audio",frame:4,clip_id:"A"},false)?
+                change(rt,mut cut,Job {seq:3,revision:2,op:"source-log",frame:4,clip_id:"A",value:13,log_text:"003"},false)?
+            }
+            let old=cut.current.info.clone()
+            let first=old.source_ids[0].clone()
+            if n==1 {assert first.starts_with("bl_picture_") && first!="take"} else {assert first=="take"}
+            let j=Job {seq:4,op:"angle",revision:cut.current.rev,frame:12,clip_id:"A",rate:24,scale:1,
+                path:other.clone(),value:14,bank:std.json.encode(bank)}
+            change(rt,mut cut,j,false)?
+            let saved=export_cut(rt,cut,Job {seq:5,revision:4,op:"save"},false)?
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+            let reopened=Cut {}
+            change(rt,mut reopened,Job {seq:6,op:"open"},false)?
+            assert reopened.current.hash==cut.current.hash
+            let info=reopened.current.info
+            assert info.banked && info.clips.len()==3 && info.source_ids.len()==3
+            assert info.source_ids[0]==first && info.source_ids[1].starts_with("camref_") && info.source_ids[2]=="take"
+            assert !info.clips[0].audio && !info.clips[1].audio && info.clips[2].audio && !info.clips[2].video
+            assert info.clips[2].frames==48 && info.clips[2].offset==0
+            assert std.json.encode(old.logs)==std.json.encode(info.logs)
+            let events=std.json.Cursor.new(portable_read(project(rt,6))?).field("events")?
+            for key in ["take",first.clone()] {
+                let meta=events.field(key)?.index(0)?.field("meta")?
+                assert meta.field("custom")?.as_str()?=="retain"
+                assert meta.field("take")?.as_str()?==(if key=="take" {"002"} else {"003"})
+            }
+            let _=monitor_bounce(rt,project(rt,6),after)?
+            let a=std.sys.Fs.read_regular_bounded_nofollow(before,1_000_000)?
+            let b=std.sys.Fs.read_regular_bounded_nofollow(after,1_000_000)?
+            assert a.len()>380000 && a.view_of()==b.view_of()
+            std.sys.Stdio.eprintln("PASS · lead $first · original master take · ${info.logs.len()} distinct logs · ${a.len()} identical WAV bytes after Save/reopen")
+        }
+        assert portable_read("exports/logged.json")?==original
+    }
+}

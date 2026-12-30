@@ -1,0 +1,118 @@
+namespace studio
+
+test "Selects patch clicks allocate separate new tracks and require explicit Reset for legacy edits" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let s=smart_session()
+        s.media.selects.open=true
+        let _=s.media.cut.clips.pop() ?? MediaClip {}
+        s.media.sync_layer=0
+        s.media.layers.clear()
+        let sh=ui.Window.headless(.Dark)
+        let old=std.json.encode(s.media.cut)
+        for h in [305.0f32,377.0,522.0] {
+            let m=Mouse {}
+            draw_selects(s,mut sh,mut m,rr(0.0,0.0,244.0,h))
+            let targets=0u64
+            for c in m.cells {
+                if c.action.starts_with("media-select-route-") {
+                    targets+=1
+                    assert c.r.x>=0.0 && c.r.x+c.r.w<=244.0 && c.r.y+c.r.h<=h
+                }
+            }
+            assert targets==3
+        }
+        let picture="media-select-route-picture"
+        let sound="media-select-route-sound"
+        selects_action(mut s,mut sh,picture,next_route(s.media,true))
+        assert s.media.route_picture==1 && s.media.route_sound==0
+        selects_action(mut s,mut sh,picture,0)
+        assert s.media.route_picture==1 && route_active(s.media)
+        selects_action(mut s,mut sh,sound,next_route(s.media,false))
+        assert s.media.route_picture==1 && s.media.route_sound==2
+        selects_action(mut s,mut sh,picture,next_route(s.media,true))
+        assert s.media.route_picture==0 && s.media.route_sound==2
+        selects_action(mut s,mut sh,"media-select-route-clear",0)
+        assert !route_active(s.media) && s.media.seq==9 && std.json.encode(s.media.cut)==old
+    }
+}
+
+test "routed manual insert overwrite and record variants preserve base locks and carry both approved raw IDs" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        for op in ["insert","overwrite","record-insert","record-overwrite"] {
+            let s=smart_session()
+            s.media.cut.full_locks=[0u64,3]
+            s.media.record=RecordMarks {session:7,revision:5,start:.Some(19)}
+            s.media.selects.open=true
+            assert set_route(mut s,1,2)==""
+            let record=op.starts_with("record-")
+            let p=CutProposal {op:if record {op.clone()} else {"mark-$op"},frame:15}
+            assert smart_warning(s.media,p)=="" && smart_description(s.media,p).contains("V2 · A3")
+            assert route_note(s.media,p).contains("L3")
+            selects_action(mut s,mut sh,"media-select-$op",0)
+            let .Some(j)=s.media.queued else {assert false;return}
+            assert j.op==if op.ends_with("insert") {"mark-insert"} else {"mark-overwrite"}
+            assert j.route_picture==1 && j.route_sound==2 && j.layer==0 && j.value==3
+            assert j.frame==if record {19} else {15}
+            assert j.undo_cursor==if record {16} else {0}
+            assert j.clip_id=="two" && j.revision==5 && j.delta==12 && j.duration==3
+            assert track_job_warning(s.media,j)==""
+            s.media.route_sound=0
+            assert track_job_warning(s.media,j)!=""
+            s.media.route_sound=2
+            s.media.cut.position_locks=[2u64]
+            assert track_job_warning(s.media,j)!=""
+        }
+    }
+}
+
+test "source selection and destination clips enforce gain, shape, tail capacity and source handle bounds" {
+    let s=smart_session()
+    let p=CutProposal {op:"mark-insert",frame:15}
+    let o=CutProposal {op:"mark-overwrite",frame:15}
+    assert set_route(mut s,1,2)==""
+    let token=smart_token(s.media)
+    assert set_route(mut s,1,1)!="" && set_route(mut s,3,1)!="" && set_route(mut s,1,65536)!=""
+    assert smart_token(s.media)==token
+    assert set_route(mut s,65535,0)=="" && smart_token(s.media)!=token
+    assert smart_warning(s.media,CutProposal {op:"smart-insert",frame:15})!=""
+    assert smart_warning(s.media,CutProposal {op:"mark-above",frame:15})!=""
+    s.media.cut.clips[3].gain=0
+    assert smart_warning(s.media,p)==""
+    assert set_route(mut s,0,2)=="" && smart_warning(s.media,p)!=""
+    s.media.sync_layer=0
+    assert smart_warning(s.media,p)!=""
+    s.media.cut.clips[1].audio=true
+    assert smart_warning(s.media,p)==""
+    s.media.cut.clips[1].gain=0
+    assert smart_warning(s.media,p)!=""
+    s.media.cut.clips[1].gain=75
+    s.media.cut.clips.push(MediaClip {layer:2,id:"tail",at:21,frames:6,source_frames:10,audio:true})
+    assert smart_warning(s.media,p)==""
+    s.media.cut.clips[4].frames=7
+    assert smart_warning(s.media,p).contains("past the end") && smart_warning(s.media,o)==""
+    s.media.cut.clips[4].video=true
+    assert smart_warning(s.media,o)!=""
+    s.media.cut.clips[4].video=false
+    s.media.cut.clips[1].source_frames=20
+    assert smart_warning(s.media,o)!=""
+    s.media.cut.clips[1].source_frames=50
+    s.media.frame=28
+    assert smart_warning(s.media,CutProposal {op:"mark-overwrite",frame:28})!=""
+}
+
+test "picture only routes omit linked sound while sound only accepts the matching recorder as destination" {
+    provide {std.sys.MemFs} {
+        for picture in [true,false] {
+            let s=smart_session()
+            assert set_route(mut s,if picture {1} else {0},if picture {0} else {3})==""
+            if picture {s.media.sync_layer=9}
+            assert smart_apply(mut s,CutProposal {op:"mark-overwrite",frame:15})==""
+            let .Some(j)=s.media.queued else {assert false;return}
+            assert j.value==if picture {0} else {3}
+            assert j.route_picture==if picture {1} else {0}
+            assert j.route_sound==if picture {0} else {3}
+            assert track_job_warning(s.media,j)==""
+        }
+    }
+}

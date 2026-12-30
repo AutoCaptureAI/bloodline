@@ -1,0 +1,67 @@
+namespace studio
+
+test "each Media Director chip parses as its advertised local action on a suitable cut" {
+    let expected=["summary","split","gain","seek","roll","slip","slide","ripple-in",
+        "scope","scope","index","display-clock","detach-audio","align-audio","sync-audio","display-clock",
+        "deliver","deliver","deliver","deliver"]
+    let values=[0i64,0,80,0,2,-1,1,0,1,2,6,1,0,0,0,3,6,7,8,3]
+    let groups=["Edit","Trim","Review","Sound","Deliver"]
+    let group_state=MediaPrompt {open:true,prompt:"Keep my draft"}
+    for group in 0..5u64 {
+        assert media_sample_group(group_state.sample_group)==groups[group]
+        for slot in 0..4u64 {
+            let s=precision_session()
+            s.media.cut.audio=true
+            let id=media_sample_id(group,slot,s.media.frame)
+            assert id==group*4+slot
+            if id==2 || id==12 {s.media.cut.clips[1].audio=true}
+            if id==13 || id==14 {s.media.cut.clips[3].offset=14}
+            if id==14 {s.media.layer=3}
+            let .Some(p)=cut_local(media_prompt_sample(id),s.media) else {assert false;return}
+            assert p.op==expected[id] && p.value==values[id] && cut_warning(s.media,p)==""
+            if id==3 {assert p.frame==0}
+        }
+        media_sample_browse(mut group_state,"media-director-category")
+        assert group_state.prompt=="Keep my draft"
+    }
+    assert group_state.sample_group==0
+    assert media_sample_id(0,1,0)==3 && media_sample_id(0,3,0)==1
+    assert media_sample_id(1,1,0)==5 && media_sample_id(4,3,0)==19
+}
+
+test "Media examples replace only the draft and local undo restores it even for delivery commands" {
+    let s=precision_session()
+    s.prompt="Film draft"
+    s.focus="media-prompt"
+    s.media.director=MediaPrompt {open:true,prompt:"Cut draft",answer:"Earlier reply",sent:"Earlier command"}
+    let current=std.json.encode(s.media.cut)
+    media_sample_browse(mut s.media.director,"media-director-examples")
+    assert s.media.director.examples
+    for id in 0..20u64 {
+        media_sample_draft(mut s,id)
+        assert s.media.director.prompt==media_prompt_sample(id)
+        assert !s.media.director.pending && !s.media.director.review && !s.media.director.output
+        assert s.media.director.sent=="Earlier command" && s.media.director.answer=="Earlier reply"
+        assert s.media.queued.is_none() && s.media.seq==9 && s.media.frame==15
+        assert !s.media_job.submitting && s.media_job.proposal.is_none() && s.prompt=="Film draft"
+        press_field(mut s,122,1)
+        assert s.media.director.prompt=="Cut draft"
+    }
+    media_sample_browse(mut s.media.director,"media-director-examples")
+    assert !s.media.director.examples && s.media.director.answer=="Earlier reply"
+    assert std.json.encode(s.media.cut)==current
+}
+
+test "examples cannot replace a pending request, review, disclosure or closed draft" {
+    let s=precision_session()
+    s.focus="media-prompt"
+    for n in 0..4u64 {
+        s.media.director=MediaPrompt {open:n!=0,pending:n==1,review:n==2,details:n==3,
+            prompt:"Keep",answer:"Review",output:true}
+        media_sample_browse(mut s.media.director,"media-director-category")
+        media_sample_browse(mut s.media.director,"media-director-examples")
+        media_sample_draft(mut s,19)
+        assert s.media.director.prompt=="Keep" && s.media.director.output
+        assert !s.media.director.examples && s.media.director.sample_group==0 && s.media.queued.is_none()
+    }
+}

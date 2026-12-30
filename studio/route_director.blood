@@ -1,0 +1,50 @@
+namespace studio
+
+// The UI labels L1 picture as V2 and L2 audio as A3. A zero in one
+// proposal field excludes just that component. Both zero must use clear.
+priv fn destination_id(word:str) -> Option<u64> {
+    if word.len()<2 || word.len()>6 || word.byte(1)=='0' {return .None}
+    let n=cut_uint(word[1..])?
+    if n<2 || n>65536 {return .None}
+    .Some(n-1)
+}
+
+priv fn routing_local(text:str,v:Media) -> Option<CutProposal> {
+    if text=="clear routing" {return .Some(CutProposal {op:"route-clear",frame:v.frame})}
+    if !text.starts_with("route ") {return .None}
+    let rest=text[6..].clone()
+    let words=rest.split(" ")
+    if words.is_empty() || words.len()>2 {return .None}
+    let picture=0u64
+    let sound=0u64
+    for word in words {
+        let n=destination_id(word)?
+        if word.starts_with("v") && picture==0 {picture=n}
+        else if word.starts_with("a") && sound==0 {sound=n}
+        else {return .None}
+    }
+    if picture==sound {return .None}
+    .Some(CutProposal {op:"route",frame:v.frame,layer:picture,value:sound.to_i64()})
+}
+
+priv fn routing_description(p:CutProposal) -> str {
+    if p.op=="route-clear" {return "Clear routing · Restore base edits"}
+    if p.layer==0 {return "Route sound only to A${p.value+1}"}
+    if p.value==0 {return "Route picture only to V${p.layer+1}"}
+    "Route picture to V${p.layer+1} · Sound to A${p.value+1}"
+}
+
+priv fn routing_change_warning(v:Media,p:CutProposal) -> str {
+    if p.frame!=v.frame || v.layer!=0 {return "Select the base picture at the current playhead"}
+    if v.links_stale {return "Refresh linked cuts first"}
+    let sound=p.value.to_u64()
+    if v.route_picture==p.layer && v.route_sound==sound {return "These destinations are already selected"}
+    route_warning(v,p.layer,sound)
+}
+
+// Only a ready target edit may be suggested. Never send files, source
+// labels, private select IDs or clip names to the Director helper.
+priv fn routed_available(v:Media,op:str) -> bool {
+    if v.route_picture==0 && v.route_sound==0 {return false}
+    cut_warning(v,CutProposal {op:op.clone(),frame:v.frame})==""
+}

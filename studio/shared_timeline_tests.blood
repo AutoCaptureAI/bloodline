@@ -1,0 +1,89 @@
+namespace studio
+
+priv fn timeline_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    let s=maximum_fixture()?
+    let a="/Users/test/clip.mov"
+    let b="/Users/test/B.mp4"
+    let doc="/Users/test/edit.json"
+    std.sys.Fs.write_atomic(doc,"saved")?
+    std.sys.Fs.write_atomic(b,"second")?
+    s.shared.footage=FootageCache {}
+    s.media.path=doc.clone()
+    s.media.frames=90
+    s.media.cut=MediaCut {primary:a.clone(),revision:14,width:1280,height:720,rate:24,scale:1,
+        frames:90,pixels_w:640,pixels_h:360,cameras:[a.clone()],camera_offsets:[10],
+        starts:[0,30,60],offsets:[10,0,50],clips:[
+        MediaClip {video:true,path:a.clone(),frames:30,source_frames:90,offset:10},
+        MediaClip {video:true,path:b.clone(),frames:30,source_frames:80,at:30},
+        MediaClip {video:true,path:a.clone(),frames:30,source_frames:90,offset:50,at:60},
+        MediaClip {audio:true,path:"/Users/test/mix.wav",frames:90,layer:2}]}
+    move s
+}
+
+// MemFs reports zero change times. Real admission requires the OS stamps.
+priv fn timeline_test_map(v:Media) -> TimelineSources needs {std.sys.Fs} {
+    let .Some(map)=timeline_bind(v) else {assert false;return TimelineSources {}}
+    let .Some(doc)=map.stamp else {assert false;return TimelineSources {}}
+    doc.changed=1
+    map.stamp=.Some(move doc)
+    for st in mut map.stamps {st.changed=1}
+    move map
+}
+
+test "timeline cache deduplicates files, excludes the mix and rejects missing change times" {
+    provide {std.sys.MemFs} {
+        let s=timeline_fixture()?
+        assert timeline_shape(s.media) && footage_allowed(s) && !single_video(s.media)
+        let map=timeline_test_map(s.media)
+        assert map.indices==[0u64,1,0] && map.files==["/Users/test/clip.mov","/Users/test/B.mp4"]
+        assert timeline_matches(map,s.media)
+        assert !timeline_fresh(map)
+        assert !ensure_footage(mut s) && s.shared.footage.blocked
+    }
+}
+
+test "timeline record rejects gaps, overlays, invalid handles and mismatched clocks" {
+    provide {std.sys.MemFs} {
+        let s=timeline_fixture()?
+        let map=timeline_test_map(s.media)
+        for fault in 0..11u64 {
+            let v=s.media.clone()
+            if fault==0 {v.cut.clips[2].frames+=1}
+            if fault==1 {v.cut.clips[2].at+=1}
+            if fault==2 {v.cut.clips[2].nested=true}
+            if fault==3 {v.cut.clips[3].video=true}
+            if fault==4 {v.cut.clips[2].source_frames=79}
+            if fault==5 {v.cut.clips[2].path="/Users/test/other.mov"}
+            if fault==6 {v.cut.clips[1].path="/Users/test/../other.mov"}
+            if fault==7 {v.cut.clips[1].path="/Users/test/other.wav"}
+            if fault==8 {v.cut.clips[0].offset+=1}
+            if fault==9 {v.cut.offsets.clear()}
+            if fault==10 {v.path="/Users/test/edit2.json"}
+            assert !timeline_matches(map,v)
+        }
+        std.sys.Fs.write_atomic(s.media.path,"replaced")?
+        assert !timeline_fresh(map)
+    }
+}
+
+test "worker checks each compiled clip file index even when two timeline clips use one movie" {
+    provide {std.sys.MemFs} {
+        let s=timeline_fixture()?
+        let map=timeline_test_map(s.media)
+        let d=ImportClock {width:1280,height:720,rate:24,scale:1,starts:[0,30,60],offsets:[10,0,50],timeline:map.clone()}
+        let stamps=import_fixture().shared.footage.stamps.clone()
+        stamps[0]=map.stamps[0].clone()
+        let q=ForecastJob {media:1,revision:14,origin:28,length:90,w:640,h:360,path:s.media.cut.primary.clone(),
+            stamps:move stamps,positions:[29,30,31],runway:true,direct:move d}
+        let plan="{\"files\":[\"/Users/test/clip.mov\",\"/Users/test/B.mp4\"],\"images\":[],\"groups\":[],\"start\":0,\"end\":90,\"rate_num\":24,\"rate_den\":1,\"width\":1280,\"height\":720,\"clips\":["
+        let fields="\"duration\":30,\"speed_num\":1,\"speed_den\":1,\"effects\":[],\"image\":0,\"exr_seq\":0,\"parent\":-1,\"pin\":null"
+        plan.push("{\"at\":0,\"source_in\":10,\"file\":0,$fields},{\"at\":30,\"source_in\":0,\"file\":1,$fields},{\"at\":60,\"source_in\":50,\"file\":0,$fields}]}")
+        assert forecast_shape(q) && forecast_manifest(plan,q)
+        assert !forecast_manifest(plan.replace("\"file\":1","\"file\":0"),q)
+        assert !forecast_manifest(plan.replace("B.mp4","C.mp4"),q)
+        assert !forecast_manifest(plan.replace("effects\":[]","effects\":[{}]"),q)
+        assert !forecast_manifest(plan.replace("source_in\":50","source_in\":51"),q)
+        std.sys.Fs.remove("/Users/test/B.mp4")?
+        assert !forecast_current(q)
+    }
+}

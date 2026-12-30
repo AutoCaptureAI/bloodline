@@ -1,0 +1,129 @@
+namespace studio
+
+// Pixel position is defined by the original worker PNG, independent of DPI,
+// letterboxing or the currently selected frame in the parameter inspector.
+priv struct NativeMeter {
+    frame:u64=0, settings:str="", armed:bool=false
+    x:u64=0, y:u64=0, marked:bool=false
+    summary:str="", detail:str=""
+}
+
+@derive(std.Json)
+priv struct MeterPoint {x:u64,y:u64}
+@derive(std.Json)
+priv struct MeterSize {w:u64,h:u64}
+@derive(std.Json)
+priv struct MeterLight {
+    index:u64, kind:str, dominant:str
+    occluded:bool, partially_occluded:bool, in_reflection:bool
+    share_pct:f64, visibility:f64
+}
+@derive(std.Json)
+priv struct MeterShare {share_pct:f64}
+@derive(std.Json)
+priv struct MeterScene {
+    pixel:MeterPoint, frame_size:MeterSize, hit:bool
+    instance_id:Option<u64> = .None
+    mesh_id:Option<u64> = .None
+    normal:Vec<f64> = []
+    uv:Vec<f64> = []
+    lights:Vec<MeterLight> = []
+    env:Option<MeterShare> = .None
+    indirect:Option<MeterShare> = .None
+}
+
+priv fn meter_available(n:NativeView) -> bool {
+    n.built && !n.armed && n.job.id==0 && !n.still.is_empty() &&
+        n.still==n.poster.path && n.poster.w==1280 && n.poster.h==720 && !n.poster.id.is_none() &&
+        n.meter.settings==std.json.encode(native_values(n.params))
+}
+
+priv fn meter_percentage(x:f64) -> str {
+    if !(x>=0.0 && x<=100.001) {return "—"}
+    "${stage_decimal(std.num.min(x,100.0))}%"
+}
+
+priv fn meter_response(mut p:NativeMeter,raw:str) -> bool {
+    let .Ok(r)=try std.json.decode<MeterScene>(raw) else {return false}
+    if r.pixel.x!=p.x || r.pixel.y!=p.y || r.frame_size.w!=1280 || r.frame_size.h!=720 ||
+        r.lights.len()>64 || r.normal.len()>3 || r.uv.len()>2 {return false}
+    let detail="Light probe  ·  f${p.frame}  ·  pixel ${p.x}, ${p.y}\n"
+    if !r.hit {
+        p.summary="No surface hit"
+        p.detail="${detail}The camera ray missed the scene geometry."
+        return true
+    }
+    let .Some(index)=r.instance_id else {return false}
+    detail.push("Instance $index")
+    if r.mesh_id is .Some(mesh) {detail.push("  ·  mesh $mesh")}
+    if !r.normal.is_empty() {detail.push("\nNormal  ${std.json.encode(r.normal)}")}
+    if !r.uv.is_empty() {detail.push("\nUV  ${std.json.encode(r.uv)}")}
+    detail.push("\n\nEstimated light contributions  ·  CPU probe\n")
+    let best=0.0f64
+    let top="No direct light"
+    for l in r.lights {
+        if l.kind.len()>48 || l.dominant.len()>48 || l.kind.contains("\n") || l.dominant.contains("\n") {return false}
+        let share=meter_percentage(l.share_pct)
+        let visible=meter_percentage(l.visibility*100.0)
+        let shadow=if l.occluded {"blocked"} else if l.partially_occluded {"partly blocked"} else if l.visibility==0.0 {"no visible contribution"} else {"clear"}
+        let reflected=if l.in_reflection {"  ·  in reflection"} else {""}
+        let label="Light ${l.index}  ·  $share"
+        detail.push("\n$label  ·  ${l.kind}  ·  ${l.dominant}\n  $shadow  ·  $visible visible$reflected\n")
+        if l.share_pct>best {best=l.share_pct;top=label.clone()}
+    }
+    if r.env is .Some(env) {
+        let label="Environment  ·  ${meter_percentage(env.share_pct)}"
+        detail.push("\n$label")
+        if env.share_pct>best {top=label.clone();best=env.share_pct}
+    }
+    if r.indirect is .Some(bounce) {
+        let label="Indirect  ·  ${meter_percentage(bounce.share_pct)}"
+        detail.push("\n$label")
+        if bounce.share_pct>best {top=label.clone()}
+    }
+    p.summary=move top
+    p.detail=move detail
+    true
+}
+
+priv fn meter_target(mut s:Studio,m:Mouse,area:ui.Rect) needs {std.sys.Fs,std.sys.Process} {
+    if !s.show_native || s.native.tab!="still" || !s.native.meter.armed || !meter_available(s.native) {return}
+    let .Some(pt)=s.native.poster.coords(area,m.x,m.y) else {return}
+    s.native.meter.x=pt.0
+    s.native.meter.y=pt.1
+    s.native.meter.marked=true
+    s.native.meter.summary=""
+    s.native.meter.detail=""
+    native_dispatch(mut s,"native-pick")
+}
+
+priv fn meter_still(n:NativeView,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let p=n.meter
+    let busy=n.job.kind=="pick" && n.job.id!=0
+    let available=meter_available(n)
+    let y=r.y+r.h-35.0
+    let box=rr(r.x+9.0,r.y+7.0,r.w-18.0,r.h-53.0)
+    let area=n.poster.draw(mut sh,box)
+    let hint="f${p.frame}  ·  1280 × 720"
+    if p.armed && available && hit(mut m,area,"native-target",0,"Trace lighting at this pixel in the trusted film") {
+        if n.poster.coords(box,m.x,m.y) is .Some(point) {
+            hint="${point.0}, ${point.1}   ${n.poster.sample(box,m.x,m.y)}"
+        }
+    } else if busy {hint="Tracing ${p.x}, ${p.y}…"}
+    else if p.summary!="" {hint=p.summary.clone()}
+    else if p.armed {hint="Click a pixel to inspect lighting"}
+    if p.marked && (busy || p.summary!="") {
+        let x=area.x+(p.x.to_f32()+0.5)*area.w/1280.0
+        let py=area.y+(p.y.to_f32()+0.5)*area.h/720.0
+        bar(mut sh,x-7.0,py-1.5,14.0,3.0,BASE,1.0)
+        bar(mut sh,x-1.5,py-7.0,3.0,14.0,BASE,1.0)
+        bar(mut sh,x-6.0,py-0.5,12.0,1.0,SKY)
+        bar(mut sh,x-0.5,py-6.0,1.0,12.0,SKY)
+    }
+    if available {
+        button(mut sh,mut m,rr(r.x+10.0,y,98.0,27.0),"Light probe","native-probe",0,p.armed,
+            "Click the still to run a CPU lighting probe on the trusted film")
+    } else {native_btn(mut sh,mut m,rr(r.x+10.0,y,98.0,27.0),"Light probe","native-probe",false)}
+    txt(mut sh,hint,r.x+120.0,y+13.5,r.w-220.0,11.5,if p.armed {SKY} else {SOFT},2)
+    native_btn(mut sh,mut m,rr(r.x+r.w-90.0,y,80.0,27.0),"Details","native-probe-info",p.detail!="" && !busy)
+}

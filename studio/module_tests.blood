@@ -1,0 +1,159 @@
+namespace studio
+
+test "modules capture across projects with monotonic identifiers and reversible archiving" {
+    provide { std.sys.MemFs } {
+        let original = initial()
+        let from = original.shots[0]
+        assert mod_capture(from) == .Some("M000001")
+        let active = mod_bank(false)
+        assert active.entries.len() == 1
+        assert active.rejected == 0
+        assert std.json.encode(active.entries[0].shot) == std.json.encode(from)
+        assert mod_archive(active.entries[0], false)
+        assert mod_bank(false).entries.is_empty()
+        assert mod_capture(from) == .Some("M000002")
+        let archive = mod_bank(true)
+        assert archive.entries.len() == 1
+        assert mod_archive(archive.entries[0], true)
+        assert mod_bank(true).entries.is_empty()
+        let now = mod_bank(false)
+        assert now.entries.len() == 2
+        assert now.entries[0].id == "M000002"
+        assert now.entries[1].id == "M000001"
+        let other = Project { name: "A new cut", shots: [Shot { name: "Intro" }] }
+        assert mod_insert(mut other, 0, now.entries[1])
+        assert other.shots[1].name == "The Crossing · M000001.1"
+        assert other.shots[1].keys.len() == from.keys.len()
+        assert valid_project(other)
+    }
+}
+
+test "modules can start an empty cut but cannot be empty themselves" {
+    provide { std.sys.MemFs } {
+        let p = Project { name: "Blank" }
+        let source = initial()
+        assert mod_capture(source.shots[1]).is_some()
+        std.sys.write_text("modules/blank.blood", project_source(p))?
+        let bank = mod_bank(false)
+        assert bank.entries.len() == 1 && bank.rejected == 1
+        assert !mod_insert(mut p, 1, bank.entries[0])
+        assert !mod_insert(mut p, 0, ShotModule { id: "Bad", shot: Shot { frames: 0 } })
+        assert p.shots.is_empty()
+        assert mod_insert(mut p, 0, bank.entries[0])
+        assert p.shots.len() == 1
+        assert p.shots[0].name == "Pale Orbit · M000001.1"
+        assert total(p) == source.shots[1].frames
+        assert valid_project(p)
+    }
+}
+
+test "modules reject foreign code, multi-shot cuts, stale archive and occupied restoration" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        assert mod_capture(p.shots[1]).is_some()
+        std.sys.write_text("modules/invalid.blood", "namespace studio\npub fn cut() {}")?
+        std.sys.write_text("modules/other.blood", project_source(p))?
+        let active = mod_bank(false)
+        assert active.entries.len() == 1
+        assert active.rejected == 2
+        let path = "modules/M000001.blood"
+        let file = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, file.replace("Pale Orbit", "Another take"))?
+        assert !mod_archive(active.entries[0], false)
+        std.sys.write_text(path, file)?
+        assert mod_archive(active.entries[0], false)
+        std.sys.write_text(path, "occupied")?
+        assert !mod_archive(active.entries[0], true)
+        assert std.sys.Fs.read_text(path)? == "occupied"
+        assert mod_bank(true).entries.len() == 1
+        assert mod_read("../invalid", false).is_none()
+    }
+}
+
+test "module identifiers and archive destinations reserve case-insensitive names" {
+    provide { std.sys.MemFs } {
+        let shot = Shot {}
+        std.sys.Fs.make_dir_all("modules")?
+        std.sys.write_text("modules/m000003.BLOOD", "reserved")?
+        std.sys.write_text("modules/m000005.BLOOD.Archived", "reserved")?
+        assert mod_capture(shot) == .Some("M000006")
+        let entry = mod_bank(false).entries[0]
+        std.sys.write_text("modules/m000006.BLOOD.ARCHIVED", "occupied")?
+        assert !mod_archive(entry, false)
+        assert mod_read("M000006", false).is_some()
+        assert std.sys.Fs.read_text("modules/m000006.BLOOD.ARCHIVED")? == "occupied"
+        assert std.sys.Fs.read_text("modules/m000003.BLOOD")? == "reserved"
+        assert std.sys.Fs.read_text("modules/m000005.BLOOD.Archived")? == "reserved"
+        std.sys.write_text("modules/M999999.blood", "imported")?
+        std.sys.write_text("modules/m000001.blood.archived", "occupied")?
+        assert mod_capture(shot) == .Some("M000002")
+        assert std.sys.Fs.read_text("modules/M999999.blood")? == "imported"
+        assert std.sys.Fs.read_text("modules/m000001.blood.archived")? == "occupied"
+    }
+}
+
+test "a link cannot redirect capture or replace a module during archival" {
+    provide { std.sys.MemFs } {
+        let shot = Shot {}
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.symlink("outside", "modules")?
+        assert mod_capture(shot).is_none()
+        assert std.sys.Fs.list("outside")?.is_empty()
+        std.sys.Fs.remove("modules")?
+        assert mod_capture(shot) == .Some("M000001")
+        let entry = mod_bank(false).entries[0]
+        let path = "modules/M000001.blood"
+        let prior = std.sys.Fs.read_text(path)?
+        std.sys.Fs.rename(path, "outside/original.blood")?
+        std.sys.Fs.symlink("../outside/original.blood", path)?
+        assert mod_read("M000001", false).is_none()
+        assert !mod_archive(entry, false)
+        assert std.sys.Fs.read_text("outside/original.blood")? == prior
+    }
+}
+
+test "module instances have unique names and independent animation even after duplicate insertion" {
+    let p = initial()
+    let module = ShotModule { id: "M000123", shot: p.shots[0].clone() }
+    assert mod_insert(mut p, 1, module)
+    assert mod_insert(mut p, 2, module)
+    assert p.shots[2].name != p.shots[3].name
+    assert p.shots[3].name != module.shot.name
+    p.shots[3].keys[0].value = 22.0
+    assert module.shot.keys[0].value == 68.0
+    assert p.shots[2].keys[0].value == 68.0
+    for i in 0..19 { assert mod_insert(mut p, i, module) }
+    assert valid_project(p)
+    assert p.shots.len() == 24
+    assert !mod_insert(mut p, 0, module)
+}
+
+test "module look preserves target timing, camera, text, audio and key positions" {
+    let source = Shot { palette: "rose", light: 98.0, haze: 30.0, size: 170.0, actor: false }
+    let dest = Shot {
+        scene: "orbit", offset: 32, frames: 37, span: 240, volume: 18.0,
+        title: "Horizon", light: 25.0, haze: 70.0, zoom: 137.0, muted: true
+    }
+    set_key(mut dest, 0, 0, 14.0)
+    set_key(mut dest, 31, 0, 50.0)
+    set_key(mut dest, 50, 1, 10.0)
+    set_key(mut dest, 87, 2, 107.0)
+    set_key(mut dest, 94, 6, 25.0)
+    set_key(mut dest, 126, 7, 42.0)
+    mod_grade(mut dest, source)
+    assert valid_keys(dest)
+    assert dest.offset == 32 && dest.frames == 37 && dest.span == 240
+    assert dest.palette == "rose" && dest.light == 98.0 && dest.size == 170.0
+    assert dest.zoom == 137.0 && dest.title == "Horizon" && dest.scene == "orbit"
+    assert dest.volume == 18.0 && dest.muted && !dest.actor
+    assert dest.keys.len() == 6
+    assert evaluated(dest, 0, 0) == 87.0
+    assert evaluated(dest, 31, 0) == 100.0
+    assert evaluated(dest, 50, 1) == 0.0
+    assert evaluated(dest, 87, 2) == 107.0
+    assert evaluated(dest, 94, 6) == 95.0
+    assert evaluated(dest, 126, 7) == 42.0
+    let before = std.json.encode(dest)
+    mod_grade(mut dest, source)
+    assert before == std.json.encode(dest)
+}

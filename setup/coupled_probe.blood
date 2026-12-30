@@ -1,0 +1,112 @@
+namespace setup
+
+// All ten exposures include both fields, even the control with the
+// droplets behind the lens. Check the actual path and shader variant
+// for each invocation. Fail on CPU fallback or a software Vulkan adapter.
+priv fn coupled_receipts(text:str,mode:str) -> bool {
+    let count=0u64
+    let solves=0u64
+    let hardware=false
+    for line in text.lines() {
+        let msg=line.trim()
+        if msg.starts_with("compute: Vulkan ") && msg.contains("type=") && !msg.ends_with(" CPU") {
+            hardware=true
+        }
+        if !msg.starts_with("trace: ") {continue}
+        // Both devices consume the fixed-clock CPU solver. Its line is
+        // followed by a separate receipt for integration on the selected device.
+        if msg.starts_with("trace: CPU plume 32x32x32 @60 Hz tick ") {
+            if count!=solves {return false}
+            let tick=if count==4 {"53"} else {"39"}
+            if !msg.contains(" -> $tick,") {return false}
+            solves+=1
+            continue
+        }
+        if solves!=count+1 {return false}
+        if mode=="cpu" {
+            if msg!="trace: CPU (requested)" {return false}
+        } else {
+            if !msg.starts_with("trace: wgpu 32x32, 8 spp,") {return false}
+            let parts=msg.split("variant=")
+            if parts.len()!=2 {return false}
+            let key=std.num.parse_u64(parts[1].split(",")[0]) ?? 0
+            if (key & 393216)!=393216 {return false}
+        }
+        count+=1
+    }
+    count==10 && solves==10 && (mode=="cpu" || hardware)
+}
+
+priv fn coupled_delta(reference:[f32],tested:[f32]) -> (f32,f32) fails {Problem} {
+    require(reference.len()==30720 && tested.len()==reference.len(),"Incomplete mixed field pixel data")?
+    let worst=0.0f32
+    let mean=0.0f32
+    for exposure in 0..10 {
+        let sum=0.0f32
+        for channel in 0..3072 {
+            let i=3072*exposure+channel
+            let diff=std.f32.abs(reference[i]-tested[i])
+            require(std.f32.is_finite(diff),"Non-finite mixed field in exposure $exposure, channel $channel")?
+            worst=std.num.max(worst,diff)
+            sum+=diff
+        }
+        mean=std.num.max(mean,sum/3072.0)
+    }
+    (mean,worst)
+}
+
+priv fn coupled_check(exe:str,cwd:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let reference:Vec<f32>=[]
+    let automatic:Vec<f32>=[]
+    for mode in ["cpu","auto","wgpu"] {
+        let cmd=std.sys.command(exe)
+        cmd.cwd=cwd.clone()
+        cmd.args=["--coupled-proof"]
+        let env=compiler_env(true)?
+        env.push("BLOODSHOT_GPU_INFO=1")
+        env.push("BLOODSHOT_TRACE=$mode")
+        cmd.env=.Some(move env)
+        cmd.timeout_ns=120_000_000_000
+        let done=std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero {output} => fail Problem {detail:"$mode mixed field test failed\n${output.stderr}"}
+            _ => ?
+        }
+        let lines=done.stdout.trim().split("\n")
+        require(coupled_receipts(done.stderr,mode) && lines.len()==2 && lines[0].starts_with("Mixed fields red "),
+            "Expected ten $mode mixed field readings\n${done.stderr}")?
+        let data=std.json.decode<Vec<f32>>(lines[1]) catch {
+            std.json.Bad {..} => fail Problem {detail:"Invalid $mode mixed field pixel data"}
+        }
+        if mode=="cpu" {reference=move data;log(lines[0].trim());continue}
+        let error=coupled_delta(reference,data)?
+        log("$mode mixed fields, largest frame mean absolute error ${error.0}, worst channel ${error.1}")
+        require(error.0<=0.0001 && error.1<=0.01,"$mode mixed fields diverged from CPU")?
+        if mode=="auto" {automatic=move data}
+        else {require(coupled_delta(automatic,data)?.1==0.0,"Auto and forced GPU mixed fields differed")?}
+    }
+    log("Verified SingleScatter cryo and thermal depth order, mutual shadows, exact seeking and 30,720 RGB samples on CPU and hardware Vulkan.")
+}
+
+test "coupled proof requires hardware Vulkan and both field variants on all ten frames" {
+    let cpu=""
+    let gpu="compute: Vulkan NVIDIA GeForce RTX, type=1\n"
+    for i in 0..10 {
+        let tick=if i==4 {"53"} else {"39"}
+        let receipt="trace: CPU plume 32x32x32 @60 Hz tick 0 -> $tick, 8 anchors, 512 clusters, 0.45 power\n"
+        cpu.push(receipt)
+        gpu.push(receipt)
+        cpu.push("trace: CPU (requested)\n")
+        gpu.push("trace: wgpu 32x32, 8 spp, 1 strips x 1 batches, variant=393218, DI=0\n")
+    }
+    assert coupled_receipts(cpu,"cpu") && coupled_receipts(gpu,"wgpu") && coupled_receipts(gpu,"auto")
+    assert !coupled_receipts(cpu,"auto") && !coupled_receipts(gpu,"cpu")
+    assert !coupled_receipts(gpu.replace("type=1","type=3 CPU"),"wgpu")
+    assert !coupled_receipts(gpu.replace("variant=393218","variant=131074"),"auto")
+    assert !coupled_receipts(gpu.replace("variant=393218","variant=262146"),"wgpu")
+    assert !coupled_receipts(gpu.replace("8 spp","1 spp"),"auto")
+    assert !coupled_receipts(gpu.replace(" -> 53,"," -> 39,"),"auto")
+    assert !coupled_receipts(cpu.replace("CPU plume","CPU"),"cpu")
+    assert !coupled_receipts("trace: CPU (requested)","cpu")
+    assert !coupled_receipts("${gpu}trace: CPU (retry)","wgpu")
+}

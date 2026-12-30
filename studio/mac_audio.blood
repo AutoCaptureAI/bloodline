@@ -1,0 +1,85 @@
+namespace studio
+
+// Non-owning Apple object handle. Every alloc/init is balanced locally.
+// The two players are retained by the class while their slots are in use.
+@repr(transparent)
+@derive(Copy)
+priv struct MacObject { priv raw:u64 }
+priv fn mac_nil() -> MacObject { MacObject {raw:0} }
+
+pub extern service SoundHost {
+    priv fn pool() -> u64 = "objc_autoreleasePoolPush"
+    priv fn drain(token:u64) = "objc_autoreleasePoolPop"
+    priv fn key(name:std.ffi.CStr) -> u64 = "sel_registerName"
+    priv fn get(owner:MacObject,key:u64) -> Option<MacObject> = "objc_getAssociatedObject"
+    priv fn set(owner:MacObject,key:u64,p:Option<MacObject>,policy:u64) = "objc_setAssociatedObject"
+    @objc_class("AVAudioPlayer") priv fn players() -> MacObject
+    @objc_class("NSURL") priv fn urls() -> MacObject
+    @objc_class("NSString") priv fn strings() -> MacObject
+    @objc("alloc") priv fn alloc(cls:MacObject) -> MacObject
+    @objc("initWithBytes:length:encoding:") priv fn text(obj:MacObject,@ptr bytes:[u8],n:u64,encoding:u64) -> MacObject
+    @objc("release") priv fn release(obj:MacObject)
+    @objc("fileURLWithPath:") priv fn file(cls:MacObject,path:MacObject) -> MacObject
+    @objc("initWithContentsOfURL:error:") priv fn open(obj:MacObject,url:MacObject,err:u64) -> Option<MacObject>
+    @objc("prepareToPlay") priv fn prepare(obj:MacObject) -> bool
+    @objc("format") priv fn format(obj:MacObject) -> MacObject
+    @objc("sampleRate") priv fn rate(obj:MacObject) -> f64
+    @objc("play") priv fn play(obj:MacObject) -> bool
+    @objc("stop") priv fn stop(obj:MacObject)
+    @objc("isPlaying") priv fn playing(obj:MacObject) -> bool
+    @objc("currentTime") priv fn time(obj:MacObject) -> f64
+    @objc("setCurrentTime:") priv fn seek(obj:MacObject,t:f64)
+}
+
+priv fn audio_key(slot:u32) -> u64 needs {SoundHost} {
+    if slot==0 {SoundHost.key(c"blStudioPlayer")} else {SoundHost.key(c"blMediaPlayer")}
+}
+
+priv fn audio_stop(slot:u32) needs {SoundHost} {
+    if slot>1 {return}
+    let cls=SoundHost.players()
+    let key=audio_key(slot)
+    let player=SoundHost.get(cls,key) ?? mac_nil()
+    if player.raw!=0 {
+        SoundHost.stop(player)
+        SoundHost.set(cls,key,.None,1)
+    }
+}
+
+priv fn audio_open(slot:u32,path:str) -> u32 needs {SoundHost} {
+    if slot>1 || path.is_empty() || path.contains("\0") {return 0}
+    let pool=SoundHost.pool()
+    defer SoundHost.drain(pool)
+    let text=SoundHost.text(SoundHost.alloc(SoundHost.strings()),std.bytes.of_str(path).view_of(),path.len(),4)
+    if text.raw==0 {return 0}
+    defer SoundHost.release(text)
+    let cls=SoundHost.players()
+    audio_stop(slot)
+    let player=SoundHost.open(SoundHost.alloc(cls),SoundHost.file(SoundHost.urls(),text),0) ?? mac_nil()
+    if player.raw==0 {return 0}
+    defer SoundHost.release(player)
+    if !SoundHost.prepare(player) {return 0}
+    let rate=SoundHost.rate(SoundHost.format(player))
+    if !(rate>=1.0 && rate<=4294967295.0) {return 0}
+    SoundHost.set(cls,audio_key(slot),.Some(player),1)
+    rate.to_u32()
+}
+
+priv fn audio_start(slot:u32,sample:u64) -> i32 needs {SoundHost} {
+    if slot>1 {return 0}
+    let pool=SoundHost.pool()
+    defer SoundHost.drain(pool)
+    let p=SoundHost.get(SoundHost.players(),audio_key(slot)) ?? mac_nil()
+    if p.raw==0 {return 0}
+    let rate=SoundHost.rate(SoundHost.format(p))
+    if !(rate>0.0) {return 0}
+    SoundHost.seek(p,sample.to_f64()/rate)
+    if SoundHost.play(p) {1} else {0}
+}
+
+// A stopped device falls back to the Studio picture clock.
+priv fn audio_position() -> i64 needs {SoundHost} {
+    let p=SoundHost.get(SoundHost.players(),audio_key(0)) ?? mac_nil()
+    if p.raw==0 || !SoundHost.playing(p) {return -1}
+    (SoundHost.time(p)*1000000.0+0.5).to_i64()
+}

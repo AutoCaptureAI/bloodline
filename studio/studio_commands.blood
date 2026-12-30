@@ -1,0 +1,178 @@
+namespace studio
+
+// Only whole utterances can operate the editor. No part of a creative
+// direction or a quoted title is ever passed through as an action name.
+priv struct StudioRequest { action:str, arg:u64=0 }
+
+priv fn command_digits(token:str) -> bool {
+    if token.is_empty() {return false}
+    for c in token.chars() {if c<48 || c>57 {return false}}
+    true
+}
+
+priv fn command_destination(target:str) -> Option<StudioRequest> {
+    for prefix in ["shot ","frame "] {
+        if target.starts_with(prefix) {
+            let value=target[prefix.len()..]
+            if !command_digits(value) {return .None}
+            let action=if prefix=="shot " {"shot"} else {"seek"}
+            return .Some(StudioRequest {action:action,arg:std.num.parse_u64(value) ?? std.u64.MAX})
+        }
+    }
+    let parts=target.split(":")
+    if parts.len()<2 || parts.len()>3 {return .None}
+    for part in parts {if !command_digits(part) {return .None}}
+    let mm=std.num.parse_u64(parts[0]) ?? std.u64.MAX
+    let ss=std.num.parse_u64(parts[1]) ?? std.u64.MAX
+    let ff=if parts.len()==3 {std.num.parse_u64(parts[2]) ?? std.u64.MAX} else {0}
+    if parts[0].len()>2 || parts[1].len()!=2 || (parts.len()==3 && parts[2].len()!=2) ||
+        mm>99 || ss>=60 || ff>=24 {
+        return .Some(StudioRequest {action:"bad-time"})
+    }
+    .Some(StudioRequest {action:"seek",arg:mm*1440+ss*24+ff})
+}
+
+priv fn requested_studio_command(prompt:str) -> Option<StudioRequest> {
+    let text=std.text.ascii_lower_str(prompt.trim())
+    if text.is_empty() || text.len()>80 {return .None}
+    if text.ends_with(".") || text.ends_with("!") {text=text[0..text.len()-1].clone()}
+    for prefix in ["go to ","jump to ","seek to "] {
+        if text.starts_with(prefix) {return command_destination(text[prefix.len()..])}
+    }
+    let action=match text {
+        "open settings"|"show settings"=>"settings"
+        "show report"|"open report"|"show verification report"=>"report"
+        "show scopes"|"open scopes"|"show histogram"|"open histogram"=>"scopes"
+        "show export"|"open export"|"show export settings"=>"export"
+        "show inspector"|"open inspector"=>"inspector"
+        "show me the lights"|"show lights"|"show the lights"|"open lights"=>"lights"
+        "open library"|"show library"=>"library"
+        "open media"|"show media"|"edit footage"=>"media"
+        "open media director"|"show media director"=>"media-director"
+        "open native film"|"show native film"|"open bloodshot"=>"native-open"
+        "choose model"|"change model"|"open director models"=>"mode"
+        "close library"|"show monitor"=>"monitor"
+        "next shot"=>"next"
+        "previous shot"=>"prev"
+        "next frame"=>"forward"
+        "previous frame"=>"back"
+        "undo"|"redo"|"play"|"pause"|"verify"=>text.clone()
+        "play film"|"play preview"=>"play"
+        "pause playback"=>"pause"
+        "verify film"|"verify cut"=>"verify"
+        "render film"|"render the film"=>"render"
+        "save a still"|"save still"=>"snapshot"
+        "show guides"=>return .Some(StudioRequest {action:"guides",arg:1})
+        "hide guides"=>"guides"
+        "toggle loop"=>"loop"
+        "set preview to hd"|"set preview to 720p"=>return .Some(StudioRequest {action:"preview-width",arg:1280})
+        "set preview to draft"|"set preview to 360p"=>return .Some(StudioRequest {action:"preview-width",arg:640})
+        _=>return .None
+    }
+    .Some(StudioRequest {action:move action})
+}
+
+priv fn studio_request_guard(s:Studio,cmd:StudioRequest) -> str {
+    let empty=s.project.shots.is_empty()
+    let action=cmd.action
+    if action=="bad-time" {return "Use MM:SS or MM:SS:FF with frames 00 through 23."}
+    if s.show_media && (action=="undo" || action=="redo" || action=="export") {
+        return "Switch back to the studio timeline first."
+    }
+    if action=="undo" && s.undo.is_empty() {return "Nothing to undo."}
+    if action=="redo" && s.redo.is_empty() {return "Nothing to redo."}
+    if empty {
+        match action {
+            "lights"|"shot"|"seek"|"next"|"prev"|"forward"|"back"|"play"|"verify"|"render"|"snapshot"=>return "Add a shot first."
+            _=>()
+        }
+    }
+    if action=="lights" {
+        let shot=s.project.shots[index_of(s)]
+        if shot.scene!="stage" || shot.stage.parts.is_empty() {return "Select a 3D Stage shot to inspect its lights."}
+    }
+    if action=="shot" && (cmd.arg==0 || cmd.arg>s.project.shots.len()) {
+        return "Choose a shot from 1 to ${s.project.shots.len()}."
+    }
+    if action=="seek" && cmd.arg>=total(s.project) {
+        return "Choose a frame from 0 to ${total(s.project)-1}."
+    }
+    if action=="next" && index_of(s)+1>=s.project.shots.len() {return "Already on the last shot."}
+    if (action=="render" || action=="snapshot") && (s.batch.id!=0 || s.queued_export) {
+        return "A job is already queued or running."
+    }
+    ""
+}
+
+priv fn run_studio_request(mut s:Studio,mut sh:ui.Window,mut m:Mouse,cmd:StudioRequest) -> str
+    needs {std.sys.Fs,std.sys.Process,ui.WindowHost,SoundHost} {
+    let reason=studio_request_guard(s,cmd)
+    if !reason.is_empty() {return move reason}
+    let action=cmd.action
+    if action=="lights" {
+        act(mut s,mut sh,mut m,"inspector",0,ui.Rect.zero())
+        if !s.stage_open {act(mut s,mut sh,mut m,"stage-toggle",0,ui.Rect.zero())}
+        act(mut s,mut sh,mut m,"stage-page",3,ui.Rect.zero())
+        s.inspector_offset=0
+        return "Opened the Stage lights."
+    }
+    if action=="media" || action=="media-director" {
+        if !s.show_media {act(mut s,mut sh,mut m,"media",0,ui.Rect.zero())}
+        if s.media.id==0 {return "Open a movie or saved cut, then choose Director to edit it."}
+        if action=="media-director" && !s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+        return if s.media.director.open {"Media Director open."} else {"Media open."}
+    }
+    if action=="shot" {
+        let frame=start_frame(s.project,cmd.arg-1)
+        act(mut s,mut sh,mut m,"seek",frame,ui.Rect.zero())
+    } else if action=="pause" {
+        pause(mut s)
+    } else if !((action=="guides" && s.guides==(cmd.arg==1)) ||
+                (action=="play" && (s.playing || s.auto_play)) ||
+                (action=="library" && s.library) || (action=="settings" && s.settings_open)) {
+        act(mut s,mut sh,mut m,action,cmd.arg,ui.Rect.zero())
+    }
+    match action {
+        "shot"|"seek"|"next"|"prev"|"forward"|"back"=>"Shot ${index_of(s)+1} · Frame ${s.frame} · ${tc(s.frame)}"
+        "undo"=>"Undid the last edit."
+        "redo"=>"Reapplied the edit."
+        "play"=>if s.playing {"Playing."} else if s.auto_play {"Playback will start when the preview is ready."} else {"Could not start playback. Check the preview status."}
+        "pause"=>"Playback paused."
+        "guides"=>if s.guides {"Guides visible."} else {"Guides hidden."}
+        "loop"=>if s.looped {"Loop on."} else {"Loop off."}
+        "preview-width"=>if s.preview_width!=cmd.arg {"Preview size unchanged."} else if cmd.arg==1280 {"Preview set to HD · 1280 × 720."} else {"Preview set to Draft · 640 × 360."}
+        "verify"=>if s.worker && (s.need_check || s.check_job.id!=0) {"Verification requested. See Report for the result."} else {"Could not start verification."}
+        "render"=>if s.queued_export {"Waiting for a clean verification before rendering."} else if s.batch.id!=0 && s.batch.kind=="render" {"Film render queued."} else {"Could not queue a render."}
+        "snapshot"=>if s.batch.id!=0 && s.batch.kind=="save" {"Still queued for frame ${s.frame}."} else {"Could not queue a still."}
+        "settings"=>if s.settings_open {"Settings open."} else {"Could not open Settings."}
+        "export"=>"Export panel open."
+        "inspector"=>"Inspector open."
+        "report"=>"Verification report open."
+        "scopes"=>"Scopes open. Pause on a frame for Rec.709 luma and RGB levels."
+        "library"=>"Library open."
+        "mode"=>"Director models open."
+        "native-open"=>"Native Film open. Review your Blood code before building."
+        _=>"Monitor visible."
+    }
+}
+
+pub fn studio_command(mut s:Studio,mut sh:ui.Window,mut m:Mouse,prompt:str) -> bool
+    needs {std.sys.Fs,std.sys.Process,ui.WindowHost,SoundHost} {
+    if catalog_direct(mut s,prompt) || instrument_direct(mut s,prompt) {return true}
+    if tool_direct(mut s,prompt) {return true}
+    let .Some(cmd)=requested_studio_command(prompt) else {return false}
+    let question=prompt.trim().clone()
+    s.prompt=""
+    s.prompt_scroll=0
+    s.cursor=TextCursor {}
+    s.focus=""
+    s.replace=false
+    s.attach_frame=false
+    s.model_open=false
+    if s.ai.id==0 {s.pending_prompt=""}
+    say(mut s,"You",question)
+    let response=if m.drag!="" {"Finish the current drag first."}
+        else {run_studio_request(mut s,mut sh,mut m,cmd)}
+    say(mut s,"Studio",response)
+    true
+}

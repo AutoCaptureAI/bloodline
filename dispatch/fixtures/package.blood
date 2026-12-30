@@ -1,0 +1,7 @@
+Package {
+    name: "vectors"
+    version: "0.1.0"
+    entry: "vectors.main"
+    caps: [.Stdio,.Fs]
+    deps: [Dep {name:"dispatch"}]
+}

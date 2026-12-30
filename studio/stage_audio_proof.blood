@@ -1,0 +1,137 @@
+namespace studio
+
+// Both audio changes occur inside the held fifth picture. The second
+// review must work directly from the selected master without refocusing V1.
+priv fn stage_sound_shape(v:Media,before:MediaCut,changes:u64) -> bool {
+    let c=v.cut
+    if changes>2 || !c.undo || !c.banked || c.frames!=72 || c.rate!=24 || c.scale!=1 ||
+        c.camera_offsets!=before.camera_offsets || c.cameras!=before.cameras || c.starts!=before.starts ||
+        c.offsets!=before.offsets || c.clips.len()!=7+changes || c.source_ids.len()!=7+changes {return false}
+    for i in 0..6u64 {
+        if std.json.encode(c.clips[i])!=std.json.encode(before.clips[i]) || c.source_ids[i]!=before.source_ids[i] {return false}
+    }
+    let bed=before.clips[6].clone()
+    if changes!=0 {bed.frames=42}
+    if std.json.encode(c.clips[6])!=std.json.encode(bed) || c.source_ids[6]!=before.source_ids[6] {return false}
+    for i in 0..changes {
+        let row=c.clips[7+i]
+        let start=if i==0 {42u64} else {60u64}
+        let end=if changes==2 && i==0 {60u64} else {72u64}
+        let slot=if i==0 {2u64} else {0u64}
+        if !row.id.starts_with("mastercam_") || row.layer!=bed.layer || row.path!=before.cameras[slot] ||
+            row.offset!=start || row.at!=start || row.frames!=end-start || row.video ||
+            !row.audio || row.gain!=bed.gain || row.nested {return false}
+    }
+    true
+}
+
+priv fn stage_sound_switch(mut s:Studio,mut sh:ui.Window,before:MediaCut,n:u64,hash:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let f=if n==1 {42u64} else {60u64}
+    let camera=if n==1 {3u64} else {1u64}
+    let start=now_ms()
+    if !select_command(mut s,mut sh,"Go to frame $f",false) || s.media.frame!=f || s.media.layer!=n-1 ||
+        std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hash {return false}
+    let rev=s.media.cut.revision
+    let seek=now_ms()
+    s.media.director.prompt="Use audio from camera $camera"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review || !direction_matches(s) ||
+        s.media.director.description!="Camera $camera · A2 f${f}–71 · source f$f" || s.media.cut.revision!=rev ||
+        !stage_sound_shape(s.media,before,n-1) {return false}
+    let review=now_ms()
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error ||
+        s.media.frame!=f || s.media.layer!=1 || s.media.cut.revision<=rev ||
+        !stage_sound_shape(s.media,before,n) || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hash {return false}
+    std.sys.Stdio.eprintln("Audio camera $camera · f$f · seek ${seek-start}ms · review ${review-seek}ms · apply ${now_ms()-review}ms")
+    true
+}
+
+priv fn stage_sound_edit(mut s:Studio,mut sh:ui.Window,before:MediaCut,frames:Vec<u64>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let samples=[41u64,42,59,60,71]
+    let hashes:Vec<str>=[]
+    for f in samples {
+        if !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f || !stage_color(s.media.monitor,4,f) {return 10}
+        let digest=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if hashes.contains(digest) {return 11}
+        hashes.push(move digest)
+    }
+    if !stage_sound_switch(mut s,mut sh,before,1,hashes[1]) {return 12}
+    let one=std.json.encode(s.media.cut.clips)
+    if !stage_sound_switch(mut s,mut sh,before,2,hashes[3]) {return 13}
+    let two=std.json.encode(s.media.cut.clips)
+    if !select_command(mut s,mut sh,"Undo",true) || !stage_sound_shape(s.media,before,1) ||
+        std.json.encode(s.media.cut.clips)!=one || !select_command(mut s,mut sh,"Undo",true) ||
+        !stage_sound_shape(s.media,before,0) {return 14}
+    if !select_command(mut s,mut sh,"Redo",true) || std.json.encode(s.media.cut.clips)!=one ||
+        !select_command(mut s,mut sh,"Redo",true) || !stage_sound_shape(s.media,before,2) ||
+        std.json.encode(s.media.cut.clips)!=two || !stage_pixels(mut s,mut sh,frames) {return 15}
+    for i in 0..samples.len() {
+        if !bank_wait(mut s,mut sh,"media-scrub",samples[i]) || s.media.frame!=samples[i] ||
+            std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[i] {return 16}
+    }
+    media_action(mut s,mut sh,"media-director",0)
+    if !bank_wait(mut s,mut sh,"media-layer",1) || !bank_wait(mut s,mut sh,"media-scrub",60) {return 17}
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/stage-audio.png") || !select_command(mut s,mut sh,"Save cut",true) ||
+        !s.media.saved.ends_with(".json") || s.media.saved==read_local(".runtime/stage-cut").trim() ||
+        !put_local(".runtime/stage-audio-cut",s.media.saved) {return 18}
+    let document=s.media.saved.clone()
+    let json=read_local(document)
+    if json.is_empty() || json.contains("/Users/") || !select_command(mut s,mut sh,"Export WAV",true) ||
+        !s.media.saved.ends_with(".wav") || !put_local(".runtime/stage-audio-mix",s.media.saved) {return 19}
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") ||
+        !put_local(".runtime/stage-audio-master",s.media.saved) || json!=read_local(document) {return 20}
+    std.sys.Stdio.eprintln("PASS Local from V1 and A2 · audio 1 / 3 / 1 at f0 / 42 / 60 · two undos and redos · picture hashes held f41,42,59,60,71 · WAV and ProRes")
+    0
+}
+
+pub fn stage_audio_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/stage-cut").trim()
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" || !saved.starts_with("exports/media-") ||
+        !saved.ends_with(".json") || saved.contains("..") {return 2}
+    let json=read_local(saved)
+    let frames:Vec<u64>=[]
+    for line in read_local(".runtime/stage-decisions").lines() {frames.push(std.num.parse_u64(line) ?? 0)}
+    if json.is_empty() || !stage_switches(frames) {return 3}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 4}
+        let hash=std.enc.hex_32(std.crypto.sha256(raw))
+        if hashes.contains(hash) || paths.contains(path) {return 5}
+        paths.push(move path)
+        hashes.push(move hash)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Stage audio",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 6}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 7}
+    s.show_media=true
+    s.media.sound.muted=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || !stage_cut_shape(s.media,paths,frames,true) ||
+        s.media.cut.source_ids.len()!=7 || s.media.cut.clips[6].layer!=1 ||
+        !bank_wait(mut s,mut sh,"media-layer",0) {return 8}
+    let before=s.media.cut.clone()
+    let code=stage_sound_edit(mut s,mut sh,before,frames)
+    if code!=0 {
+        std.sys.Stdio.eprintln("Stage audio step $code · f${s.media.frame} · L${s.media.layer} · ${s.media.err} ${s.media.director.answer}")
+        return code
+    }
+    if read_local(saved)!=json || read_local(".runtime/stage-cut").trim()!=saved {return 21}
+    for i in 0..paths.len() {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 22}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hashes[i] {return 23}
+    }
+    std.sys.Stdio.eprintln("PASS original Stage edit and five movie hashes unchanged")
+    0
+}

@@ -1,0 +1,53 @@
+namespace studio
+
+/// Two 48 kHz stereo frame intervals with metadata before the samples.
+/// The last left channel value of interval 0 is half scale and the very
+/// next right channel value is full negative scale.
+priv fn peak_fixture() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(16046)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(48000)
+    b.push_u32_le(192000)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("JUNK")
+    b.push_u32_le(1)
+    b.push_u16_le(0)
+    b.push_str("data")
+    b.push_u32_le(16000)
+    for i in 0..4000 {
+        b.push_u16_le(if i == 1999 { 16384 } else { 0 })
+        b.push_u16_le(if i == 2000 { 32768 } else { 0 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "waveform maps a stereo peak to the correct 24fps boundary" {
+    let data = peak_fixture()
+    let peaks = wave_peaks(data.view_of())
+    assert peaks.len() == 2
+    assert peaks[0] == 0.5
+    assert peaks[1] == 1.0
+}
+
+test "waveform rejects silence, truncation and broken RIFF lengths" {
+    let data = peak_fixture()
+    for i in 54..data.len() { data[i] = 0 }
+    data[54] = 1
+    assert wave_peaks(data.view_of()).is_empty()
+    data[55] = 64
+    assert wave_peaks(data.view_of()[0..16053]).is_empty()
+    data[50] = 255
+    assert wave_peaks(data.view_of()).is_empty()
+}
+
+test "waveform handles missing media" {
+    provide { std.sys.MemFs } {
+        assert waveform("no-such-file.wav").is_empty()
+    }
+}

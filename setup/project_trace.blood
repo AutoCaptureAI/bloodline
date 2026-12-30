@@ -1,0 +1,28 @@
+namespace setup
+
+// The editor's Media graph drives the resident renderer directly. Keep
+// both its still and moving image paths on the same staged Windows canvas.
+priv fn trace_project_targets(stage: str,out: str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    compile(stage,["build","bloodshot.project_render.main","-o","$out/project_render.exe"],true)?
+    compile(stage,["build","bloodshot.project_cli.main","-o","$out/project.exe"],true)?
+}
+
+priv fn build_project_target() -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let build="${local_build()?}/.engine"
+    dir(build)?
+    let temp=std.r#test.TempDir.new_in(build,"project-hosts")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let stage=temp.path()
+    stage_trace(stage)?
+    windows_warps(stage)?
+    windows_live_plates(stage)?
+    windows_rough(stage)?
+    patch_canvas("$stage/src","$stage/src")?
+    windows_project_live(stage)?
+    windows_project_preview(stage)?
+    compile_trace(stage)?
+    trace_project_targets(stage,build)?
+    "$build/project_render.exe"
+}

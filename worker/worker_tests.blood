@@ -1,0 +1,605 @@
+namespace worker
+
+test "delivery rate is independent of source frames and trace quality" {
+    let job=parse_job(2,"render\n0\n1920\ntransient\nfine\nfps=60")?
+    assert job.fps==60 && job.quality==.Fine && job.transient
+    assert engine_args(job,"snapshot","out")[3]=="60"
+    let verify=Job {op:.Verify,quality:.Authored,..job}
+    assert engine_args(verify,"snapshot","")[3]=="60"
+    assert output_frames(verify,25)==63 && output_frames(job,25)==63
+    let two=project_frames(r#"{"shots":[{"frames":13},{"frames":13}]}"#)?
+    assert output_frames(job,two)==65
+    let regular=parse_job(3,"render\n0\n1280\ntransient")?
+    assert regular.fps==24 && output_frames(regular,25)==25
+    assert parse_job(1,"verify\n0\n960\ntransient\nfps=60")?.fps==60
+    assert parse_job(1,"render\n0\n960\ntransient\ndraft\nfps=24")?.quality==.Draft
+    for op in ["save","preview","still","wave","params","scrub","strip","layout","scout"] {
+        let source=parse_job(3,"$op\n0\n960\ntransient")?
+        assert delivery_fps(source)==24 && output_frames(source,25)==25
+        assert (try parse_job(3,"$op\n0\n960\ntransient\nfps=60")).is_err()
+    }
+    for extra in ["fps=30","fps=060","fps=60\nfps=60","fps=60\nfine","fine\ndraft\nfps=60","--fps 60"] {
+        assert (try parse_job(4,"render\n0\n960\ntransient\n$extra")).is_err()
+    }
+}
+
+test "60 fps delivery requires the exact Bloodshot count, cadence and stream durations" {
+    let job=parse_job(1,"verify\n0\n640\ntransient\nfps=60")?
+    let frames=output_frames(job,25)
+    let report=r#"{"clean":true,"frames":63,"findings":{"total":0}}"#
+    assert verify_summary(report,true,frames)?=="CLEAN · 63 frames"
+    assert (verify_summary(report,true,25) ?? "")==""
+    let probe=r#"{"streams":[{"codec_type":"video","duration":"1.050000","width":640,"height":360,"r_frame_rate":"60/1","avg_frame_rate":"60/1","nb_read_frames":"63"},{"codec_type":"audio","duration":"1.050","sample_rate":"48000","channels":2,"nb_read_frames":"50"}]}"#
+    check_video(probe,frames,640,true,60)?
+    for bad in [
+        probe.replace("60/1","24/1"),probe.replace("63","62"),probe.replace("1.050000","1.041666"),
+        probe.replace("avg_frame_rate\":\"60/1","avg_frame_rate\":\"59/1"),probe.replace("1.050\"","1.000\"")
+    ] {
+        let rejected=try {check_video(bad,frames,640,true,60)?;false} catch {Issue {..} => true, _ => ?}
+        assert rejected
+    }
+}
+
+test "premiere transport preserves timing and keeps legacy frames out of the same cache" {
+    let old=r#"{"shots":[{"scene":"optic","frames":24},{"scene":"pulse","frames":36}]}"#
+    let current=old.replace("\"optic\"","\"optic\",\"premiere\":true")
+    let clock=project_clock(current,24)?
+    assert clock.total==60 && clock.selected==1
+    let job=bind_frame(Job {id:13,op:.Still,frame:12},project_clock(current,12)?)?
+    assert job.shot==0 && job.traced
+    assert cache_key(job,current,51)!=cache_key(job,old,51)
+    assert engine_args(job,"../.runtime/13.snapshot","plate").contains("project=../.runtime/13.snapshot")
+    let scrub=Job {op:.Scrub,..job}
+    assert engine_args(scrub,"../.runtime/13.snapshot","plate").contains("../.runtime/13.snapshot")
+}
+
+test "job ids cannot escape the runtime directory" {
+    assert job_id("17.job") == .Some(17)
+    assert job_id("18446744073709551615.job") == .Some(std.u64.MAX)
+    for raw in ["01.job", "7..job", "link.job.bak", "a.job", ".job", "../2.job", "+4.job",
+        "18446744073709551616.job", "01.job:stream", "5/7.job", "4 job"] {
+        assert job_id(raw).is_none()
+    }
+}
+
+test "ops validate width, zero based frame and timing" {
+    let j = parse_job(31, "still\r\n12\r\n1280\r\n")?
+    assert j.id == 31 && j.frame == 12 && j.width == 1280
+    assert parse_job(32, "preview\n0\n1920")?.width == 640
+    assert parse_job(33, "stop")?.op == .Stop
+    for bad in ["paint\n0\n640", "render\n-1\n960", "", "preview\n0", "still\n1\n124", "save\n1\n1920\n--out"] {
+        assert (try parse_job(1, bad)).is_err()
+    }
+    let timing = r#"{"name":"Untitled","shots":[{"frames":16,"keys":[{"frame":4}]},{"frames":45}]}"#
+    assert project_frames(timing)? == 61
+    for frame in [0u64, 15, 16, 60] {
+        let job = bind_frame(Job { id: 1, op: .Params, frame }, project_clock(timing, frame)?)?
+        let args = engine_args(job, "snap", "")
+        assert args.contains("--params") && args.contains("--json")
+        assert args.contains(if frame < 16 { "shot=0" } else { "shot=1" })
+    }
+    let beyond = project_clock(timing, 61)?
+    assert (try bind_frame(Job { id: 1, op: .Params, frame: 61 }, beyond)).is_err()
+}
+
+test "HD playback is opt-in and preview rates and budgets stay independent of delivery" {
+    let host = Engine { cwd: "engine", film: "film", probe: "probe", env: [] }
+    for width in [640u32, 960u32, 1280u32, 1920u32] {
+        let parsed = parse_job(13, "preview\n0\n$width\ntransient")?
+        let dimensions = if width == 1280 { "1280x720" } else { "640x360" }
+        assert parsed.width == (if width == 1280 { 1280u32 } else { 640u32 })
+        let j = Job { total: MAX_PREVIEW, trace: .Auto, traced: true, ..parsed }
+        let args = engine_args(j, "snap", "dir")
+        assert args[2] == "--fps" && args[3] == "24" && args[4] == "--size" && args[5] == dimensions
+        assert args[6] == "--scale" && args[7] == "1"
+        assert args.contains("count=1800") && args.contains("wav=../.runtime/13.wav")
+        assert output_frames(j, 1800) == 1800
+        let .Some(env) = child_command(host, j, host.film, []).env else { assert false; return }
+        if j.width==640 {
+            assert env.contains("BLOODSHOT_SPP=1") && env.contains("BLOODSHOT_BOUNCES=3")
+        } else {assert env.contains("BLOODSHOT_SPP=4") && env.contains("BLOODSHOT_BOUNCES=4")}
+        assert env.contains("BLOODSHOT_TRACE=auto") && env.contains("BLOODSHOT_GPU_INFO=1")
+        assert preview_status(j, 24).starts_with("Preview · 24/1800 frames")
+        let scrub = parse_job(14, "scrub\n0\n$width")?
+        assert scrub.width == 640 && engine_args(scrub, "snap", "plate")[1] == "640x360"
+    }
+    assert parse_job(15, "preview\n0\n1280")?.width == 1280
+}
+
+test "preview readiness rejects cross-size and truncated plates before publication" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/15")?
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        let hd = parse_job(15, "preview\n0\n1280\ntransient")?
+        let draft = parse_job(15, "preview\n0\n640\ntransient")?
+        assert !preview_frame_ready(hd, 0)?
+        std.sys.Fs.write(".runtime/15/0.bgra", Vec.filled(921_600, 0u8))?
+        assert preview_frame_ready(draft, 0)?
+        assert (try { preview_frame_ready(hd, 0)?; false } catch { Issue { .. } => true, _ => ? })
+        std.sys.Fs.write(".runtime/15/0.bgra", Vec.filled(3_686_399, 0u8))?
+        assert (try { preview_frame_ready(hd, 0)?; false } catch { Issue { .. } => true, _ => ? })
+        std.sys.Fs.write(".runtime/15/0.bgra", Vec.filled(3_686_400, 0u8))?
+        assert preview_frame_ready(hd, 0)?
+        assert (try { preview_frame_ready(draft, 0)?; false } catch { Issue { .. } => true, _ => ? })
+        assert !preview_frame_ready(hd, 1)?
+        std.sys.write_text(".runtime/15.wav", "sound")?
+        publish_device(15, "GPU · Card")
+        record_preview(15, 1)
+        let lease = std.json.decode<Receipt>(read_log(".runtime/.receipts/preview"))?
+        assert lease.files.len() == 3 && lease.files[1].slot == 7
+        assert lease.files[2].slot == RAW_SLOT && lease.files[2].len == 3_686_400
+    }
+}
+
+test "HD fine still gets the full refinement budget and a separate frame cache" {
+    let host = Engine { cwd: "engine", film: "film", probe: "probe", env: [] }
+    let parsed = parse_job(17, "still\n23\n1280\ntransient\nfine")?
+    let hd = Job { traced: true, ..parsed }
+    let legacy = Job { width: 960, ..hd }
+    let base = Job { quality: .Authored, ..hd }
+    assert refinement(hd) && refinement(legacy) && !refinement(base)
+    let args = engine_args(hd, "snap", "plate")
+    assert args.contains("1280x720") && args.contains("--still") && args.contains("f23")
+    let .Some(env) = child_command(host, hd, host.film, []).env else { assert false; return }
+    assert env.contains("BLOODSHOT_SPP=24") && env.contains("BLOODSHOT_BOUNCES=6")
+    assert cache_key(hd, "snap", 9) != cache_key(legacy, "snap", 9)
+    assert cache_key(hd, "snap", 9) != cache_key(base, "snap", 9)
+    assert (try parse_job(18, "still\n23\n1280\ntransient\ndraft")).is_err()
+}
+
+test "verification needs both the exit status and the complete report" {
+    let doc = r#"{"clean":true,"frames":144,"findings":{"total":0},"first_defect":null}"#
+    assert verify_summary(doc, true, 144)?.starts_with("CLEAN")
+    assert (verify_summary(doc, false, 144) ?? "") == ""
+    assert (verify_summary(doc, true, 145) ?? "") == ""
+    assert (verify_summary("{}", true, 144) ?? "") == ""
+    let defect = r#"{"clean":false,"frames":144,"findings":{"total":1},"first_defect":{"frame":96,"rule":"overlap","detail":"title"}}"#
+    let failure = try { verify_summary(defect, false, 144)? } catch {
+        Issue {description} => description
+        _ => ?
+    }
+    assert failure == "Frame 96 · overlap · title"
+}
+
+test "delivery checks compare decoded frame count, dimensions and rate" {
+    let doc = r#"{"streams":[{"codec_type":"video","duration":"6.0","width":960,"height":540,"r_frame_rate":"24/1","nb_read_frames":"144"}]}"#
+    check_video(doc, 144, 960, false)?
+    let silent = try { check_video(doc, 144, 960, true)?; false } catch { Issue { .. } => true, _ => ? }
+    assert silent
+    let bad = try { check_video(doc, 145, 960, false)?; false } catch { Issue { .. } => true, _ => ? }
+    assert bad
+}
+
+test "engine commands cannot interpolate or split project values" {
+    let j = Job { op: .Save, width: 1920, frame: 120, id: 1 }
+    let argv = engine_args(j, "a & b", "c d.png")
+    assert argv[1] == "project=a & b"
+    assert argv.contains("1920x1080") && argv.contains("2")
+    assert argv.contains("c d.png") && argv.contains("f120") && argv.contains("--match-render")
+    let p = Job { op: .Preview, width: 640, total: 144, ..j }
+    let request = engine_args(p, "snap", "dest")
+    assert request.contains("wav=../.runtime/1.wav")
+    assert request.contains("count=144") && request.contains("frames=dest")
+}
+
+test "frame cache copies bytes only for a matching revision, geometry and frame" {
+    provide { std.sys.MemFs } {
+        let j = Job { op: .Still, id: 1, frame: 0 }
+        let cache = FrameCache {}
+        let key = cache_key(j, "sun", 9)
+        remember(mut cache, key.clone(), [1,2,3])
+        assert !frame_hit(cache, cache_key(j, "other", 9), "frame")?
+        assert !frame_hit(cache, cache_key(j, "sun", 10), "frame")?
+        assert !frame_hit(cache, cache_key(Job { frame: 1, ..j }, "sun", 9), "frame")?
+        assert frame_hit(cache, key, "frame")?
+        assert std.sys.Fs.read("frame")? == [1,2,3]
+        for i in 0..50 { remember(mut cache, "f$i", [4]) }
+        assert cache.items.len() == 48
+        assert !frame_hit(cache, key, "frame")?
+    }
+}
+
+test "coalesce obsolete stills and retain every export in order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text(".runtime/10.job", "still\n20\n960")?
+        std.sys.write_text(".runtime/2.job", "still\n1\n960")?
+        std.sys.write_text(".runtime/3.job", "render\n0\n1920")?
+        std.sys.write_text(".runtime/4.job", "render\n0\n1920")?
+        let .Some(latest) = select_job(.Interactive)? else { assert false; return }
+        assert latest.id == 10
+        assert std.sys.Fs.read_text(".runtime/2.done")?.starts_with("ERROR")
+        let .Some(first) = select_job(.Background)? else { assert false; return }
+        assert first.id == 3
+        finish(3, "OK completed")?
+        let .Some(second) = select_job(.Background)? else { assert false; return }
+        assert second.id == 4
+    }
+}
+
+test "cache cleanup can remove only unmodified worker files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.Fs.make_dir_all(".runtime/1")?
+        std.sys.Fs.make_dir_all("exports")?
+        std.sys.write_text(".runtime/1/0.bgra", "first")?
+        std.sys.write_text(".runtime/1/1.bgra", "second")?
+        std.sys.write_text(".runtime/1/keep", "local")?
+        std.sys.write_text(".runtime/1.wav", "audio")?
+        std.sys.write_text(".runtime/1.json", "source")?
+        std.sys.write_text("exports/1.mp4", "final")?
+        record_preview(1, 2)
+        std.sys.write_text(".runtime/1/1.bgra", "user correction")?
+        record_preview(2, 0)
+        assert !exists(".runtime/1/0.bgra") && !exists(".runtime/1.wav")
+        assert std.sys.Fs.read_text(".runtime/1/1.bgra")? == "user correction"
+        assert std.sys.Fs.read_text(".runtime/1/keep")? == "local"
+        assert std.sys.Fs.read_text(".runtime/1.json")? == "source"
+        assert std.sys.Fs.read_text("exports/1.mp4")? == "final"
+    }
+}
+
+test "resident scrubs require exact frame acknowledgements" {
+    let j = parse_job(7, "scrub\n142\n1920")?
+    assert j.width == 640 && interactive(j)
+    let argv = engine_args(j, "project", "plate.bgra")
+    assert argv == ["--take-source", "640x360", "plate.bgra", "project"]
+    let doc = r#"{"frame":142,"frames":288,"fps":24}"#
+    confirm_plate(doc, j, 288)?
+    assert (try { confirm_plate(doc, Job { frame: 14, ..j }, 288)?; false } catch { Issue { .. } => true, _ => ? })
+    assert (try { confirm_plate(doc, j, 299)?; false } catch { Issue { .. } => true, _ => ? })
+    let error = r#"{"error":"frame unavailable"}"#
+    assert (try { confirm_plate(error, j, 288)?; false } catch {
+        Issue { description } => description == "frame unavailable"
+        _ => ?
+    })
+}
+
+test "the screen ring covers both scrubs and stills while keeping active receipts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/1.bgra", "first")?
+        std.sys.write_text(".runtime/2.png", "second")?
+        std.sys.write_text(".runtime/3.png", "third")?
+        for id in 1..99 {
+            let j = Job { id, op: if id == 1 { .Scrub } else { .Still } }
+            std.sys.write_text(".runtime/$id.done", "OK")?
+            record_receipt(j)
+        }
+        assert !exists(".runtime/1.bgra") && !exists(".runtime/2.png")
+        assert !exists(".runtime/1.done") && !exists(".runtime/2.done")
+        assert exists(".runtime/3.png") && exists(".runtime/3.done")
+    }
+}
+
+test "wave uses an audio-only Bloodshot invocation" {
+    let j = parse_job(7, "wave\n3\n1920")?
+    assert !interactive(j)
+    let flags = engine_args(j, "project", "mix.wav")
+    assert flags.contains("project=project") && flags.contains("wav=mix.wav")
+    assert !flags.contains("--render") && !flags.contains("--still")
+    for value in flags { assert !value.starts_with("frames=") }
+}
+
+test "wave header validates sample rate, layout, and duration" {
+    let pcm: Vec<u8> = [
+        82,73,70,70, 100,31,0,0, 87,65,86,69, 102,109,116,32,
+        16,0,0,0, 1,0,2,0, 128,187,0,0, 0,238,2,0,
+        4,0,16,0, 100,97,116,97, 64,31,0,0
+    ]
+    assert valid_pcm(pcm.view_of(), 8044, 1)
+    assert !valid_pcm(pcm.view_of(), 8044, 2)
+    assert !valid_pcm(pcm.view_of(), 8043, 1)
+    pcm[22] = 1
+    assert !valid_pcm(pcm.view_of(), 8044, 1)
+    pcm[22] = 2
+    pcm[24] = 0
+    assert !valid_pcm(pcm.view_of(), 8044, 1)
+}
+
+test "wave requests coalesce without suppressing verifies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/1.job", "wave\n0\n640")?
+        std.sys.write_text(".runtime/2.job", "verify\n0\n960")?
+        std.sys.write_text(".runtime/3.job", "wave\n0\n1920")?
+        assert select_job(.Interactive)?.is_none()
+        let .Some(check) = select_job(.Background)? else { assert false; return }
+        assert check.id == 2 && check.op == .Verify
+        assert std.sys.Fs.read_text(".runtime/1.done")?.starts_with("ERROR")
+        finish(2, "OK completed")?
+        let .Some(fresh) = select_job(.Background)? else { assert false; return }
+        assert fresh.id == 3 && fresh.op == .Wave
+    }
+}
+
+test "wave retirement protects previews, edited files, and inputs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/1.wav", "for playback")?
+        record_preview(1, 0)
+        std.sys.write_text(".runtime/2.json", "saved input")?
+        for i in 2..5 {
+            std.sys.write_text(".runtime/$i.wav", "for peaks")?
+            record_wave(i)
+            if i == 3 { std.sys.write_text(".runtime/3.wav", "external modification")? }
+        }
+        assert exists(".runtime/1.wav")
+        assert exists(".runtime/2.json") && !exists(".runtime/2.wav")
+        assert exists(".runtime/3.wav") && exists(".runtime/4.wav")
+    }
+}
+
+test "session arguments are canonical, nonzero and optional" {
+    assert session_arg([])? == 0 && session_arg(["--once"])? == 0
+    assert session_arg(["--session", "11"])? == 11
+    for invalid in ["", "01", "0", "-1", "../71"] {
+        assert (try session_arg(["--session", invalid.clone()])).is_err()
+    }
+}
+
+test "session close during startup, stale stops, and fresh editor cutoffs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/5.job", "render\n0\n960\ntransient")?
+        std.sys.write_text(".runtime/5.json", "old")?
+        std.sys.write_text(".runtime/6.job", "stop")?
+        std.sys.write_text(".runtime/10.job", "verify\n0\n640")?
+        std.sys.write_text(".runtime/worker.stop", "10")?
+        assert !open_session(10)? && !open_session(9)?
+        assert exists(".runtime/5.job")
+        std.sys.write_text(".runtime/worker.stop", "9")?
+        assert open_session(10)?
+        assert !exists(".runtime/worker.stop")
+        assert !exists(".runtime/5.json") && !exists(".runtime/5.job")
+        assert read_log(".runtime/5.done").starts_with("ERROR")
+        assert !exists(".runtime/6.job")
+        assert exists(".runtime/10.job")
+        assert open_session(10)? && exists(".runtime/10.job")
+        let session = Session { watched: true, serial: 10, last_change: 0 }
+        std.sys.write_text(".runtime/worker.stop", "9")?
+        assert !stopping(session)
+        std.sys.write_text(".runtime/worker.stop", "10")?
+        assert stopping(session)
+    }
+}
+
+test "temporary snapshots require opt-in and matching file stamps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let j = parse_job(3, "still\n0\n960\ntransient")?
+        let saved = parse_job(4, "still\n0\n960")?
+        assert j.transient && !saved.transient
+        assert (try parse_job(99, "still\n0\n960\nremove")).is_err()
+        std.sys.write_text(".runtime/3.json", "draft")?
+        std.sys.write_text(".runtime/4.json", "saved")?
+        track_input(mut j)
+        track_input(mut saved)
+        std.sys.write_text(".runtime/3.json", "edited draft")?
+        release_input(j)
+        release_input(saved)
+        assert exists(".runtime/3.json") && exists(".runtime/4.json")
+        track_input(mut j)
+        release_input(j)
+        assert !exists(".runtime/3.json")
+        assert artifact(3, 7) == .Some(".runtime/3.device")
+        assert artifact(3, 8).is_none()
+    }
+}
+
+test "cancelled queued scrubs cannot displace a live still" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/8.job", "still\n1\n960")?
+        std.sys.write_text(".runtime/9.job", "scrub\n2\n640\ntransient")?
+        std.sys.write_text(".runtime/9.json", "temporary project")?
+        std.sys.write_text(".runtime/9.cancel", "")?
+        let .Some(j) = select_job(.Interactive)? else { assert false; return }
+        assert j.id == 8 && !exists(".runtime/9.json") && !exists(".runtime/9.cancel")
+        assert read_log(".runtime/9.done") == "ERROR Cancelled"
+    }
+}
+
+test "interrupted preview cleanup protects the last successful preview and unrelated files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        for id in 1..3 {
+            std.sys.Fs.make_dir_all(".runtime/$id")?
+            std.sys.write_text(".runtime/$id/0.bgra", "raw")?
+            std.sys.write_text(".runtime/$id.wav", "audio")?
+        }
+        record_preview(1, 1)
+        std.sys.write_text(".runtime/2.job", "preview\n0\n960")?
+        std.sys.write_text(".runtime/2.json", "input")?
+        std.sys.write_text(".runtime/2.snapshot", "input")?
+        std.sys.write_text(".runtime/2/keep", "external")?
+        mark_active(Job { id: 2, op: .Preview }, 1)?
+        recover_active()
+        assert exists(".runtime/1/0.bgra") && exists(".runtime/1.wav")
+        assert !exists(".runtime/2/0.bgra") && !exists(".runtime/2.wav")
+        assert !exists(".runtime/2.snapshot") && !exists(ACTIVE)
+        assert exists(".runtime/2/keep") && exists(".runtime/2.job") && exists(".runtime/2.json")
+    }
+}
+
+test "an unrelated or replaced frozen snapshot cannot authorize cleanup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/1.snapshot", "first")?
+        std.sys.write_text(".runtime/1.job", "render\n0\n960")?
+        std.sys.write_text(".runtime/1.wip.mp4", "work")?
+        std.sys.write_text(".runtime/1.delivery", "published")?
+        mark_active(Job { id: 1, op: .Render }, 1)?
+        std.sys.write_text(".runtime/1.snapshot", "externally changed")?
+        recover_active()
+        assert exists(".runtime/1.wip.mp4")
+        mark_active(Job { id: 1, op: .Render }, 1)?
+        recover_active()
+        assert !exists(".runtime/1.wip.mp4") && exists(".runtime/1.delivery")
+    }
+}
+
+test "trace overrides are scoped to the child operation and never leak to delivery" {
+    // Build the command only. No process or graphics host is started.
+    let host = Engine {
+        cwd: "engine"
+        film: "film"
+        probe: "probe"
+        env: [
+            "PATH=bin", "NO_COLOR=1", "BLOODSHOT_SPP=44", "BloodShot_Bounces=20"
+            "bloodshot_adaptive_error=0.3", "BLOODSHOT_FILTER_GLOSSY=4", "BLOODSHOT_NATIVE_ROOT=wrong"
+        ]
+    }
+    let expected: Vec<str> = ["PATH=bin", "NO_COLOR=1", "BLOODSHOT_ROOT=engine"]
+    for op in [Op.Preview, Op.Scrub, Op.Strip, Op.Still, Op.Save, Op.Render, Op.Verify, Op.Wave, Op.Layout, Op.Params, Op.Scout] {
+        let child = child_command(host, Job { id: 1, op }, host.film, [])
+        let .Some(env) = child.env else { assert false; return }
+        let wanted = expected.clone()
+        if picture_op(op) {
+            wanted.push("BLOODSHOT_TRACE=cpu")
+            wanted.push("BLOODSHOT_GPU_INFO=1")
+        }
+        match op {
+            .Preview => {
+                wanted.push("BLOODSHOT_SPP=4")
+                wanted.push("BLOODSHOT_BOUNCES=4")
+            }
+            .Scrub => {
+                wanted.push("BLOODSHOT_SPP=1")
+                wanted.push("BLOODSHOT_BOUNCES=2")
+            }
+            .Still | .Strip => {
+                wanted.push("BLOODSHOT_SPP=3")
+                wanted.push("BLOODSHOT_BOUNCES=3")
+            }
+            _ => ()
+        }
+        assert env == wanted
+    }
+    let probe = child_command(host, Job { id: 1, op: .Render, traced: true, quality: .Fine }, host.probe, [])
+    assert probe.env == .Some(expected)
+    assert host.env.len() == 7
+}
+
+test "preview deadlines measure inactivity instead of overall runtime" {
+    let second: u64 = 1_000_000_000
+    let last = 780 * second
+    check_progress(.Preview, last, last + 179 * second)?
+    assert (try check_progress(.Preview, last, last + 180 * second)).is_err()
+    check_progress(.Preview, last + 179 * second, last + 300 * second)?
+    for op in [Op.Still, Op.Scrub] {
+        check_progress(op, 0, 179 * second)?
+        assert (try check_progress(op, 0, 180 * second)).is_err()
+    }
+    check_progress(.Verify, 0, 299 * second)?
+    assert (try check_progress(.Save, 0, 300 * second)).is_err()
+    check_progress(.Render, 40_000 * second, 80_000 * second)?
+    assert (try check_progress(.Render, 0, 43_200 * second)).is_err()
+}
+
+test "only transient saved stills and deliveries accept both quality presets" {
+    assert parse_job(1, "save\n0\n960")?.quality == .Authored
+    assert parse_job(2, "render\n0\n960\ntransient")?.quality == .Authored
+    assert parse_job(3, "save\n0\n1280\ntransient\ndraft")?.quality == .Draft
+    assert parse_job(4, "render\r\n0\r\n1920\r\ntransient\r\nfine\r\n")?.quality == .Fine
+    for op in ["verify", "params", "scrub", "preview", "wave", "strip", "layout", "scout", "stop"] {
+        assert (try parse_job(1, "$op\n0\n960\ntransient\nfine")).is_err()
+    }
+    for bad in ["render\n0\n960\nfine", "render\n0\n960\nother\ndraft", "save\n0\n960\ntransient\nauto",
+        "save\n0\n960\ntransient\ndraft\nfine", "save\n0\n960\ntransient\n--set"] {
+        assert (try parse_job(7, bad)).is_err()
+    }
+}
+
+test "Relic quality respects output scope and keeps verifier and probe clean" {
+    let host = Engine {
+        cwd: "engine", film: "film", probe: "probe"
+        env: ["BLOODSHOT_SPP=301", "BloodShot_Bounces=11", "BLOODSHOT_ADAPTIVE_ERROR=0.5"]
+    }
+    let clean: Vec<str> = ["BLOODSHOT_ROOT=engine"]
+    let picture: Vec<str> = ["BLOODSHOT_ROOT=engine", "BLOODSHOT_TRACE=cpu", "BLOODSHOT_GPU_INFO=1"]
+    let draft = picture.clone()
+    draft.push("BLOODSHOT_SPP=2")
+    draft.push("BLOODSHOT_BOUNCES=3")
+    let fine = picture.clone()
+    fine.push("BLOODSHOT_SPP=24")
+    fine.push("BLOODSHOT_BOUNCES=6")
+    for op in [Op.Save, Op.Render] {
+        let base = Job { id: 1, op, traced: true }
+        let low = Job { quality: .Draft, ..base }
+        let high = Job { quality: .Fine, ..base }
+        assert child_command(host, base, host.film, []).env == .Some(picture.clone())
+        assert child_command(host, low, host.film, []).env == .Some(draft.clone())
+        assert child_command(host, high, host.film, []).env == .Some(fine.clone())
+        assert child_command(host, high, host.probe, []).env == .Some(clean.clone())
+        let check = Job { op: .Verify, ..high }
+        assert child_command(host, check, host.film, []).env == .Some(clean.clone())
+        assert !engine_args(check, "snap", "").contains("--shutter-samples")
+        let ordinary = Job { traced: false, ..high }
+        assert child_command(host, ordinary, host.film, []).env == .Some(picture.clone())
+        assert !engine_args(ordinary, "snap", "").contains("--shutter-samples")
+        for job in [base, low, high] {
+            let args = engine_args(job, "snap", "out")
+            assert args[8] == "--shutter-samples" && args[9] == "1"
+            if job.op == .Save { assert args.contains("--match-render") }
+        }
+    }
+}
+
+test "Relic export quality follows the whole timeline and saved stills follow the playhead" {
+    let metadata = Timeline { total: 5, selected: 2, active_trace: false, any_trace: true }
+    let job = Job { op: .Save, id: 1, frame: 3, quality: .Fine }
+    assert !bind_frame(job, metadata)?.traced
+    assert bind_frame(Job { op: .Render, ..job }, metadata)?.traced
+    assert bind_frame(job, Timeline { active_trace: true, ..metadata })?.traced
+}
+
+test "fine viewport requests stay private and use a separate trace cache" {
+    let fine = parse_job(12, "still\n38\n960\ntransient\nfine")?
+    assert refinement(fine) && fine.width == 960 && fine.op == .Still
+    for invalid in ["still\n38\n960\nfine", "still\n38\n960\ntransient\ndraft",
+        "still\n38\n640\ntransient\nfine", "still\n38\n1920\ntransient\nfine"] {
+        assert (try parse_job(1, invalid)).is_err()
+    }
+    let regular = Job { quality: .Authored, ..fine }
+    let host = Engine { cwd: "engine", film: "film", probe: "probe", env: [] }
+    for scene in ["stage", "relic", "optic", "emo"] {
+        assert traced_scene(scene, false) && !traced_scene(scene, true)
+        let full = Job { traced: traced_scene(scene, false), ..fine }
+        let base = Job { traced: true, ..regular }
+        assert cache_key(full, "snapshot", 1) != cache_key(base, "snapshot", 1)
+        let .Some(env) = child_command(host, full, host.film, []).env else { assert false; return }
+        assert env.contains("BLOODSHOT_SPP=24") && env.contains("BLOODSHOT_BOUNCES=6")
+        let args = engine_args(full, "snapshot", ".runtime/12.wip.png")
+        assert args.contains("960x540") && args.contains("--still") && !args.contains("--render")
+    }
+    assert !traced_scene("orbit", false)
+    let .Some(env) = child_command(host, fine, host.film, []).env else { assert false; return }
+    assert env.contains("BLOODSHOT_SPP=3") && env.contains("BLOODSHOT_BOUNCES=3")
+    assert cache_key(fine, "snapshot", 1) == cache_key(regular, "snapshot", 1)
+}
+
+test "ordinary viewport jobs outrank queued refinement and supersede an older one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/2.job", "still\n2\n960")?
+        std.sys.write_text(".runtime/3.job", "still\n2\n960\ntransient\nfine")?
+        let .Some(quick) = select_job(.Interactive)? else { assert false; return }
+        assert quick.id == 2 && exists(".runtime/3.job")
+        finish(quick.id, "OK")?
+        let .Some(polish) = select_job(.Interactive)? else { assert false; return }
+        assert polish.id == 3
+        std.sys.write_text(".runtime/4.job", "render\n2\n960")?
+        std.sys.write_text(".runtime/4.json", "temporary")?
+        assert !newer_picture(3)
+        std.sys.write_text(".runtime/5.job", "scrub\n9\n640")?
+        std.sys.write_text(".runtime/5.json", "temporary")?
+        assert newer_picture(3)
+        std.sys.write_text(".runtime/5.cancel", "cancel")?
+        assert !newer_picture(3)
+        remove_file(".runtime/5.cancel")
+        let .Some(fresh) = select_job(.Interactive)? else { assert false; return }
+        assert fresh.id == 5 && !exists(".runtime/3.job") && exists(".runtime/4.job")
+        assert read_log(".runtime/3.done").starts_with("ERROR Superseded")
+    }
+}

@@ -1,0 +1,132 @@
+namespace studio
+
+/// One persistent native decoder group per Media session. The next request
+/// waits until Studio has consumed the matching images. Rapid seeks coalesce
+/// to the newest frame, with no unbounded work queue.
+priv fn angle_request(v:Media) -> AngleRequest {
+    let req=AngleRequest {seq:v.multicam.seq+1,rate:v.cut.rate,scale:v.cut.scale}
+    for slot in 0..angle_count(v.multicam) {
+        let i=angle_first(v.multicam)+slot
+        req.paths.push(v.multicam.angles[i].path.clone())
+        req.frames.push(std.num.max(0,angle_source(v,i)).to_u64())
+    }
+    req
+}
+
+priv fn angle_failed(mut s:Studio,why:str) needs {std.sys.Fs} {
+    if camera_recording(s.media) {camera_discard(mut s.media,"Live cuts discarded.")}
+    angle_stop(mut s.media.multicam)
+    s.media.multicam.fault=why.clone()
+    s.dirty=true
+}
+
+priv fn angle_current(v:Media) -> bool {
+    v.multicam.sent_version==v.multicam.version && v.multicam.sent_page==v.multicam.page &&
+        v.multicam.sent_revision==v.cut.revision && v.multicam.sent_capacity==angle_capacity(v.multicam)
+}
+
+priv fn angle_receive(mut v:Media,mut sh:ui.Window,root:str,reply:AngleReply) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    if !v.multicam.open || v.multicam.session!=v.id || !v.multicam.pending ||
+        root!=angle_root(v.multicam) || reply.seq!=v.multicam.seq {return true}
+    v.multicam.pending=false
+    if !angle_current(v) {return true}
+    let n=angle_count(v.multicam)
+    if !reply.error.is_empty() || reply.errors.len()!=n || reply.durations.len()!=n {return false}
+    for slot in 0..n {
+        let i=angle_first(v.multicam)+slot
+        let ready=false
+        let error=reply.errors[slot].clone()
+        if error.is_empty() && reply.durations[slot]>0 {
+            // A rapid seek can replace a file within a single filesystem tick.
+            v.multicam.angles[i].plate.stamp=.None
+            ready=v.multicam.angles[i].plate.load(mut sh,"$root-$slot.bgra",640)
+            if !ready {error="Frame unavailable"}
+        }
+        v.multicam.angles[i].shown=v.multicam.sent_frame
+        v.multicam.angles[i].shown_source=v.multicam.sent_sources.get(slot) ?? -1i64
+        v.multicam.angles[i].shown_revision=v.multicam.sent_revision
+        v.multicam.angles[i].duration=reply.durations[slot]
+        v.multicam.angles[i].ready=ready
+        v.multicam.angles[i].fault=move error
+    }
+    v.multicam.received=reply.seq
+    true
+}
+
+pub fn multicam_tick(mut s:Studio,mut sh:ui.Window) needs {std.sys.Fs,std.sys.Process,ui.WindowHost} {
+    let session=s.media.multicam.session
+    if session==0 {return}
+    if camera_recording(s.media) && (!s.media.playing || s.media.err!="" || !s.show_media ||
+        !s.media.multicam.open || s.media.pending>0 || s.show_native || s.settings_open || s.model_open) {
+        camera_discard(mut s.media,"Live cuts discarded. The timeline is unchanged.")
+        s.dirty=true
+    }
+    if session!=s.media.id {
+        multicam_reset(mut s.media,mut sh)
+        return
+    }
+    angle_release_hidden(mut s.media.multicam,mut sh)
+    // An empty Add page owns no decoder slots. Retire outstanding work
+    // before polling so even an old failed reply cannot fault this page.
+    if !s.show_media || !s.media.multicam.open || s.media.pending>0 || s.show_native ||
+        angle_count(s.media.multicam)==0 {
+        if s.media.multicam.token!=0 || s.media.multicam.pending {angle_stop(mut s.media.multicam)}
+        return
+    }
+    if !s.media.multicam.fault.is_empty() || s.media.multicam.angles.is_empty() {return}
+    let now=now_ms()
+    if s.media.multicam.pending {
+        if now<s.media.multicam.polled+6 {return}
+        s.media.multicam.polled=now
+        let root=angle_root(s.media.multicam)
+        let body=read_local("$root.reply")
+        if !body.is_empty() {
+            let result=try std.json.decode<AngleReply>(body)
+            if result is .Ok(reply) && reply.seq==s.media.multicam.seq {
+                if !angle_receive(mut s.media,mut sh,root,reply) {
+                    angle_failed(mut s,if reply.error!="" {reply.error.clone()} else {"Incomplete camera response"})
+                    return
+                }
+                s.dirty=true
+            }
+        }
+        if s.media.multicam.pending {
+            if now>s.media.multicam.started+45000 || (std.sys.Fs.exists("$root.closed") ?? false) {
+                angle_failed(mut s,"Camera preview stopped. Retry to reconnect.")
+            }
+            return
+        }
+    }
+    if angle_current(s.media) && s.media.multicam.sent_frame==s.media.frame {return}
+    if s.media.multicam.token!=0 && (std.sys.Fs.exists("${angle_root(s.media.multicam)}.closed") ?? false) {
+        angle_stop(mut s.media.multicam)
+    }
+    let fresh=s.media.multicam.token==0
+    if fresh {s.serial+=1;s.media.multicam.token=s.serial}
+    let token=s.media.multicam.token
+    let root=angle_root(s.media.multicam)
+    let req=angle_request(s.media)
+    if !put_local("$root.json",std.json.encode(req)) {
+        angle_failed(mut s,"Could not queue the synchronized previews.")
+        return
+    }
+    if fresh && !spawn_local(MEDIA_TOOL,["$session","multicam","$token"],"$root.log") {
+        angle_failed(mut s,"Could not start the multicam decoder.")
+        return
+    }
+    s.media.multicam.started=now
+    s.media.multicam.seq=req.seq
+    s.media.multicam.pending=true
+    s.media.multicam.sent_version=s.media.multicam.version
+    s.media.multicam.sent_capacity=angle_capacity(s.media.multicam)
+    s.media.multicam.sent_page=s.media.multicam.page
+    s.media.multicam.sent_revision=s.media.cut.revision
+    s.media.multicam.sent_frame=s.media.frame
+    // The wire clamps negative pre-roll to zero for preview. Keep the
+    // actual signed clock so that a clamped image cannot authorize a take.
+    s.media.multicam.sent_sources.clear()
+    for slot in 0..req.frames.len() {
+        let source=angle_source(s.media,angle_first(s.media.multicam)+slot)
+        s.media.multicam.sent_sources.push(source)
+    }
+}

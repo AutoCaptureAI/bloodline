@@ -1,0 +1,154 @@
+namespace mediakit
+
+priv fn swap_host_bank() -> Vec<BankCamera> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let shifts=[1i64,2,0,-3,-5]
+    let bank:Vec<BankCamera>=[]
+    for i in 0..5u64 {
+        let file="exports/Stage media/Camera ${i+1}.mov"
+        assert std.sys.Fs.lstat(file)?.kind==.File
+        bank.push(BankCamera {path:std.sys.Fs.resolve(file)?,shift:shifts[i]})
+    }
+    move bank
+}
+
+priv fn swap_host_open(rt:Runtime,bank:Vec<BankCamera>) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let raw=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Stage media/Camera 1.mov","logged":"Stage media/Camera 1.mov"},
+        "clips":[{"id":"A","track":0,"src":"logged","at":0,"in":3,"duration":48,"gain_db":-3.875}],
+        "events":{"logged":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,"tags":["wide"],"meta":{"take":"005","custom":"bl_cam_v1_5_1_1"}}]}}"#
+    std.sys.Fs.write_atomic("exports/source.json",raw)?
+    std.sys.Fs.write_atomic(std.path.join(rt.dir,"source"),std.sys.Fs.resolve("exports/source.json")?)?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    change(rt,mut cut,Job {seq:2,op:"angle",frame:8,revision:1,rate:24,scale:1,clip_id:"A",
+        path:bank[1].path.clone(),value:10,bank:std.json.encode(bank)},false)?
+    let before=cut.current.info.clone()
+    verify_bank_order(before,bank)?
+    assert before.clips.len()==3 && before.clips[2].offset==3 && before.source_ids[2]=="logged"
+    let original=portable_read(project(rt,2))?
+    let track=std.path.join(rt.dir,"track.wav")
+    let _=monitor_bounce(rt,project(rt,2),track)?
+    let j=Job {seq:3,op:"camera-swap",revision:2,frame:16,rate:24,scale:1,value:1,duration:5,bank:std.json.encode(bank)}
+    let swapped=bank_request(cut.current,j)?
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    for bad in [Job {revision:1,..j.clone()},Job {value:5,..j.clone()},Job {bank:std.json.encode(swapped),..j.clone()},
+        Job {bank:j.bank.replace("-5","-4"),..j.clone()},Job {duration:6,..j.clone()}] {
+        let rejected:Option<()>=try change(rt,mut cut,bad,false)
+        assert cut.past.len()==1 && cut.future.is_empty()
+        assert rejected.is_none() && cut.current.rev==2 && (try std.sys.Fs.lstat(project(rt,3))).is_err()
+        assert portable_read(".runtime/media-proof-last.json")?==recovery && portable_read(project(rt,2))?==original
+    }
+    let alias=std.path.join(rt.dir,"alias.mov")
+    std.sys.Fs.symlink(bank[0].path,alias)?
+    assert (try bank_files([bank[0].path.clone(),alias])).is_err()
+    assert (try bank_files([bank[0].path.clone(),bank[0].path.clone()])).is_err()
+    std.sys.Stdio.eprintln("PASS · five bad requests left rev 2, recovery and history intact · linked file and duplicate inode rejected")
+    change(rt,mut cut,j,false)?
+    let after=cut.current.info
+    verify_bank_order(after,swapped)?
+    assert after.primary==bank[0].path && after.cameras[4]==after.primary && after.frame==16 && after.layer==0
+    assert std.json.encode(before.clips)==std.json.encode(after.clips) && before.source_ids==after.source_ids
+    assert std.json.encode(before.logs)==std.json.encode(after.logs) && after.logs[0].take=="005"
+    let now=portable_read(project(rt,3))?
+    assert swap_document(now,after,Job {value:1,duration:5})?==original && original==portable_read(project(rt,2))?
+    let result=std.path.join(rt.dir,"swapped.wav")
+    let _=monitor_bounce(rt,project(rt,3),result)?
+    let a=std.sys.Fs.read_regular_bounded_nofollow(track,1_000_000)?
+    let b=std.sys.Fs.read_regular_bounded_nofollow(result,1_000_000)?
+    assert a.len()>380000 && a.view_of()==b.view_of()
+    std.sys.Stdio.eprintln("PASS · 1 ↔ 5 moved offsets +1 and −5 with sources · master at +3 unchanged · raw reverse byte exact · ${a.len()} WAV bytes identical")
+    let saved=export_cut(rt,cut,Job {op:"save",seq:4,revision:3,frame:16},false)?
+    std.sys.Fs.write_atomic("saved-path",saved)?
+    std.sys.Fs.write_atomic("before-hash",cut.past[cut.past.len()-1].hash)?
+    std.sys.Fs.write_atomic("after-hash",cut.current.hash)?
+    assert portable_read("exports/source.json")?==raw
+}
+
+priv fn swap_host_again(rt:Runtime,bank:Vec<BankCamera>) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let original=portable_read("before-hash")?
+    let revised=portable_read("after-hash")?
+    let source=std.path.join(rt.dir,"source")
+    std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(portable_read("saved-path")?)?)?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    let moved:Vec<BankCamera>=[bank[4].clone(),bank[1].clone(),bank[2].clone(),bank[3].clone(),bank[0].clone()]
+    verify_bank_order(cut.current.info,moved)?
+    assert cut.current.hash==revised && cut.current.info.frame==16 && cut.current.info.primary==bank[0].path
+    change(rt,mut cut,Job {seq:2,op:"undo",revision:1,frame:16},false)?
+    verify_bank_order(cut.current.info,bank)?
+    assert cut.current.hash==original
+    change(rt,mut cut,Job {seq:3,op:"redo",revision:2,frame:16},false)?
+    verify_bank_order(cut.current.info,moved)?
+    assert cut.current.hash==revised && cut.current.info.primary==bank[0].path
+    std.sys.Stdio.eprintln("PASS · new process Save/reopen, Undo and Redo · original and swapped hashes restored · primary in slot 5")
+    let archive=collect_cut(rt,cut,Job {op:"collect",seq:4,revision:3})?
+    std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(archive)?)?
+    let package=Cut {}
+    change(rt,mut package,Job {seq:5,op:"open"},false)?
+    let info=package.current.info
+    assert info.banked && info.primary==info.cameras[4] && info.primary!=info.cameras[0] &&
+        info.camera_offsets==cut.current.info.camera_offsets && info.source_ids==cut.current.info.source_ids
+    for i in 0..5 {
+        let left=std.sys.Fs.read_regular_bounded_nofollow(moved[i].path,1_000_000)?
+        let right=std.sys.Fs.read_regular_bounded_nofollow(info.cameras[i],1_000_000)?
+        assert left.view_of()==right.view_of()
+    }
+    std.sys.Stdio.eprintln("PASS · verified collection reopened with the original in slot 5 and all five asset payloads in swapped order")
+    let prior=cut.current.info.clone()
+    let shot=selected(prior,0,18) ?? MediaClip {}
+    change(rt,mut cut,Job {seq:6,revision:3,op:"angle",clip_id:shot.id.clone(),frame:18,rate:24,scale:1,
+        bank:std.json.encode(moved),path:moved[0].path.clone(),value:13},false)?
+    for f in 0..18u64 {
+        let old=selected(prior,0,f) ?? MediaClip {}
+        let fresh=selected(cut.current.info,0,f) ?? MediaClip {}
+        assert old.path==fresh.path && old.offset+f-old.at==fresh.offset+f-fresh.at
+    }
+    let picture=selected(cut.current.info,0,18) ?? MediaClip {}
+    assert picture.path==bank[4].path && picture.offset==13
+    let video=std.path.join(rt.dir,"later.wav")
+    let _=monitor_bounce(rt,project(rt,6),video)?
+    let a=std.sys.Fs.read_regular_bounded_nofollow(".runtime/media-973/track.wav",1_000_000)?
+    let b=std.sys.Fs.read_regular_bounded_nofollow(video,1_000_000)?
+    assert a.view_of()==b.view_of()
+    std.sys.Stdio.eprintln("PASS · later slot 1 cut f18 → original camera 5 f13 · all earlier source ticks and full master WAV held")
+    let sound=Job {seq:7,revision:6,op:"angle-sound",clip_id:picture.id.clone(),layer:1,frame:24,rate:24,scale:1,
+        bank:std.json.encode(moved),path:moved[0].path.clone(),value:19}
+    change(rt,mut cut,sound,false)?
+    let back=Job {seq:8,revision:7,op:"angle-sound",clip_id:picture.id.clone(),layer:1,frame:32,rate:24,scale:1,
+        bank:std.json.encode(moved),path:moved[4].path.clone(),value:33}
+    change(rt,mut cut,back,false)?
+    let final=cut.current.info
+    let left=selected(final,1,30) ?? MediaClip {}
+    let right=selected(final,1,32) ?? MediaClip {}
+    assert left.path==bank[4].path && left.offset==19 && left.frames==8 && right.path==bank[0].path && right.offset==33
+    assert final.source_ids[precision_index(final,1,32)?]=="src1" && final.logs[0].take=="005"
+    verify_bank_order(final,moved)?
+    std.sys.Stdio.eprintln("PASS · sound follows slot 1 at f24 then slot 5 at f32 · restored src1 at source f33 · log retained")
+}
+
+@timeout(ms:120000)
+test "swapped cameras survive portable history, verified collection and independent later cuts" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_BANK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("camera-bank.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target","exports","exports/Stage media"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed"] {
+            assert std.sys.Fs.lstat(p)?.kind==.File
+        }
+        let phase=std.sys.Env.var("BL_SWAP_PHASE") ?? ""
+        assert phase=="save" || phase=="reopen"
+        let first=phase=="save"
+        if first {assert (try std.sys.Fs.lstat(".runtime")).is_err();std.sys.Fs.create_dir(".runtime")?}
+        assert std.sys.Fs.lstat(".runtime")?.kind==.Dir
+        let id=if first {973u64} else {974u64}
+        std.sys.Fs.create_dir(".runtime/media-$id")?
+        let rt=runtime(id)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"swap")?
+        let bank=swap_host_bank()?
+        if first {swap_host_open(rt,bank)?} else {swap_host_again(rt,bank)?}
+    }
+}

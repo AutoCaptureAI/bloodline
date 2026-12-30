@@ -1,0 +1,88 @@
+namespace studio
+
+@derive(Copy, std.Json)
+pub struct Automation {
+    pub frame: u64
+    pub param: u64
+    pub value: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Part {
+    pub shape: str = "box"
+    pub finish: str = "metal"
+    pub color: str = "D5AD62"
+    pub x: f64 = 0.0
+    pub y: f64 = 1.6
+    pub z: f64 = 0.0
+    pub w: f64 = 1.0
+    pub h: f64 = 1.0
+    pub d: f64 = 1.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+    pub spin: f64 = 0.0
+    pub rise: f64 = 0.0
+    pub roughness: f64 = 0.24
+    pub glow: f64 = 0.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Lamp {
+    pub color: str = "FFF2DB"
+    pub x: f64 = 3.0
+    pub y: f64 = 4.0
+    pub z: f64 = 3.0
+    pub power: f64 = 45.0
+    pub width: f64 = 2.0
+    pub height: f64 = 3.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct StagePlan {
+    pub parts: Vec<Part> = []
+    pub lamps: Vec<Lamp> = []
+    pub world: str = "studio"
+    pub yaw: f64 = 0.0
+    pub elevation: f64 = 10.0
+    pub orbit: f64 = 30.0
+}
+
+@derive(std.Json)
+pub struct Shot {
+    pub name: str = "The Crossing"
+    pub scene: str = "summit"
+    pub frames: u64 = 144
+    pub offset: u64 = 0
+    pub span: u64 = 144
+    pub title: str = ""
+    pub palette: str = "ember"
+    pub light: f64 = 78.0
+    pub haze: f64 = 42.0
+    pub zoom: f64 = 100.0
+    pub drift: f64 = 35.0
+    pub sun_x: f64 = 66.0
+    pub sun_y: f64 = 39.0
+    pub size: f64 = 100.0
+    pub volume: f64 = 45.0
+    pub actor: bool = true
+    pub muted: bool = false
+    pub hidden: bool = false
+    pub keys: Vec<Automation> = []
+    pub stage: StagePlan = StagePlan {}
+    /// One-based start in the 24 fps narration master, before source trimming.
+    /// Zero leaves this shot without narration.
+    pub narration: u64 = 0
+    pub voice_off: bool = false
+    /// Opt in to the premiere scene renderers without changing older cuts.
+    pub premiere: bool = false
+}
+
+@derive(std.Json)
+pub struct Project {
+    pub name: str = "Into the Quiet"
+    pub shots: Vec<Shot> = []
+}

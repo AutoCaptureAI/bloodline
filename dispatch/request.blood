@@ -1,0 +1,111 @@
+namespace dispatch
+
+/// Content integrity only. Peer authentication belongs to platform TLS.
+pub fn digest(bytes:[u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn valid_hash(s:str) -> bool {
+    if s.len()!=64 {return false}
+    for c in s.chars() {
+        if !((c>='0' && c<='9') || (c>='a' && c<='f')) {return false}
+    }
+    true
+}
+
+// Keep the decoder away from unexpected depth, escapes and control bytes.
+// Canonical re-encoding below also rejects aliases and missing default fields.
+priv fn plain(raw:str,limit:u64) -> bool {
+    if raw.is_empty() || raw.len()>limit {return false}
+    let depth=0u64
+    for c in raw.chars() {
+        if c<'!' || c>'~' || c=='\\' {return false}
+        if c=='{' || c=='[' {
+            if depth==4 {return false}
+            depth+=1
+        }
+        if c=='}' || c==']' {
+            if depth==0 {return false}
+            depth-=1
+        }
+    }
+    depth==0
+}
+
+/// All fields are locally assigned, including the worker's build identity.
+/// Offline-only tickets may omit dependencies, binding to build in that case.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct Ticket {
+    pub session:str
+    pub peer:str
+    pub job:u64
+    pub attempt:u64=1
+    pub revision:u64
+    pub first:u64
+    pub count:u64
+    pub width:u64=640
+    pub backend:str="metal"
+    pub build:str
+    pub dependencies:str=""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Profile {
+    rate:u64,scale:u64,height:u64,spp:u64,bounces:u64
+    layout:str,color:str,seeds:str,shutter:str,fonts:str
+}
+
+priv fn profile(width:u64) -> Profile {
+    let hd=width==1280
+    Profile {rate:24,scale:1,height:if hd {720} else {360},
+        spp:if hd {4} else {1},bounces:if hd {4} else {3},
+        layout:"bgra8-top-left-opaque",color:"srgb",seeds:"authored",
+        shutter:"preview-v1",fonts:"pinned-dependencies"}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Request {
+    version:u64,kind:str,ticket:Ticket,snapshot:Snapshot,snapshot_sha256:str
+    assets_sha256:str,engine:str,film_sha256:str,profile:Profile
+}
+
+priv fn valid_ticket(t:Ticket,length:u64) -> bool {
+    if !valid_hash(t.session) || !valid_hash(t.peer) || !valid_hash(t.build) ||
+        !valid_hash(t.dependencies) || t.job==0 || t.job>9007199254740991 ||
+        t.revision==0 || t.revision>9007199254740991 || t.attempt==0 || t.attempt>3 ||
+        t.count==0 || t.count>24 || t.first>=length || t.count>length-t.first ||
+        (t.width!=640 && t.width!=1280) {return false}
+    if t.backend=="wgpu-vulkan" {return t.dependencies!=t.build}
+    let end=t.first+t.count
+    let traced=t.first<168 || (t.first<432 && end>348) || (t.first<726 && end>624) ||
+        (t.first<864 && end>804) || end>length-96
+    if traced {t.backend=="metalrt"} else {t.backend=="metal"}
+}
+
+priv fn parse(raw:str) -> Option<Request> {
+    if !plain(raw,4096) {return .None}
+    let .Ok(r)=try std.json.decode<Request>(raw) else {return .None}
+    if r.version!=2 || r.kind!="preview_range" || !supported(r.snapshot) ||
+        !valid_ticket(r.ticket,1776-r.snapshot.trim_in) || !valid_hash(r.snapshot_sha256) ||
+        r.assets_sha256!=ASSETS || r.engine!=ENGINE || r.film_sha256!=FILM ||
+        std.json.encode(profile(r.ticket.width))!=std.json.encode(r.profile) ||
+        std.json.encode(r)!=raw {return .None}
+    .Some(move r)
+}
+
+/// Syntax and static contract. Also call reconstruct before executing.
+pub fn validate(raw:str) -> bool {parse(raw).is_some()}
+
+/// Serialize a local Studio snapshot as a typed Premiere delta.
+pub fn make_request(snapshot:str,ticket:Ticket) -> Option<str> {
+    let .Some(delta)=describe(snapshot) else {return .None}
+    let t=ticket.clone()
+    if t.dependencies.is_empty() {t.dependencies=t.build.clone()}
+    if !valid_ticket(t,1776-delta.trim_in) {return .None}
+    .Some(std.json.encode(Request {version:2,kind:"preview_range",ticket:move t,
+        snapshot:move delta,snapshot_sha256:digest(snapshot),assets_sha256:ASSETS,
+        engine:ENGINE,film_sha256:FILM,profile:profile(ticket.width)}))
+}

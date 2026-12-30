@@ -1,0 +1,65 @@
+namespace studio
+
+priv fn mocap_start(mut s:Studio,index:u64) needs {std.sys.Fs,std.sys.Process} {
+    if s.native.job.id!=0 || index>5 {return}
+    let model=["standard","motionbert","motionagformer"][index%3]
+    let task=next_task(mut s,"mocap")
+    let id=task.id
+    let base=".runtime/$id.mocap"
+    let args:Vec<str>=["$id","",model.clone()]
+    if index>=3 {args.push("--rapid")}
+    if !project_directory(".runtime") || !project_directory("exports") ||
+        (std.sys.Fs.exists("$base.reply") ?? true) || (std.sys.Fs.exists("$base.progress") ?? true) ||
+        !spawn_local("./mac/mocap/capture",move args,"$base.log") {
+        native_status(mut s,"Could not start motion capture. Check mac/mocap/capture and the local output folders.",true)
+        return
+    }
+    s.native.job=move task
+    s.native.tab="report"
+    s.native.column=0
+    let mode=if index>=3 {" + Rapid"} else {""}
+    native_status(mut s,"Choose a local movie · $model$mode · One full body at 24 fps.")
+}
+
+priv fn mocap_poll(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if s.native.job.kind!="mocap" || s.native.job.id==0 {return false}
+    let id=s.native.job.id
+    let base=".runtime/$id.mocap"
+    let result=preview_text("$base.reply",65536) ?? ""
+    if result=="" && now_ms().saturating_sub(s.native.job.started)<1800000 {
+        let update=preview_text("$base.progress",1024) ?? ""
+        if update!="" && update!=s.native.report {native_status(mut s,update)}
+        return true
+    }
+    s.native.job=TaskInfo {}
+    s.native.tab="report"
+    s.native.column=0
+    let message=if result=="" {"Capture timed out. Check exports/Mocap-$id before retrying."} else {result.clone()}
+    s.native.report=message.clone()
+    s.native.report_scroll=0
+    notify(mut s,message.lines()[0])
+    s.dirty=true
+    true
+}
+
+priv fn mocap_panel(mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+16.0
+    let w=r.w-32.0
+    let y=r.y+23.0
+    txt(mut sh,"Video motion capture",x,y,w-102.0,16.0,INK,3)
+    button(mut sh,mut m,rr(x+w-96.0,y-13.0,96.0,26.0),"Film source","native-tab",0)
+    txt(mut sh,"Choose a solver to open a local movie. Keep one full body in frame.",x,y+32.0,w,12.0,SUB)
+    let names=["Standard","MotionBERT Lite","MotionAGFormer Base"]
+    let limits=["Up to 85 seconds","Experimental · 2–243 frames","Experimental · 2–243 frames"]
+    for i in 0u64..3 {
+        let top=y+62.0+i.to_f32()*50.0
+        button(mut sh,mut m,rr(x,top,w*0.47,34.0),names[i],"capture-run",i)
+        button(mut sh,mut m,rr(x+w*0.47+8.0,top,78.0,34.0),"+ Rapid","capture-run",i+3)
+        txt(mut sh,limits[i],x+w*0.47+98.0,top+17.0,w*0.53-98.0,12.0,if i==0 {SOFT} else {GOLD})
+    }
+    bar(mut sh,x,y+226.0,w,1.0,LINE)
+    txt(mut sh,"Rapid corrects likely limb swaps and smooths motion. Check fast moves.",x,y+254.0,w,12.0,INK,2)
+    txt(mut sh,"Use clips up to 10 seconds for experimental depth. Check for limb swaps.",x,y+282.0,w,12.0,SUB)
+    txt(mut sh,"Local evaluation only. Confirm model rights before commercial use.",x,y+306.0,w,12.0,SUB)
+    txt(mut sh,"24 fps · GLB, BVH and Bloodshot motion",x,y+330.0,w,12.0,SUB)
+}

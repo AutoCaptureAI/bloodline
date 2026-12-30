@@ -1,0 +1,104 @@
+namespace studio
+
+priv fn direction_fixture() -> Studio {
+    let s=media_edit_fixture()
+    s.media.layer=0
+    s.media.cut.rate=24
+    s.media.director.open=true
+    s.media_job=direction_snapshot(s)
+    s.media_job.id=775
+    s.media.director.pending=true
+    move s
+}
+
+priv fn direction_demo() -> str {
+    "OK ${std.json.encode(CutProposal {op:"split",frame:30,layer:0,message:"Try a cut here."})}"
+}
+
+test "Media Director rejects late replies after selection, route or source changes" {
+    provide {std.sys.MemFs} {
+        for i in 0..6 {
+            let s=direction_fixture()
+            if i==0 {s.media.id+=1}
+            if i==1 {s.media.cut.revision+=1}
+            if i==2 {s.media.frame+=1}
+            if i==3 {s.media.layer=2}
+            if i==4 {s.provider="chatgpt"}
+            if i==5 {s.media.links_stale=true}
+            direction_receive(mut s,direction_demo())
+            assert !s.media.director.pending && !s.media.director.review && s.media.director.error
+            assert !s.media.busy && s.media.seq==5
+        }
+    }
+}
+
+test "Media Director proposes a precise edit and reports success only after preflight" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-5")?
+        let s=direction_fixture()
+        direction_receive(mut s,direction_demo())
+        assert s.media.director.review && !s.media.director.pending && !s.media.busy
+        assert s.media.director.description.contains("30") && !s.media.director.description.contains("Try")
+        assert !std.sys.Fs.exists(".runtime/media-5/request")?
+        direction_commit(mut s)
+        assert s.media_job.submitting && s.media.director.pending && s.media.busy
+        let job=std.json.decode<MediaJob>(read_local(".runtime/media-5/request"))?
+        assert job.op=="split" && job.frame==30 && job.layer==0 && s.media.frame==70
+        direction_commit(mut s)
+        assert s.media.seq==6
+        media_director_result(mut s,true)
+        assert !s.media.director.pending && !s.media.director.review && s.media.director.answer.starts_with("Applied")
+        assert !s.media_job.submitting && s.media_job.proposal.is_none()
+    }
+}
+
+test "Media Director refuses a stale proposal, propagates worker errors and ignores a dismissed edit" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-5")?
+        for i in 0..3 {
+            let s=direction_fixture()
+            direction_receive(mut s,direction_demo())
+            if i==0 {s.media.cut.revision+=1}
+            if i==1 {media_director_cancel(mut s)}
+            direction_commit(mut s)
+            if i==2 {
+                assert s.media_job.submitting
+                media_error(mut s,"Preflight rejected the edit")
+                assert s.media.director.answer=="Preflight rejected the edit" && s.media.director.error
+            } else {assert !s.media.busy && s.media.seq==5}
+            assert !s.media.director.review && !s.media.director.pending
+        }
+    }
+}
+
+test "Media Director questions, invalid responses and seek never mutate the cut" {
+    provide {std.sys.MemFs} {
+        let s=direction_fixture()
+        let original=std.json.encode(s.media.cut)
+        let body="OK ${std.json.encode(CutProposal {op:"summary",message:"Two picture clips."})}"
+        direction_receive(mut s,body)
+        assert s.media.director.answer=="Two picture clips." && !s.media.director.review && !s.media.director.error
+        for response in ["ERROR Sign in first.","OK {}","OK {\"op\":\"export\"}","<invalid>"] {
+            s.media_job=direction_snapshot(s)
+            direction_receive(mut s,response)
+            assert !s.media.director.review && s.media.director.error
+        }
+        s.media_job=direction_snapshot(s)
+        let seek="OK ${std.json.encode(CutProposal {op:"seek",frame:5,layer:0})}"
+        direction_receive(mut s,seek)
+        assert s.media.frame==5 && s.media.need && s.media.seq==5 && std.json.encode(s.media.cut)==original
+        assert !direction_attachable(s.media)
+    }
+}
+
+test "Media model picker keeps the active workspace and clears explicit frame sharing" {
+    let s=direction_fixture()
+    s.media.director.attach=true
+    s.model_open=true
+    choose_model(mut s,"chatgpt")
+    assert s.model_open && s.provider=="offline"
+    s.media.director.pending=false
+    choose_model(mut s,"chatgpt")
+    assert s.show_media && s.media.director.open && !s.media.director.attach
+    assert s.remote && s.provider=="chatgpt" && !s.model_open
+}

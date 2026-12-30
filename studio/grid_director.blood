@@ -1,0 +1,36 @@
+namespace studio
+
+// A grid command opens a monitor. It can never select a new source, enter a
+// live pass, change the playhead or write an edit to the Media mailbox.
+priv fn grid_available(v:Media) -> bool {
+    if v.id==0 || v.cut.revision==0 || v.frames==0 || v.frame>=v.frames || v.layer!=0 ||
+        v.frame!=v.seen || v.multicam.open || v.selects.open || v.err!="" || v.need || v.links_stale ||
+        v.playing || camera_recording(v) || v.busy || v.browse || v.trim.active || !media_can_edit(v) {return false}
+    if v.multicam.angles.is_empty() {
+        return v.cut.banked && valid_bank_receipt(v.cut) && v.cut.cameras.len()>=2
+    }
+    v.multicam.session==v.id && v.multicam.angles.len()>=2 && v.multicam.angles.len()<=8
+}
+
+priv fn grid_description(size:i64) -> str {
+    if size==1 {"Show 1 camera tile"} else {"Show $size camera tiles"}
+}
+
+priv fn show_camera_grid(mut s:Studio,p:CutProposal) -> str {
+    if p.op!="camera-grid" || p.layer!=0 || p.frame!=s.media.frame ||
+        !media_tool_allowed(p.op,p.value) || !grid_available(s.media) {
+        return "Pause on the base picture with a registered camera bank"
+    }
+    let size=p.value.to_u64()
+    angle_resize(mut s.media,size)
+    if s.media.multicam.session!=s.media.id || s.media.multicam.angles.is_empty() ||
+        angle_capacity(s.media.multicam)!=size {return "Open the saved cameras before changing the grid"}
+    s.media.multicam.open=true
+    s.media.multicam.fault=""
+    s.media.multicam.message=""
+    s.media.director.open=false
+    s.media.director.attach=false
+    s.media.deliver_open=false
+    media_prompt_blur(mut s)
+    ""
+}

@@ -1,0 +1,161 @@
+namespace studio
+
+priv fn join_fixture() -> Media {
+    let v=multicam_fixture()
+    v.cut.primary="/wide.mov"
+    v.cut.cameras=["/wide.mov","/camera 2.mov","/camera 3.mov"]
+    for i in 0..3u64 {v.multicam.angles[i].path=v.cut.cameras[i].clone()}
+    v.cut.clips[0].path=v.cut.primary.clone()
+    v.cut.clips[0].frames=24
+    v.cut.starts=[0,24]
+    v.cut.offsets=[3,24]
+    v.cut.clips.push(MediaClip {id:"prior",video:true,path:v.multicam.angles[2].path.clone(),at:24,offset:24,frames:56})
+    v.playing=true
+    v.frame=12
+    v.need=true
+    camera_test_frame(mut v,1)
+    camera_take(mut v,1)
+    move v
+}
+
+test "Program returns to Record at the previous picture edit and resumes seeks" {
+    let v=join_fixture()
+    assert camera_recording(v) && live_picture(v) && !record_seek_due(v)
+    v.frame=23
+    assert live_camera(v)==1 && !record_seek_due(v)
+    v.frame=24
+    assert live_camera(v)==2 && camera_recording(v) && !live_picture(v) && record_seek_due(v)
+    v.frame=35
+    assert live_camera(v)==2 && record_seek_due(v)
+    camera_test_frame(mut v,2)
+    camera_take(mut v,2)
+    assert v.multicam.live.decisions.len()==1 && !live_picture(v)
+    v.frame=36
+    let .Some(job)=live_job(v) else {assert false;return}
+    let cuts=std.json.decode<Vec<CameraDecision>>(job.path)?
+    assert cuts.len()==1 && cuts[0].frame==12 && cuts[0].value==10 && cuts[0].until==24
+    assert job.frame==36 && v.need && !v.busy
+}
+
+test "taking the same angle on the far side of a join starts a second bounded decision" {
+    let v=join_fixture()
+    v.frame=23
+    camera_test_frame(mut v,1)
+    camera_take(mut v,1)
+    assert v.multicam.live.decisions.len()==1
+    v.frame=36
+    camera_test_frame(mut v,1)
+    camera_take(mut v,1)
+    assert live_picture(v) && live_camera(v)==1 && !record_seek_due(v)
+    let .Some(job)=live_job(v) else {assert false;return}
+    let cuts=std.json.decode<Vec<CameraDecision>>(job.path)?
+    assert cuts.len()==2 && cuts[0].until==24 && cuts[1].until==80
+    assert cuts[0].path==cuts[1].path && cuts[1].frame==36 && cuts[1].value==34
+    camera_test_frame(mut v,2)
+    camera_take(mut v,2)
+    assert v.multicam.live.decisions.len()==1 && live_camera(v)==2 && record_seek_due(v)
+    camera_take(mut v,1)
+    v.frame=79
+    assert live_picture(v) && live_job(v).is_some()
+    camera_discard(mut v,"")
+    assert !camera_recording(v) && live_camera(v)==2 && record_seek_due(v)
+}
+
+test "live coverage checks stop at the original outgoing edge and leave later shots alone" {
+    let v=join_fixture()
+    v.multicam.angles[1].duration=22
+    v.frame=36
+    camera_test_frame(mut v,0)
+    camera_take(mut v,0)
+    assert v.multicam.live.decisions.len()==2 && live_job(v).is_some()
+    v.multicam.angles[1].duration=21
+    assert live_job(v).is_none()
+    v.multicam.angles[1].duration=22
+    v.multicam.live.decisions[0].until=25
+    assert live_job(v).is_none()
+    v.multicam.live.decisions[0].until=24
+    v.cut.clips[1].frames=54
+    assert live_job(v).is_none()
+    v.cut.clips[1].frames=56
+    v.cut.position_locks=[0]
+    assert live_job(v).is_none()
+}
+
+test "a take on the exact boundary is allowed and cannot extend the preceding interval" {
+    let v=join_fixture()
+    v.frame=24
+    camera_test_frame(mut v,1)
+    camera_take(mut v,1)
+    assert live_camera(v)==1 && v.multicam.live.decisions.len()==2
+    assert v.multicam.live.decisions[0].until==24 && v.multicam.live.decisions[1].frame==24
+    v.frame=25
+    camera_test_frame(mut v,0)
+    camera_take(mut v,0)
+    assert v.multicam.live.decisions.len()==3 && live_job(v).is_some()
+    v.cut.revision+=1
+    assert !live_picture(v) && live_job(v).is_none()
+}
+
+test "paused Local and structured camera reviews use the trusted old join, never a suggested endpoint" {
+    provide {std.sys.MemFs} {
+        let dir=".runtime/media-26"
+        std.sys.Fs.make_dir_all(dir)?
+        let wire=""
+        for remote in [false,true] {
+            let v=join_fixture()
+            camera_discard(mut v,"")
+            v.need=false
+            media_ready(mut v)
+            v.seen=v.frame
+            v.multicam.open=false
+            v.director.open=true
+            let s=Studio {project:initial(),show_media:true,media:move v}
+            if remote {
+                s.remote=true
+                s.media_job=direction_snapshot(s)
+                let p=CutProposal {op:"camera-cut",frame:12,value:2,message:"Replace to frame 80"}
+                direction_receive(mut s,"OK ${std.json.encode(p)}")
+            } else {local_selection(mut s,"Cut to camera 2")}
+            assert s.media.director.review && !s.media.busy
+            assert s.media.director.description.contains("record f12–23")
+            assert !s.media.director.answer.contains("frame 80")
+            assert !std.sys.Fs.exists("$dir/request")?
+            direction_commit(mut s)
+            assert s.media_job.submitting && s.media.busy
+            let request=read_local("$dir/request")
+            let job=std.json.decode<MediaJob>(request)?
+            assert job.frame==12 && job.op=="angle" && job.clip_id=="base" && job.value==10
+            if remote {assert wire==request} else {wire=request.clone()}
+            std.sys.Fs.remove("$dir/request")?
+        }
+    }
+}
+
+test "the master clock at a live choice survives a later change of source time" {
+    provide {std.sys.MemFs} {
+        let v=join_fixture()
+        v.multicam.live=CameraPass {}
+        v.cut.clips[0].path="/camera 2.mov"
+        v.cut.clips.push(MediaClip {id:"mastercam_b",layer:1,path:"/wide.mov",at:24,offset:32,
+            frames:56,video:false,audio:true})
+        camera_test_frame(mut v,0)
+        camera_take(mut v,0)
+        assert live_picture(v) && angle_source(v,0)==15
+        v.frame=36
+        camera_test_frame(mut v,0)
+        assert !live_picture(v) && angle_source(v,0)==44
+        camera_take(mut v,0)
+        assert v.multicam.live.decisions.len()==1 && !live_picture(v) && v.multicam.message.contains("sync")
+        let .Some(job)=live_job(v) else {assert false;return}
+        let slots=std.json.decode<Vec<BankSlot>>(job.bank)?
+        assert slots[0].shift==3 && job.bank!=camera_bank_wire(v) && job.frame==36
+        v.multicam.live.decisions[0].value=20
+        assert live_job(v).is_none()
+        v.multicam.live.decisions[0].value=15
+        let s=Studio {project:initial(),show_media:true,media:move v}
+        let dir=media_dir(s.media.id)
+        std.sys.Fs.make_dir_all(dir)?
+        multicam_end(mut s)
+        assert s.media.busy && s.media.op=="switches" && read_local("$dir/request")==std.json.encode(job)
+    }
+}

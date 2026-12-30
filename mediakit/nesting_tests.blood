@@ -1,0 +1,54 @@
+namespace mediakit
+
+priv fn saved_snapshot_fixture() -> str {
+    r#"{
+        "version":1,"size":[960,540],"rate":"24000/1001",
+        "media":{"src1":"/Volumes/Media/Films/main.mp4","movie2":"/Volumes/Media/Films/room tone.wav"},
+        "clips":[
+            {"id":"a","src":"src1","track":0,"at":0,"in":11,"duration":6},
+            {"id":"b","src":"src1","track":0,"at":6,"in":18,"duration":6,"audio":true,"gain_db":-6.5},
+            {"id":"overlay","src":"src1","track":1,"at":1,"in":4,"duration":5,"rect":[640,0,320,180],"audio":false},
+            {"id":"bed","src":"movie2","track":2,"at":3,"in":7,"duration":7,"video":false,"audio":true}
+        ]
+    }"#
+}
+
+test "appending a snapshot remaps IDs, shifts layers together and preserves source offsets" {
+    let raw = saved_snapshot_fixture()
+    let cut = saved_cut(raw)?
+    assert cut.time.frames==12 && cut.time.rate==24000 && cut.time.scale==1001
+    let json = snapshot_ops(raw,cut,"movie7","nest7",40)?
+    let ops = std.json.Cursor.new(json)
+    assert ops.index(0)?.field("id")?.as_str()? == "movie7"
+    assert ops.index(1)?.field("path")?.as_str()? == r#"/Volumes/Media/Films/room tone.wav"#
+    let base = ops.index(2)?.field("clip")?
+    assert base.field("id")?.as_str()?=="nest7" && base.field("at")?.as_u64()?==40
+    let second = ops.index(3)?.field("clip")?
+    assert second.field("in")?.as_u64()?==18 && second.field("at")?.as_u64()?==46
+    assert second.field("gain_db")?.as_f64()? == -6.5
+    let overlay = ops.index(4)?.field("clip")?
+    assert overlay.field("rect")?.index(2)?.as_u64()?==320
+    assert !overlay.field("audio")?.as_bool()? && overlay.field("at")?.as_u64()?==41
+    let bed = ops.index(5)?.field("clip")?
+    assert bed.field("id")?.as_str()?=="nest7_4" && bed.field("src")?.as_str()?=="movie7_2"
+    assert bed.field("audio")?.as_bool()? && !bed.field("video")?.as_bool()?
+    assert bed.field("at")?.as_u64()?==43 && bed.field("track")?.as_u64()?==2
+}
+
+test "saved clips cannot recurse into children, escape local paths or smuggle fields" {
+    let raw = saved_snapshot_fixture()
+    assert saved_source(raw)? == r#"/Volumes/Media/Films/main.mp4"#
+    assert rejected(raw.replace("room tone.wav","nested.json"))
+    assert rejected(raw.replace(r#""/Volumes/Media/Films/main.mp4""#,r#"{"type":"comp","path":"cycle.json"}"#))
+    assert rejected(raw.replace("main.mp4","../main.mp4"))
+    assert rejected(raw.replace("main.mp4","NUL.mp4"))
+    assert rejected(raw.replace("main.mp4","main.mp4:stream.mp4"))
+    assert rejected(raw.replace("main.mp4","*.mp4"))
+    assert rejected(raw.replace("\"at\":6","\"at\":5"))
+    assert rejected(raw.replace("\"track\":2","\"track\":1"))
+    assert rejected(raw.replace("\"gain_db\":-6.5","\"gain_db\":-6.5,\"gain_db\":2"))
+    assert rejected(raw.replace("\"gain_db\":-6.5","\"unknown\":0"))
+    assert rejected(raw.replace("24000/1001","24000/0"))
+    assert rejected(raw.replace("\"id\":\"b\"","\"id\":\"a\""))
+    assert rejected(raw.replace("640,0,320,180","650,0,320,180"))
+}

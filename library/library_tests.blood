@@ -1,0 +1,179 @@
+namespace library
+
+test "API extraction keeps source order and effect declarations, excludes private and nested symbols" {
+    let input = [
+        "namespace bloodshot.lens",
+        "/// Frame a point on the plate.",
+        "@derive(Copy)",
+        "pub struct Plate { pub x: f32 }",
+        "priv fn secret() {}",
+        "@inline pub fn Plate.new(",
+        "    x: f32, // physical point",
+        "    y: f32",
+        ") -> Plate needs { Host } fails { Error } {",
+        "    pub fn nested() {}",
+        "}",
+        "pub shareable extern service TextHost {",
+        "}",
+    ]
+    let rows:Vec<Entry>=[]
+    index_source(mut rows,".native-engine/src/stage/camera/lens.blood",input)
+    assert rows.len()==3
+    assert rows[0].category=="Camera"
+    assert rows[0].kind=="type"
+    assert rows[0].line==4
+    assert rows[0].summary=="Frame a point on the plate."
+    assert rows[1].signature=="pub fn Plate.new( x: f32, y: f32 ) -> Plate needs { Host } fails { Error }"
+    assert rows[1].line==6
+    assert rows[1].label=="lens.Plate.new"
+    assert rows[2].kind=="service"
+}
+
+test "TSV remains one record with seven columns when a guide spans lines" {
+    let rows=[Entry {
+        label:"Time", category:"Guides", kind:"guide"
+        signature:"Time grid", summary:"é\tand\n漢字", path:".native-engine/docs/a.md", line:2
+    }]
+    let text=tsv(rows)
+    assert text=="Guides\tTime\tguide\tTime grid\té and 漢字\t.native-engine/docs/a.md\t2\n"
+    assert matches(text,["time","grid","guide"])
+    assert !matches(text,["time","scope"])
+}
+
+test "project command uses the example associated with its declared verb" {
+    let rows:Vec<Entry>=[]
+    project_commands(mut rows,[
+        "priv const PROJ_VERBS: [(str, str); 1] = [",
+        "    (\"inspect\", \"focus on a single frame\"),",
+        "]",
+        "  bloodshot project inspect cut.json --at f12",
+    ])
+    assert rows.len()==1
+    assert rows[0].line==2
+    assert rows[0].signature=="./scripts/bloodshot project inspect cut.json --at f12"
+    assert rows[0].summary=="focus on a single frame"
+}
+
+test "film flags retain defaults, custom argument labels and multiline declaration locations" {
+    let rows:Vec<Entry>=[]
+    film_options(mut rows,[
+        "pub struct FilmCli {",
+        "    @cli.Command(long: \"still\", help: \"Save the image\")",
+        "    pub still: Option<str>",
+        "    @cli.Command(",
+        "        long: \"at\", value_name: \"TIME\",",
+        "        help: \"Choose frame\", default: \"0ms\"",
+        "    )",
+        "    pub at: str",
+        "    @cli.Command(long: \"json\", help: \"Use JSON\")",
+        "    pub json: bool",
+        "}",
+        "    @cli.Command(long: \"ignored\", help: \"Other program\")",
+        "    pub ignored: bool",
+    ])
+    assert rows.len()==3
+    assert rows[0].signature=="--still VALUE"
+    assert rows[1].signature=="--at TIME"
+    assert rows[1].line==4
+    assert rows[1].summary=="Choose frame (default: 0ms)"
+    assert rows[2].signature=="--json"
+}
+
+test "project schema concatenates raw fragments and preserves the source locator" {
+    let rows:Vec<Entry>=[]
+    schema(mut rows,".native-engine/src/project/schema/schema_core.blood",[
+        "    // ops",
+        "    out.push_str(r#\"{\"ops\":{\"add\":{\"#)",
+        "    out.push_str(r##\"\"op\":\"add\"}}}\"##)",
+    ])?
+    assert rows.len()==2
+    assert rows[0].label=="ops"
+    assert rows[1].signature.ends_with("--section ops.add --pretty")
+    assert rows[1].summary=="{\"op\":\"add\"}"
+    assert rows[1].line==2
+}
+
+test "MSVC paths and public constants do not leak local build directories or payload bytes" {
+    let rows:Vec<Entry>=[]
+    index_source(mut rows,".native-engine/src/core/staging.blood",[
+        "namespace bloodshot",
+        "pub const SAMPLES: u32 = 48",
+        "pub type Frame = u64 where self <= 3600",
+    ])
+    assert rows.len()==2
+    assert rows[0].signature=="pub const SAMPLES: u32"
+    assert rows[1].signature.ends_with("self <= 3600")
+    assert rows[0].path==".native-engine/src/core/staging.blood"
+}
+
+test "truncation preserves scalar boundaries" {
+    let x=""
+    for _ in 0..90 {x.push("猫")}
+    let out=excerpt(x)
+    assert out.ends_with("…")
+    assert out.len()<=213
+    assert !out.contains("�")
+}
+
+test "creative packages preserve their own namespace and source path" {
+    let rows:Vec<Entry>=[]
+    let text=["namespace audio.sfx","pub fn Track.new() -> Track { Track {} }"]
+    index_source(mut rows,".native-engine/pkg/audio/sfx/track.blood",text)
+    index_source(mut rows,".native-engine/pkg/timeline/bad.blood",text)
+    assert rows.len()==1 && rows[0].label=="audio.sfx.Track.new" && rows[0].category=="Sound effects"
+}
+
+test "instrument rows reference installed mappings that passed native playback" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("test/mac/runtime/instruments/vpo3")?
+        std.sys.write_text("test/mac/runtime/instruments/vpo3/Horn.sfz","<region>")?
+        std.sys.write_text("test/mac/runtime/instruments/vpo3.tsv","../scan/Horn.sfz\t1\t1\tSIGNAL\t51\t64\t0.2\nBad.sfz\t0\t0\tMISSING\t0\t0\t0")?
+        let rows:Vec<Entry>=[]
+        instrument_catalog(mut rows,"test","vpo3","VPO3")?
+        assert rows.len()==1 && rows[0].label=="Horn"
+        assert rows[0].signature=="bloodshot.load_sfz_bank(\"../mac/runtime/instruments/vpo3/Horn.sfz\")?"
+        assert rows[0].path=="mac/runtime/instruments/vpo3/Horn.sfz"
+    }
+}
+
+test "Director draft eligibility follows serialized signature limits and system exceptions" {
+    let exact=""
+    for _ in 0..210 {exact.push("猫")}
+    assert exact.len()==630
+    assert draft_eligible("function","v3",exact)
+    assert !draft_eligible("type","V3","$exact!")
+    for key in ["Stage.card","Stage.stream_plate","ExrPlateSource.open_stream","ExrPlateSource.open_pattern","LensCards.expose"] {
+        assert !draft_eligible("function",key,"pub fn dummy()")
+    }
+    for key in ["run_scene_cli","FilmParams.finish","FilmParams.apply_cli_overrides"] {
+        assert draft_eligible("function",key,"needs {std.sys.Fs}")
+    }
+    assert !draft_eligible("type","Host","needs {std.sys.Fs}")
+    assert !draft_eligible("guide","Host","Guide")
+    for name in ["", "bad..member", ".member", "foo.", "A.10", "bad name"] {
+        assert !draft_eligible("type",name,"pub type T")
+    }
+    assert !draft_eligible("function","Thing.member","   ")
+    assert draft_eligible("function","api._Thing3.new","pub fn new()")
+}
+
+test "Director lookup disambiguates duplicate labels without changing runtime evidence" {
+    let base=Entry {category:"Stage",label:"place",kind:"function",signature:"pub fn place()",summary:"",path:"s",line:1}
+    let rows=[base.clone(),Entry {category:"Project schema",kind:"command",..base.clone()}]
+    let report=coverage(rows)
+    assert report.contains("/find Stage::place (exact Library lookup) | /use Stage::place (Native Film draft setup)\tUntested\tDisabled")
+    assert report.contains("/find Project schema::place (exact Library lookup) | /use Project schema::place (source reference only)\tUntested\tDisabled")
+    assert !report.contains("/use Project schema::place (Native Film")
+}
+
+test "Director distinguishes exact command and instrument routes from reference-only rows" {
+    let row=Entry {category:"Launcher",label:"bloodshot list",kind:"command",signature:"",summary:"",path:"s",line:1}
+    for name in ["bloodshot list","bloodshot probe","project schema"] {
+        assert director_route(Entry {label:name.clone(),..row.clone()},false).ends_with("(read-only command)")
+    }
+    assert director_route(Entry {label:"bloodshot catalog",..row.clone()},false).ends_with("(Tools panel)")
+    assert director_route(Entry {kind:"instrument",label:"Horn",..row.clone()},false).contains("/use Horn (instrument WAV preview)")
+    for kind in ["guide","example","trait","service","constant","command","function"] {
+        assert director_route(Entry {kind:kind.clone(),label:"Stage.card",..row.clone()},false).ends_with("(source reference only)")
+    }
+}

@@ -1,0 +1,408 @@
+namespace studio
+
+/// Projects are small, auditable Blood functions. The editor interprets the literal
+/// subset only. Loading a project never runs source, builds a package or follows imports.
+priv const CUT_VERSION: str = "// Bloodline 1 · 24 fps"
+priv const CUT_HEADER: str = "pub fn cut() -> Project {"
+// One key per channel per frame, even at 24 shots of one minute each.
+priv const CUT_LIMIT: u64 = 33554432
+
+priv fn literal<T: std.Json>(v: T) -> str {
+    // Blood supports double-dollar escaping in addition to quoted string escapes.
+    std.json.encode(v).replace("$$", "$$$$")
+}
+
+priv fn write_field<T: std.Json>(mut dst: str, key: str, v: T, indent: str = "                ") {
+    dst.push(indent)
+    dst.push("$key: ")
+    dst.push(literal(v))
+    dst.push(",\n")
+}
+
+priv fn write_stage(mut dst: str, plan: StagePlan) {
+    // Leave the original shot format byte-identical for untouched scenes.
+    if plan.parts.is_empty() && plan.lamps.is_empty() && plan.world == "studio"
+        && plan.yaw == 0.0 && plan.elevation == 10.0 && plan.orbit == 30.0 { return }
+    let child = "                            "
+    let camera = "                    "
+    dst.push("                stage: StagePlan {\n                    parts: [\n")
+    for part in plan.parts {
+        dst.push("                        Part {\n")
+        write_field(mut dst, "shape", part.shape, child)
+        write_field(mut dst, "finish", part.finish, child)
+        write_field(mut dst, "color", part.color, child)
+        write_field(mut dst, "x", part.x, child)
+        write_field(mut dst, "y", part.y, child)
+        write_field(mut dst, "z", part.z, child)
+        write_field(mut dst, "w", part.w, child)
+        write_field(mut dst, "h", part.h, child)
+        write_field(mut dst, "d", part.d, child)
+        write_field(mut dst, "yaw", part.yaw, child)
+        write_field(mut dst, "pitch", part.pitch, child)
+        write_field(mut dst, "roll", part.roll, child)
+        write_field(mut dst, "spin", part.spin, child)
+        write_field(mut dst, "rise", part.rise, child)
+        write_field(mut dst, "roughness", part.roughness, child)
+        write_field(mut dst, "glow", part.glow, child)
+        dst.push("                        },\n")
+    }
+    dst.push("                    ],\n                    lamps: [\n")
+    for lamp in plan.lamps {
+        dst.push("                        Lamp {\n")
+        write_field(mut dst, "color", lamp.color, child)
+        write_field(mut dst, "x", lamp.x, child)
+        write_field(mut dst, "y", lamp.y, child)
+        write_field(mut dst, "z", lamp.z, child)
+        write_field(mut dst, "power", lamp.power, child)
+        write_field(mut dst, "width", lamp.width, child)
+        write_field(mut dst, "height", lamp.height, child)
+        dst.push("                        },\n")
+    }
+    dst.push("                    ],\n")
+    write_field(mut dst, "world", plan.world, camera)
+    write_field(mut dst, "yaw", plan.yaw, camera)
+    write_field(mut dst, "elevation", plan.elevation, camera)
+    write_field(mut dst, "orbit", plan.orbit, camera)
+    dst.push("                },\n")
+}
+
+pub fn project_source(p: Project) -> str {
+    let out = "namespace studio\n\n$CUT_VERSION\n$CUT_HEADER\n    Project {\n        name: "
+    out.push(literal(p.name))
+    if p.shots.is_empty() {
+        out.push(",\n        shots: []\n    }\n}\n")
+        return out
+    }
+    out.push(",\n        shots: [\n")
+    for s in p.shots {
+        out.push("            Shot {\n")
+        write_field(mut out, "name", s.name)
+        write_field(mut out, "scene", s.scene)
+        write_field(mut out, "frames", s.frames)
+        write_field(mut out, "offset", s.offset)
+        write_field(mut out, "span", s.span)
+        write_field(mut out, "title", s.title)
+        write_field(mut out, "palette", s.palette)
+        write_field(mut out, "light", s.light)
+        write_field(mut out, "haze", s.haze)
+        write_field(mut out, "zoom", s.zoom)
+        write_field(mut out, "drift", s.drift)
+        write_field(mut out, "sun_x", s.sun_x)
+        write_field(mut out, "sun_y", s.sun_y)
+        write_field(mut out, "size", s.size)
+        write_field(mut out, "volume", s.volume)
+        write_field(mut out, "actor", s.actor)
+        write_field(mut out, "muted", s.muted)
+        write_field(mut out, "hidden", s.hidden)
+        if !s.keys.is_empty() {
+            out.push("                keys: [\n")
+            for k in s.keys {
+                let frame = k.frame
+                let param = k.param
+                let value = literal(k.value)
+                out.push("                    Automation { frame: $frame, param: $param, value: $value },\n")
+            }
+            out.push("                ],\n")
+        }
+        write_stage(mut out, s.stage)
+        if s.narration != 0 { write_field(mut out, "narration", s.narration) }
+        if s.voice_off { write_field(mut out, "voice_off", true) }
+        if s.premiere { write_field(mut out, "premiere", true) }
+        out.push("            },\n")
+    }
+    out.push("        ]\n    }\n}\n")
+    out
+}
+
+priv struct CutReader {
+    rows: Vec<str>
+    cursor: u64 = 0
+}
+
+priv fn cut_line(mut r: CutReader) -> Option<str> {
+    if r.cursor >= r.rows.len() { return .None }
+    let v = r.rows[r.cursor].trim()
+    r.cursor += 1
+    .Some(move v)
+}
+
+priv fn field_value<T: std.Json>(mut r: CutReader, key: str) -> Option<T> {
+    let line = cut_line(mut r)?
+    field_literal<T>(line, key)
+}
+
+priv fn field_literal<T: std.Json>(line: str, key: str) -> Option<T> {
+    if !line.starts_with("$key:") || !line.ends_with(",") { return .None }
+    let raw = line[key.len() + 1..line.len() - 1].trim()
+    let clean = raw.replace("$$$$", "$$")
+    if clean.replace("$$", "$$$$") != raw { return .None }
+    let value = std.json.decode<T>(clean) catch { std.json.Bad { .. } => return .None }
+    .Some(move value)
+}
+
+priv fn read_key(line: str) -> Option<Automation> {
+    // One row holds three numeric literals. Limit splitter allocations on bad input.
+    if line.len() > 512 { return .None }
+    if !line.starts_with("Automation {") || !line.ends_with("},") { return .None }
+    let parts = line[12..line.len() - 2].clone().split(",")
+    if parts.len() != 3 { return .None }
+    let a = parts[0].trim()
+    let b = parts[1].trim()
+    let c = parts[2].trim()
+    if !a.starts_with("frame:") || !b.starts_with("param:") || !c.starts_with("value:") { return .None }
+    let frame = std.json.decode<u64>(a[6..a.len()]) catch { std.json.Bad { .. } => return .None }
+    let param = std.json.decode<u64>(b[6..b.len()]) catch { std.json.Bad { .. } => return .None }
+    let value = std.json.decode<f64>(c[6..c.len()]) catch { std.json.Bad { .. } => return .None }
+    .Some(Automation { frame, param, value })
+}
+
+priv fn read_plan_part(mut r: CutReader) -> Option<Part> {
+    let p = Part {
+        shape: field_value<str>(mut r, "shape")?,
+        finish: field_value<str>(mut r, "finish")?,
+        color: field_value<str>(mut r, "color")?,
+        x: field_value<f64>(mut r, "x")?,
+        y: field_value<f64>(mut r, "y")?,
+        z: field_value<f64>(mut r, "z")?,
+        w: field_value<f64>(mut r, "w")?,
+        h: field_value<f64>(mut r, "h")?,
+        d: field_value<f64>(mut r, "d")?,
+        yaw: field_value<f64>(mut r, "yaw")?,
+        pitch: field_value<f64>(mut r, "pitch")?,
+        roll: field_value<f64>(mut r, "roll")?,
+        spin: field_value<f64>(mut r, "spin")?,
+        rise: field_value<f64>(mut r, "rise")?,
+        roughness: field_value<f64>(mut r, "roughness")?,
+        glow: field_value<f64>(mut r, "glow")?
+    }
+    if cut_line(mut r)? != "}," { return .None }
+    .Some(move p)
+}
+
+priv fn read_plan_lamp(mut r: CutReader) -> Option<Lamp> {
+    let lamp = Lamp {
+        color: field_value<str>(mut r, "color")?,
+        x: field_value<f64>(mut r, "x")?,
+        y: field_value<f64>(mut r, "y")?,
+        z: field_value<f64>(mut r, "z")?,
+        power: field_value<f64>(mut r, "power")?,
+        width: field_value<f64>(mut r, "width")?,
+        height: field_value<f64>(mut r, "height")?
+    }
+    if cut_line(mut r)? != "}," { return .None }
+    .Some(move lamp)
+}
+
+priv fn read_stage(mut r: CutReader) -> Option<StagePlan> {
+    if cut_line(mut r)? != "parts: [" { return .None }
+    let parts: Vec<Part> = []
+    loop {
+        let row = cut_line(mut r)?
+        if row == "]," { break }
+        if row != "Part {" || parts.len() >= 48 { return .None }
+        parts.push(read_plan_part(mut r)?)
+    }
+    if cut_line(mut r)? != "lamps: [" { return .None }
+    let lamps: Vec<Lamp> = []
+    loop {
+        let row = cut_line(mut r)?
+        if row == "]," { break }
+        if row != "Lamp {" || lamps.len() >= 6 { return .None }
+        lamps.push(read_plan_lamp(mut r)?)
+    }
+    let plan = StagePlan {
+        parts, lamps,
+        world: field_value<str>(mut r, "world")?,
+        yaw: field_value<f64>(mut r, "yaw")?,
+        elevation: field_value<f64>(mut r, "elevation")?,
+        orbit: field_value<f64>(mut r, "orbit")?
+    }
+    if cut_line(mut r)? != "}," { return .None }
+    .Some(move plan)
+}
+
+priv fn read_shot(mut r: CutReader) -> Option<Shot> {
+    let s = Shot {
+        name: field_value<str>(mut r, "name")?,
+        scene: field_value<str>(mut r, "scene")?,
+        frames: field_value<u64>(mut r, "frames")?,
+        offset: field_value<u64>(mut r, "offset")?,
+        span: field_value<u64>(mut r, "span")?,
+        title: field_value<str>(mut r, "title")?,
+        palette: field_value<str>(mut r, "palette")?,
+        light: field_value<f64>(mut r, "light")?,
+        haze: field_value<f64>(mut r, "haze")?,
+        zoom: field_value<f64>(mut r, "zoom")?,
+        drift: field_value<f64>(mut r, "drift")?,
+        sun_x: field_value<f64>(mut r, "sun_x")?,
+        sun_y: field_value<f64>(mut r, "sun_y")?,
+        size: field_value<f64>(mut r, "size")?,
+        volume: field_value<f64>(mut r, "volume")?,
+        actor: field_value<bool>(mut r, "actor")?,
+        muted: field_value<bool>(mut r, "muted")?,
+        hidden: field_value<bool>(mut r, "hidden")?
+    }
+    let closing = cut_line(mut r)?
+    if closing == "keys: [" {
+        loop {
+            let row = cut_line(mut r)?
+            if row == "]," { break }
+            if s.keys.len() >= 11520 { return .None }
+            s.keys.push(read_key(row)?)
+        }
+        closing = cut_line(mut r)?
+    }
+    if closing == "stage: StagePlan {" {
+        s.stage = read_stage(mut r)?
+        closing = cut_line(mut r)?
+    }
+    if closing.starts_with("narration:") {
+        s.narration = field_literal<u64>(closing, "narration")?
+        closing = cut_line(mut r)?
+    }
+    if closing.starts_with("voice_off:") {
+        s.voice_off = field_literal<bool>(closing, "voice_off")?
+        closing = cut_line(mut r)?
+    }
+    if closing.starts_with("premiere:") {
+        s.premiere = field_literal<bool>(closing, "premiere")?
+        closing = cut_line(mut r)?
+    }
+    if closing != "}," { return .None }
+    .Some(move s)
+}
+
+pub fn parse_project(text: str) -> Option<Project> {
+    if text.len() > CUT_LIMIT { return .None }
+    // A maximum-length cut can include 276,480 keys and 24 full stage plans.
+    if text.len() > 302000 {
+        let lines: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) == '\n' {
+                lines += 1
+                if lines > 302000 { return .None }
+            }
+        }
+    }
+    let r = CutReader { rows: text.trim().lines() }
+    if cut_line(mut r)? != "namespace studio" { return .None }
+    if cut_line(mut r)? != "" { return .None }
+    if cut_line(mut r)? != CUT_VERSION { return .None }
+    if cut_line(mut r)? != CUT_HEADER { return .None }
+    if cut_line(mut r)? != "Project {" { return .None }
+    let name = field_value<str>(mut r, "name")?
+    let opening = cut_line(mut r)?
+    let shots: Vec<Shot> = []
+    if opening == "shots: [" {
+        loop {
+            let start = cut_line(mut r)?
+            if start == "]" { break }
+            if start != "Shot {" || shots.len() >= 24 { return .None }
+            shots.push(read_shot(mut r)?)
+        }
+    } else if opening != "shots: []" { return .None }
+    if cut_line(mut r)? != "}" { return .None }
+    if cut_line(mut r)? != "}" { return .None }
+    if r.cursor != r.rows.len() { return .None }
+    let p = Project { name, shots }
+    if !valid_project(p) { return .None }
+    .Some(move p)
+}
+
+priv fn project_directory(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind is .Dir
+}
+
+pub fn project_name_taken(names: Vec<str>, name: str) -> bool {
+    for existing in names {
+        if std.text.eq_fold(existing, name) { return true }
+    }
+    false
+}
+
+/// Require a unique spelling on every filesystem. Also reject an OS-level
+/// alias, such as an 8.3 short name that does not occur in the directory list.
+priv fn exact_entry(parent: str, name: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(parent) catch { std.sys.IoError { .. } => return false }
+    let found = false
+    for e in entries {
+        if e.name == name { found = true }
+        else if std.text.eq_fold(e.name, name) { return false }
+    }
+    let exists = std.sys.Fs.exists("$parent/$name") catch { std.sys.IoError { .. } => return false }
+    exists == found
+}
+
+priv fn cut_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CUT_LIMIT) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}
+
+priv fn read_cut(path: str) -> Option<Project> needs { std.sys.Fs } {
+    parse_project(cut_text(path)?)
+}
+
+pub fn save_project(p: Project) -> bool needs { std.sys.Fs } {
+    if !valid_project(p) { return false }
+    let name = p.name.clone()
+    let dir = "projects/$name"
+    let path = "$dir/project.blood"
+    let backup = "$dir/project.previous"
+    try {
+        std.sys.Fs.make_dir_all("projects")?
+        if !project_directory("projects") || !exact_entry("projects", name) { return false }
+        std.sys.Fs.make_dir_all(dir)?
+        if !project_directory(dir) || !exact_entry(dir, "project.blood") { return false }
+        let source = project_source(p)
+        if source.len() > CUT_LIMIT { return false }
+        // Leave unknown sources alone. Back up the previous revision byte for
+        // byte, including hand formatting, escaped literals and CRLF endings.
+        if std.sys.Fs.exists(path)? {
+            let .Some(previous) = cut_text(path) else { return false }
+            if previous == source { return true }
+            let .Some(old) = parse_project(previous) else { return false }
+            if old.name != name { return false }
+            if project_source(old) == source { return true }
+            if !exact_entry(dir, "project.previous") { return false }
+            if std.sys.Fs.exists(backup)? {
+                let .Some(prior) = read_cut(backup) else { return false }
+                if prior.name != name { return false }
+            }
+            std.sys.Fs.write_atomic(backup, previous)?
+        } else if !exact_entry(dir, "project.previous") || std.sys.Fs.exists(backup)? {
+            // An interrupted save may have left only the backup. Keep it
+            // recoverable until the user explicitly restores a new copy.
+            return false
+        }
+        std.sys.Fs.write_atomic(path, source)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn load_project(name: str) -> Option<Project> needs { std.sys.Fs } {
+    if !valid_project_name(name) || !project_directory("projects") { return .None }
+    if !project_directory("projects/$name") { return .None }
+    let p = read_cut("projects/$name/project.blood")?
+    if p.name != name { return .None }
+    .Some(move p)
+}
+
+pub fn list_projects() -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if !project_directory("projects") { return names }
+    let entries = std.sys.Fs.list("projects") ?? []
+    for entry in entries {
+        if entry.kind is .Dir && valid_project_name(entry.name) {
+            let name = entry.name.clone()
+            if std.sys.Fs.exists("projects/$name/project.blood") ?? false {
+                names.push(move name)
+            }
+        }
+    }
+    names.sort()
+    names
+}

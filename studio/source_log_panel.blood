@@ -1,0 +1,177 @@
+namespace studio
+
+pub struct SourceLogEdit {
+    tags:bool=false
+    page:u64=0
+    code:u64=0
+    session:u64=0
+    revision:u64=0
+    frame:u64=0
+    layer:u64=0
+    clip:str=""
+}
+
+priv fn log_label_value(row:SourceLog,code:u64) -> str {
+    match code {
+        11=>row.scene.clone(),12=>row.shot.clone(),13=>row.take.clone(),14=>row.reel.clone()
+        15=>row.camera.clone(),_=>""
+    }
+}
+
+priv fn log_submit(mut s:Studio,code:u64,text:str="",find:bool=false) needs {std.sys.Fs} {
+    let p=CutProposal {op:if find {"source-find"} else {"source-log"},frame:s.media.frame,
+        layer:s.media.layer,value:code.to_i64(),message:text.clone()}
+    let issue=cut_apply(mut s,p)
+    if issue!="" {notify(mut s,issue)}
+}
+
+priv fn finish_source_log(mut s:Studio) needs {std.sys.Fs} {
+    let edit=s.media.log_edit.clone()
+    s.media.log_edit=SourceLogEdit {tags:edit.tags,page:edit.page}
+    let text=s.input.trim().clone()
+    s.input=""
+    s.cursor=TextCursor {}
+    if !s.show_media || !s.media.log_open || edit.code<11 || edit.code>18 ||
+        edit.session!=s.media.id || edit.revision!=s.media.cut.revision ||
+        edit.frame!=s.media.frame || edit.layer!=s.media.layer {
+        notify(mut s,"Source changed. Select the field again.")
+        return
+    }
+    let .Some(i)=media_selected(s.media) else {return}
+    if s.media.cut.clips[i].id!=edit.clip {notify(mut s,"Source changed. Select the field again.");return}
+    if text==log_label_value(source_log_at(s.media.cut,i),edit.code) {return}
+    log_submit(mut s,if edit.code==18 {3} else {edit.code},text,edit.code==18)
+}
+
+priv fn source_log_action(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs} {
+    if s.focus=="source-log-input" {
+        if action=="media-log-cancel" {
+            s.focus=""
+            s.input=""
+            s.replace=false
+            s.cursor=TextCursor {}
+            s.media.log_edit.code=0
+        } else {finish_field(mut s,0)}
+        return
+    }
+    if action=="media-log" {
+        s.media.log_open= !s.media.log_open
+        s.media.log_edit=SourceLogEdit {}
+        return
+    }
+    if !s.media.log_open || !media_can_edit(s.media) || s.media.director.review || s.media.director.pending {return}
+    if action=="media-log-page" {
+        s.media.log_edit=SourceLogEdit {tags:arg!=0,page:arg.saturating_sub(1)}
+        return
+    }
+    let .Some(i)=media_selected(s.media) else {return}
+    let row=source_log_at(s.media.cut,i)
+    if action=="media-log-set" && arg<=10 {log_submit(mut s,arg)}
+    if action=="media-log-next" && arg<=14 {log_submit(mut s,arg,"",true)}
+    if action=="media-log-tag" && arg<row.tags.len() {log_submit(mut s,3,row.tags[arg],true)}
+    if action=="media-log-remove" && arg<row.tags.len() {log_submit(mut s,17,row.tags[arg])}
+    if action=="media-log-field" && arg>=11 && arg<=18 && arg!=17 {
+        s.media.playing=false
+        s.media.log_edit=SourceLogEdit {tags:s.media.log_edit.tags,page:s.media.log_edit.page,code:arg,
+            session:s.media.id,revision:s.media.cut.revision,frame:s.media.frame,layer:s.media.layer,
+            clip:s.media.cut.clips[i].id.clone()}
+        s.focus="source-log-input"
+        s.input=log_label_value(row,arg)
+        s.replace=true
+        prepare_editor(mut s)
+    }
+}
+
+priv fn draw_log_inspector(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    fill(mut sh,r,PANEL)
+    let x=r.x+12.0
+    let w=r.w-24.0
+    let y=r.y+10.0
+    let v=s.media
+    let editing=s.focus=="source-log-input"
+    let tags=v.log_edit.tags
+    let half=(w-5.0)*0.5
+    if editing {
+        let label=source_log_label(v.log_edit.code)
+        txt(mut sh,label,x,y+12.0,w,14.0,INK,3)
+        fill(mut sh,rr(x,y+33.0,w,31.0),BASE,5.0,ACCENT)
+        txt(mut sh,caret_text(s,s.input,((w-15.0)/7.5).to_u64()),x+8.0,y+48.5,w-15.0,13.0,INK)
+        button(mut sh,mut m,rr(x,y+74.0,half,27.0),"Cancel","media-log-cancel")
+        button(mut sh,mut m,rr(x+half+5.0,y+74.0,half,27.0),if v.log_edit.code==18 {"Find next"} else {"Apply"},"media-log-apply",0,true)
+        if r.h>148.0 {
+            txt(mut sh,if v.log_edit.code<=15 {"Empty field clears this label"} else {"One keyword or phrase"},
+                x,y+123.0,w,11.5,SOFT)
+        }
+        return
+    }
+    txt(mut sh,if tags {"Keywords"} else {"Source log"},x,y+12.0,w-120.0,14.0,INK,3)
+    button(mut sh,mut m,rr(x+w-116.0,y,55.0,25.0),if tags {"Log"} else {"Tags"},"media-log-page",if tags {0} else {1})
+    button(mut sh,mut m,rr(x+w-56.0,y,56.0,25.0),"Done","media-log")
+    y+=34.0
+    let .Some(i)=media_selected(v) else {txt(mut sh,"Select a clip",x,y+12.0,w,12.0,SOFT);return}
+    let c=v.cut.clips[i]
+    let row=source_log_at(v.cut,i)
+    if c.nested || row.key=="" {txt(mut sh,"Select a direct source",x,y+12.0,w,12.0,SOFT);return}
+    if r.h>=310.0 {
+        txt(mut sh,media_name(c.path),x,y+10.0,w,12.0,SKY,2)
+        y+=25.0
+    }
+    let bottom=r.y+r.h-10.0
+    if tags {
+        button(mut sh,mut m,rr(x,y,half,27.0),"+ Keyword","media-log-field",16)
+        button(mut sh,mut m,rr(x+half+5.0,y,half,27.0),"Find next","media-log-field",18)
+        y+=35.0
+        let rows=std.num.max(1u64,(std.num.max(0.0,bottom-y-35.0)/31.0).to_u64())
+        let page=std.num.min(v.log_edit.page,row.tags.len().saturating_sub(1)/rows)
+        let first=rows*page
+        let last=std.num.min(first+rows,row.tags.len())
+        for k in first..last {
+            button(mut sh,mut m,rr(x,y,w-36.0,26.0),row.tags[k],"media-log-tag",k,false,"Next clip with this keyword")
+            button(mut sh,mut m,rr(x+w-30.0,y,30.0,26.0),"−","media-log-remove",k,false,"Remove this keyword from the source")
+            y+=31.0
+        }
+        if row.tags.is_empty() {txt(mut sh,"No keywords yet",x,y+14.0,w,12.0,SOFT)}
+        if first>0 {button(mut sh,mut m,rr(x,bottom-26.0,half,26.0),"Prev","media-log-page",page)}
+        if last<row.tags.len() {button(mut sh,mut m,rr(x+half+5.0,bottom-26.0,half,26.0),"Next","media-log-page",page+2)}
+        return
+    }
+    let step=std.num.clamp((bottom-y)/7.0,19.0,33.0)
+    let h=step-3.0
+    let cell=(w+3.0)/7.0
+    for n in 0..7u64 {
+        let label=if n==0 {"–"} else {"${n-1}"}
+        let tip=if n==0 {"Unrated"} else {"Rate ${n-1} out of 5 stars"}
+        button(mut sh,mut m,rr(x+cell*n.to_f32(),y,cell-3.0,h),label,"media-log-set",n,row.stars+1==n.to_i64(),tip)
+    }
+    y+=step
+    button(mut sh,mut m,rr(x,y,half,h),"Favorite","media-log-set",if row.favorite {8} else {7},row.favorite)
+    button(mut sh,mut m,rr(x+half+5.0,y,half,h),"Flag","media-log-set",if row.flag {10} else {9},row.flag)
+    y+=step
+    for code in 11..16u64 {
+        if y+h>bottom+1.0 {break}
+        let label=source_log_label(code)
+        let value=log_label_value(row,code)
+        txt(mut sh,label,x+1.0,y+h*0.5,54.0,12.0,SOFT)
+        let browse=(code==13 || code==15) && c.video && w>=168.0
+        let field_width=if browse {w-114.0} else {w-56.0}
+        button(mut sh,mut m,rr(x+56.0,y,field_width,h),if value=="" {"Set…"} else {value.clone()},
+            "media-log-field",code,false,"Edit $label · $value")
+        if browse {
+            let n=if code==13 {13u64} else {11u64}
+            button(mut sh,mut m,rr(x+w-54.0,y,25.0,h),"‹","media-log-next",n+1,false,log_browse_name(n.to_i64()+1))
+            button(mut sh,mut m,rr(x+w-25.0,y,25.0,h),"›","media-log-next",n,false,log_browse_name(n.to_i64()))
+        }
+        y+=step
+    }
+    if y+32.0<bottom {
+        button(mut sh,mut m,rr(x,y+3.0,half,26.0),"Next favorite","media-log-next",1)
+        button(mut sh,mut m,rr(x+half+5.0,y+3.0,half,26.0),"Next flagged","media-log-next",2)
+        y+=35.0
+    }
+    if y+26.0<bottom {
+        let used=0u64
+        for key in v.cut.source_ids {if key==row.key {used+=1}}
+        let length=if c.source_frames==0 {"Unknown length"} else {"${c.source_frames} source frames"}
+        txt(mut sh,"$length · Uses $used",x,y+12.0,w,11.5,SUB)
+    }
+}

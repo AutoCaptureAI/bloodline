@@ -1,0 +1,158 @@
+/// Build the full-rate launch insert from the 960x540 native RGBA8 decode.
+/// Run studio.premiere_media.main INPUT.rgba from the checkout root.
+/// --scan produces a contact sheet and brightness log beside the input.
+/// --check compares exported tiles against the source and writes the
+/// complete resized 60 fps RGBA8 review stream beside the input.
+namespace studio.premiere_media
+
+priv const ROW: u64 = 960 * 4
+priv const FRAME: u64 = 540 * ROW
+priv const SOURCE: u64 = 412
+priv const LENGTH: u64 = 285
+priv const PLATES: str = "assets/film/premiere"
+
+// Every picture comes directly from the source. Cut away before the
+// scoreboard glare and flashing table. Three extra frames after the
+// 4.75 second edit fill the final sheet with consecutive post-roll.
+priv fn source_frame(n:u64) -> u64 {
+    if n < 102 { return n }
+    if n < 152 { return 105 + n - 102 }
+    if n < 201 { return 157 + n - 152 }
+    if n < 241 { return 264 + n - 201 }
+    365 + n - 241
+}
+
+test "Premiere uses 285 unique 60 fps source frames and three post-roll images" {
+    assert source_frame(0)==0 && source_frame(101)==101
+    assert source_frame(102)==105 && source_frame(151)==154
+    assert source_frame(152)==157 && source_frame(200)==205
+    assert source_frame(201)==264 && source_frame(240)==303
+    assert source_frame(241)==365 && source_frame(LENGTH-1)==408
+    assert source_frame(287)==SOURCE-1
+    for n in 1..288 {
+        let f=source_frame(n)
+        assert f>source_frame(n-1) && f<SOURCE
+        assert f<206 || f>=264
+    }
+}
+
+priv fn read_frame(fd:std.os.Fd,n:u64,raw:str) -> image.Image
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let frame = std.bytes.Bytes.with_capacity(FRAME)
+    if n >= SOURCE || std.sys.Fs.read_at(fd,n*FRAME,FRAME,mut frame)? != FRAME {
+        fail std.sys.io(.Invalid,raw)
+    }
+    image.Image {w:960,h:540,pixels:std.bytes.Bytes.into_vec(move frame)}
+}
+
+priv fn scan(fd:std.os.Fd,raw:str) needs {std.sys.Fs} fails {std.sys.IoError,image.Error} {
+    let log="frame,luma,change,bright\n"
+    let contact=Vec.filled<u8>(1600*990*4,0)
+    let previous=Vec.filled<u8>(160*90,0)
+    for n in 0..SOURCE {
+        let frame=read_frame(fd,n,raw)?
+        let thumb=image.resize(frame,160,90)?
+        let level:u64=0
+        let change:u64=0
+        let bright:u64=0
+        for i in 0..14400 {
+            let p=i*4
+            let y=(thumb.pixels[p].to_u64()*54+thumb.pixels[p+1].to_u64()*183+thumb.pixels[p+2].to_u64()*19)/256
+            let old=previous[i].to_u64()
+            level+=y
+            change+=if y>=old {y-old} else {old-y}
+            if y>190 {bright+=1}
+            previous[i]=y.to_u8()
+        }
+        log.push("$n,${level/14400},${change/14400},${bright/144}\n")
+        if n%4==0 {
+            let tile=n/4
+            for y in 0..90 {
+                let at=(tile/10*90+y)*1600*4+tile%10*160*4
+                contact.copy_from_slice(at,thumb.pixels.view_of(),y*160*4,160*4)
+            }
+        }
+    }
+    std.sys.Fs.write_atomic("$raw.csv",log)?
+    std.sys.Fs.write_atomic("$raw.png",image.png_encode(image.Image {w:1600,h:990,pixels:move contact})?)?
+}
+
+priv fn pack(fd:std.os.Fd,raw:str)
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,image.Error} {
+    std.sys.Fs.make_dir_all(PLATES)?
+    for s in 0..12 {
+        let path="$PLATES/film$s.png"
+        if std.sys.Fs.exists(path)? {fail std.sys.io(.Exists,path)}
+    }
+    for s in 0..12 {
+        let pixels=Vec.filled<u8>(FRAME*24,0)
+        for tile in 0..24 {
+            let frame=read_frame(fd,source_frame(s*24+tile),raw)?
+            let origin=((tile/4)*540*4+tile%4)*ROW
+            for y in 0..540 {
+                pixels.copy_from_slice(origin+y*4*ROW,frame.pixels.view_of(),y*ROW,ROW)
+            }
+        }
+        let path="$PLATES/film$s.png"
+        let png=image.png_encode(image.Image {w:3840,h:3240,pixels:move pixels})?
+        std.sys.Fs.write_atomic(path,png)?
+        std.sys.Stdio.eprintln("Packed $path")
+    }
+}
+
+priv fn verify(fd:std.os.Fd,raw:str)
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,image.Error} {
+    let reel=Vec.with_capacity<u8>(LENGTH*480*270*4)
+    let seen:Vec<str>=[]
+    let mapping="frame,source,sheet,tile,sha256\n"
+    for s in 0..12 {
+        let path="$PLATES/film$s.png"
+        let bytes=std.sys.Fs.read(path)?
+        let atlas=image.decode(bytes.view_of(),image.Caps.default())?
+        if atlas.w!=3840 || atlas.h!=3240 {fail std.sys.io(.Invalid,path)}
+        for tile in 0..24 {
+            let n=24*s+tile
+            let index=source_frame(n)
+            let frame=read_frame(fd,index,raw)?
+            let pixels=Vec.filled<u8>(FRAME,0)
+            for y in 0..540 {
+                let at=((tile/4*540+y)*3840+(tile%4)*960)*4
+                pixels.copy_from_slice(y*ROW,atlas.pixels.view_of(),at,ROW)
+            }
+            if !std.bytes.eq(frame.pixels,pixels) {fail std.sys.io(.Invalid,"Different source at frame $n")}
+            let resized=image.resize(image.Image {w:960,h:540,pixels:move pixels},480,270)?
+            let hash=std.enc.hex_32(std.crypto.sha256(resized.pixels.view_of()))
+            if seen.contains(hash) {fail std.sys.io(.Invalid,"Repeated picture at frame $n")}
+            mapping.push("$n,$index,$s,$tile,$hash\n")
+            seen.push(move hash)
+            if n<LENGTH {reel.push_bytes(resized.pixels.view_of())}
+        }
+    }
+    std.sys.Fs.write_atomic("$raw.frames.csv",mapping)?
+    std.sys.Fs.write_atomic("$raw.480x270-60fps.rgba",reel)?
+    std.sys.Stdio.eprintln("Verified 285 full-rate frames plus three post-roll images.")
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.is_empty() || args.len()>2 {return 2}
+        let raw=args[0]
+        try {
+            let fd=std.sys.Fs.open(raw,.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if std.sys.Fs.size(fd)?!=SOURCE*FRAME {fail std.sys.io(.Invalid,raw)}
+            match args.get(1) ?? "" {
+                ""=>pack(fd,raw)?
+                "--scan"=>scan(fd,raw)?
+                "--check"=>verify(fd,raw)?
+                _=>return 2
+            }
+            0
+        } catch {
+            std.sys.IoError {path,kind} => {std.sys.Stdio.eprintln("$path ($kind)");1}
+            image.Error.Malformed=>{std.sys.Stdio.eprintln("Malformed image");1}
+            _=>{std.sys.Stdio.eprintln("Image conversion failed");1}
+        }
+    }
+}

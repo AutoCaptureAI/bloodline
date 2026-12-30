@@ -1,0 +1,243 @@
+namespace studio
+
+// One immutable, already bounded preview unit. The editor owns immediate
+// display and sound. This policy controls admission to *additional* work only.
+@derive(std.Json)
+priv struct SharedLoad {
+    ram_mib:u64=0, disk_mib:u64=0, vram_mib:u64=0, threads:u64=0
+    unified:bool=false, physical_mib:u64=0, resident_mib:u64=0
+    cpu_percent:u64=101, gpu_percent:u64=101, thermal:u64=0
+    battery:bool=false, power_known:bool=false, low_power:bool=false
+    display_awake:bool=false
+    busy:u64=0, sampled_ms:u64=0
+}
+
+
+priv fn shared_local_load() -> SharedLoad needs {FolderHost} {
+    let values=mac_sample()
+    // On Apple silicon, assigning the same RAM to a second, separate
+    // video budget would double-count. Charge both against one pool.
+    SharedLoad {
+        ram_mib:values[0],disk_mib:values[1],threads:values[2],thermal:values[3],
+        low_power:values[4]!=0,resident_mib:values[5],physical_mib:values[6],
+        cpu_percent:values[7],gpu_percent:values[8],battery:values[9]==1,
+        power_known:values[9]<2,sampled_ms:values[10],unified:true,display_awake:values[11]==1
+    }
+}
+
+// Keep samples per profile, machine, renderer and workload class. Zero
+// compute/rate means unmeasured. The request carries current queue and misses.
+@derive(std.Json)
+priv struct SharedCosts {
+    local_frame_ms:u64=0, peer_frame_ms:u64=0
+    local_queue_ms:u64=0, peer_queue_ms:u64=0
+    local_start_ms:u64=0, peer_start_ms:u64=0
+    local_verify_ms:u64=0, verify_ms:u64=0, bandwidth_kib_s:u64=0, missing_bytes:u64=0
+    rtt_ms:u64=0, peer_cached:bool=false
+}
+
+priv const SHARED_MAX_MS:u64=86_400_000
+priv const SHARED_MIB:u64=1_048_576
+priv const SHARED_MAX_RATE:u64=10_485_760
+
+priv fn shared_mean(old:u64,sample:u64) -> u64 {
+    if old==0 || old>SHARED_MAX_MS {sample} else {(3*old+sample+2)/4}
+}
+
+// Feed only accepted, fresh, complete jobs here. Cached frames must not
+// train render timing. compute_ms is for the whole range, excluding setup.
+priv fn shared_observe(mut costs:SharedCosts,peer:bool,frames:u64,compute_ms:u64,
+                       startup_ms:u64=0,verify_ms:u64=0) {
+    if frames==0 || frames>24 || compute_ms==0 || compute_ms>SHARED_MAX_MS ||
+        startup_ms>SHARED_MAX_MS || verify_ms>SHARED_MAX_MS {return}
+    let per_frame=(compute_ms+frames-1)/frames
+    if peer {
+        costs.peer_frame_ms=shared_mean(costs.peer_frame_ms,per_frame)
+        costs.peer_start_ms=shared_mean(costs.peer_start_ms,startup_ms)
+        costs.verify_ms=shared_mean(costs.verify_ms,verify_ms)
+    } else {
+        costs.local_frame_ms=shared_mean(costs.local_frame_ms,per_frame)
+        costs.local_start_ms=shared_mean(costs.local_start_ms,startup_ms)
+        costs.local_verify_ms=shared_mean(costs.local_verify_ms,verify_ms)
+    }
+}
+
+priv fn shared_bandwidth(mut costs:SharedCosts,bytes:u64,elapsed_ms:u64) {
+    if bytes==0 || bytes>1_073_741_824 || elapsed_ms==0 || elapsed_ms>SHARED_MAX_MS {return}
+    let rate=std.num.clamp(bytes*1000/(elapsed_ms*1024),1u64,SHARED_MAX_RATE)
+    // A sudden drop should immediately brake the queue. Recover gradually.
+    if costs.bandwidth_kib_s>rate {costs.bandwidth_kib_s=rate}
+    else {costs.bandwidth_kib_s=shared_mean(costs.bandwidth_kib_s,rate)}
+}
+
+priv struct SharedPlan {
+    mode:str="Mac Only", preset:str="Balanced"
+    paired:bool=false, online:bool=false, authenticated:bool=false
+    revoked:bool=false, paused:bool=false, simulation:bool=false
+    compatible:bool=false, metal_only:bool=false, mac_text:bool=false
+    continuous:bool=false, cached:bool=false
+    interactive:bool=false, other_interactive:bool=false, deadline_ms:u64=0
+    frames:u64=1, width:u64=640, attempt:u64=1
+    local:SharedLoad=SharedLoad {}, peer:SharedLoad=SharedLoad {}
+    costs:SharedCosts=SharedCosts {}
+    // Pre-reserved extra work. These are per active scheduler, not global.
+    in_flight:u64=0, cache_bytes:u64=0
+    // The local 2D pilot reached 2.56 GB RSS, including file-backed pages.
+    // Reserve the full observed renderer footprint before admitting a cold job.
+    job_ram_mib:u64=2560, job_vram_mib:u64=384
+    // Authenticated session heartbeat age on the Mac clock.
+    age_ms:u64=0
+}
+
+@derive(Copy)
+priv struct SharedLimits {
+    // A renderer job is one work unit. Decoded footage can survive many
+    // seeks, subject to the same combined byte budget as preview ranges.
+    footage_frames:u64=0
+    frames:u64=0, threads:u64=0, attempts:u64=0
+    ram_mib:u64=0, vram_mib:u64=0, cache_mib:u64=0, flight_mib:u64=0
+}
+
+priv fn shared_limits(preset:str,width:u64) -> SharedLimits {
+    if width!=640 && width!=1280 {return SharedLimits {}}
+    match preset {
+        "Quiet" => SharedLimits {frames:6,footage_frames:24,threads:2,attempts:2,
+            ram_mib:3072,vram_mib:1024,cache_mib:128,flight_mib:24}
+        "Balanced" => SharedLimits {frames:12,footage_frames:48,threads:6,attempts:2,
+            ram_mib:3072,vram_mib:2048,cache_mib:512,flight_mib:48}
+        "Maximum" => SharedLimits {frames:24,footage_frames:96,threads:12,attempts:2,
+            ram_mib:6144,vram_mib:4096,cache_mib:1024,flight_mib:96}
+        _ => SharedLimits {}
+    }
+}
+
+priv struct SharedDecision {
+    lane:str="wait", reason:str="", local_ms:u64=0, peer_ms:u64=0
+    threads:u64=0, max_frames:u64=0
+}
+
+priv fn shared_threads(load:SharedLoad,limit:SharedLimits) -> u64 {
+    // Never allocate the last two logical cores. Braking changes the
+    // submitted work budget only. No changes to resolution or sampling.
+    let n=std.num.min(limit.threads,load.threads.saturating_sub(2))
+    if load.thermal>=2 {return 0}
+    if load.battery || load.low_power || !load.power_known || load.thermal==1 ||
+       (load.cpu_percent>=70 && load.cpu_percent<=100) ||
+       (load.gpu_percent>=85 && load.gpu_percent<=100) {n=std.num.min(n,2u64)}
+    n
+}
+
+priv fn shared_pressure(load:SharedLoad,plan:SharedPlan,limit:SharedLimits,size_mib:u64) -> str {
+    if load.thermal>=2 {return "Thermal pressure"}
+    if load.busy!=0 {return "Queue occupied"}
+    if load.threads>4096 || load.cpu_percent>101 || load.gpu_percent>101 {return "Invalid counters"}
+    if shared_threads(load,limit)==0 {return "CPU reserve"}
+    if !plan.interactive && ((load.cpu_percent>=95 && load.cpu_percent<=100) ||
+        (load.gpu_percent>=98 && load.gpu_percent<=100)) {return "Busy device"}
+    if load.disk_mib<2048+size_mib*2 {return "Disk reserve"}
+    let ram=plan.job_ram_mib+size_mib*2
+    if ram>limit.ram_mib || load.ram_mib<1536+ram {return "Memory reserve"}
+    if plan.job_vram_mib>limit.vram_mib {return "VRAM quota"}
+    if load.unified {
+        if load.ram_mib<1536+ram+plan.job_vram_mib {return "Unified memory reserve"}
+    } else if load.vram_mib<1024+plan.job_vram_mib {return "VRAM reserve"}
+    ""
+}
+
+priv fn shared_peer_gate(p:SharedPlan) -> str {
+    if p.revoked {return "Peer revoked"}
+    if !p.simulation && !p.paired {return "Unpaired"}
+    if !p.online || p.age_ms>3000 {return "Worker offline"}
+    if !p.simulation && !p.authenticated {return "Session unverified"}
+    if p.metal_only {return "Metal only"}
+    if p.mac_text {return "Mac typography"}
+    if p.continuous {return "Keep the entire group local"}
+    if !p.compatible {return "Incompatible preview"}
+    ""
+}
+
+priv fn shared_estimate(mut d:SharedDecision,c:SharedCosts,frames:u64,bytes:u64,simulation:bool) -> bool {
+    for ms in [c.local_frame_ms,c.peer_frame_ms,c.local_start_ms,c.peer_start_ms,
+               c.local_queue_ms,c.peer_queue_ms,c.local_verify_ms,c.verify_ms,c.rtt_ms] {
+        if ms>SHARED_MAX_MS {return false}
+    }
+    if c.missing_bytes>1_073_741_824 || c.bandwidth_kib_s>SHARED_MAX_RATE {return false}
+    if c.local_frame_ms>0 {d.local_ms=c.local_queue_ms+c.local_start_ms+c.local_frame_ms*frames+c.local_verify_ms}
+    if c.bandwidth_kib_s==0 && !simulation {return true}
+    if !c.peer_cached && c.peer_frame_ms==0 {return true}
+    let transfer=0u64
+    if c.bandwidth_kib_s>0 {
+        let rate=c.bandwidth_kib_s*1024
+        transfer=((bytes+c.missing_bytes)*1000+rate-1)/rate
+    }
+    d.peer_ms=c.peer_queue_ms+c.rtt_ms+transfer+c.verify_ms
+    if !c.peer_cached {d.peer_ms+=c.peer_start_ms+c.peer_frame_ms*frames}
+    d.peer_ms=std.num.max(1u64,d.peer_ms)
+    true
+}
+
+priv fn shared_decide(p:SharedPlan) -> SharedDecision {
+    let limits=shared_limits(p.preset,p.width)
+    let d=SharedDecision {max_frames:limits.frames}
+    let strict=p.mode=="Windows Only"
+    if !strict && p.mode!="Auto" && p.mode!="Both" && p.mode!="Mac Only" {
+        d.reason="Invalid mode"
+        return d
+    }
+    if p.frames==0 || p.frames>limits.frames || p.attempt==0 || p.attempt>limits.attempts {
+        d.reason="Range or retry limit"
+        return d
+    }
+    if p.cached {d.lane="cache";d.reason="Verified cache";return d}
+    if p.paused {d.reason="Paused";return d}
+    if !p.interactive && p.other_interactive {d.reason="Playhead first";return d}
+    let bytes=p.width*(p.width*9/16)*4*p.frames
+    let size_mib=(bytes+SHARED_MIB-1)/SHARED_MIB
+    if p.in_flight>limits.flight_mib*SHARED_MIB-bytes {d.reason="In-flight limit";return d}
+    if p.cache_bytes>limits.cache_mib*SHARED_MIB-bytes {d.reason="Cache quota";return d}
+    if p.local.thermal>=3 {d.reason="Mac thermal pressure";return d}
+    if p.local.disk_mib<2048+size_mib*2 {d.reason="Mac disk reserve";return d}
+    if p.local.ram_mib<1536+size_mib*2 {d.reason="Mac memory reserve";return d}
+    if p.job_ram_mib==0 || p.job_ram_mib>limits.ram_mib || p.job_vram_mib>limits.vram_mib {
+        d.reason="Render resource quota"
+        return d
+    }
+    let local=shared_pressure(p.local,p,limits,size_mib)
+    let gate=if p.mode=="Mac Only" {"Mac Only"} else {shared_peer_gate(p)}
+    let target=if p.simulation {p.local} else {p.peer}
+    if gate.is_empty() {gate=shared_pressure(target,p,limits,size_mib)}
+    if !shared_estimate(mut d,p.costs,p.frames,bytes,p.simulation) {
+        gate="Invalid timing data"
+    }
+    if gate.is_empty() {
+        if p.costs.missing_bytes>0 {
+            // No asset transfer operation has been negotiated in this version.
+            gate="Missing approved assets"
+        } else if p.interactive && !strict {
+            gate="Playhead on Mac"
+        } else if p.deadline_ms>0 && (d.peer_ms==0 || d.peer_ms>=p.deadline_ms) {
+            gate="Playback deadline"
+        } else if !p.simulation && p.costs.bandwidth_kib_s==0 {
+            gate="Link unmeasured"
+        } else if !strict && p.mode=="Auto" && (d.local_ms==0 || d.peer_ms==0) {
+            gate="Need timing samples"
+        } else if !strict && d.local_ms>0 && d.peer_ms>0 {
+            // Cost hysteresis avoids oscillating across nearly equal paths.
+            let margin=if p.mode=="Auto" {d.local_ms/10} else {0u64}
+            if d.peer_ms+margin>=d.local_ms {gate="Mac faster or tied"}
+        }
+    }
+    if gate.is_empty() {
+        d.lane="peer"
+        d.threads=shared_threads(target,limits)
+        d.reason=if strict {"Windows Only"} else if d.peer_ms==0 || d.local_ms==0 {
+            "Measure second worker"
+        } else {"Faster with return cost"}
+    } else if strict {d.reason="$gate · choose Mac Only"}
+    else if local.is_empty() {
+        d.lane="local"
+        d.threads=shared_threads(p.local,limits)
+        d.reason=move gate
+    } else {d.reason="Mac $local · $gate"}
+    d
+}

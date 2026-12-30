@@ -1,0 +1,203 @@
+/// Opt-in native bridge probe, launched in tests/director. Uses a synthetic
+/// movie and fresh XDG paths. The only selected endpoint is loopback.
+/// blood run director_fixture.main -- CASE OPENCODE_BIN_DIRECTORY AGENT_EXE
+/// Cases: models, ok, auth, missing, draft, media, media-review, media-frame,
+/// media-auth, media-reject. No draft is compiled or launched.
+namespace director_fixture
+
+// Same synthetic source as the Native Film review gate tests, used as text.
+priv const SAMPLE_DRAFT:str = """
+namespace bloodshot.custom_film
+priv struct Rig {}
+impl bloodshot.Painter for Rig {
+    fn draw(r:Rig,s:bloodshot.Sample,mut st:bloodshot.Stage,mut v:ui.View<bloodshot.PreviewMsg>) {}
+}
+priv fn run() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock,ui.WindowHost,bloodshot.Host,bloodshot.TextHost} {
+    let cfg=try {bloodshot.FilmParams.parse(std.os.args())?} catch {u=>return cli.report(u)}
+    try {
+        cfg.apply_cli_overrides()?
+        let seq=bloodshot.Seq.new()
+        seq.seek(1000000000)
+        let scene=bloodshot.Scene<Rig> {title:"Example",duration_ns:1000000000,tl:seq.compile_timeline()?,rig:Rig {}}
+        match cfg.finish()? {
+            .Some(opts)=>bloodshot.run_scene_cli(scene,move opts)
+            .None=>0u8
+        }
+    } catch {_=>1u8}
+}
+pub fn main() -> u8 { provide { bloodshot.FilmHost } { run() } }
+"""
+
+priv const CONFIG:str=r#"{"providers":{"fixture":{"name":"Fixture","package":"@opencode/ai/providers/openai-compatible","env":["BLOODLINE_FIXTURE_TOKEN"],"settings":{"baseURL":"http://127.0.0.1:PORT/v1"},"models":{"storyboard":{"name":"Storyboard"}}}},"model":"fixture/storyboard","update":"disable","automations":false,"share":"disabled","snapshots":false,"warming":false}"#
+priv const MOVIE:str=r#"{"name":"Synthetic","shots":[{"name":"Pure Fixture","scene":"summit","frames":144,"span":144}]}"#
+
+priv const STREAM:str=r#"data: {"id":"chat-1","object":"chat.completion.chunk","created":1700000000,"model":"storyboard","choices":[{"index":0,"delta":{"role":"assistant","content":"{\"edits\":[{\"shot\":1,\"palette\":\"ice\",\"light\":63}]}"},"finish_reason":null}]}
+
+data: {"id":"chat-1","object":"chat.completion.chunk","created":1700000000,"model":"storyboard","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":12,"total_tokens":212}}
+
+data: [DONE]
+
+"#
+
+priv const TIMELINE:str=r#"{"frames":144,"frame":36,"layer":0,"width":800,"height":450,"rate":24,"scale":1,"layer_count":2,"clip_count":2,"undo":true,"redo":false,"links_stale":false,"clips":[{"layer":0,"at":0,"frames":144,"offset":0,"video":true,"audio":true,"gain":100,"position":0,"linked":false},{"layer":1,"at":18,"frames":72,"offset":15,"video":true,"audio":false,"gain":0,"position":0,"linked":false}]}"#
+priv const MEDIA_EDIT:str=r#"{"op":"split","frame":36,"layer":0,"value":0,"message":"Split at the playhead."}"#
+priv const MEDIA_REVIEW:str=r#"{"op":"summary","frame":36,"layer":0,"value":0,"message":"The overlay extends for three seconds."}"#
+
+priv fn fixture_frame() -> Vec<u8> {
+    // One synthetic PNG pixel. Never takes a frame from the user's project.
+    [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,4,0,0,0,181,28,12,2,
+        0,0,0,11,73,68,65,84,120,218,99,100,248,15,0,1,5,1,1,39,24,227,102,0,0,0,0,73,69,78,68,174,66,96,130]
+}
+
+priv fn respond(fd:std.os.Fd,mode:str) -> bool
+    needs {std.sys.Clock,std.sys.Net} fails {std.sys.IoError} {
+    let buf=std.bytes.Bytes.new()
+    let end=std.perf.now_ns()+4_000_000_000
+    while std.perf.now_ns()<end && buf.len()<65536 {
+        let n=std.sys.Net.recv_upto(fd,mut buf,16384) catch {
+            std.sys.IoError {kind:.WouldBlock,..} => {std.sys.Clock.sleep(std.time.Duration {ns:2_000_000});continue}
+            _=>?
+        }
+        if n==0 {return false}
+        let raw=std.text.from_utf8_lossy(buf.view_of())
+        let split=raw.find("\r\n\r\n") catch {NotFound {..}=>continue}
+        let size=0u64
+        for line in raw[0..split].lines() {
+            if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                size=std.num.parse_u64(line[15..line.len()].trim()) ?? 0
+            }
+        }
+        if raw.len()<split+4+size {continue}
+        let body=raw[split+4..raw.len()]
+        let auth=mode=="auth" || mode=="media-auth"
+        let media=mode.starts_with("media")
+        let frame=mode=="media-frame"
+        let context=if media {
+            body.contains("Bloodline Media") && body.contains("linked") && !body.contains("Pure Fixture") &&
+                !body.contains("SECRET-CANARY") && !body.contains("777.frame.png") && !body.contains(".runtime") &&
+                body.contains("data:image/png;base64,")==frame && body.contains("One image is attached")==frame
+        } else if mode=="draft" {
+            body.contains("Current film as a JSON string") && body.contains("namespace bloodshot.custom_film") &&
+                body.contains("Example") && !body.contains("data:image")
+        } else {body.contains("Bloodshot film") && body.contains("Pure Fixture") && !body.contains("READ ONLY") && body.contains("tell me what changed")}
+        let ok=raw.starts_with("POST /v1/chat/completions ") && body.contains("DUCK-TEST-7731") &&
+            body.contains("storyboard") && body.contains("\"stream\":true") &&
+            !body.contains("\"tools\":[{") && !body.contains("MAXIMUM STEPS REACHED") && context
+        let status=if !ok {"400 Bad Request"} else if auth {"401 Unauthorized"} else {"200 OK"}
+        let mime=if auth || !ok {"application/json"} else {"text/event-stream"}
+        let content=if auth || !ok {r#"{"error":{"code":"invalid_api_key","message":"Unauthorized. Fixture-private-STRING"}} "#} else {STREAM}
+        if (media || mode=="draft") && !auth && ok {
+            let message=if mode=="draft" {SAMPLE_DRAFT.replace("Example","Private draft")}
+                else if mode=="media-reject" {r#"{"op":"shell","frame":36,"layer":0,"value":0,"message":"SECRET-CANARY"}"#}
+                else if mode=="media-review" || frame {MEDIA_REVIEW} else {MEDIA_EDIT}
+            content=STREAM.replace(std.json.encode(r#"{"edits":[{"shot":1,"palette":"ice","light":63}]}"#),std.json.encode(message))
+        }
+        let response="HTTP/1.1 $status\r\nContent-Type: $mime\r\nContent-Length: ${content.len()}\r\nConnection: close\r\n\r\n$content"
+        std.sys.Net.set_nonblocking(fd,false)?
+        std.sys.Net.send(fd,response)?
+        return ok
+    }
+    false
+}
+
+pub fn main() -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Net,std.sys.Clock}
+    fails {std.sys.IoError,std.os.Errno} {
+    let args=std.os.args()
+    if args.len()!=3 {return 2}
+    let mode=args[0]
+    let media_modes:Vec<str>=["media","media-auth","media-reject","media-review","media-frame"]
+    let media=media_modes.contains(mode)
+    if !media && mode!="auth" && mode!="missing" && mode!="ok" && mode!="models" && mode!="draft" {return 2}
+    std.sys.wsa_ensure()?
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:4})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true)?
+    let port=std.sys.Net.local_port(listener)?
+    let dir=std.path.join(std.sys.temp_dir(),"Bloodline-fixture-${std.perf.now_ns()}")
+    for sub in ["home","local","config/opencode","data","tmp","cache","state",".runtime","roaming"] {
+        std.sys.Fs.make_dir_all(std.path.join(dir,sub))?
+    }
+    let file=std.path.join(dir,"config/opencode/opencode.json")
+    std.sys.write_text(file,CONFIG.replace("PORT","$port"))?
+    let base=std.path.join(dir,".runtime/777")
+    let prompt="Set shot 1 to ice with light 63. DUCK-TEST-7731. Apply it and tell me what changed."
+    if media {
+        let turn=if mode=="media-frame" || mode=="media-review" {"How long is the overlay? DUCK-TEST-7731"} else {"Split at the playhead. DUCK-TEST-7731"}
+        std.sys.write_text("$base.media-ai","$TIMELINE\n$turn")?
+        std.sys.write_text("$base.context",r#"{"history":[{"who":"You","body":"SECRET-CANARY"}]}"#)?
+        std.sys.Fs.write("$base.frame.png",fixture_frame())?
+    } else if mode=="draft" {
+        std.sys.write_text("$base.source",SAMPLE_DRAFT)?
+        std.sys.write_text("$base.prompt","DUCK-TEST-7731. Set the title to Private draft.")?
+    } else {std.sys.write_text("$base.ai","0\n$MOVIE\n$prompt")?}
+    let bin=args[1]
+    let windows=std.sys.Env.var("WINDIR") ?? "C:\\Windows"
+    let env:Vec<str>=[
+        "PATH=$bin;$windows\\System32;$windows"
+        "HOME=$dir\\home","USERPROFILE=$dir\\home","TEMP=$dir\\tmp","TMP=$dir\\tmp"
+        "XDG_CONFIG_HOME=$dir\\config","XDG_DATA_HOME=$dir\\data","XDG_STATE_HOME=$dir\\state","XDG_CACHE_HOME=$dir\\cache"
+        "LOCALAPPDATA=$dir\\local","APPDATA=$dir\\roaming","USERNAME=fixture"
+        "OPENCODE_CONFIG=$file","BLOODLINE_FIXTURE_TOKEN=fixture-only"
+        "OPENCODE_DISABLE_MODELS_FETCH=1","OPENCODE_MODELS_URL=http://127.0.0.1:$port/metadata"
+        "OPENCODE_DISABLE_AUTOUPDATE=1","OPENCODE_DISABLE_LSP_DOWNLOAD=1","NO_COLOR=1"
+        "HTTPS_PROXY=http://127.0.0.1:1","HTTP_PROXY=http://127.0.0.1:1","ALL_PROXY=http://127.0.0.1:1"
+        "NO_PROXY=localhost,127.0.0.1,::1","OTEL_SDK_DISABLED=true"
+    ]
+    for key in ["PATHEXT","WINDIR","SYSTEMROOT","SYSTEMDRIVE","COMSPEC","PROGRAMFILES","NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE"] {
+        if std.sys.Env.var(key) is .Some(value) {env.push("$key=$value")}
+    }
+    let model=if mode=="missing" {"fixture/absent"} else {"fixture/storyboard"}
+    let cmd=std.sys.command(args[2])
+    cmd.cwd=dir.clone()
+    cmd.timeout_ns=45_000_000_000
+    cmd.args=if mode=="models" {["--models","777"]} else {["777",model.clone()]}
+    if media {cmd.args=["--media","777",model.clone()]}
+    if mode=="draft" {cmd.args=["--draft","777",model.clone()]}
+    if mode=="media-frame" {cmd.args.push("--frame")}
+    if mode=="ok" || media {cmd.args.push("--wait-10")}
+    if mode=="draft" {cmd.args.push("--wait-30")}
+    cmd.env=.Some(move env)
+    std.sys.Stdio.eprintln("Fixture $dir")
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    child.close_stdin()
+    let accepted=false
+    let limit=std.perf.now_ns()+35_000_000_000
+    while std.perf.now_ns()<limit {
+        if (child.wait_within(20_000_000) ?? .None).is_some() {break}
+        let fd=std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError {kind:.WouldBlock,..}=>continue
+            e=>{child.abort();fail e}
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        accepted=respond(fd,mode) ?? false
+    }
+    let output=child.close()?
+    let ok=output.status is .Code {code:0}
+    if mode=="models" {
+        let catalog=std.sys.Fs.read_text("$base.models") ?? ""
+        return if ok && catalog.lines().contains("fixture/storyboard") && !accepted {0} else {1}
+    }
+    if media {
+        let result=std.sys.Fs.read_text("$base.media-reply") ?? ""
+        std.sys.Stdio.eprintln(result)
+        if !accepted || std.sys.Fs.exists("$base.media-ai")? || std.sys.Fs.exists("$base.edit")? ||
+            std.sys.Fs.exists("$base.frame.png")? != (mode!="media-frame") || result.contains("SECRET-CANARY") ||
+            result.contains("Fixture-private-STRING") {return 1}
+        if mode=="media-auth" {return if !ok && result.starts_with("ERROR Provider sign-in failed.") {0} else {1}}
+        if mode=="media-reject" {return if !ok && result.starts_with("ERROR ") {0} else {1}}
+        let expected=if mode=="media" {MEDIA_EDIT} else {MEDIA_REVIEW}
+        return if ok && result=="OK $expected" {0} else {1}
+    }
+    let reply=std.sys.Fs.read_text("$base.reply") ?? ""
+    let edit=std.sys.Fs.read_text("$base.edit") ?? ""
+    std.sys.Stdio.eprintln("$reply\n$edit")
+    if mode=="draft" {
+        let text=std.sys.Fs.read_text("$base.draft") ?? ""
+        return if ok && accepted && edit.is_empty() && reply.starts_with("OK Draft ready") &&
+            !std.sys.Fs.exists("$base.source")? && !std.sys.Fs.exists("$base.prompt")? &&
+            text.trim()==SAMPLE_DRAFT.replace("Example","Private draft").trim() {0} else {1}
+    }
+    if mode=="auth" {return if !ok && accepted && reply.starts_with("ERROR Provider sign-in failed.") && !reply.contains("Fixture-private-STRING") && edit.is_empty() {0} else {1}}
+    if mode=="missing" {return if !ok && !accepted && reply.starts_with("ERROR Model unavailable.") && edit.is_empty() {0} else {1}}
+    if ok && accepted && reply.starts_with("OK ") && reply.contains("Light 63") && edit.contains("\"palette\":\"ice\"") && edit.contains("\"light\":63") {0} else {1}
+}

@@ -1,0 +1,80 @@
+namespace studio
+
+// Simulate a stalled page by withholding multicam_tick only. The transport,
+// UI, actual decoded frames and worker requests run through normal paths.
+priv fn stage_lag(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,w:f32,h:f32) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    s.focus="media-path"
+    s.input=paths[0].clone()
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 ||
+        !bank_wait(mut s,mut sh,"media-cam-open") {return 50}
+    for i in 1..4u64 {
+        if !stage_add(mut s,mut sh,paths[i],i) {return 51}
+    }
+    let m=Mouse {}
+    let original=std.json.encode(s.media.cut)
+    let sequence=s.media.seq
+    let revision=s.media.cut.revision
+    let key=ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:0,a:0,b:50,t_ns:std.perf.now_ns()}
+    media_action(mut s,mut sh,"media-play",0)
+    key_event(mut s,mut sh,mut m,key)
+    if !camera_recording(s.media) || live_camera(s.media)!=1 || s.media.frame!=0 {return 52}
+    let pass=std.json.encode(s.media.multicam.live.decisions)
+    let limit=now_ms()+2000
+    while s.media.frame<8 && now_ms()<limit {
+        media_tick(mut s,mut sh)
+        std.sys.Clock.sleep(std.time.Duration {ns:5_000_000})
+    }
+    let f=s.media.frame
+    if f<8 || f>36 || !s.media.playing || s.media.seq!=sequence || !s.media.need ||
+        s.media.busy || s.media.seen!=0 || angle_fresh(s.media,2) {return 53}
+    key_event(mut s,mut sh,mut m,ui.engine.HostEvent {b:51,t_ns:std.perf.now_ns(),..key})
+    if s.media.multicam.live.decisions.len()!=1 || std.json.encode(s.media.multicam.live.decisions)!=pass ||
+        !s.media.multicam.message.contains("Cut skipped") || s.media.queued.is_some() ||
+        camera_status(s.media,1)!="Preview ${f}f late" || !s.media.playing {return 54}
+    draw_studio(mut s,mut sh,mut m,w,h)
+    if !sh.screenshot(".runtime/cadence-late.png") {return 55}
+    std.sys.Stdio.eprintln("PASS · withheld previews at f0 · transport f$f · stale camera 3 rejected · camera 2 kept · zero redundant Record seeks")
+    // Process the already observed transport position before the next UI
+    // tick so that the test exercises exactly the same frame twice.
+    let wait=now_ms()
+    loop {
+        multicam_tick(mut s,mut sh)
+        if !s.media.multicam.pending && angle_fresh(s.media,2) && s.media.multicam.angles[2].shown==f {break}
+        if now_ms()>wait+10000 {return 56}
+        std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+    }
+    if std.json.encode(s.media.multicam.live.decisions)!=pass || camera_status(s.media,1)!="" ||
+        s.media.queued.is_some() || s.media.seq!=sequence {return 57}
+    key_event(mut s,mut sh,mut m,ui.engine.HostEvent {b:51,t_ns:std.perf.now_ns(),..key})
+    if live_camera(s.media)!=2 || s.media.multicam.live.decisions.len()!=2 ||
+        s.media.multicam.live.decisions[1].frame!=f || s.media.multicam.message!="" {return 58}
+    draw_studio(mut s,mut sh,mut m,w,h)
+    if !sh.screenshot(".runtime/cadence-current.png") {return 59}
+    std.sys.Stdio.eprintln("PASS · received f$f after ${now_ms()-wait}ms including redraw · no automatic retry · new key accepted on f$f")
+    key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:27,b:0,t_ns:std.perf.now_ns(),..key})
+    if s.media.multicam.open || s.media.playing || camera_recording(s.media) || !bank_wait(mut s,mut sh) ||
+        s.media.seen!=f || s.media.frame!=f || !stage_color(s.media.monitor,0,f) ||
+        std.json.encode(s.media.cut)!=original {return 60}
+    std.sys.Stdio.eprintln("PASS · Escape restored sequence f$f · unchanged cut and history")
+    if !bank_wait(mut s,mut sh,"media-cam-open") || !bank_wait(mut s,mut sh,"media-scrub",71) {return 61}
+    media_action(mut s,mut sh,"media-play",0)
+    key_event(mut s,mut sh,mut m,key)
+    if camera_recording(s.media) || !s.media.prime_record || s.media.frame!=0 {return 62}
+    media_action(mut s,mut sh,"media-play",0)
+    if s.media.playing {return 63}
+    if !bank_wait(mut s,mut sh,"media-cam-close") || !bank_wait(mut s,mut sh,"media-scrub",12) ||
+        !bank_wait(mut s,mut sh,"media-cam-open") || !angle_fresh(s.media,1) {return 64}
+    media_action(mut s,mut sh,"media-play",0)
+    key_event(mut s,mut sh,mut m,key)
+    if !camera_recording(s.media) || live_camera(s.media)!=1 {return 65}
+    key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:32,b:0,t_ns:std.perf.now_ns(),..key})
+    if !bank_wait(mut s,mut sh) || s.media.playing || s.media.cut.revision<=revision ||
+        !s.media.cut.undo || s.media.cut.clips.len()!=3 || s.media.cut.clips[1].path!=paths[1] ||
+        s.media.cut.clips[1].at!=12 || s.media.cut.clips[2].path!=paths[0] ||
+        !stage_color(s.media.monitor,1,12) {return 66}
+    if !bank_wait(mut s,mut sh,"media-undo") || s.media.cut.clips.len()!=1 ||
+        s.media.cut.clips[0].path!=paths[0] || !s.media.cut.redo {return 67}
+    std.sys.Stdio.eprintln("PASS · tail restart ignored unready key · Space applied camera 2 f12 · original sound · Undo")
+    0
+}

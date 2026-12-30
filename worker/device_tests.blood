@@ -1,0 +1,170 @@
+namespace worker
+
+test "trace mode belongs to a single ticket and transient sidecars are leased" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        assert requested_trace(1, .Auto)? == .Auto
+        std.sys.write_text(".runtime/1.job", "still\n1\n960\ntransient")?
+        let mac = std.os.target() is .MacOs
+        if mac {
+            for unsupported in ["cpu", "wgpu"] {
+                std.sys.write_text(".runtime/1.trace", unsupported)?
+                assert (try requested_trace(1, .Auto)).is_err()
+            }
+        }
+        std.sys.write_text(".runtime/1.trace", if mac {"auto\r\n"} else {"cpu\r\n"})?
+        let .Some(a) = select_job(.Interactive, .Auto)? else { assert false; return }
+        assert a.trace == (if mac {Trace.Auto} else {Trace.Cpu})
+        finish(a.id, "OK")?
+        record_receipt(a)
+        assert !exists(".runtime/1.trace")
+        std.sys.write_text(".runtime/2.job", "render\n0\n1280\ntransient\nfine\nfps=60")?
+        std.sys.write_text(".runtime/2.trace", if mac {"auto"} else {"wgpu"})?
+        let .Some(b) = select_job(.Background)? else { assert false; return }
+        assert b.trace == (if mac {Trace.Auto} else {Trace.Wgpu}) && b.fps == 60 && b.quality == .Fine
+        std.sys.write_text(".runtime/2.trace", "different file")?
+        release_input(b)
+        assert read_log(".runtime/2.trace") == "different file"
+        std.sys.write_text(".runtime/3.job", "scrub\n0\n640\ntransient")?
+        std.sys.write_text(".runtime/3.trace", "auto\nBLOODSHOT_SPP=42")?
+        assert select_job(.Interactive)?.is_none()
+        assert read_log(".runtime/3.done").starts_with("ERROR ") && !exists(".runtime/3.trace")
+        for bad in ["", "Auto", "gpu", "--set", "auto cpu", "cpu=1"] {
+            assert (try parse_trace(bad)).is_err()
+        }
+    }
+}
+
+test "device selection is explicit for pictures and absent for verification and probes" {
+    let host = Engine {
+        cwd: "root", film: "film", probe: "probe"
+        env: ["bLOODSHOT_trace=foo","BLOODSHOT_GPU_INFO=0"]
+    }
+    for mode in [Trace.Cpu, Trace.Auto, Trace.Wgpu] {
+        for op in [Op.Still, Op.Scrub, Op.Preview, Op.Render, Op.Strip, Op.Save] {
+            let j = Job { id: 1, op, trace: mode }
+            let .Some(values) = child_command(host, j, host.film, []).env else { assert false; return }
+            assert values[1] == "BLOODSHOT_TRACE=${trace_name(mode)}"
+            assert values[2] == "BLOODSHOT_GPU_INFO=1"
+            assert !values.contains("BLOODSHOT_GPU_INFO=0") && !values.contains("bLOODSHOT_trace=foo")
+        }
+        let clean: Vec<str> = ["BLOODSHOT_ROOT=root"]
+        for op in [Op.Verify, Op.Wave, Op.Layout, Op.Scout, Op.Params] {
+            let j = Job { id: 1, op, trace: mode }
+            assert child_command(host, j, host.film, []).env == .Some(clean.clone())
+        }
+        let deliver = Job { id: 1, op: .Render, trace: mode, traced: true, quality: .Fine }
+        assert child_command(host, deliver, host.probe, []).env == .Some(clean.clone())
+    }
+}
+
+test "adapter selection is not dispatch evidence and mixed frames report both paths" {
+    let card = "compute: Vulkan NVIDIA GeForce RTX 4080 (driver), type=2\r\n"
+    let proof = "trace: wgpu 960x540, 3 spp, 4 strips x 1 batches, variant=4\r\n"
+    let cpu = "trace: CPU (unsupported layout)\n"
+    let strict = Job { id: 1, op: .Still, traced: true, trace: .Wgpu }
+    assert device_name(trace_log(card)).is_empty()
+    assert device_name(trace_log("trace: CPU (requested)")) == "CPU · requested"
+    let missing = "no Vulkan compute adapter: Validation Error"
+    assert device_name(trace_log("trace: CPU ($missing\r\n\r\nCaused by: no devices)\n")) == "CPU · $missing"
+    assert trace_log("trace: failed ($missing\n\nCaused by: no devices)\n").failure == missing
+    assert device_name(trace_log("$card$proof")) == "GPU · NVIDIA GeForce RTX 4080"
+    assert device_name(trace_log("$card$proof$cpu")) == "GPU + CPU · NVIDIA GeForce RTX 4080 · unsupported layout"
+    assert device_name(trace_log(proof, "Card")) == "GPU · Card"
+    strict_device(strict, trace_log(proof))?
+    assert (try strict_device(strict, trace_log(card))).is_err()
+    assert (try strict_device(strict, trace_log("$proof$cpu"))).is_err()
+    for line in ["trace: wgpu 0x1080, 3 spp,", "trace: wgpu 640x360, 0 spp,", "trace: wgpu unavailable", "trace: failed (no device)"] {
+        assert device_name(trace_log(line)).is_empty()
+    }
+}
+
+test "a cached frame cannot cross device settings and preserves its evidence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let j = Job { id: 1, op: .Still, trace: .Auto, traced: true }
+        let cache = FrameCache {}
+        let key = cache_key(j, "image", 15)
+        remember(mut cache, key.clone(), [1,2,3], "GPU · Card")
+        for mode in [Trace.Cpu, Trace.Wgpu] {
+            let alternate = Job { trace: mode, ..j }
+            assert !frame_hit(cache, cache_key(alternate, "image", 15), "frame", .Some(2))?
+        }
+        assert !exists(".runtime/2.device")
+        assert frame_hit(cache, key, "frame", .Some(3))?
+        assert read_log(".runtime/3.device") == "GPU · Card"
+    }
+}
+
+test "only failed automatic GPU attempts can retry and never after cancellation or supersession" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let j = Job { id: 1, op: .Scrub, trace: .Auto, traced: true }
+        let fault = trace_log("trace: failed (incomplete wgpu path tile)")
+        if std.os.target() is .MacOs { assert !retry_gpu(j, fault) } else { assert retry_gpu(j, fault) }
+        assert !retry_gpu(Job { trace: .Wgpu, ..j }, fault)
+        assert !retry_gpu(Job { trace: .Cpu, ..j }, fault)
+        assert !retry_gpu(Job { op: .Verify, ..j }, fault)
+        assert !retry_gpu(Job { traced: false, ..j }, fault)
+        for text in ["invalid input", "trace: CPU (no hardware)", "compute: Vulkan RTX (v), type=2\nencoder failed"] {
+            assert !retry_gpu(j, trace_log(text))
+        }
+        std.sys.write_text(".runtime/1.cancel", "cancel")?
+        assert !retry_gpu(j, fault)
+        remove_file(".runtime/1.cancel")
+        std.sys.write_text(".runtime/2.job", "still\n0\n960")?
+        std.sys.write_text(".runtime/2.json", "project")?
+        assert !retry_gpu(j, fault)
+        let cpu = Job { op: .Render, trace: .Cpu, ..j }
+        assert !retry_gpu(cpu, fault)
+    }
+}
+
+test "preview proof survives the receipt ring and expires with the preview" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.Fs.make_dir_all(".runtime/1")?
+        std.sys.write_text(".runtime/1.wav", "wave")?
+        std.sys.write_text(".runtime/1/0.bgra", "plate")?
+        publish_device(1, "GPU · Card")
+        record_preview(1, 1)
+        record_receipt(Job { id: 1, op: .Preview })
+        let receipt = std.json.decode<Receipt>(read_log(".runtime/.receipts/preview"))?
+        assert receipt.files.len() == 3 && receipt.files[1].slot == 7
+        for n in 2..100 { record_receipt(Job { id: n, op: .Wave }) }
+        assert read_log(".runtime/1.device") == "GPU · Card"
+        record_preview(2, 0)
+        assert !exists(".runtime/1.device")
+    }
+}
+
+test "long exports keep early adapter evidence and scrub reports only its own frame" {
+    provide { std.sys.MemFs } {
+        let log = "compute: Vulkan Card (adapter), type=2\n"
+        for _ in 0..1800 { log.push("trace: wgpu 1920x1080, 6 spp, 8 strips x 1 batches\n") }
+        log.push("render: frame 1800\n")
+        std.sys.write_text("trace-log", log)?
+        let (first, offset) = scan_trace("trace-log", 0, "")?
+        assert offset == log.len() && offset > 65536
+        assert device_name(first) == "GPU · Card" && status_line("trace-log") == "render: frame 1800"
+        log.push("trace: CPU (scene fallback)\n")
+        std.sys.write_text("trace-log", log)?
+        let (second, end) = scan_trace("trace-log", offset, first.adapter)?
+        assert end == log.len() && device_name(second) == "CPU · scene fallback"
+        assert !driver_crash(.Code { code: 1 }, first)
+        assert !driver_crash(.Signal { number: 2 }, first)
+        assert !driver_crash(.Signal { number: 11 }, second)
+        assert driver_crash(.Signal { number: 11 }, first)
+    }
+}
+
+test "Metal dispatch evidence requires native trace output" {
+    for line in ["trace: fixed 640x360 spp=64 lanes=4 trace_ms=734.7",
+                 "trace: adaptive 640x360 spp=16 min=2 tol=0.1000 avg=8.00 trace_ms=17.2 waves=[2,4]"] {
+        assert device_name(trace_log(line)) == "GPU · Apple MetalRT"
+    }
+    for line in ["trace: unknown trace_ms=1", "trace: fixed 640x360 spp=0 lanes=4 trace_ms=0.0",
+                 "trace: failed (trace_ms=0)"] {
+        assert !trace_log(line).gpu
+    }
+}

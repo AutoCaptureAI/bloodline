@@ -1,0 +1,536 @@
+namespace studio
+
+/// The Native page holds reviewed text separately from the authored timeline.
+pub struct NativeView {
+    draft_provider:str=""
+    draft_brief:str=""
+    review:VisualReview=VisualReview {}
+    review_next:ReviewRequest=ReviewRequest {}
+    review_mode:str=""
+    review_provider:str=""
+    review_display:Display=Display {}
+    take:ReadyTake=ReadyTake {}
+    range_open:bool=false, range_text:str=""
+    range_local:bool=false, range_peer:bool=false
+    mac_movie:str="",remote_movie:str=""
+    operation:Vec<str>=[]
+    repair:str=""
+    feature:str=""
+    films:Vec<str> = []
+    slug:str = ""
+    source:str = ""
+    lines:Vec<str> = []
+    offset:u64 = 0
+    scroll:u64 = 0
+    zoom:u64 = 1
+    column:u64 = 0
+    longest:u64 = 0
+    limits:Vec<NativeLimit> = []
+    limit_index:u64 = 0
+    tab:str = "source"
+    report_scroll:u64 = 0
+    armed:bool = false
+    geometry_candidate:bool = false
+    built:bool = false
+    clean:bool = false
+    trusted_source:str = ""
+    trusted_binary:Option<std.sys.Stat> = .None
+    clean_source:str = ""
+    params:NativeSettings = NativeSettings {}
+    clean_values:str = ""
+    request_slug:str = ""
+    job:TaskInfo = TaskInfo {}
+    report:str = ""
+    movie:str = ""
+    still:str = ""
+    meter:NativeMeter = NativeMeter {}
+    negative:bool = false
+    poster:Display = Display {}
+}
+
+pub fn native_slug(slug:str) -> bool {
+    if slug.is_empty() || slug.len()>48 || !std.text.is_ascii_alpha(slug.byte(0)) {return false}
+    for ch in slug.chars() {
+        if (ch<'A' || ch>'Z') && (ch<'a' || ch>'z') && (ch<'0' || ch>'9') && ch!='-' && ch!='_' {return false}
+    }
+    let id=slug.lower()
+    if id=="con" || id=="prn" || id=="aux" || id=="nul" {return false}
+    !(id.len()==4 && (id.starts_with("com") || id.starts_with("lpt")) && id.byte(3)>='1' && id.byte(3)<='9')
+}
+
+pub fn native_source(slug:str) -> str needs {std.sys.Fs} {
+    if !native_slug(slug) || !project_directory("native") || !project_directory("native/$slug") {return ""}
+    let data=std.sys.Fs.read_regular_bounded_nofollow("native/$slug/film.blood",2097152) catch {
+        std.sys.IoError {..} => return ""
+    }
+    let text=data.to_str() ?? ""
+    for ch in text.chars() {if ch==0 {return ""}}
+    move text
+}
+
+priv fn native_geometry_toggle(mut n:NativeView) {
+    if n.job.id>0 || n.source=="" {return}
+    native_forget(mut n)
+    n.geometry_candidate= !n.geometry_candidate
+    n.report="Build settings changed. Review the source and rebuild."
+}
+
+priv fn native_load(mut n:NativeView,film:str) needs {std.sys.Fs} {
+    n.feature=""
+    let source=native_source(film)
+    n.armed=false
+    if n.slug==film && source==n.source && !source.is_empty() {return}
+    native_forget(mut n)
+    n.geometry_candidate=false
+    n.tab="source"
+    n.report_scroll=0
+    n.scroll=0
+    n.column=0
+    n.longest=0
+    n.slug=film.clone()
+    n.negative=false
+    n.source=move source
+    n.limits=film_limits(n.source)
+    n.limit_index=0
+    n.lines=n.source.lines()
+    for line in mut n.lines {
+        if line.contains("\t") {line=line.replace("\t","    ")}
+        n.longest=std.num.max(n.longest,line.len())
+    }
+    n.report=if !n.source.is_empty() {""} else if film.is_empty() {"Add a film to get started."}
+        else {"Cannot read film.blood. Use a regular UTF-8 file up to 2 MiB."}
+}
+
+pub fn native_refresh(mut s:Studio,preferred_slug:str="") needs {std.sys.Fs} {
+    if s.focus!="native-prompt" {s.input=""}
+    let films:Vec<str>=[]
+    if project_directory("native") {
+        let rows=std.sys.Fs.list("native") ?? []
+        for row in rows {
+            let name=row.name
+            if !native_slug(name) || !project_directory("native/$name") {continue}
+            let .Ok(info)=try std.sys.Fs.lstat("native/$name/film.blood") else {continue}
+            if info.kind is .File {films.push(name.clone())}
+        }
+    }
+    films.sort()
+    let target=if preferred_slug!="" {preferred_slug.clone()} else {s.native.slug.clone()}
+    if !films.contains(target) {
+        target=if films.contains("FirstLight") {"FirstLight"} else if films.is_empty() {""} else {films[0].clone()}
+    }
+    s.native.films=move films
+    for i in 0..s.native.films.len() {
+        if s.native.films[i]==target {s.native.offset=i.saturating_sub(3);break}
+    }
+    native_load(mut s.native,target)
+    s.dirty=true
+}
+
+priv fn native_left(w:f32) -> f32 {std.num.clamp(w*0.178,194.0,272.0)}
+priv fn native_right(w:f32) -> f32 {std.num.clamp(w*0.232,272.0,342.0)}
+priv fn native_step(value:u64,back:bool,step:u64,limit:u64) -> u64 {
+    let at=std.num.min(value,limit)
+    if back {at.saturating_sub(step)} else {std.num.min(limit,at+step)}
+}
+
+priv fn native_page(mut n:NativeView,list:bool,up:bool,step:u64,rows:u64) {
+    if list {n.offset=native_step(n.offset,up,step,n.films.len().saturating_sub(rows))}
+    else if n.tab=="params" {n.params.offset=native_step(n.params.offset,up,step,n.params.items.len().saturating_sub(rows))}
+    else if n.tab=="report" {n.report_scroll=native_step(n.report_scroll,up,step,n.report.lines().len().saturating_sub(rows))}
+    else {n.scroll=native_step(n.scroll,up,step,n.lines.len().saturating_sub(rows))}
+}
+
+priv fn native_scroll(mut s:Studio,m:Mouse,up:bool,ctrl:bool,w:f32) {
+    s.dirty=true
+    if ctrl {s.native.zoom=native_step(s.native.zoom,!up,1,6);return}
+    let list=m.x<native_left(w)
+    let rows=1u64
+    let target=if list {"native-list-down"} else {"native-page-down"}
+    for cell in m.cells {if cell.action==target {rows=cell.arg;break}}
+    native_page(mut s.native,list,up,if s.native.tab=="params" {1} else {3},rows)
+}
+
+priv fn native_shell(n:NativeView,edit:bool) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let slug=n.slug
+    if !native_slug(slug) || !project_directory("native") || !project_directory("native/$slug") {return false}
+    let path="native/$slug"
+    if edit {
+        if native_source(slug).is_empty() {return false}
+        path.push("/film.blood")
+    }
+    let resolved=std.sys.Fs.resolve(path) ?? ""
+    if resolved.is_empty() {return false}
+    let arguments:Vec<str>=if edit {["-t",resolved.clone()]} else {[resolved.clone()]}
+    spawn_local("/usr/bin/open",move arguments,".runtime/native-editor.log")
+}
+
+/// Only a second, deliberate confirmation hands the selected film to the builder.
+pub fn native_control(mut s:Studio,mut sh:ui.Window,action:str,arg:u64) -> bool
+    needs {std.sys.Fs,std.sys.Process,ui.WindowHost} {
+    s.dirty=true
+    let armed=s.native.armed
+    if action.starts_with("native-review-") {
+        s.native.armed=false
+        review_action(mut s,mut sh,action)
+        return true
+    }
+    s.native.armed=false
+    if action=="native-guide" || action=="native-coverage" {
+        if !native_open_guide(s.native,action=="native-coverage") {notify(mut s,"See docs/mac-bloodshot.md")}
+        return true
+    }
+    if action=="native-unpin" {s.native.feature="";return true}
+    if action=="native-run-local" {creative_start(mut s,"");return true}
+    if action=="native-prepare-fix" {prepare_film_fix(mut s);return true}
+    if action=="native-dismiss-local" {s.native.operation=[];s.native.report="Operation discarded.";return true}
+    if action=="native-close" {s.native.operation=[];return false}
+    if action.starts_with("native-limit-") {
+        native_limit_action(mut s,action)
+        return true
+    }
+    if action=="native-prompt" {s.focus=action.clone();s.replace=false;return true}
+    if action=="native-zoom-in" || action=="native-zoom-out" {
+        s.native.zoom=native_step(s.native.zoom,action=="native-zoom-out",1,6)
+        return true
+    }
+    if action=="native-tab" {
+        s.native.tab=if arg==1 {"report"} else if arg==2 {"still"} else if arg==3 {"params"} else {"source"}
+        s.native.column=0
+        return true
+    }
+    if action.starts_with("native-list-") || action.starts_with("native-page-") {
+        native_page(mut s.native,action.starts_with("native-list-"),action.ends_with("-up"),arg,arg)
+        return true
+    }
+    if action=="native-left" || action=="native-right" {
+        let width=s.native.longest
+        if s.native.tab=="report" {
+            width=0
+            for line in s.native.report.lines() {width=std.num.max(width,line.len())}
+        }
+        s.native.column=native_step(s.native.column,action=="native-left",std.num.max(1,arg/2),width.saturating_sub(arg))
+        return true
+    }
+    let slug=s.native.slug.clone()
+    if action=="native-copy" || action=="native-copy-path" {
+        let value=if action=="native-copy-path" {std.sys.Fs.resolve("native/$slug/film.blood") ?? ""}
+            else if s.native.tab=="params" {std.json.encode(native_values(s.native.params))}
+            else if s.native.tab=="report" {s.native.report.clone()} else {s.native.source.clone()}
+        if value!="" && sh.clipboard_write(value) {notify(mut s,"Copied to clipboard")}
+        else {notify(mut s,"Copy unavailable")}
+        return true
+    }
+    if action=="native-folder" || action=="native-editor" {
+        if !native_shell(s.native,action=="native-editor") {notify(mut s,"Cannot open file. Copy the path to locate it manually.")}
+        return true
+    }
+    if action=="native-still-folder" {
+        if !native_still_folder(s.native) {notify(mut s,"Locate the still in the exports folder.")}
+        return true
+    }
+    if action=="native-cancel" {return true}
+    if s.native.job.id>0 {notify(mut s,"Wait for the native job to finish.");return true}
+    if action=="native-probe" && meter_available(s.native) {
+        s.native.meter.armed= !s.native.meter.armed
+        s.focus=""
+        return true
+    }
+    if action=="native-probe-info" && !s.native.meter.detail.is_empty() {
+        s.native.report=s.native.meter.detail.clone()
+        s.native.report_scroll=0
+        s.native.column=0
+        s.native.tab="report"
+        return true
+    }
+    if action=="native-geometry" {native_geometry_toggle(mut s.native);return true}
+    if action=="native-format" {
+        s.native.negative=arg==1
+        return true
+    }
+    if action=="native-refresh" {native_refresh(mut s);return true}
+    if action=="native-select" && arg<s.native.films.len() {
+        let next=s.native.films[arg].clone()
+        native_load(mut s.native,next)
+        return true
+    }
+    if action=="native-mocap" || action=="native-baku" {return false}
+    if action=="native-new" {return false}
+    if s.native.source.is_empty() {notify(mut s,"Select a readable film source first.");return true}
+    if native_source(slug)!=s.native.source {
+        native_load(mut s.native,slug)
+        notify(mut s,"Source changed. Review the new version before continuing.")
+        return true
+    }
+    if action=="native-build" {
+        if armed && arg==1 {return false}
+        s.native.armed=true
+        s.native.tab="source"
+        return true
+    }
+    if action=="native-direct" {
+        if !s.input.trim().is_empty() {return false}
+        s.focus="native-prompt"
+        notify(mut s,"Describe the change you want to make.")
+        return true
+    }
+    if action=="native-media" && !s.native.movie.is_empty() {return false}
+    if action.starts_with("native-value-") {
+        if !armed && s.native.tab=="params" && trusted_film(s.native) {
+            native_value_action(mut s,mut sh,action,arg)
+        } else if !armed {native_forget(mut s.native);notify(mut s,"Review this source and rebuild it.")}
+        return true
+    }
+    if action=="native-params" && !armed && s.native.built && !s.native.params.loaded {return false}
+    if !armed && s.native.built && (action=="native-verify" || action=="native-still" || (action=="native-render" && s.native.clean)) {return false}
+    true
+}
+
+priv fn native_btn(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,label:str,action:str,on:bool,accent:bool=false) {
+    if on {button(mut sh,mut m,r,label,action,0,accent);return}
+    fill(mut sh,r,0x1A1B20,6.0,LINE)
+    txt(mut sh,label,r.x,r.y+r.h*0.5,r.w,12.0,FAINT,2,1)
+}
+
+priv fn native_arrow(mut sh:ui.Window,mut m:Mouse,cx:f32,cy:f32,action:str,arg:u64,code:u32,tip:str) {
+    let r=rr(cx-13.0,cy-12.0,26.0,24.0)
+    let hot=hit(mut m,r,action,arg,tip)
+    if hot {fill(mut sh,r,HOVER,4.0)}
+    symbol(mut sh,code,cx,cy,11.0,if hot {INK} else {SOFT})
+}
+
+priv fn native_list(n:NativeView,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    fill(mut sh,r,PANEL)
+    let side=r.x+r.w
+    bar(mut sh,side-1.0,r.y,1.0,r.h,LINE)
+    txt(mut sh,"Local films",r.x+16.0,r.y+23.0,r.w-64.0,14.0,INK,2)
+    icon_btn(mut sh,mut m,side-23.0,r.y+24.0,0xE72C,"native-refresh","Reload source and film list")
+    native_btn(mut sh,mut m,rr(r.x+12.0,r.y+48.0,r.w-24.0,31.0),"+   New film","native-new",n.job.id==0)
+    let count=n.films.len()
+    let visible=std.num.max(1,((r.h-138.0)/36.0).to_u64())
+    let top=std.num.min(n.offset,count.saturating_sub(visible))
+    for i in top..std.num.min(top+visible,count) {
+        let row=rr(r.x+9.0,r.y+94.0+(i-top).to_f32()*36.0,r.w-18.0,33.0)
+        let slug=n.films[i]
+        let selected=slug==n.slug
+        let hot=hit(mut m,row,"native-select",i,"native/$slug/film.blood")
+        if selected || hot {fill(mut sh,row,if selected {0x382629} else {FIELD},6.0)}
+        if selected {bar(mut sh,row.x,row.y+7.0,2.0,19.0,ACCENT,1.0)}
+        symbol(mut sh,0xE8B2,row.x+17.0,row.y+16.0,13.0,if selected {ACCENT} else {SUB})
+        txt(mut sh,lib_short(slug,((row.w-35.0)/7.0).to_u64()),row.x+33.0,row.y+16.0,row.w-36.0,12.5,if selected {INK} else {SOFT},2)
+    }
+    let y=r.y+r.h-23.0
+    bar(mut sh,r.x,y-20.0,r.w,1.0,LINE)
+    txt(mut sh,if count==1 {"1 film"} else {"$count films"},r.x+16.0,y,r.w-84.0,12.0,SUB)
+    if count>visible {
+        native_arrow(mut sh,mut m,side-53.0,y,"native-list-up",visible,0xE70E,"Previous films")
+        native_arrow(mut sh,mut m,side-22.0,y,"native-list-down",visible,0xE70D,"Next films")
+    }
+}
+
+priv fn native_code(n:NativeView,lines:Vec<str>,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let size=11.5+n.zoom.to_f32()
+    let height=size+7.5
+    let rows=std.num.max(1,((r.h-47.0)/height).to_u64())
+    let log=n.tab=="report"
+    let top=std.num.min(if log {n.report_scroll} else {n.scroll},lines.len().saturating_sub(rows))
+    let end=std.num.min(lines.len(),top+rows)
+    let capacity=std.num.max(12,((r.w-75.0)/(size*0.622)).to_u64())
+    let longest=n.longest
+    if log {longest=0;for line in lines {longest=std.num.max(longest,line.len())}}
+    let column=std.num.min(n.column,longest.saturating_sub(capacity))
+    bar(mut sh,r.x+47.0,r.y,1.0,r.h-34.0,0x202128)
+    if lines.is_empty() {
+        let label=if log {"Build output will appear here."} else if n.slug=="" {"Create a film from FirstLight to begin."} else {"Unable to read this source."}
+        txt(mut sh,label,r.x,r.y+r.h*0.45,r.w,14.0,SOFT,2,1)
+    }
+    for j in top..end {
+        let y=r.y+8.0+height*(0.5+(j-top).to_f32())
+        let number=j+1
+        txt(mut sh,"$number",r.x+2.0,y,36.0,10.5,FAINT,4,2)
+        let row=lines[j]
+        if row.len()<=column {continue}
+        let a=row.floor_char_boundary(column)
+        let b=row.floor_char_boundary(std.num.min(row.len(),a+capacity))
+        let part=row[a..b]
+        let key=part.trim()
+        let color=if log {SOFT} else if key.starts_with("//") {0x78BDA6}
+            else if key.starts_with("namespace ") || key.starts_with("@") {0xD8B6FF}
+            else if key.starts_with("pub ") || key.starts_with("priv ") || key.starts_with("fn ") {SKY}
+            else if key.starts_with("let ") {0xEBD6BD} else {0xDBDCE6}
+        txt(mut sh,part,r.x+59.0,y,r.w-73.0,size,color,4)
+        if b<row.len() {txt(mut sh,"…",r.x+r.w-20.0,y,14.0,11.0,SUB)}
+    }
+    if lines.len()>rows {
+        let h=r.h-47.0
+        let thumb=std.num.max(12.0,h*rows.to_f32()/lines.len().to_f32())
+        bar(mut sh,r.x+r.w-4.0,r.y+7.0+(h-thumb)*top.to_f32()/(lines.len()-rows).to_f32(),2.0,thumb,FAINT,1.0)
+    }
+    let y=r.y+r.h-17.0
+    let right=r.x+r.w
+    bar(mut sh,r.x,y-17.0,r.w,34.0,0x111217)
+    let lead=if lines.is_empty() {0u64} else {top+1}
+    let count=lines.len()
+    txt(mut sh,"$lead–$end of $count",r.x+13.0,y,r.w-297.0,11.5,SUB,4)
+    if longest>capacity {
+        native_arrow(mut sh,mut m,right-241.0,y,"native-left",capacity,0xE76B,"Scroll left")
+        native_arrow(mut sh,mut m,right-210.0,y,"native-right",capacity,0xE76C,"Scroll right")
+    }
+    native_arrow(mut sh,mut m,right-166.0,y,"native-page-up",rows,0xE70E,"Previous page")
+    native_arrow(mut sh,mut m,right-135.0,y,"native-page-down",rows,0xE70D,"Next page")
+    bar(mut sh,right-111.0,y-8.0,1.0,16.0,LINE)
+    native_arrow(mut sh,mut m,right-90.0,y,"native-zoom-out",0,0xE738,"Smaller type")
+    txt(mut sh,"Aa",right-68.0,y,26.0,12.5,SOFT,2,1)
+    native_arrow(mut sh,mut m,right-21.0,y,"native-zoom-in",0,0xE710,"Larger type")
+}
+
+priv fn native_reader(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if s.native.tab=="review" {review_panel(s,mut sh,mut m,r);return}
+    if s.native.tab=="capture" {mocap_panel(mut sh,mut m,r);return}
+    if s.native.tab=="tools" {tool_panel(mut sh,mut m,r);return}
+    if s.native.tab=="baku" {baku_panel(s,mut sh,mut m,r);return}
+    let n=s.native
+    let right=r.x+r.w
+    let x=r.x+13.0
+    let head=r.y+21.0
+    let still=n.still!="" && n.still==n.poster.path && !n.poster.id.is_none()
+    let selected=if n.tab=="report" {1u64} else if still && n.tab=="still" {2u64} else if n.tab=="params" {3u64} else {0u64}
+    bar(mut sh,r.x,r.y,r.w,42.0,0x111217)
+    lib_button(mut sh,mut m,rr(x,head-13.0,65.0,26.0),"Source","native-tab",0,selected==0)
+    lib_button(mut sh,mut m,rr(x+70.0,head-13.0,65.0,26.0),"Output","native-tab",1,selected==1)
+    lib_button(mut sh,mut m,rr(x+140.0,head-13.0,91.0,26.0),"Parameters","native-tab",3,selected==3)
+    if still {lib_button(mut sh,mut m,rr(x+236.0,head-13.0,55.0,26.0),"Still","native-tab",2,selected==2)}
+    icon_btn(mut sh,mut m,right-55.0,head,0xE8C8,"native-copy",if selected==1 {"Copy output"} else if selected==3 {"Copy active overrides as JSON"} else {"Copy full source"})
+    if selected==2 {
+        icon_btn(mut sh,mut m,right-21.0,head,0xE8B7,"native-still-folder","Show still in exports")
+    } else {icon_btn(mut sh,mut m,right-21.0,head,0xE8B7,"native-folder","Open film folder")}
+    let alert=if n.limits.is_empty() {0.0f32} else {62.0f32}
+    if alert>0.0 {native_warning(n,mut sh,mut m,rr(r.x,r.y+42.0,r.w,alert))}
+    let content=rr(r.x,r.y+42.0+alert,r.w,r.h-146.0-alert)
+    if selected==1 && n.job.kind=="draft" && n.job.id!=0 {draft_wait_panel(n,mut sh,content)}
+    else if selected==2 {meter_still(n,mut sh,mut m,content)}
+    else if selected==3 {native_param_panel(n,mut sh,mut m,content)}
+    else if selected==1 {native_code(n,n.report.lines(),mut sh,mut m,content)}
+    else {native_code(n,n.lines,mut sh,mut m,content)}
+    let y=r.y+r.h-104.0
+    bar(mut sh,r.x,y,r.w,104.0,PANEL)
+    bar(mut sh,r.x,y,r.w,1.0,LINE)
+    if s.quiet.id!=0 {
+        quiet_panel(s.quiet,mut sh,mut m,x,y,r.w-26.0)
+        return
+    }
+    if n.range_open || (s.exchange.ticket!=0 && !s.exchange.film.slug.is_empty()) {
+        film_panel(s,mut sh,mut m,x,y,r.w-26.0)
+        return
+    }
+    if creative_ready(n) {
+        txt(mut sh,"Review the arguments above. Run only with trusted inputs.",x,y+22.0,r.w-26.0,12.0,GOLD,2)
+        native_btn(mut sh,mut m,rr(x,y+38.0,100.0,32.0),"Discard","native-dismiss-local",true)
+        native_btn(mut sh,mut m,rr(right-147.0,y+38.0,134.0,32.0),"Run locally","native-run-local",true,true)
+        txt(mut sh,"Results in exports/Director-…   ·   Your current film stays open.",x,y+86.0,r.w-26.0,11.5,SUB)
+        return
+    }
+    let provider=if s.provider=="offline" {"the selected provider"} else {provider_name(s.provider)}
+    if n.job.kind=="draft" && n.job.id!=0 {
+        txt(mut sh,"Director  ·  ${n.draft_provider}",x,y+23.0,r.w-136.0,12.0,SKY,2)
+        txt(mut sh,draft_elapsed(n.job,now_ms()),right-122.0,y+23.0,109.0,14.0,INK,4,2)
+        txt(mut sh,n.draft_brief,x,y+50.0,r.w-26.0,14.0,INK,2)
+        txt(mut sh,"Waiting for a draft. Review the source before building.",x,y+80.0,r.w-26.0,12.0,SOFT)
+        return
+    }
+    if n.tab=="report" && n.job.id==0 && n.repair!="" && n.report.starts_with("ERROR ") {
+        txt(mut sh,"Use diagnostics in a separate draft",x,y+21.0,r.w-168.0,12.0,GOLD,2)
+        native_btn(mut sh,mut m,rr(right-147.0,y+5.0,134.0,26.0),"Prepare fix","native-prepare-fix",true)
+    } else {
+    txt(mut sh,"AI draft",x,y+21.0,80.0,12.0,INK,2)
+    if n.feature=="" {txt(mut sh,"Creates a separate film",x+71.0,y+21.0,r.w-97.0,11.5,SUB)}
+    else {
+        txt(mut sh,n.feature,x+71.0,y+21.0,r.w-178.0,11.5,GOLD,4)
+        native_btn(mut sh,mut m,rr(right-87.0,y+8.0,74.0,24.0),"Unpin","native-unpin",n.job.id==0)
+    }
+    }
+    entry_box(s,mut sh,mut m,rr(x,y+36.0,r.w-152.0,32.0),"native-prompt",s.input,"Describe a change to this film…")
+    native_btn(mut sh,mut m,rr(right-127.0,y+36.0,114.0,32.0),"Create draft","native-direct",n.source!="" && n.job.id==0,!s.input.trim().is_empty() && n.job.id==0)
+    txt(mut sh,"Sends source and prompt to $provider. Original stays unchanged.",x,y+84.0,r.w-26.0,11.5,SUB)
+}
+
+priv fn native_inspector(n:NativeView,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,r.y,1.0,r.h,LINE)
+    let x=r.x+16.0
+    let y=r.y
+    let w=r.w-32.0
+    let idle=n.job.id==0
+    let available=n.source!=""
+    let status=if !idle {"Working"} else if !available {"Missing source"} else if n.armed {"Confirm trust"}
+        else if n.clean && !n.limits.is_empty() {"CLEAN · Windows note"} else if n.clean {"CLEAN"} else if n.built {"Built"} else {"Review"}
+    let color=if !idle {SKY} else if !n.limits.is_empty() {GOLD} else if n.clean || n.built {OKAY} else {GOLD}
+    txt(mut sh,"Source",x,y+22.0,w-122.0,14.0,INK,2)
+    txt(mut sh,status,x+w-118.0,y+22.0,105.0,11.5,color,2,2)
+    bar(mut sh,x+w-6.0,y+19.0,6.0,6.0,color,3.0)
+    native_btn(mut sh,mut m,rr(x,y+35.0,w-115.0,26.0),"Coverage","native-coverage",true)
+    native_btn(mut sh,mut m,rr(x+w-108.0,y+35.0,108.0,26.0),"Engine guide","native-guide",true)
+    let half=(w-7.0)*0.5
+    native_btn(mut sh,mut m,rr(x,y+69.0,half,29.0),"Edit externally","native-editor",available)
+    native_btn(mut sh,mut m,rr(x+half+7.0,y+69.0,half,29.0),"Copy path","native-copy-path",n.slug!="")
+    bar(mut sh,x,y+114.0,w,1.0,LINE)
+    let box=rr(x,y+131.0,w,137.0)
+    fill(mut sh,box,if n.armed {0x30251D} else {0x1C1B1D},8.0,if n.armed {GOLD} else {0x40352E})
+    symbol(mut sh,0xE7BA,x+20.0,y+152.0,13.0,GOLD)
+    txt(mut sh,if n.armed {"Trust this source?"} else {"Native code"},x+36.0,y+152.0,w-45.0,13.0,GOLD,2)
+    let warning=if n.armed {"This code can access your files and network. Build only if you trust everything in this source."}
+        else {"Review before building. Code runs with your permissions."}
+    let rows=lib_wrap(warning,((w-20.0)/6.45).to_u64())
+    let text_y=y+if n.armed {216.0} else {174.0}
+    for i in 0..std.num.min(4,rows.len()) {txt(mut sh,rows[i],x+11.0,text_y+15.0*i.to_f32(),w-22.0,11.5,SOFT)}
+    if n.armed {
+        // A double-click on Build must never also confirm trust.
+        button(mut sh,mut m,rr(x+10.0,y+168.0,70.0,29.0),"Cancel","native-cancel")
+        button(mut sh,mut m,rr(x+87.0,y+168.0,w-97.0,29.0),"Trust & build","native-build",1,true)
+    } else {
+        native_btn(mut sh,mut m,rr(x+10.0,y+198.0,w-20.0,25.0),if n.geometry_candidate {"MetalRT tie fix · ON (test)"} else {"MetalRT tie fix · Off"},"native-geometry",available && idle,n.geometry_candidate)
+        native_btn(mut sh,mut m,rr(x+10.0,y+229.0,w-20.0,29.0),if n.built {"Rebuild…"} else {"Build film…"},"native-build",available && idle,!n.built)
+    }
+    native_still_format(n,mut sh,mut m,rr(x,y+279.0,w,26.0))
+    let run=idle && n.built && !n.armed
+    native_btn(mut sh,mut m,rr(x,y+315.0,half,30.0),"Verify","native-verify",run,run && !n.clean)
+    native_btn(mut sh,mut m,rr(x+half+7.0,y+315.0,half,30.0),"Render still","native-still",run)
+    native_btn(mut sh,mut m,rr(x,y+353.0,half,32.0),"Render MP4","native-render",run && n.clean,run && n.clean)
+    native_btn(mut sh,mut m,rr(x+half+7.0,y+353.0,half,32.0),"Frame range","native-range-open",run && n.clean)
+    if n.mac_movie!="" && n.remote_movie!="" {
+        native_btn(mut sh,mut m,rr(x,y+393.0,half,30.0),"Open Mac","native-range-mac-open",idle)
+        native_btn(mut sh,mut m,rr(x+half+7.0,y+393.0,half,30.0),"Open Helios","native-range-pc-open",idle)
+    } else {
+        native_btn(mut sh,mut m,rr(x,y+393.0,w,30.0),"Open in Media","native-media",n.movie!="" && idle)
+    }
+    bar(mut sh,x,y+441.0,w,1.0,LINE)
+    lib_button(mut sh,mut m,rr(x,y+452.0,86.0,26.0),"Review","native-review-open",0,n.tab=="review")
+    lib_button(mut sh,mut m,rr(x+w-86.0,y+452.0,86.0,26.0),"Full output","native-tab",1,n.tab=="report")
+    let message=if n.report!="" {n.report.clone()} else if !idle {"Bloodshot is working…"}
+        else if n.clean {"Ready to render."} else if n.built {"Verify the film to enable MP4 rendering."}
+        else {"After editing, refresh the source before building."}
+    let output=wrapped(message,((w-8.0)/6.6).to_u64())
+    let cap=((r.h-493.0)/17.0).to_u64()
+    for i in 0..std.num.min(cap,output.len()) {txt(mut sh,output[i],x,y+493.0+i.to_f32()*17.0,w,11.5,SOFT)}
+}
+
+pub fn draw_native(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let left=native_left(r.w)
+    let right=native_right(r.w)
+    let mid=r.w-left-right
+    let slug=s.native.slug
+    fill(mut sh,r,BASE)
+    bar(mut sh,r.x,r.y,r.w,49.0,0x18191F)
+    bar(mut sh,r.x,r.y+48.0,r.w,1.0,LINE)
+    symbol(mut sh,0xE943,r.x+24.0,r.y+24.0,15.0,ACCENT)
+    txt(mut sh,"Native films",r.x+44.0,r.y+24.0,left-45.0,15.0,INK,3)
+    txt(mut sh,if slug=="" {"native/"} else {"native/$slug/film.blood"},r.x+left+13.0,r.y+24.0,mid+right-438.0,12.5,SOFT,4)
+    native_btn(mut sh,mut m,rr(r.x+r.w-403.0,r.y+10.0,62.0,28.0),"Tools","tool-open",s.native.job.id==0)
+    native_btn(mut sh,mut m,rr(r.x+r.w-333.0,r.y+10.0,112.0,28.0),"Video mocap","native-mocap",s.native.job.id==0)
+    native_btn(mut sh,mut m,rr(r.x+r.w-213.0,r.y+10.0,68.0,28.0),"Baku","native-baku",s.native.job.id==0)
+    button(mut sh,mut m,rr(r.x+r.w-137.0,r.y+10.0,121.0,28.0),"Back to studio","native-close")
+    let y=r.y+49.0
+    let h=r.h-49.0
+    native_list(s.native,mut sh,mut m,rr(r.x,y,left,h))
+    native_reader(s,mut sh,mut m,rr(r.x+left,y,mid,h))
+    native_inspector(s.native,mut sh,mut m,rr(r.x+r.w-right,y,right,h))
+}

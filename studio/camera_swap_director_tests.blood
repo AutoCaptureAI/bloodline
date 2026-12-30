@@ -1,0 +1,150 @@
+namespace studio
+
+priv fn swap_review_session() -> Studio {
+    let s=fifth_ready()
+    s.media.cut.banked=true
+    s.media.multicam.open=false
+    s.media.director.open=true
+    move s
+}
+
+test "numbered camera swaps parse all 56 ordered pairs independently of track numbers" {
+    let s=pages_fixture(8)
+    s.media.multicam.open=false
+    s.media.cut.banked=true
+    s.media.seen=s.media.frame
+    for a in 1..9u64 {
+        for b in 1..9u64 {
+            let proposal=cut_local("Please swap cameras $a and $b.",s.media)
+            if a==b {assert proposal.is_none();continue}
+            let .Some(p)=proposal else {assert false;return}
+            assert p.op=="camera-swap" && p.layer==a && p.value==b.to_i64() && p.frame==10
+            assert cut_warning(s.media,p)=="" && s.media.layer==0
+        }
+    }
+    for bad in ["Swap cameras 01 and 5","Swap cameras 1 and 05","Swap cameras 2 and 2",
+        "Swap cameras 1 and 9","Swap cameras 0 and 4","Swap cameras 1 5","Swap cameras 5",
+        "Swap cameras 1 and -2","Swap cameras 1 and 4 and export MP4","Swap cameras 1 and 2 on layer 0"] {
+        assert cut_local(bad,s.media).is_none()
+    }
+    let rows=media_catalog(s.media,"swap cameras 1 and 5")
+    assert rows.len()==1 && rows[0].reason=="" && rows[0].section=="Multicam"
+}
+
+test "manual, Local and structured swaps use one identical camera order and wait for approval" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let request=".runtime/media-7/request"
+        let manual=swap_review_session()
+        manual.media.director.open=false
+        manual.media.multicam.open=true
+        let .Some(j)=swap_job(manual.media,1,5) else {assert false;return}
+        media_send(mut manual,j)
+        let wire=read_local(request)
+        let job=std.json.decode<MediaJob>(wire)?
+        assert job.op=="camera-swap" && job.layer==0 && job.value==1 && job.duration==5
+        assert job.revision==5 && job.frame==15 && job.seq==10 && job.bank==saved_bank_wire(manual.media.cut)
+        std.sys.Fs.remove(request)?
+        for kind in 0..3u64 {
+            let s=swap_review_session()
+            if kind==2 {s.media.multicam=Multicam {}}
+            let ctx=cut_context(s.media)
+            let data=std.json.decode<CutContext>(ctx)?
+            assert data.swappable_slots==[1u64,2,3,4,5] && !ctx.contains(".mov") && !ctx.contains("two")
+            let before=std.json.encode(s.media.cut)
+            let identity=camera_identity(s.media)
+            if kind==1 {
+                s.remote=true
+                s.media_job=direction_snapshot(s)
+                s.media.director.pending=true
+                let p=CutProposal {op:"camera-swap",frame:15,layer:1,value:5,message:"Replace the sound."}
+                direction_receive(mut s,"OK ${std.json.encode(p)}")
+            } else {
+                s.remote=false
+                s.media.director.prompt="Swap cameras 1 and 5"
+                direction_request(mut s)
+            }
+            assert s.media.director.review && !s.media.busy && !std.sys.Fs.exists(request)?
+            assert s.media.director.description=="Swap cameras 1 and 5 · keep picture and sound"
+            assert s.media.director.answer.contains("Sync follows") && !s.media.director.answer.contains("Replace the sound")
+            direction_commit(mut s)
+            assert s.media_job.submitting && s.media.busy && read_local(request)==wire
+            assert s.media.layer==0 && s.media.frame==15 && s.media.cut.revision==5
+            assert std.json.encode(s.media.cut)==before && camera_identity(s.media)==identity
+            std.sys.Fs.remove(request)?
+        }
+    }
+}
+
+test "camera swap review and anonymous context refuse stale banks and protected choices" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for fault in 0..12u64 {
+            let s=swap_review_session()
+            local_selection(mut s,"Swap cameras 5 and 1")
+            assert s.media.director.review
+            if fault==0 {s.media.cut.cameras[3]="/changed.mov"}
+            if fault==1 {s.media.cut.camera_offsets[0]+=1}
+            if fault==2 {s.media.multicam.angles[4].path="/different.mov"}
+            if fault==3 {s.media.multicam.angles[4].shift-=1}
+            if fault==4 {s.media.multicam.version+=1}
+            if fault==5 {s.media.cut.banked=false}
+            if fault==6 {s.media.cut.revision+=1}
+            if fault==7 {s.media.cut.position_locks=[0u64]}
+            if fault==8 {s.media.cut.full_locks=[0u64]}
+            if fault==9 {s.media.seen+=1}
+            if fault==10 {s.media.layer=3}
+            if fault==11 {s.media.cut.logs=[SourceLog {key:"bl_cam_v1_5_5_-5"}]}
+            let layer=s.media.layer
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.director.review && !s.media.busy && s.media.layer==layer
+            assert !std.sys.Fs.exists(".runtime/media-7/request")? && s.media.seq==9
+            let allowed=std.json.decode<CutContext>(cut_context(s.media))?.swappable_slots
+            if fault==11 {assert allowed==[1u64,2,3,4]}
+            else if fault!=4 && fault!=6 {assert allowed.is_empty()}
+        }
+    }
+}
+
+test "a log on camera one leaves the second and third cameras available without exposing the log" {
+    provide {std.sys.MemFs} {
+        let s=pages_fixture(3)
+        s.media.seen=s.media.frame
+        s.media.multicam.open=false
+        s.media.cut.banked=true
+        s.media.cut.logs=[SourceLog {key:"bl_cam_v1_3_1_3",take:"private"}]
+        let raw=cut_context(s.media)
+        assert !raw.contains("private") && !raw.contains("bl_cam") && !raw.contains(".mp4")
+        assert std.json.decode<CutContext>(raw)?.swappable_slots==[2u64,3]
+        local_selection(mut s,"Swap cameras 1 and 3")
+        assert s.media.director.error && !s.media.director.review
+        local_selection(mut s,"Swap cameras 2 and 3")
+        assert s.media.director.review && !s.media.director.error && !s.media.busy
+        s.media.cut.logs.push(SourceLog {key:"bl_cam_v1_3_2_-2"})
+        assert std.json.decode<CutContext>(cut_context(s.media))?.swappable_slots.is_empty()
+        direction_commit(mut s)
+        assert s.media.director.error && !s.media.director.review && !s.media.busy
+        assert !std.sys.Fs.exists(".runtime/media-26/request")?
+    }
+}
+
+test "a late swap proposal expires even when the original sound hides a changed saved camera offset" {
+    provide {std.sys.MemFs} {
+        let s=swap_review_session()
+        s.media.multicam=Multicam {}
+        s.media.cut.clips.push(MediaClip {id:"mastercam_1",path:"/x.mov",layer:2,at:8,offset:11,
+            frames:20,audio:true,video:false})
+        s.remote=true
+        s.media_job=direction_snapshot(s)
+        s.media.director.pending=true
+        let current=camera_bank_wire(s.media)
+        let stored=saved_bank_wire(s.media.cut)
+        s.media.cut.camera_offsets[0]=9
+        assert swap_warning(s.media,1,5)=="" && current==camera_bank_wire(s.media)
+        assert stored!=saved_bank_wire(s.media.cut) && !direction_matches(s)
+        let p=CutProposal {op:"camera-swap",frame:15,layer:1,value:5,message:"Exchange slots."}
+        direction_receive(mut s,"OK ${std.json.encode(p)}")
+        assert s.media.director.error && !s.media.director.review && !s.media.director.pending
+        assert !s.media.busy && s.media.seq==9 && !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}

@@ -1,0 +1,236 @@
+/// Local visual review is independent of CLEAN and does not authorize delivery.
+/// The four frame numbers are always in the requested movie timebase.
+namespace studio
+
+@derive(std.Json)
+priv struct ReviewControl {name:str, value:str, min:str, max:str}
+
+@derive(std.Json)
+priv struct ReviewPacket {
+    take:u64=0, width:u64=0, height:u64=0, fps:u64=0
+    frames:Vec<u64>=[], intent:str="", controls:Vec<ReviewControl>=[]
+}
+
+@derive(std.Json)
+priv struct ReviewNote {
+    take:u64=0, frame:u64=0, observation:str="", reason:str="", control:str="", value:str=""
+}
+
+priv struct ReviewRequest {
+    packet:ReviewPacket=ReviewPacket {}
+    allow:Vec<str>=[]
+    cursor:ContactCursor=ContactCursor {}
+}
+
+@derive(std.Json)
+priv struct ReviewScan {
+    label:str="Sparse frames · motion scan skipped"
+    failed:bool=false
+    attention:bool=false
+}
+
+priv struct VisualReview {
+    cursor:ContactCursor=ContactCursor {}
+    scan_a:ReviewScan=ReviewScan {}, scan_b:ReviewScan=ReviewScan {}
+    checked_frames:u64=0
+    id:u64=0, trial:u64=0, show_b:bool=false, applied:bool=false
+    packet:ReviewPacket=ReviewPacket {}
+    note:ReviewNote=ReviewNote {}
+    mode:str="", before:Vec<str>=[], after:Vec<str>=[]
+    digest:str="", alternative:str="", schema:str="", original:str=""
+    reviewer:str=""
+}
+
+priv const REVIEW_HELP:str="/bs review 1920x1080 60 0,89,90,239 | intent | glow"
+
+// The existing picker uses 24 fps. Convert the selected instant once,
+// then sample adjacent exposures on the requested clock. The last
+// confirmed 24 fps instant is a conservative end for a shorter timebase.
+priv fn review_nearby(page:NativeSettings,hd:bool) -> Option<ReviewRequest> {
+    if page.frames<4 || page.frames>4294967296 || page.frame>=page.frames {return .None}
+    let fps=if hd {60u64} else {24u64}
+    let last=std.num.min(4294967295,(page.frames-1)*fps/24)
+    let start=std.num.min(last-3,(page.frame*fps/24).saturating_sub(1))
+    let p=ReviewPacket {width:if hd {1920} else {1280},height:if hd {1080} else {720},fps,
+        frames:[start,start+1,start+2,start+3],
+        intent:"Inspect contact, silhouette, highlight detail and visible artifacts at the selected moment."}
+    let cue=page.frame*fps/24
+    let cursor=if hd && cue<=last {ContactCursor {mode:.Adjacent,frame:cue}} else {ContactCursor {}}
+    .Some(ReviewRequest {packet:p,cursor})
+}
+
+// Keep the selected instant among the four samples, even near a cut's ends.
+// At 60 fps this spans up to half a second. The 24 fps picker only certifies
+// instants up to its final frame. Avoid guessing beyond it on shorter films.
+priv fn review_poses(page:NativeSettings) -> Option<ReviewRequest> {
+    let .Some(req)=review_nearby(page,true) else {return .None}
+    let last=std.num.min(4294967295,(page.frames-1)*60/24)
+    let focus=page.frame*60/24
+    if focus>last {return .None}
+    let step=std.num.min(10u64,(last+1)/4)
+    let left=std.num.min(focus/step,std.num.max(2u64,3u64.saturating_sub((last-focus)/step)))
+    let start=focus-left*step
+    req.packet.frames=[start,start+step,start+2*step,start+3*step]
+    req.cursor.mode=.Poses
+    req.packet.intent="Compare the poses around f$focus for readable action, support and follow-through."
+    .Some(move req)
+}
+
+priv fn review_request_line(line:str) -> Option<ReviewRequest> {
+    let parts=line.split("|")
+    if parts.len()<2 || parts.len()>3 {return .None}
+    let intent=parts[1].trim()
+    if intent.is_empty() || intent.len()>3000 {return .None}
+    for c in intent.chars() {if c<32 || (c>=127 && c<=159) {return .None}}
+    let args:Vec<str>=[]
+    for word in parts[0].trim().split(" ") {
+        if !word.is_empty() {args.push(word.clone())}
+    }
+    if args.len()!=3 {return .None}
+    let .Some(fmt)=delivery_format("${args[0]} ${args[1]}") else {return .None}
+    if fmt.width*fmt.height>3840*2160 {return .None}
+    let frames:Vec<u64>=[]
+    for item in args[2].split(",") {
+        let frame=std.num.parse_u64(item) ?? std.u64.MAX
+        if frame>4294967295 || "$frame"!=item ||
+            (!frames.is_empty() && frame<=frames[frames.len()-1]) {return .None}
+        frames.push(frame)
+    }
+    if frames.len()!=4 {return .None}
+    let allow:Vec<str>=[]
+    if parts.len()==3 {
+        for word in parts[2].split(",") {
+            let name=word.trim()
+            if name.is_empty() || name.len()>64 || allow.len()>=24 || allow.contains(name) {return .None}
+            for i in 0..name.len() {
+                let b=name.byte(i)
+                if std.text.is_ascii_alpha(b) || b=='_' {continue}
+                if i==0 || !(std.text.is_ascii_digit(b) || b=='.' || b=='-') {return .None}
+            }
+            allow.push(name)
+        }
+    }
+    .Some(ReviewRequest {allow,packet:ReviewPacket {
+        width:fmt.width,height:fmt.height,fps:fmt.fps,frames,intent
+    }})
+}
+
+priv fn review_numbers(p:ReviewPacket) -> str {
+    let list:Vec<str>=[]
+    for frame in p.frames {list.push("$frame")}
+    std.text.join(list,",")
+}
+
+priv fn review_folder(id:u64) -> str {"exports/$id-review"}
+
+priv fn review_sheet(id:u64) -> Option<Vec<u8>> needs {std.sys.Fs} {
+    let folder=review_folder(id)
+    if id==0 || !project_directory("exports") || !project_directory(folder) {return .None}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow("$folder/sheet.png",16777216) else {return .None}
+    if data.len()<33 {return .None}
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn review_hash(bytes:[u8]) -> str {std.enc.hex_32(std.crypto.sha256(bytes))}
+
+priv fn review_intact(id:u64,digest:str) -> bool needs {std.sys.Fs} {
+    let .Some(data)=review_sheet(id) else {return false}
+    review_hash(data.view_of())==digest
+}
+
+// Use fresh metadata from the reviewed binary. Match overrides in declared
+// order so one stale, unknown, duplicate or reordered control fails closed.
+priv fn review_settings(raw:str,sets:Vec<str>) -> Option<NativeSettings> {
+    let .Some(page)=native_parameters(raw) else {return .None}
+    for i in 0..page.items.len() {
+        let p=page.items[i].clone()
+        for pair in sets {
+            if !pair.starts_with("${p.name}=") {continue}
+            let value=pair[(p.name.len()+1)..].clone()
+            if p.kind=="time" && value.ends_with("ms") {value=value[0..(value.len()-2)].clone()}
+            if !native_editable(p) || !native_argument(value) || !native_value_ok(p,value) {return .None}
+            page.items[i].value=move value
+        }
+    }
+    if native_values(page)!=sets {return .None}
+    .Some(move page)
+}
+
+priv fn review_controls(page:NativeSettings,allow:Vec<str>) -> Option<Vec<ReviewControl>> {
+    let found:Vec<ReviewControl>=[]
+    for p in page.items {
+        if !allow.contains(p.name) {continue}
+        if !native_editable(p) || (p.kind!="float" && p.kind!="integer") {return .None}
+        found.push(ReviewControl {name:p.name.clone(),value:p.value.clone(),min:p.min.clone(),max:p.max.clone()})
+    }
+    if found.len()!=allow.len() {return .None}
+    .Some(move found)
+}
+
+priv fn review_candidate(page:NativeSettings,p:ReviewPacket,note:ReviewNote) -> Option<Vec<str>> {
+    if note.take!=p.take || !p.frames.contains(note.frame) || !native_argument(note.value) {return .None}
+    for c in p.controls {
+        if c.name!=note.control {continue}
+        for i in 0..page.items.len() {
+            let item=page.items[i]
+            if item.name!=c.name {continue}
+            if item.value!=c.value || item.min!=c.min || item.max!=c.max ||
+                !native_editable(item) || (item.kind!="float" && item.kind!="integer") ||
+                !native_value_ok(item,note.value) || native_float(item.value)==native_float(note.value) {return .None}
+            let copy=page.clone()
+            copy.items[i].value=note.value.clone()
+            let values=native_values(copy)
+            if values.len()>64 {return .None}
+            return .Some(move values)
+        }
+    }
+    .None
+}
+
+priv fn review_matches(s:Studio) -> bool needs {std.sys.Fs} {
+    let r=s.native.review
+    if r.id==0 || !trusted_film(s.native) || r.mode!=s.trace_mode {return false}
+    let current=native_values(s.native.params)
+    if r.applied {r.trial>0 && current==r.after} else {current==r.before}
+}
+
+priv fn review_free(path:str) -> bool needs {std.sys.Fs} {
+    let _=std.sys.Fs.lstat(path) catch {std.sys.IoError {kind,..}=>return kind is .NotFound}
+    false
+}
+
+priv fn review_ticket(id:u64) -> bool needs {std.sys.Fs} {
+    if id==0 || !project_directory(".runtime") {return false}
+    for ext in ["reply","source","review.json","critique","frame.png","review.log"] {
+        if !review_free(".runtime/$id.$ext") {return false}
+    }
+    true
+}
+
+priv fn review_busy(s:Studio) -> bool {
+    s.native.job.id!=0 || s.ai.id!=0 || s.media_job.id!=0 || s.media_job.submitting ||
+        s.exchange.ticket!=0 || s.quiet.id!=0 || creative_ready(s.native) || s.native.range_open
+}
+
+priv fn review_describe(mut s:Studio) {
+    let r=s.native.review
+    let p=r.packet
+    let lines="Local review  ·  ${p.width}×${p.height}  ·  ${p.fps} fps  ·  ${review_numbers(p)}\n"
+    lines.push("A  ·  ${review_folder(r.id)}\n${r.scan_a.label}\nIntent  ·  ${p.intent}\n")
+    if p.controls.is_empty() {lines.push("Observation only. All controls locked.\n")}
+    if r.cursor.mode!=.None {lines.push(contact_notes(r.cursor))}
+    for c in p.controls {lines.push("${c.name} = ${c.value}  [${c.min}, ${c.max}]\n")}
+    if r.note.take!=0 {
+        lines.push("${r.reviewer}  ·  f${r.note.frame}\n${r.note.observation}\n${r.note.reason}\n")
+        if !r.note.control.is_empty() {lines.push("Proposed  ·  ${r.note.control} = ${r.note.value}\n")}
+    }
+    if r.trial>0 {lines.push("B  ·  ${review_folder(r.trial)}\n${r.scan_b.label}\n")}
+    lines.push(if r.applied {"B in use. Verify before export."} else {"A in use. No proposal has changed this film."})
+    lines.push("\nLocal stills only. Review motion, sound and the encoded grade separately.")
+    s.native.report=move lines
+    s.native.report_scroll=0
+    s.native.column=0
+    s.native.tab="review"
+    notify(mut s,if r.applied {"B in use. Verify before export."} else if r.trial!=0 {"Comparing takes. A is in use."} else if r.note.take!=0 {"Feedback ready. Controls unchanged."} else {"Four local frames ready."})
+    s.dirty=true
+}

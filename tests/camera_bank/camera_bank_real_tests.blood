@@ -1,0 +1,137 @@
+namespace mediakit
+
+priv fn assert_slots(v:Version,bank:Vec<BankCamera>) {
+    assert v.info.banked && v.info.cameras.len()==8 && v.info.camera_offsets.len()==8
+    let count=0u64
+    for key in v.sources {if bank_key(key) {count+=1}}
+    assert count==8
+    for i in 0..8 {
+        assert v.info.cameras[i]==bank[i].path && v.info.camera_offsets[i]==bank[i].shift
+    }
+    let audio=0u64
+    for c in v.info.clips {
+        if c.audio {
+            audio+=1
+            assert c.path==bank[0].path && !c.video && c.at==0 && c.frames==48 && c.offset==0
+        }
+    }
+    assert audio==1 && v.info.frames==48
+}
+
+priv fn bank_preview_test(rt:Runtime,bank:Vec<BankCamera>)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let prefix=std.path.join(rt.dir,"angle-1")
+    let pool:Vec<CameraDecoder>=[]
+    defer camera_finish(move pool)
+    for page in 0..4u64 {
+        let n=if page<2 {4u64} else if page==2 {2u64} else {5u64}
+        let q=CameraRequest {seq:page+1,rate:24,scale:1,paths:[],frames:[]}
+        for i in 0..n {
+            q.paths.push(bank[if page==1 {i+4} else {i}].path.clone())
+            q.frames.push(12+i)
+        }
+        let reply=camera_seek(rt,prefix,mut pool,q)
+        if n>4 {
+            assert reply.error!="" && pool.is_empty()
+        } else {
+            assert reply.error=="" && pool.len()==n
+            for slot in pool {
+                let i=slot.index
+                assert i<n && reply.errors[i]=="" && reply.durations[i]==72
+                assert slot.key==camera_key(q.paths[i],q)? && std.sys.Fs.lstat(slot.output)?.len==921600
+            }
+        }
+        for i in pool.len()..4 {assert (try std.sys.Fs.lstat("$prefix-$i.bgra")).is_err()}
+        std.sys.Stdio.eprintln("page $page · requested $n · active preview children and plates ${pool.len()}")
+    }
+}
+
+test "eight cameras survive single and live edits with exact slots, offsets and bounded decoder pages" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_BANK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("camera-bank.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.make_dir_all(".runtime/media-979")?
+        std.sys.Fs.make_dir_all("exports/Clock media")?
+        let bank:Vec<BankCamera>=[]
+        let offsets:Vec<i64>=[0,2,-3,1,0,-2,4,2]
+        for i in 0..8 {
+            let path="exports/Clock media/Camera ${i+1}.mov"
+            let _=std.sys.Fs.copy_file("Reference.mov",path)?
+            bank.push(BankCamera {path:std.sys.Fs.resolve(path)?,shift:offsets[i]})
+        }
+        let rt=runtime(979)?
+        let source=std.path.join(rt.dir,"source")
+        let raw=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Clock media/Camera 1.mov"},"clips":[{"id":"A","src":"src1","track":0,"at":0,"in":0,"duration":48}]}"#
+        std.sys.Fs.write_atomic("exports/clock.json",raw)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("exports/clock.json")?)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"bank")?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        let j=Job {seq:2,op:"angle",revision:1,frame:8,clip_id:"A",rate:24,scale:1,
+            path:bank[7].path.clone(),value:10,bank:std.json.encode(bank)}
+        let prior=cut.current.hash.clone()
+        for bad in [Job {revision:0,..j.clone()},Job {bank:"[]",..j.clone()},Job {value:11,..j.clone()},
+            Job {bank:j.bank.replace("Camera 3","Camera 4"),..j.clone()},
+            Job {bank:j.bank.replace("Camera 2.mov","Missing.mov"),..j.clone()},
+            Job {bank:j.bank.replace("Camera 2.mov","../movie.mov"),..j.clone()}] {
+            let rejected:Option<()>=try change(rt,mut cut,bad,false)
+            assert rejected.is_none()
+            assert cut.current.hash==prior && (try std.sys.Fs.lstat(project(rt,2))).is_err()
+        }
+        change(rt,mut cut,std.json.decode<Job>(std.json.encode(j))?,false)?
+        assert_slots(cut.current,bank)
+        let single=cut.current.hash.clone()
+        let save=export_cut(rt,cut,Job {seq:3,op:"save",revision:2},false)?
+        assert !portable_read(save)?.contains(root)
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(save)?)?
+        let again=Cut {}
+        change(rt,mut again,Job {seq:4,op:"open"},false)?
+        assert_slots(again.current,bank)
+        assert again.current.hash==single
+        std.sys.Stdio.eprintln("single f8 → camera 8 +2 · six rejections · all eight ordered slots and signed sync survived portable Save and reopen")
+        let original=bank.clone()
+        bank[7].path=std.sys.Fs.resolve("Reference.mov")?
+        bank[2].shift= -1
+        let order:Vec<u64>=[6,2,0,4,7,5,1,3]
+        let points:Vec<CameraDecision>=[]
+        for i in 0..8u64 {
+            let c=bank[order[i]]
+            let frame=10+4*i
+            points.push(CameraDecision {frame,until:48,path:c.path.clone(),value:(frame.to_i64()+c.shift).to_u64()})
+        }
+        let live=Job {seq:5,revision:4,op:"switches",rate:24,scale:1,frame:42,bank:std.json.encode(bank),path:std.json.encode(points)}
+        for bad in [Job {bank:"",..live.clone()},Job {bank:std.json.encode(original),..live.clone()}] {
+            let rejected:Option<()>=try change(rt,mut again,bad,false)
+            assert rejected.is_none() && again.current.hash==single
+        }
+        change(rt,mut again,live,false)?
+        assert_slots(again.current,bank)
+        for p in points {
+            let c=selected(again.current.info,0,p.frame) ?? MediaClip {}
+            assert c.path==p.path && c.offset==p.value && c.at==p.frame
+        }
+        assert (selected(again.current.info,0,9) ?? MediaClip {}).path==original[7].path
+        let revised=again.current.hash.clone()
+        let output=export_cut(rt,again,Job {seq:6,op:"save",revision:5},false)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(output)?)?
+        let last=Cut {}
+        change(rt,mut last,Job {seq:7,op:"open"},false)?
+        assert last.current.hash==revised
+        assert_slots(last.current,bank)
+        change(rt,mut last,Job {seq:8,op:"undo",revision:7},false)?
+        assert last.current.hash==single
+        assert_slots(last.current,original)
+        change(rt,mut last,Job {seq:9,op:"redo",revision:8},false)?
+        assert last.current.hash==revised
+        assert_slots(last.current,bank)
+        std.sys.Stdio.eprintln("live 7,3,1,5,8,6,2,4 · slot 8 replaced, 3 resynced · original f9 retained · one master · Save/reopen/Undo/Redo exact")
+        bank_preview_test(rt,bank)?
+    }
+}

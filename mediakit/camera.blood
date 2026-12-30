@@ -1,0 +1,361 @@
+namespace mediakit
+
+// One mailbox per monitor. Frames and durations are zero-based offsets and
+// lengths in the *project* timebase, including for VFR and mixed-rate sources.
+// The caller consumes the matching reply before submitting the next seek.
+@derive(std.Json)
+priv struct CameraRequest {
+    seq: u64
+    rate: u64
+    scale: u64
+    paths: Vec<str>
+    frames: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct CameraReply {
+    seq: u64
+    error: str = ""
+    errors: Vec<str> = []
+    durations: Vec<u64> = []
+}
+
+// All timing data is local. Log after publishing the reply and never include
+// paths, error text or child output. The cap applies to the whole worker.
+priv const CAMERA_TIMING_LIMIT:u64 = 64
+priv struct CameraSlotTime {
+    frame:u64 = 0
+    cold:bool = false
+    failed:bool = false
+    open_ns:u64 = 0
+    init_ns:u64 = 0
+    manifest_ns:u64 = 0
+    spawn_ns:u64 = 0
+    send_ns:u64 = 0
+    wait_ns:u64 = 0
+    plate_ns:u64 = 0
+    stamp_ns:i64 = 0
+}
+
+priv struct CameraTiming {
+    slots:[CameraSlotTime;4] = [CameraSlotTime {},CameraSlotTime {},CameraSlotTime {},CameraSlotTime {}]
+    count:u64 = 0
+    retire_ns:u64 = 0
+    reply_ns:u64 = 0
+    total_ns:u64 = 0
+    startup_ns:u64 = 0
+}
+
+priv fn camera_timing(seq:u64, timing:CameraTiming, logged:u64) -> str {
+    if logged>=CAMERA_TIMING_LIMIT || timing.count>4 {return ""}
+    let cold = false
+    for i in 0..timing.count {
+        if timing.slots[i].cold {cold=true}
+    }
+    if logged>0 && !cold && timing.total_ns<=41_000_000 {return ""}
+    let line = "Camera us seq=$seq total=${timing.total_ns/1000} retire=${timing.retire_ns/1000} reply=${timing.reply_ns/1000}"
+    if logged==0 {line.push(" startup=${timing.startup_ns/1000}")}
+    // The wait for slot zero can hide the other three decode times. Compare
+    // the children's existing plate mtimes before the mailbox renames.
+    let earliest = 0i64
+    for i in 0..timing.count {
+        let stamp = timing.slots[i].stamp_ns
+        if stamp>0 && (earliest==0 || stamp<earliest) {earliest=stamp}
+    }
+    for i in 0..timing.count {
+        let slot = timing.slots[i]
+        let state = if slot.cold {"cold"} else {"warm"}
+        line.push(" | slot=$i f=${slot.frame} $state open=${slot.open_ns/1000}")
+        if slot.cold {line.push(" init=${slot.init_ns/1000} manifest=${slot.manifest_ns/1000} spawn=${slot.spawn_ns/1000}")}
+        line.push(" send=${slot.send_ns/1000} wait=${slot.wait_ns/1000} plate=${slot.plate_ns/1000}")
+        if slot.stamp_ns>0 {line.push(" skew=${(slot.stamp_ns-earliest)/1000}")}
+        if slot.failed {line.push(" failed")}
+    }
+    move line
+}
+
+priv struct CameraDecoder {
+    index: u64
+    key: str
+    duration: u64
+    output: str
+    published: Option<std.sys.Stat> = .None
+    child: std.sys.IoChild
+}
+
+priv fn camera_valid(q: CameraRequest) -> bool {
+    let n = q.paths.len()
+    n > 0 && n <= 4 && n == q.frames.len() && q.seq > 0 &&
+        q.scale > 0 && q.scale <= 1_000_000_000 && q.rate >= q.scale &&
+        q.rate <= 1_000_000_000 && q.rate <= 240*q.scale
+}
+
+priv fn camera_key(path: str, q: CameraRequest) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !local_media(path,false) {fail std.sys.io(.Invalid,"Choose a local movie")}
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError {..} => fail std.sys.io(.NotFound,"Movie is unavailable")
+    }
+    if stat.kind != .File || stat.len == 0 {fail std.sys.io(.Invalid,"Choose a regular movie file")}
+    "${q.rate}/${q.scale} ${stat.inode} ${stat.modified.ns} ${stat.len} $path"
+}
+
+priv fn camera_length(plan: str, q: CameraRequest) -> u64 fails {std.json.Bad,std.sys.IoError} {
+    let doc = std.json.Cursor.new(plan)
+    let n = doc.field("end")?.as_u64()?
+    let rate = doc.field("rate_num")?.as_u64()?
+    let scale = doc.field("rate_den")?.as_u64()?
+    if n == 0 || n > 1_000_000_000 || scale == 0 || rate > 1_000_000_000 || scale > 1_000_000_000 ||
+        rate*q.scale != q.rate*scale || doc.field("start")?.as_u64()? != 0 ||
+        doc.field("width")?.as_u64()? != 640 || doc.field("height")?.as_u64()? != 360 {
+        fail std.sys.io(.Invalid,"Incompatible preview clock or canvas")
+    }
+    let clips = doc.field("clips")?
+    let .Some(clip) = clips.next_elem()? else {fail std.sys.io(.Invalid,"No picture in this movie")}
+    if clip.field("duration")?.as_u64()? != n || clip.field("source_in")?.as_u64()? != 0 {
+        fail std.sys.io(.Invalid,"Incomplete movie")
+    }
+    n
+}
+
+// invoke forwards the host's full transcript on failure. Keep the error in
+// the normal reply, but keep those paths out of the timing log.
+priv fn camera_invoke(rt:Runtime, move args:Vec<str>) -> str
+    needs {std.sys.Process} fails {std.sys.IoError} {
+    provide {std.sys.Stdio.Capture} {invoke(rt,move args)?}
+}
+
+// The Bloodshot preview child owns frame.bgra beside its manifest. A separate
+// working directory per slot prevents both sibling and Program plate races.
+priv fn camera_open(rt: Runtime, dir: str, path: str, key: str, q: CameraRequest, i: u64, mut slot: CameraSlotTime) -> CameraDecoder
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.lstat(dir)?.kind != .Dir {fail std.sys.io(.Invalid,"Invalid angle cache directory")}
+    let temp = std.path.join(dir,"source-${q.seq}.json")
+    let began = std.perf.now_ns()
+    let _ = camera_invoke(rt,["init",path.clone(),"--rate","${q.rate}/${q.scale}","--size","640x360","-o",temp.clone()])?
+    defer std.sys.Fs.remove(temp) ?? ()
+    let initialized = std.perf.now_ns()
+    slot.init_ns = initialized.saturating_sub(began)
+    let plan = camera_invoke(rt,["manifest",temp.clone()])?
+    slot.manifest_ns = std.perf.now_ns().saturating_sub(initialized)
+    let duration = camera_length(plan,q)?
+    let file = std.path.join(dir,"plan.json")
+    std.sys.Fs.write_atomic(file,plan)?
+    let cmd = command(rt,"project_render",[file,"--preview"])
+    let spawning = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true
+    })?
+    slot.spawn_ns = std.perf.now_ns().saturating_sub(spawning)
+    CameraDecoder {index:i,key:key.clone(),duration,output:"$dir.bgra",child:move child}
+}
+
+// Reclaim only our last published plate. Source movies, unrelated cache
+// entries and files replaced since publication never belong to this decoder.
+priv fn camera_release(output: str, published: Option<std.sys.Stat>) needs {std.sys.Fs} {
+    let .Some(before) = published else {return}
+    let now = std.sys.Fs.lstat(output) catch {std.sys.IoError {..} => return}
+    if now.kind == .File && before.inode == now.inode && before.inode_hi == now.inode_hi &&
+        before.len == now.len && before.modified.ns == now.modified.ns && before.dev == now.dev {
+        std.sys.Fs.remove(output) ?? ()
+    }
+}
+
+priv fn camera_close(move decoder: CameraDecoder) needs {std.sys.Process,std.sys.Fs} {
+    let CameraDecoder {child,output,published,..} = move decoder
+    std.sys.IoChild.abort(move child)
+    camera_release(output,published)
+}
+
+priv fn camera_finish(move pool: Vec<CameraDecoder>) needs {std.sys.Process,std.sys.Fs} {
+    for decoder in move pool {camera_close(move decoder)}
+}
+
+priv fn camera_forget(mut pool: Vec<CameraDecoder>, i: u64) needs {std.sys.Process,std.sys.Fs} {
+    for j in 0..pool.len() {
+        if pool[j].index != i {continue}
+        let old = pool.swap_remove(j) catch {std.NotFound => return}
+        camera_close(move old)
+        return
+    }
+}
+
+priv fn camera_start(rt: Runtime, prefix: str, mut pool: Vec<CameraDecoder>, q: CameraRequest, i: u64, mut slot: CameraSlotTime)
+    -> u64 needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    let path = q.paths[i].clone()
+    let key = camera_key(path,q)?
+    for j in 0..pool.len() {
+        if pool[j].index == i && pool[j].key == key {return j}
+    }
+    camera_forget(mut pool,i)
+    slot.cold = true
+    let next = pool.len()
+    pool.push(camera_open(rt,"$prefix-$i",path,key,q,i,mut slot)?)
+    next
+}
+
+priv fn camera_receive(mut decoder: CameraDecoder, prefix: str, i: u64, frame: u64, mut slot: CameraSlotTime)
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let waiting = std.perf.now_ns()
+    let expected = "ok $frame\n"
+    let data = std.bytes.Bytes.new()
+    while data.len() < expected.len() {
+        if decoder.child.read_stdout_within(mut data,15_000_000_000)? == 0 {
+            fail std.sys.io(.Invalid,"Angle decoder stopped")
+        }
+    }
+    if !std.bytes.eq(data.view_of(),expected) {fail std.sys.io(.Invalid,"Incorrect angle frame")}
+    let publishing = std.perf.now_ns()
+    slot.wait_ns = publishing.saturating_sub(waiting)
+    let plate = std.path.join("$prefix-$i","frame.bgra")
+    let info = std.sys.Fs.lstat(plate)?
+    if info.kind != .File || info.len != 921600 {fail std.sys.io(.Invalid,"Incomplete angle frame")}
+    slot.stamp_ns = info.modified.ns
+    std.sys.Fs.rename(plate,decoder.output)?
+    decoder.published = .Some(std.sys.Fs.lstat(decoder.output)?)
+    slot.plate_ns = std.perf.now_ns().saturating_sub(publishing)
+}
+
+priv fn camera_seek(rt: Runtime, prefix: str, mut pool: Vec<CameraDecoder>, q: CameraRequest) -> CameraReply
+    needs {std.sys.Fs,std.sys.Process} {
+    let timing = CameraTiming {}
+    camera_timed_seek(rt,prefix,mut pool,q,mut timing)
+}
+
+// Fan out all seek commands before waiting for any one decoder. A bad or
+// short source leaves a visible error for its slot, never a held last frame.
+priv fn camera_timed_seek(rt: Runtime, prefix: str, mut pool: Vec<CameraDecoder>, q: CameraRequest,
+    mut timing: CameraTiming) -> CameraReply
+    needs {std.sys.Fs,std.sys.Process} {
+    let answer = CameraReply {seq:q.seq}
+    if !camera_valid(q) {
+        for i in 0..4 {camera_forget(mut pool,i)}
+        answer.error = "Expected 1 to 4 movie paths with matching frame numbers and a valid project rate"
+        return move answer
+    }
+    timing.count = q.paths.len()
+    let retiring = std.perf.now_ns()
+    // Drain the previous page before starting any new children.
+    for i in 0..4 {
+        let key = if i < q.paths.len() {camera_key(q.paths[i],q) ?? ""} else {""}
+        let stale = for slot in pool {
+            if slot.index == i && slot.key != key {break true}
+        } else {false}
+        if stale {camera_forget(mut pool,i)}
+    }
+    timing.retire_ns = std.perf.now_ns().saturating_sub(retiring)
+    for i in 0..q.paths.len() {
+        let n = q.frames[i]
+        timing.slots[i].frame = n
+        let opening = std.perf.now_ns()
+        answer.durations.push(0)
+        let error = try {
+            let j = camera_start(rt,prefix,mut pool,q,i,mut timing.slots[i])?
+            timing.slots[i].open_ns = std.perf.now_ns().saturating_sub(opening)
+            let count = pool[j].duration
+            answer.durations[i] = count
+            if n >= count {"Past end of movie"} else {
+                let sending = std.perf.now_ns()
+                pool[j].child.write_all("$n 640 360\n")?
+                timing.slots[i].send_ns = std.perf.now_ns().saturating_sub(sending)
+                ""
+            }
+        } catch {
+            std.sys.IoError {path,..} => {camera_forget(mut pool,i); path.clone()}
+            std.json.Bad {..} => {camera_forget(mut pool,i); "Invalid Bloodshot angle manifest"}
+        }
+        if !error.is_empty() {
+            timing.slots[i].failed = true
+            if timing.slots[i].open_ns==0 {timing.slots[i].open_ns=std.perf.now_ns().saturating_sub(opening)}
+        }
+        answer.errors.push(move error)
+    }
+    for i in 0..q.paths.len() {
+        if !answer.errors[i].is_empty() {continue}
+        for j in 0..pool.len() {
+            if pool[j].index != i {continue}
+            let waiting = std.perf.now_ns()
+            camera_receive(mut pool[j],prefix,i,q.frames[i],mut timing.slots[i]) catch {
+                std.sys.IoError {..} => {
+                    timing.slots[i].failed = true
+                    if timing.slots[i].wait_ns==0 {timing.slots[i].wait_ns=std.perf.now_ns().saturating_sub(waiting)}
+                    answer.errors[i] = "Could not decode this frame"
+                    camera_forget(mut pool,i)
+                }
+            }
+            break
+        }
+    }
+    move answer
+}
+
+priv fn camera_run(rt: Runtime, prefix: str, mut seq: u64, entered:u64)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let pool: Vec<CameraDecoder> = []
+    defer camera_finish(move pool)
+    let stop = std.path.join(rt.dir,"stop")
+    let pulse = ""
+    let active = std.sys.Clock.now()
+    let last = 0u64
+    let recent = active
+    let logged = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now > last+100_000_000 {
+            if (std.sys.Fs.exists(stop) ?? false) || (std.sys.Fs.exists("$prefix.stop") ?? false) {return}
+            let tick = std.sys.Fs.read_text(".runtime/heartbeat") ?? ""
+            if pulse != tick {active = now; pulse = move tick}
+            if now > active+90_000_000_000 {return}
+            last = now
+        }
+        let start = std.perf.now_ns()
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$prefix.json",262144) ?? std.bytes.Bytes.new()
+        if !data.is_empty() {
+            let q = std.json.decode_bytes<CameraRequest>(data.view_of()) catch {
+                std.json.Bad {..} => fail std.sys.io(.Invalid,"Invalid angle request")
+            }
+            if q.seq > seq {
+                if q.paths.is_empty() {return}
+                seq = q.seq
+                let timing = CameraTiming {}
+                let response = camera_timed_seek(rt,prefix,mut pool,q,mut timing)
+                let publishing = std.perf.now_ns()
+                std.sys.Fs.write_atomic("$prefix.reply",std.json.encode(response))?
+                let done = std.perf.now_ns()
+                timing.reply_ns = done.saturating_sub(publishing)
+                timing.total_ns = done.saturating_sub(start)
+                timing.startup_ns = done.saturating_sub(entered)
+                let detail = camera_timing(seq,timing,logged)
+                if !detail.is_empty() {
+                    std.sys.Stdio.eprintln(detail)
+                    logged+=1
+                }
+                active = std.sys.Clock.now()
+                recent = active
+                continue
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:if now > recent+500_000_000 {16000000} else {3000000}})
+    }
+}
+
+priv fn camera_monitor(id: u64, group: u64) -> u8
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let entered = std.perf.now_ns()
+    let prefix = ".runtime/media-$id/angle-$group"
+    defer std.sys.Fs.write_atomic("$prefix.closed","1") ?? ()
+    let seq = 0u64
+    try {
+        let rt = runtime(id)?
+        let root = std.path.join(rt.dir,"angle-$group")
+        camera_run(rt,root,mut seq,entered)?
+        0
+    } catch {
+        std.sys.IoError {path,..} => {
+            std.sys.Stdio.eprintln("Multicam monitor stopped on a worker error")
+            let answer = CameraReply {seq,error:path.clone()}
+            std.sys.Fs.write_atomic("$prefix.reply",std.json.encode(answer)) ?? ()
+            1
+        }
+    }
+}

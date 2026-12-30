@@ -1,0 +1,120 @@
+namespace studio
+
+// Measure real Media requests and the return of the tick that updates the
+// monitor. Hashing and sample logging stay outside the timed region.
+priv fn seek_bench_request(mut s:Studio,mut sh:ui.Window,mut accepted:Vec<u64>,action:str,frame:u64,mode:str) -> u64
+    needs {std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio,SoundHost,ui.WindowHost} {
+    let m=Mouse {}
+    if mode=="drag" {m.drag="media-scrub"}
+    let start_seq=s.media.seq
+    let old=s.media.seen
+    let open=action=="media-open"
+    let burst=mode=="burst"
+    if !open {assert frame!=old}
+    let start=std.sys.Clock.now()
+    if burst {
+        // One in-flight seek. Four intervening scrub inputs and a final
+        // target must collapse to exactly one follow-up worker request.
+        media_action(mut s,mut sh,"media-scrub",40)
+        media_tick(mut s,mut sh)
+        assert s.media.busy && s.media.seq==start_seq+1
+        for n in [43u64,49,52,58] {media_action(mut s,mut sh,"media-scrub",n)}
+    }
+    media_action(mut s,mut sh,action,frame)
+    loop {
+        let tick=std.sys.Clock.now()
+        media_tick(mut s,mut sh)
+        let end=std.sys.Clock.now()
+        if s.media.err!="" || end-start>35_000_000_000 {
+            std.sys.Stdio.eprintln("Failed $mode $action f$frame · ${s.media.err}")
+            assert false
+            return 0
+        }
+        if !s.media.busy && !s.media.need {
+            assert s.media.pending==0 && s.media.queued.is_none() && s.media.id>0
+            assert s.media.frame==frame && s.media.seen==frame && s.media.op=="seek"
+            assert s.media.seq==start_seq+if burst || open {2u64} else {1u64}
+            assert !s.media.monitor.id.is_none() && s.media.monitor.w==640 && s.media.monitor.h==360
+            assert s.media.monitor.pixels.len()==640*360*4
+            if !open {accepted.push(end-tick)}
+            return end-start
+        }
+        if !open {assert s.media.seen==old}
+        let wait=if mode=="idle" || mode=="drag" {monitor_wait(s,m,now_ms())} else {1u64}
+        std.sys.Clock.sleep(std.time.Duration {ns:wait.to_i64()*1_000_000})
+    }
+}
+
+priv fn seek_bench_report(name:str,move times:Vec<u64>) needs {std.sys.Stdio} {
+    let n=times.len()
+    assert n>=20
+    std.sys.Stdio.eprintln("$name raw_ns=${std.json.encode(times)}")
+    times.sort()
+    let median=times[(n+1)/2-1]
+    let p95=times[(95*n+99)/100-1]
+    std.sys.Stdio.eprintln("$name n=$n p50_ns=$median p95_ns=$p95 max_ns=${times[n-1]}")
+}
+
+test "Skyline native action to accepted monitor seeks and coalesced scrub bursts" {
+    provide {std.sys.Host,ui.WindowHost,SoundHost} {
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        let root=std.sys.Fs.resolve(".")?
+        assert private!="" && (std.sys.Env.var("BLOODLINE_SEEK_TEST_ROOT") ?? "")==root
+        assert (std.path.file_name(root) ?? "").starts_with("seek-bench.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for path in ["dist",".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for path in ["dist/mediakit","Skyline.mov",".engine/target/project-mac",
+            ".engine/target/project_render",".engine/target/project_varispeed"] {
+            assert std.sys.Fs.lstat(path)?.kind==.File
+        }
+        std.sys.Fs.create_dir(".runtime")?
+        let sh=ui.Window.open(1240.0,745.0,"Seek benchmark",.Dark,.Headless {scale:.Scale1x})
+        defer sh.close()
+        assert sh.is_open()
+        let s=init_studio(mut sh,true)
+        defer close_images(mut s,mut sh)
+        defer media_close(mut s,mut sh)
+        s.show_media=true
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve("Skyline.mov")?
+        let accepted:Vec<u64>=[]
+        let startup=seek_bench_request(mut s,mut sh,mut accepted,"media-open",0,"open")
+        assert s.media.frames==96 && s.media.cut.clips.len()==1 && !s.media.cut.audio
+        assert s.media.cut.rate==24 && s.media.cut.scale==1
+        let first=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        std.sys.Stdio.eprintln("open_to_first_frame_ns=$startup frame_0_rgba=$first")
+        let reference:Vec<str>=[first.clone()]
+        let forward:Vec<u64>=[]
+        for frame in 1..96u64 {
+            let elapsed=seek_bench_request(mut s,mut sh,mut accepted,"media-next",frame,"forward")
+            forward.push(elapsed)
+            let digest=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+            assert !reference.contains(digest)
+            reference.push(move digest)
+        }
+        seek_bench_report("forward",move forward)
+        let reverse:Vec<u64>=[]
+        for i in 1..96u64 {
+            let frame=95-i
+            let elapsed=seek_bench_request(mut s,mut sh,mut accepted,"media-prev",frame,"reverse")
+            reverse.push(elapsed)
+            assert std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))==reference[frame]
+        }
+        seek_bench_report("reverse",move reverse)
+        for mode in ["jump","drag","idle","burst"] {
+            let samples:Vec<u64>=[]
+            for i in 0..24u64 {
+                let frame=if i%2==0 {95-i/2} else {i/2}
+                let elapsed=seek_bench_request(mut s,mut sh,mut accepted,"media-scrub",frame,mode)
+                samples.push(elapsed)
+                assert std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))==reference[frame]
+            }
+            seek_bench_report(mode,move samples)
+        }
+        assert s.media.cut.revision==1 && accepted.len()==286
+        seek_bench_report("accepting_tick",move accepted)
+        let digests=std.json.encode(reference)
+        std.sys.Stdio.eprintln("all_reference_digests_sha256=${std.enc.hex_32(std.crypto.sha256(digests))}")
+        std.sys.Stdio.eprintln("PASS · 96 distinct RGBA digests · 191 exact revisits · 24 six-input bursts, two worker seeks each · last_f=${s.media.seen}")
+    }
+}

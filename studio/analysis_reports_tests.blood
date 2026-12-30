@@ -1,0 +1,42 @@
+namespace studio
+
+test "analysis layout counts geometry and exposes clickable shot starts" {
+    let json=r#"{"frame":48,"beat":"The Crossing","viewport":{"width_px":1280,"height_px":720},"timeline":{"fps":24,"total_frames":288,"beats":[{"name":"Pale Orbit","frame":144}]},"camera":{"active":false,"moving":false},"lens":{"active":false},"layers":[],"runs":[],"boxes":[{"rect":{"x":1}},{"rect":{"x":2}}]}"#
+    let s=Studio {project:initial(),report:json,report_title:"layout"}
+    let .Some(a)=analysis_summary(s) else {assert false;return}
+    assert a.title=="The Crossing" && a.jump==.Some(48)
+    assert a.rows[1].name=="Shape boxes" && a.rows[1].value=="2"
+    assert a.rows[7].jump==.Some(144)
+    assert analysis_scroll_limit(s)==.Some(2)
+    assert analysis_scroll_limit(s,1080.0)==.Some(0)
+}
+
+test "analysis scout resolves margins and peak motion to engine supplied frames" {
+    let json=r#"{"from":0,"to":288,"width":1280,"height":720,"subjects":[{"subject":"The Crossing","frames":144,"in_frame":140,"first":0,"min_margin_px":-1.02,"tightest":143,"peak_step_px":0.9292656,"fastest":86}]}"#
+    let s=Studio {project:initial(),report:json,report_title:"scout"}
+    let .Some(a)=analysis_summary(s) else {assert false;return}
+    assert a.title=="1 subject" && a.rows[0].jump==.Some(0)
+    assert a.rows[1].warn && a.rows[2].warn && a.rows[2].jump==.Some(143)
+    assert a.rows[3].value=="0.93 px" && a.rows[3].jump==.Some(86)
+    let m=Mouse {x:5.0,y:5.0}
+    assert analysis_hit(s,mut m,rr(0.0,0.0,50.0,20.0),a.rows[2].jump,"Margin")
+    assert m.cells[0].action=="seek" && m.cells[0].arg==143
+    assert !analysis_hit(s,mut m,rr(0.0,0.0,50.0,20.0),.Some(288),"Outside")
+}
+
+test "analysis parameters show the reported shot with scaled numeric controls first" {
+    let json=r#"{"params":[{"name":"shot","value":1},{"name":"actor","value":true},{"name":"zoom","min":50.0,"max":200.0,"value":125.0}],"source":{"fps":24,"frames":288}}"#
+    let s=Studio {project:initial(),report:json,report_title:"params"}
+    let .Some(a)=analysis_summary(s) else {assert false;return}
+    assert a.title=="Shot 2 controls" && a.rows[0].name=="Zoom"
+    assert a.rows[0].meter==0.5 && a.rows[2].value=="On"
+    assert analysis_scroll_limit(s)==.Some(0)
+}
+
+test "analysis unknown or incomplete reports retain the plain text fallback" {
+    for title in ["layout","params","scout","custom"] {
+        let s=Studio {project:initial(),report:"{}",report_title:title.clone()}
+        assert analysis_summary(s).is_none()
+        assert analysis_scroll_limit(s).is_none()
+    }
+}

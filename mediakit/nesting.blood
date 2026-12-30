@@ -1,0 +1,244 @@
+namespace mediakit
+
+// Saved cuts carry absolute media links and self-contained clip edits.
+// Never pass through an unvalidated child JSON, file URI or device path.
+priv fn disk_link(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("\\") {return false}
+    let tail = path[1..path.len()].clone()
+    for ch in tail.chars() {
+        if ch < 32 || ch == ':' || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*' {
+            return false
+        }
+    }
+    for part in tail.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+        let stem = part.split(".")[0].trim().lower()
+        if stem == "nul" || stem == "prn" || stem == "aux" || stem == "con" ||
+            (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+             stem.byte(3) >= '0' && stem.byte(3) <= '9') { return false }
+    }
+    true
+}
+
+priv fn media_key(id: str) -> bool {
+    if id.is_empty() { return false }
+    for c in id.chars() {
+        if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') &&
+            c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn cut_fields(mut row: std.json.Cursor, allowed: Vec<str>) fails { std.json.Bad, std.sys.IoError } {
+    let seen: Vec<str> = []
+    while row.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !allowed.contains(key) || seen.contains(key) {
+            fail std.sys.io(.Invalid, "Unsupported or repeated field in saved cut")
+        }
+        seen.push(move key)
+    }
+}
+
+priv struct SavedCut {
+    keys: Vec<str> = []
+    paths: Vec<str> = []
+    linked: Vec<str> = []
+    first: str = ""
+    time: MediaCut = MediaCut {}
+}
+
+priv fn saved_cut(raw: str, allow_links: bool=false) -> SavedCut fails { std.json.Bad, std.sys.IoError } {
+    let doc = std.json.Cursor.new(raw)
+    let root = doc
+    cut_fields(mut root, ["version", "size", "rate", "media", "clips", "events"])?
+    if doc.raw()?.len() != raw.trim().len() || doc.field("version")?.as_u64()? != 1 {
+        fail std.sys.io(.Invalid, "Choose one JSON cut saved in Media")
+    }
+    let cut = SavedCut {}
+    cut.time.logs=source_log_rows(doc)?
+    let dims = doc.field("size")?.decode<Vec<u64>>()?
+    let fps = doc.field("rate")?.as_str()?.split("/")
+    if dims.len() != 2 || dims[0] < 2 || dims[1] < 2 || dims[0] > 7680 || dims[1] > 7680 ||
+        dims[0]%2 != 0 || dims[1]%2 != 0 || fps.is_empty() || fps.len() > 2 {
+        fail std.sys.io(.Invalid, "Invalid saved canvas size or rate")
+    }
+    cut.time.width = dims[0]
+    cut.time.height = dims[1]
+    cut.time.rate = number(fps[0])
+    cut.time.scale = if fps.len() == 2 { number(fps[1]) } else { 1 }
+    if cut.time.rate == 0 || cut.time.scale == 0 || cut.time.rate > 1_000_000_000 || cut.time.scale > 1_000_000_000 {
+        fail std.sys.io(.Invalid, "Invalid project frame rate")
+    }
+    let media = doc.field("media")?
+    while media.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !media_key(key) || cut.keys.contains(key) { fail std.sys.io(.Invalid, "Invalid or repeated source ID") }
+        if !(field.value.kind()? is .Str) {
+            if !allow_links || key=="src1" || camera_ref_key(key).is_some() || cut.linked.len()>=4 {
+                fail std.sys.io(.Invalid,"Use up to four direct picture links. A linked cut cannot contain another link.")
+            }
+            let fields=field.value
+            cut_fields(mut fields,["type","path"])?
+            let path=field.value.field("path")?.as_str()?
+            if field.value.field("type")?.as_str()?!="comp" || !linked_path(path) {
+                fail std.sys.io(.Invalid,"Choose a saved Media cut on a local drive")
+            }
+            cut.linked.push(key.clone())
+            cut.paths.push(move path)
+            cut.keys.push(move key)
+            continue
+        }
+        let path = field.value.as_str()?
+        if !disk_link(path) || (!local_media(path, false) && !audio_file(path)) {
+            fail std.sys.io(.Invalid, "Use local movies and audio files without child project links")
+        }
+        if key == "src1" { cut.first = path.clone() }
+        cut.paths.push(move path)
+        cut.keys.push(move key)
+    }
+    if !local_media(cut.first, false) { fail std.sys.io(.Invalid, "Missing primary movie link") }
+    let rows = doc.field("clips")?
+    let ids: Vec<str> = []
+    let referenced: Vec<str> = []
+    while rows.next_elem()? is .Some(row) {
+        let fields = row
+        cut_fields(mut fields, ["id","src","track","at","in","duration","rect","video","audio","gain_db","fit"])?
+        let id = row.field("id")?.as_str()?
+        let src = row.field("src")?.as_str()?
+        if !media_key(id) || ids.contains(id) || !cut.keys.contains(src) {
+            fail std.sys.io(.Invalid,"Invalid clip ID or missing source link")
+        }
+        ids.push(move id)
+        let at = row.field("at")?.as_u64()?
+        let duration = row.field("duration")?.as_u64()?
+        let offset = row.field("in")?.as_u64()?
+        let layer = row.field("track")?.as_u64()?
+        let video = row.bool_or("video",true)?
+        if row.opt_field("fit")? is .Some(field) {
+            let fit=field.as_str()?
+            if !video || layer!=0 || (fit!="contain" && fit!="cover") {
+                fail std.sys.io(.Invalid,"Use centered Fit or Fill on direct base picture only")
+            }
+            cut.time.canvas_fitted=true
+        }
+        let _ = row.bool_or("audio",true)?
+        let gain = row.f64_or("gain_db",0.0)?
+        if duration == 0 || at > 1_000_000_000 || duration > 1_000_000_000 - at || offset > 1_000_000_000 ||
+            layer > 1_000_000_000 || gain < -120.0 || gain > 6.0206 {
+            fail std.sys.io(.Invalid,"Invalid clip timing, layer or audio level")
+        }
+        if cut.linked.contains(src) {
+            if !referenced.contains(src) {referenced.push(src.clone())}
+            if layer==0 || !video || row.bool_or("audio",false)? || gain!=0.0 {
+                fail std.sys.io(.Invalid,"Linked cuts must be picture-only overlays")
+            }
+        } else if video && !local_media(doc.field("media")?.field(src)?.as_str()?,false) {
+            fail std.sys.io(.Invalid,"Picture clip needs a movie")
+        }
+        if row.opt_field("rect")? is .Some(rect) {
+            let box = rect.decode<Vec<u64>>()?
+            if box.len()!=4 || box[0]>=dims[0] || box[1]>=dims[1] || box[2]==0 || box[3]==0 ||
+                box[2]>dims[0]-box[0] || box[3]>dims[1]-box[1] {
+                fail std.sys.io(.Invalid, "Invalid picture placement")
+            }
+        }
+        cut.time.clips.push(MediaClip { layer, at, offset, frames: duration, video })
+        cut.time.frames = std.num.max(cut.time.frames, at+duration)
+    }
+    if referenced.len()!=cut.linked.len() {fail std.sys.io(.Invalid,"Remove unused composition links")}
+    pack_timeline(mut cut.time)?
+    move cut
+}
+
+priv fn saved_source(raw:str) -> str fails { std.json.Bad, std.sys.IoError } {
+    saved_cut(raw)?.first
+}
+
+priv fn check_links(cut: SavedCut) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in cut.paths {
+        if linked_path(path) {continue}
+        if !std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.kind != .File {
+            fail std.sys.io(.NotFound, "Missing source file $path")
+        }
+    }
+}
+
+priv fn copied_id(prefix:str, index:u64) -> str {
+    if index == 0 { prefix.clone() } else { "${prefix}_${index+1}" }
+}
+
+priv fn snapshot_key(src:str,i:u64,key:str) -> str {
+    let alias=copied_id(src,i)
+    if key.starts_with("bl_picture_") {"bl_picture_$alias"} else {move alias}
+}
+
+// Insert cut copies editable clips and their sound in one transaction.
+// The separate Link cut operation follows a picture-only child project.
+// Keep the original file links, offsets, layer assignments and mute states.
+priv fn snapshot_ops(raw:str, cut:SavedCut, src:str, id:str, frame:u64) -> str
+    fails {std.sys.IoError,std.json.Bad} {
+    if frame > 1_000_000_000 - cut.time.frames || !media_key(src) || !media_key(id) {
+        fail std.sys.io(.Invalid, "Cut exceeds timeline bounds or has invalid IDs")
+    }
+    let prefix = if id.starts_with("nest") {id.clone()} else {"nest$id"}
+    let ops: Vec<str> = []
+    for i in 0..cut.keys.len() {
+        let key = snapshot_key(src,i,cut.keys[i])
+        let path = std.json.encode(cut.paths[i])
+        ops.push("{\"op\":\"media\",\"id\":\"$key\",\"path\":$path}")
+    }
+    let rows = std.json.Cursor.new(raw).field("clips")?
+    let i:u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        let clip = copied_id(prefix,i)
+        let original = row.field("src")?.as_str()?
+        let source = ""
+        for k in 0..cut.keys.len() {
+            if cut.keys[k] == original { source = snapshot_key(src,k,original); break }
+        }
+        let at = frame+row.field("at")?.as_u64()?
+        let op = "{\"op\":\"add\",\"clip\":{\"id\":\"$clip\",\"src\":\"$source\",\"at\":$at"
+        for key in ["track","in","duration","video","audio","gain_db","rect","fit"] {
+            if row.get_field(key)? is .Some(value) {
+                let raw_value = std.text.from_utf8_slice(value.raw()?) ?? ""
+                op.push(",\"$key\":$raw_value")
+            }
+        }
+        op.push("}}")
+        ops.push(move op)
+        i += 1
+    }
+    "[${std.text.join(ops,",")}]"
+}
+
+priv fn nest_ops(rt:Runtime,path:str,src:str,id:str,frame:u64,rate:u64,scale:u64,width:u64,height:u64)->str
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    if !disk_link(path) || !path.lower().ends_with(".json") {
+        fail std.sys.io(.Invalid,"Choose a saved Media JSON file on a local drive")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,16_777_216)?
+    verify_collection(rt,path,bytes.view_of())?
+    let raw = portable_open(std.text.from_utf8_slice(bytes.view_of()) ?? "",path)?
+    let cut = saved_cut(raw)?
+    if !cut.time.logs.is_empty() {fail std.sys.io(.Invalid,"Insert cannot transfer source logs. Open the logged cut directly.")}
+    if width != cut.time.width || height != cut.time.height || rate > 1_000_000_000 || scale > 1_000_000_000 ||
+        rate*cut.time.scale != scale*cut.time.rate {
+        fail std.sys.io(.Invalid,"The saved cut needs the same canvas size and frame rate")
+    }
+    check_links(cut)?
+    // Preflight only the bytes we validated, even if the imported file is
+    // concurrently saved by another editor.
+    let temp = std.r#test.TempDir.new_in(rt.dir, "snapshot")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let verified = temp.join("child.json")?
+    std.sys.Fs.write_atomic(verified,raw)?
+    let _ = invoke(rt,["validate",verified,"--preflight"])?
+    let ops = snapshot_ops(raw,cut,src,id,frame)?
+    // Windows counts quoting and escaping against the command-line limit.
+    // Bloodshot's --ops accepts a file as well as an inline JSON array.
+    if ops.len() <= 12_000 { return move ops }
+    let file = std.path.join(rt.dir,"snapshot-ops.json")
+    std.sys.Fs.write_atomic(file,ops)?
+    move file
+}

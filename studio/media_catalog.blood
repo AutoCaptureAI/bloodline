@@ -1,0 +1,99 @@
+namespace studio
+
+priv struct CatalogRow {
+    phrase:str
+    section:str
+    reason:str
+}
+
+// The filter is never parsed as a command. All variable examples use only
+// numbers from the open timeline. Keep the list bounded on long edits.
+priv fn media_catalog(v:Media,query:str) -> Vec<CatalogRow> {
+    if v.frames==0 || query.len()>256 {return []}
+    let filter=query.trim().lower()
+    let all=filter.is_empty() || filter=="*" || filter=="all"
+    let separate=if v.layer==0 {"Separate base audio"} else {"Separate base audio on layer 0"}
+    let groups:Vec<Vec<str>>=[
+        ["Edit","Summarize cut","Split here","Trim in here","Trim out here","Remove clip"]
+        ["Trim","Roll +2","Roll -2","Slip -1","Slip +1","Slide +1","Slide -1",
+            "Roll to playhead","Roll left to playhead","Roll right to playhead"]
+        ["Ripple","Ripple in here","Ripple out here"]
+        ["Unlinked","Slip +1 picture only","Roll -1 picture only","Slide +1 picture only"]
+        ["Shuttle","Shuttle roll forward","Shuttle roll backward"]
+        ["Selects","Mark In","Mark Out","Go to In","Go to Out","Clear marks","Expand select","Restore select","Save select",
+            "List selects","Locate select 1","Append select 1","Smart insert","Insert at playhead","Overwrite at playhead","Place on top"]
+        ["Record","Set record In","Set record Out","Go to record In","Go to record Out","Clear record marks",
+            "Record insert","Record overwrite"]
+        ["Log","Rate 5","Unrate source","Favorite source","Unfavorite source","Flag source","Unflag source",
+            "Scene 001","Shot A","Take 007","Reel B1","Camera A","Keyword skyline","Remove keyword skyline"]
+        ["Log","Next camera match","Previous camera match","Next take","Previous take"]
+        ["Find","Next favorite","Next flagged","Next keyword skyline","Next rating 5","Next unrated"]
+        ["Group","Group 2 clips","Slide group +1","Clear group"]
+        ["Viewers","Source viewer","Source previous","Source next","Source frame 0","Source In","Source Out","Close source"]
+        ["Multicam","Show 1 camera tile","Show 2 camera tiles","Show 4 camera tiles"]
+        ["Multicam","Swap cameras 1 and 2","Swap cameras 1 and 5"]
+        ["Multicam","Trim switch +4","Trim switch -4"]
+        ["Multicam","Cut to camera 1","Cut to camera 2","Cut to camera 3","Cut to camera 4",
+            "Cut to camera 5","Cut to camera 6","Cut to camera 7","Cut to camera 8"]
+        ["Multicam","Use audio from camera 1","Use audio from camera 2","Use audio from camera 3",
+            "Use audio from camera 4","Use audio from camera 5","Use audio from camera 6",
+            "Use audio from camera 7","Use audio from camera 8"]
+        ["Routing","Route V2 A3","Route V2","Route A3","Clear routing"]
+        ["Locks","Lock position","Lock track","Unlock track"]
+        ["Shift","Reorder earlier on layer 0","Reorder later on layer 0","Move to start","Nudge -1","Nudge +1"]
+        ["Sound","Gain 80%","Mute clip","Unmute clip",separate,"Move audio to sync","Unlink audio trims"]
+        ["Overlay","Place top left","Place top right","Place bottom left","Place bottom right","Place full frame"]
+        ["Navigate","Go to frame 0","Go to end","Previous clip","Next clip","Select layer 0"]
+        ["Navigate","Previous frame","Next frame","Clip start","Clip end","Go to shot 1"]
+        ["Timeline","Zoom in","Zoom out","Fit timeline"]
+        ["Canvas","Fit a copy to 1080x1920","Fill a copy at 1080x1080"]
+        ["Find","Previous use","Next use"]
+        ["Find","Next jump cut","Next duplicate","Next short shot","Next long shot"]
+        ["Clock","Show elapsed time","Show timecode","Show drop-frame timecode","Show samples"]
+        ["Scopes","Show levels","Show waveform","Show RGB parade","Show vectorscope","Show red waveform",
+            "Show green waveform","Show blue waveform","Show YCbCr parade"]
+        ["Index","Show index","Show picture edits","Show audible clips","Show jump cuts","Show long shots",
+            "Show short shots","Show duplicates","Long shots seconds 10","Short shots ms 500"]
+        ["Recovery","Undo","Redo","Open previous cut","Relink sources","Remove unused sources"]
+        ["Deliver","Save cut","Export PNG","Export MP4","Export EDL","Collect media","Export ProRes",
+            "Export metadata","Export WAV","Export MP4 CRF 0"]
+    ]
+    if !v.layers.is_empty() {
+        let upper=if v.layer!=0 {v.layer} else {v.layers[0]}
+        let follow=if v.ripple_hold.contains(upper) {upper} else {v.ripple_hold.get(0) ?? upper}
+        groups.push(["Layer","Select layer $upper"])
+        groups.push(["Ripple","Hold layer $upper","Follow layer $follow"])
+        let sound=0u64
+        for c in v.cut.clips {
+            if c.layer==0 || c.layer>65535 || c.video || !c.audio {continue}
+            if sound==0 || c.layer==v.layer {sound=c.layer}
+            if sound==v.layer || v.layer==0 {break}
+        }
+        if sound!=0 {
+            let sync=if sound==v.layer {"Sync to picture"} else {"Sync to picture on layer $sound"}
+            groups.push(["Sound","Link audio layer $sound",sync])
+        }
+    }
+    if valid_edit_rate(v.cut) {
+        let at=v.frames/2
+        let step=edit_clock(v.cut,1,1)
+        groups.push(["Timecode","Roll +$step","Slip -$step","Slide +$step"])
+        groups.push(["Clock","Go to ${edit_clock(v.cut,at,1)}","Go to sample ${edit_sample(v.cut,at)}"])
+    }
+
+    // Filter before parsing. Some phrases resolve a neighboring edit or
+    // look up a duplicate range. Omit them when no such target exists.
+    let ready:Vec<CatalogRow>=[]
+    let disabled:Vec<CatalogRow>=[]
+    for group in groups {
+        let whole=all || group[0].lower().contains(filter)
+        for i in 1..group.len() {
+            if !whole && !group[i].lower().contains(filter) {continue}
+            let .Some(p)=cut_local(group[i],v) else {continue}
+            let row=CatalogRow {phrase:group[i].clone(),section:group[0].clone(),reason:cut_warning(v,p)}
+            if row.reason.is_empty() {ready.push(move row)} else {disabled.push(move row)}
+        }
+    }
+    for row in disabled {ready.push(row.clone())}
+    move ready
+}

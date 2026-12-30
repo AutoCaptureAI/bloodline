@@ -1,0 +1,153 @@
+namespace studio
+
+// Only literal, reviewed examples can reach a Terminal handoff. The launcher,
+// library TSV, model, clipboard and project names never supply command text.
+priv const DIRECTOR_TOOLS:str="help list catalog probe warmup project track performance view"
+priv const DIRECTOR_FILMS:str="build verify params inspect scout frame strip beats proof render golden"
+priv const DIRECTOR_PICTURE:str="daylight flow state-diff lab diff frames sheet image qa review"
+priv const DIRECTOR_CHECKS:str="static check load edit dag lint test pictures setup sync"
+priv const DIRECTOR_PROJECT:str="schema init probe inspect sample measure validate apply diff preview still render import-take freeze conform landmarks audio-keys loudness scopes match qualify camera stabilize follow clone occlude holdout svg place nest fonts fit-text captions package verify-package fingerprint frame-at manifest check info"
+priv const DIRECTOR_MOTION:str="video-mocap mocap preview-mesh capture segment compile sample verify studio benchmark occlusion-bench godot-check"
+priv const DIRECTOR_IMAGES:str="probe crop grid exr2png deflicker"
+priv const DIRECTOR_FLOW:str="gauge strip"
+
+// Keep the command and its arguments together so an unknown suffix cannot be
+// interpolated into an otherwise valid example. Inputs below are placeholders.
+priv fn director_project_example(key:str)->str {
+    match key {
+        "schema"=>"project schema --index"
+        "init"=>"project init clip.mp4 -o cut.json --rate 60 --size 1920x1080"
+        "probe"=>"project probe clip.mp4"
+        "inspect"=>"project inspect cut.json --at f42"
+        "sample"=>"project sample cut.json --clip clip1"
+        "measure"=>"project measure cut.json"
+        "validate"=>"project validate cut.json --preflight"
+        "apply"=>"project apply cut.json --ops edits.json --dry-run"
+        "diff"=>"project diff before.json after.json --compact"
+        "preview"=>"project preview cut.json"
+        "still"=>"project still cut.json --at f42 -o still.png"
+        "render"=>"project render cut.json --from 0 --to 120 -o review.mp4"
+        "import-take"=>"project import-take take.json -o shots.json --engine linear"
+        "freeze"=>"project freeze cut.json -o frozen_takes"
+        "conform"=>"project conform take.mkv --grid 60000/1001 -o plate.mov"
+        "landmarks"=>"project landmarks shot.mp4 --rate 60 --from 0 --to 10s"
+        "audio-keys"=>"project audio-keys shot.mp4 --rate 60 --range 0.5 1.1"
+        "loudness"=>"project loudness cut.json --target -16 --ceiling -1"
+        "scopes"=>"project scopes cut.json --at f42 --roi 120 80 320 180"
+        "match"=>"project match cut.json --reference clip1 --clip clip2 --pairs pairs.json"
+        "qualify"=>"project qualify cut.json --clip clip1 --at f42 --sample 120 80 16 16"
+        "camera"=>"project camera --track plane.json --corners 10 10 410 10 410 210 10 210 --size-mm 200 100 --focal-px 900"
+        "stabilize"=>"project stabilize cut.json --clip clip1 --roi 100,80,40,40 --holdout 320,120,40,40"
+        "follow"=>"project follow cut.json --clip label --zoom 3 --uv 0.26 0.5 --smooth 6 --emit-ops"
+        "clone"=>"project clone cut.json --plate clip1 --track plane.json --box 520 460 36 44 --suggest --json"
+        "occlude"=>"project occlude cut.json --plate clip1 --target title --seed 120 80 24 24"
+        "holdout"=>"project holdout cut.json --plate clip1 --target title --samples samples.json --lut subject.cube"
+        "svg"=>"project svg cut.json --input logo.svg"
+        "place"=>"project place cut.json --input title.json --prefix title"
+        "nest"=>"project nest cut.json --clip clip1 --child child.json"
+        "fonts"=>"project fonts --search Helvetica"
+        "fit-text"=>"project fit-text options.json"
+        "captions"=>"project captions cut.json --input captions.srt"
+        "package"=>"project package cut.json -o delivery --dry-run"
+        "verify-package"=>"project verify-package delivery"
+        "fingerprint"=>"project fingerprint cut.json"
+        "frame-at"=>"project frame-at cut.json 1.5s"
+        "manifest"=>"project manifest cut.json --from 0 --to 120"
+        "check"=>"project check cut.json --hash"
+        "info"=>"project info cut.json"
+        _=>""
+    }
+}
+
+priv fn director_cli_example(key:str)->str {
+    if key.starts_with("project ") {return director_project_example(key[8..])}
+    match key {
+        "help"=>"help"
+        "list"=>"list --names"
+        "catalog"=>"catalog \"animate text\" --json"
+        "probe"=>"probe --json --section limits"
+        "warmup"=>"warmup"
+        "project"=>"project --help"
+        "track"=>"track --input clip.mp4 --from 0 --to 90 --roi 180,200,128,96"
+        "view"=>"view --open .native-engine/target/celadon"
+        "performance"=>"performance --help"
+        "performance video-mocap"=>"performance video-mocap actor.mp4 30 new_take standard"
+        "performance mocap"=>"performance mocap observations.json --ground -o solved"
+        "performance preview-mesh"=>"performance preview-mesh -o mesh.glb"
+        "performance capture"=>"performance capture actor.bvh -o observations.json"
+        "performance segment"=>"performance segment observations.json -o score.json"
+        "performance compile"=>"performance compile score.json --all --viewer -o transfers"
+        "performance sample"=>"performance sample transfers/heavy.motion 2450000000"
+        "performance verify"=>"performance verify capture.glb"
+        "performance studio"=>"performance studio transfers"
+        "performance benchmark"=>"performance benchmark labels.json"
+        "performance occlusion-bench"=>"performance occlusion-bench takes"
+        "performance godot-check"=>"performance godot-check solved"
+        "build"=>"build celadon"
+        "verify"=>"verify celadon --json"
+        "params"=>"params celadon"
+        "inspect"=>"inspect celadon f34"
+        "scout"=>"scout celadon"
+        "frame"=>"frame celadon f34 target/still.png"
+        "strip"=>"strip celadon target/strip.png --from f30 --to f90"
+        "beats"=>"beats celadon target/beats"
+        "proof"=>"proof celadon target/proof"
+        "render"=>"render celadon target/celadon.mp4 --from f0 --to f120"
+        "golden"=>"golden celadon"
+        "daylight"=>"daylight panorama.hdr"
+        "flow"|"flow strip"=>"flow strip cut.mp4 --line 0 50 640 50 --out strip.png"
+        "flow gauge"=>"flow gauge --domain 0 0 100 --station shore 50 50 flow.png"
+        "state-diff"=>"state-diff before.json after.json"
+        "lab"=>"lab before.mp4 after.mp4 comparison.mp4"
+        "diff"=>"diff before.png after.png --out diff.png --json"
+        "frames"=>"frames cut.mp4 --at f34 --out still.png --json"
+        "sheet"=>"sheet --in cut.mp4 --frames 0,30,60 --labels --out strip.png"
+        "image"|"image probe"=>"image probe still.png --json"
+        "image crop"=>"image crop still.png --rect 120,80,240,180 --out crop.png"
+        "image grid"=>"image grid still.png --step 64 --out grid.png"
+        "image exr2png"=>"image exr2png still.exr --out still.png"
+        "image deflicker"=>"image deflicker --in frames --out corrected"
+        "qa"=>"qa --frames stills --fps 60 --audio mix.wav --json"
+        "review"=>"review cut.mp4 --around f34 --span 4 --out strip.png --json"
+        "static"=>"static"
+        "check"=>"check"
+        "load"=>"load"
+        "edit"=>"edit --help"
+        "dag"=>"dag"
+        "lint"=>"lint --check"
+        "test"=>"test"
+        "pictures"=>"pictures"
+        "setup"=>"setup --help"
+        "sync"=>"sync"
+        _=>""
+    }
+}
+
+priv fn director_cli_note(key:str)->str {
+    match key {
+        "project"=>"Choose /bs cli project VERB\n$DIRECTOR_PROJECT"
+        "performance"=>"Choose /bs cli performance VERB\n$DIRECTOR_MOTION\nSome operations need local tools or model files. /bs mocap opens capture."
+        "flow"=>"Choose /bs cli flow VERB\n$DIRECTOR_FLOW"
+        "image"=>"Choose /bs cli image VERB\n$DIRECTOR_IMAGES"
+        "view"=>"Open only a trusted, built film executable. Viewer paths start at the Bloodline folder."
+        "performance video-mocap"=>"Use one person, 10–120 fps and a new folder. Paths start at the Bloodline folder. /bs mocap opens capture."
+        "performance studio"=>"This starts a local viewer server."
+        "sync"=>"Maintenance only. This replaces package pins and stores. Keep it away from the installed studio."
+        "setup"|"edit"|"load"=>"Maintenance only. Review the compiler and package changes in a separate checkout."
+        "pictures"|"golden"=>"Compare with approved references. Inspect differences before changing a reference."
+        "render"|"frame"|"verify"|"build"|"params"|"scout"|"inspect"|"proof"|"strip"|"beats"=>
+            "This can build or run a film. Use only trusted source. /bs help lists actions on the selected Native Film."
+        "qa"=>"Scan a frame sequence and WAV mix. /bs guide qa covers picture and sound checks."
+        "project apply"=>"Preview edits with --dry-run before writing a new revision."
+        _=>"Use trusted inputs and new output paths. Most relative paths start in .native-engine."
+    }
+}
+
+priv fn director_cli(key:str)->str {
+    if key=="" {
+        return "Bloodshot command reference · /bs cli NAME\nTry /bs cli project inspect or /bs cli qa\nTools · $DIRECTOR_TOOLS\nFilms · $DIRECTOR_FILMS\nReview · $DIRECTOR_PICTURE\nMaintenance · $DIRECTOR_CHECKS\n/bs cli options · film flags\n/bs cli schema · project fields\nExamples only. Nothing runs here."
+    }
+    let example=director_cli_example(key)
+    if example=="" {return "Choose a command name from /bs cli, without arguments. Try /bs cli project render."}
+    "${director_cli_note(key)}\nTerminal example · review in the Bloodline folder and adapt paths before running manually\nmac/bs $example"
+}

@@ -1,0 +1,98 @@
+/// A short temporal diagnostic is meaningful only for adjacent exposures.
+/// Never infer a full-shot pass from these samples or from the CPU verifier.
+namespace setup.native_jobs
+
+priv const MOTION_LIMIT: u64 = 65536
+priv const MOTION_SCOPE: str = "Four consecutive frames only. Indices are relative to start_frame. The picture pass excludes flicker. Review longer motion at playback speed."
+
+priv struct MotionCheck {document: str, summary: str}
+
+priv fn consecutive(frames: [u64]) -> bool {
+    if frames.len() != 4 {return false}
+    for i in 1..4 {
+        if frames[i] <= frames[i-1] || frames[i] - frames[i-1] != 1 {return false}
+    }
+    true
+}
+
+// A directory scan sorts f10 before f9. Preserve numeric order explicitly.
+priv fn motion_args(stage: str, frames: [u64], fps: u64) -> Vec<str> {
+    let args:Vec<str> = ["--fps","$fps","--flicker","--json"]
+    for f in frames {args.push("../$stage/f$f.png")}
+    move args
+}
+
+priv fn motion_fields(doc: std.json.Cursor) -> u64 fails {std.json.Bad,Rejected} {
+    let fields = doc
+    let keys:Set<str> = Set.new()
+    while fields.next_field()? is .Some(field) {
+        expect(keys.insert(field.key_str()?), "Duplicate motion report field.")?
+    }
+    keys.len()
+}
+
+priv fn motion_report(output: std.sys.Output, fmt: MovieFormat, start: u64) -> MotionCheck
+    fails {std.json.Bad,Rejected} {
+    // Exit 1 can mean a successful negative measurement or an operational
+    // error. Only an intact, matching report can establish a measurement.
+    let ok = output.status == std.sys.Exit.Code {code:0}
+    expect(!output.timed_out && (ok || output.status == std.sys.Exit.Code {code:1}) &&
+        output.stderr.trim().is_empty(), "Bloodshot motion QA failed. Check the tool and inputs.")?
+    expect(!output.stdout.is_empty() && output.stdout.len() <= MOTION_LIMIT,
+        "Missing or oversized motion QA output.")?
+    let raw = output.stdout.trim()
+    let doc = std.json.Cursor.new(raw)
+    expect(doc.raw()?.len() == raw.len() && motion_fields(doc)? == 4, "Expected one picture and flicker report.")?
+    doc.field("audio")?.as_null()?
+    let picture = doc.field("picture")?
+    let flicker = doc.field("flicker")?
+    let _ = motion_fields(picture)?
+    let _ = motion_fields(flicker)?
+    let passed = doc.field("passed")?.as_bool()?
+    let warnings = picture.field("warning_count")?.as_u64()?
+    let violations = picture.field("flash_violations")?.as_u64()?
+    expect(passed == ok && picture.field("passed")?.as_bool()? == passed &&
+        passed == (violations == 0) && picture.field("flash_warnings")?.as_u64()? <= warnings,
+        "Motion QA verdict and tool result disagree.")?
+    expect(picture.field("frames")?.as_u64()? == 4 && picture.field("width")?.as_u64()? == fmt.width &&
+        picture.field("height")?.as_u64()? == fmt.height && picture.field("fps")?.as_f64()? == fmt.fps.to_f64(),
+        "Motion QA measured a different delivery or frame count.")?
+    expect(flicker.field("pairs")?.as_u64()? == 3 && flicker.field("triples")?.as_u64()? == 2 &&
+        flicker.field("worst_pair_index")?.as_u64()? < 3 && flicker.field("worst_pop_frame")?.as_u64()? < 3,
+        "Motion QA needs three adjacent pairs and two triples.")?
+    let pops = flicker.field("total_pops")?.as_u64()?
+    for key in ["mean_raw_std","max_raw_std","mean_comp_std","max_comp_std","max_blur3_std","max_blur8_std",
+                "max_pop_ratio","max_pop_luma_delta","max_pop_rgb_delta"] {
+        let n = flicker.field(key)?.as_f64()?
+        expect(std.f64.is_finite(n) && n >= 0.0, "Invalid flicker measurement.")?
+    }
+    let verdict = if passed {"picture scan complete"} else {"picture scan FAILED"}
+    let summary = "4 frames · $verdict · $violations violations · $warnings warnings · $pops local changes"
+    let note = "$summary. Cuts and intended motion can also cause changes."
+    let document = "{\"start_frame\":$start,\"scope\":${std.json.encode(MOTION_SCOPE)},\"note\":${std.json.encode(note)},${raw[1..raw.len()]}"
+    expect(document.len() <= MOTION_LIMIT, "Oversized motion report.")?
+    MotionCheck {document:move document, summary:move summary}
+}
+
+priv fn review_motion(cwd: str, stage: str, frames: [u64], fmt: MovieFormat) -> Option<MotionCheck>
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Env} fails {std.sys.IoError,Rejected} {
+    if !consecutive(frames) {return .None}
+    let bin = ".native-engine/target/qa"
+    expect(regular(bin) && unused("$stage/motion.json"), "Missing Bloodshot QA tool or conflicting report.")?
+    let cmd = std.sys.command(std.sys.Fs.resolve(bin)?)
+    cmd.cwd = cwd.clone()
+    cmd.args = motion_args(stage,frames,fmt.fps)
+    cmd.env = .Some(environment(cwd,""))
+    cmd.timeout_ns = 120_000_000_000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output} => move output
+        _ => ?
+    }
+    if !output.stderr.is_empty() {std.sys.Stdio.eprintln(output.stderr)}
+    let report = motion_report(output,fmt,frames[0]) catch {
+        std.json.Bad {..} => fail Rejected {detail:"Malformed Bloodshot picture or flicker report."}
+        _ => ?
+    }
+    std.sys.Fs.write_atomic("$stage/motion.json",report.document)?
+    .Some(move report)
+}

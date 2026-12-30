@@ -1,0 +1,46 @@
+namespace plateqa
+
+// A deliberately small, uncompressed, scene-linear OpenEXR scanline
+// fixture. One solid RGB primary per plate makes a stale frame obvious.
+priv fn zstr(mut b:Vec<u8>,s:str) {b.push_str(s);b.push(0)}
+
+priv fn attr(mut b:Vec<u8>,name:str,kind:str,data:[u8]) {
+    zstr(mut b,name)
+    zstr(mut b,kind)
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn solid(color:u64) -> Vec<u8> {
+    let b:Vec<u8>=[]
+    b.push_u32_le(20000630)
+    b.push_u32_le(2)
+    let channels:Vec<u8>=[]
+    for key in ["A","B","G","R"] {
+        zstr(mut channels,key)
+        for word in [1u32,0,1,1] {channels.push_u32_le(word)}
+    }
+    channels.push(0)
+    attr(mut b,"channels","chlist",channels.view_of())
+    attr(mut b,"compression","compression",[0u8])
+    let bounds:Vec<u8>=[]
+    for value in [0u32,0,63,31] {bounds.push_u32_le(value)}
+    attr(mut b,"dataWindow","box2i",bounds.view_of())
+    attr(mut b,"displayWindow","box2i",bounds.view_of())
+    attr(mut b,"lineOrder","lineOrder",[0u8])
+    let one=[0u8,0,128,63]
+    attr(mut b,"pixelAspectRatio","float",one)
+    attr(mut b,"screenWindowCenter","v2f",[0u8;8])
+    attr(mut b,"screenWindowWidth","float",one)
+    b.push(0)
+    let first=b.len()+32*8
+    for row in 0..32u64 {b.push_u64_le(first+520*row)}
+    for row in 0..32u64 {
+        b.push_u32_le(row.to_u32())
+        b.push_u32_le(512)
+        for enabled in [true,color==3,color==2 || color==4,color==1 || color==4] {
+            for _ in 0..64 {b.push_u16_le(if enabled {0x3c00u16} else {0u16})}
+        }
+    }
+    move b
+}

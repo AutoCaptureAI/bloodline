@@ -1,0 +1,203 @@
+namespace studio
+
+// Both cursors use timeline indices. The source cursor stays on the base
+// clip selected at open, even if the record cursor moves to a different shot.
+pub struct SourceView {
+    open:bool=false
+    ready:bool=false
+    session:u64=0
+    revision:u64=0
+    clip:u64=0
+    frame:u64=0
+    sent:u64=0
+    seen:u64=0
+    monitor:Display=Display {}
+}
+
+priv fn source_current(v:Media) -> bool {
+    let t=v.source_view
+    if !t.open || t.session==0 || t.session!=v.id || t.revision==0 || t.revision!=v.cut.revision ||
+        t.clip>=v.cut.clips.len() {return false}
+    let c=v.cut.clips[t.clip]
+    c.layer==0 && c.video && !c.nested && t.frame>=c.at && t.frame-c.at<c.frames
+}
+
+priv fn source_decoded(v:Media) -> bool {
+    source_current(v) && v.source_view.ready && v.source_view.seen==v.source_view.frame
+}
+
+priv fn source_key(v:Media) -> str {
+    if !v.source_view.open {return ""}
+    let t=v.source_view
+    let m=v.selects.marks
+    "${t.session}:${t.revision}:${t.clip}:${t.frame}:${t.seen}:${t.ready}:${m.clip}:${m.start ?? 1000000001}:${m.end ?? 1000000001}:${m.full}:${record_token(v)}"
+}
+
+priv fn source_tool(op:str) -> bool {op=="source-view" || op=="source-frame"}
+
+priv fn source_description(p:CutProposal) -> str {
+    if p.op=="source-frame" {return "Show original source frame ${p.value}"}
+    match p.value {
+        0=>"Close the source viewer",1=>"Open source beside record at f${p.frame}"
+        2=>"Previous source frame",3=>"Next source frame"
+        4=>"Mark source In",5=>"Mark source Out"
+        6=>"Set record In",7=>"Set record Out",8=>"Clear only the record marks"
+        _=>""
+    }
+}
+
+priv fn source_warning(v:Media,p:CutProposal) -> str {
+    if !source_tool(p.op) || !media_tool_allowed(p.op,p.value) || p.frame!=v.frame || p.layer!=v.layer {
+        return "Choose the current record position"
+    }
+    let n=p.value
+    if p.op=="source-view" && n==0 {return if v.source_view.open {""} else {"The source viewer is closed"}}
+    if v.id==0 || v.frames==0 || v.frame>=v.frames || v.cut.revision==0 || v.pending!=0 ||
+        v.queued.is_some() || v.shuttle.active || v.trim.active || v.multicam.open || v.browse ||
+        v.links_stale || v.playing || v.need || (v.busy && v.op!="source-view") {
+        return "Pause and wait for a complete record frame"
+    }
+    if p.op=="source-view" && n==1 {
+        if v.source_view.open {return "Close the current source first"}
+        if v.busy || v.layer!=0 || v.cut.cameras.len()>1 {return "Choose a direct base picture on V1"}
+        let .Some(i)=media_selected(v) else {return "Choose a base picture"}
+        let c=v.cut.clips[i]
+        if c.nested || !c.video || c.id.starts_with("anglepic_") || c.id.starts_with("mastercam_") || !dropped_movie(c.path) {return "Choose a local base movie"}
+        return ""
+    }
+    if !source_current(v) {return "Open the source viewer first"}
+    let t=v.source_view
+    let c=v.cut.clips[t.clip]
+    if p.op=="source-frame" {
+        if n.to_u64()<c.offset || n.to_u64()-c.offset>=c.frames {return "Choose a frame in the current source clip"}
+        return ""
+    }
+    if (n==2 && t.frame==c.at) || (n==3 && t.frame+1==c.at+c.frames) {return "End of the source clip"}
+    if n<4 {return ""}
+    if !source_decoded(v) || v.busy {return "Wait for the source picture"}
+    if n>=6 {
+        if n==8 && !record_active(v) {return "There are no record marks to clear"}
+        if n==7 && record_active(v) && v.record.start is .Some(a) && v.frame<a {return "Set record Out on or after record In"}
+        return ""
+    }
+    if handles_full(v) {return "Restore or clear the full source range first"}
+    if n==5 && selects_active(v) && v.selects.marks.start is .Some(a) {
+        if v.selects.marks.clip!=t.clip {return "Mark In on this source first"}
+        if a>t.frame {return "Mark Out on or after In"}
+    }
+    ""
+}
+
+priv fn request_source(mut s:Studio) needs {std.sys.Fs} {
+    if !source_current(s.media) || s.media.busy || s.media.queued.is_some() {return}
+    let c=s.media.cut.clips[s.media.source_view.clip]
+    let f=s.media.source_view.frame
+    s.media.source_view.sent=f
+    s.media.source_view.ready=false
+    media_send(mut s,MediaJob {op:"source-view",seq:s.media.seq+1,revision:s.media.cut.revision,
+        frame:f,layer:0,clip_id:c.id.clone(),rate:s.media.cut.rate,scale:s.media.cut.scale})
+}
+
+priv fn source_move(mut s:Studio,f:u64) needs {std.sys.Fs} {
+    if !source_current(s.media) {return}
+    let c=s.media.cut.clips[s.media.source_view.clip]
+    if f<c.at || f-c.at>=c.frames || (s.media.source_view.frame==f && source_decoded(s.media)) {return}
+    s.media.source_view.frame=f
+    s.media.source_view.ready=false
+    request_source(mut s)
+    s.dirty=true
+}
+
+priv fn source_seek(mut s:Studio,f:u64) needs {std.sys.Fs} {
+    if !source_current(s.media) || s.media.director.pending || s.media.director.review {return}
+    let c=s.media.cut.clips[s.media.source_view.clip]
+    if f<c.at || f-c.at>=c.frames {return}
+    let p=CutProposal {op:"source-frame",frame:s.media.frame,layer:s.media.layer,value:(c.offset+f-c.at).to_i64()}
+    if source_warning(s.media,p).is_empty() {source_move(mut s,f)}
+}
+
+priv fn apply_source_view(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let issue=source_warning(s.media,p)
+    if issue!="" {return move issue}
+    s.dirty=true
+    if p.op=="source-frame" {
+        let c=s.media.cut.clips[s.media.source_view.clip]
+        source_move(mut s,c.at+p.value.to_u64()-c.offset)
+        return ""
+    }
+    let n=p.value
+    if n==0 {
+        let _=put_local("${media_dir(s.media.id)}/source-close","${s.media.seq}")
+        s.media.source_view.open=false
+        s.media.source_view.ready=false
+        return ""
+    }
+    if n==1 {
+        let .Some(i)=media_selected(s.media) else {return "Choose a base picture"}
+        s.media.source_view.open=true
+        s.media.source_view.clip=i
+        s.media.source_view.frame=s.media.frame
+        s.media.source_view.session=s.media.id
+        s.media.source_view.revision=s.media.cut.revision
+        request_source(mut s)
+        return if s.media.busy {""} else {"Could not send the source request"}
+    }
+    let f=s.media.source_view.frame
+    if n==2 || n==3 {source_move(mut s,if n==2 {f-1} else {f+1});return ""}
+    if n>=6 {
+        let cmd=if n==8 {14i64} else {n+4}
+        let check=record_warning(s.media,cmd)
+        if check=="" {let _=record_action(mut s.media,cmd)}
+        return move check
+    }
+    let i=s.media.source_view.clip
+    let m=if selects_active(s.media) && s.media.selects.marks.clip==i {s.media.selects.marks}
+        else {SelectMarks {session:s.media.id,revision:s.media.cut.revision,clip:i}}
+    if n==4 {
+        if m.end is .Some(z) && f>z {m.end=.None}
+        m.start=.Some(f)
+    } else {m.end=.Some(f)}
+    s.media.selects.marks=m
+    ""
+}
+
+priv fn source_action(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs} {
+    if s.media.director.review || s.media.director.pending {notify(mut s,"Finish the Director proposal first");return}
+    if action=="media-source-seek" {source_seek(mut s,arg);return}
+    let n=match action {
+        "media-source-open"=>1i64,"media-source-close"=>0,"media-source-prev"=>2,"media-source-next"=>3
+        "media-source-in"=>4,"media-source-out"=>5,_=>return
+    }
+    let p=CutProposal {op:"source-view",value:n,frame:s.media.frame,layer:s.media.layer}
+    let issue=apply_source_view(mut s,p)
+    if issue!="" {notify(mut s,issue)} else if n>=4 {notify(mut s,source_description(p))}
+}
+
+priv fn receive_source(mut s:Studio,mut sh:ui.Window,status:str) needs {ui.WindowHost,std.sys.Fs} {
+    if !source_current(s.media) {return}
+    let c=s.media.cut.clips[s.media.source_view.clip]
+    let f=s.media.source_view.sent
+    if f<c.at || f-c.at>=c.frames || status!="SOURCE $f ${c.offset+f-c.at}" {
+        s.media.source_view.open=false
+        notify(mut s,if status.starts_with("ERROR ") {status[6..].clone()} else {"Source reply did not match the requested clip"})
+        return
+    }
+    if f!=s.media.source_view.frame {request_source(mut s);return}
+    let w=s.media.cut.pixels_w
+    let h=s.media.cut.pixels_h
+    let path="${media_dir(s.media.id)}/source.bgra"
+    if w>0 && h>0 && w<=960 && h<=540 && read_monitor_pixels(path,w,h) is .Some(rgba) {
+        let texture=sh.replace_image(s.media.source_view.monitor.id,rgba.view_of(),w,h)
+        if !texture.is_none() {
+            s.media.source_view.monitor.id=texture
+            s.media.source_view.monitor.w=w
+            s.media.source_view.monitor.h=h
+            s.media.source_view.monitor.pixels=move rgba
+            s.media.source_view.seen=f
+            s.media.source_view.ready=true
+            return
+        }
+    }
+    s.media.source_view.open=false
+    notify(mut s,"Could not read the source picture. Record is unchanged.")
+}

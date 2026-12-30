@@ -1,0 +1,104 @@
+namespace studio
+
+test "plate fits, excludes letterbox and maps to unscaled pixels" {
+    let frame = Display { w: 2, h: 1, pixels: [255, 1, 0, 255, 16, 161, 254, 255] }
+    let area = ui.Rect.new(40.0, 20.0, 80.0, 80.0)
+    assert frame.fit(area) == ui.Rect.new(40.0, 40.0, 80.0, 40.0)
+    assert frame.sample(area, 40.0, 40.0) == "#FF0100"
+    assert frame.sample(area, 79.99, 79.99) == "#FF0100"
+    assert frame.sample(area, 80.0, 60.0) == "#10A1FE"
+    assert frame.sample(area, 120.0, 60.0).is_empty()
+    assert frame.sample(area, 80.0, 80.0).is_empty()
+    assert frame.sample(area, 80.0, 39.99).is_empty()
+    assert frame.coords(area, 93.0, 74.0) == .Some((1, 0))
+    assert Display {}.sample(area, 80.0, 60.0).is_empty()
+}
+
+test "PNG preserves original RGBA, broken writes are ignored" {
+    let frame = image.Image { w: 2, h: 1, pixels: [248, 12, 0, 255, 32, 64, 244, 64] }
+    let data = image.png_encode(frame)?
+    let .Some(decoded) = read_plate("still.png", move data) else { assert false; return }
+    assert decoded.pixels == frame.pixels
+    assert read_plate("bad.png", [1, 2, 3]) is .None
+    assert read_plate("bad.rgba", [0, 0, 0, 255]) is .None
+}
+
+test "raw BGRA input swaps red and blue only" {
+    let input = Vec.filled<u8>(640 * 360 * 4, 0)
+    input[0] = 5
+    input[2] = 15
+    input[3] = 255
+    let .Some(decoded) = read_plate("frame.bgra", move input) else { assert false; return }
+    assert decoded.pixels[0] == 15
+    assert decoded.pixels[2] == 5
+    assert decoded.pixels[3] == 255
+}
+
+test "HD transfer preserves every channel, including vector and frame boundaries" {
+    let raw=Vec.filled<u8>(1280*720*4,0)
+    let samples=[0u64,1,2,3,4,1279,1280,1280*720-1]
+    for p in samples {
+        let at=p*4
+        raw[at]=7
+        raw[at+1]=33
+        raw[at+2]=247
+        raw[at+3]=213
+    }
+    let .Some(plate)=read_plate("take.bgra",move raw) else {assert false;return}
+    assert plate.w==1280 && plate.h==720
+    for p in samples {
+        let at=p*4
+        assert plate.pixels[at]==247 && plate.pixels[at+1]==33
+        assert plate.pixels[at+2]==7 && plate.pixels[at+3]==213
+    }
+    let .Some(rgba)=read_plate("copy.rgba",move plate.pixels) else {assert false;return}
+    let display=Display {w:1280,h:720,pixels:move rgba.pixels}
+    let area=ui.Rect.new(0.0,0.0,640.0,360.0)
+    assert display.coords(area,639.9,359.8)==.Some((1279,719))
+    assert display.sample(area,639.9,359.8)=="#F72107"
+    assert raw_width(1280*720*4-1)==0
+    assert raw_width(640*360*4+1)==0
+}
+
+test "compact strip box averages BGRA and RGBA without retaining full frame" {
+    for width in [640u64,1280] {
+        let size=width*width*9/16*4
+        let stride=width/160
+        for bgra in [false,true] {
+            let bytes=Vec.filled<u8>(size,255)
+            for y in 0..stride {
+                for x in 0..stride {
+                    let at=(y*width+x)*4
+                    bytes[at]=if x%2==0 {0} else {254}
+                    bytes[at+1]=if y%2==0 {23} else {24}
+                    bytes[at+2]=5
+                    bytes[at+3]=52
+                }
+            }
+            let name=if bgra {"thumb.bgra"} else {"thumb.rgba"}
+            let .Some(frame)=read_plate(name,move bytes,true) else {assert false;return}
+            assert frame.w==160 && frame.h==90 && frame.pixels.len()==160*90*4
+            assert frame.pixels[0]==if bgra {5} else {127}
+            assert frame.pixels[1]==24
+            assert frame.pixels[2]==if bgra {127} else {5}
+            assert frame.pixels[3]==52
+            assert frame.pixels[4]==255 && frame.pixels[5]==255
+            assert frame.pixels[160*90*4-1]==255
+        }
+    }
+}
+
+test "share PNG writes source resolution and refuses invalid frames" {
+    provide {std.sys.MemFs} {
+        let d=Display {w:2,h:1,pixels:[255,53,86,255,1,249,171,125]}
+        assert !d.share_png("")
+        assert d.share_png("still.png")
+        let .Some(plate)=read_plate("still.png",std.sys.Fs.read("still.png")?) else {assert false;return}
+        assert plate.w==2 && plate.h==1 && plate.pixels==d.pixels
+        d.w=3
+        assert !d.share_png("invalid.png")
+        d.w=0
+        assert !d.share_png("invalid.png")
+        assert !std.sys.Fs.exists("invalid.png")?
+    }
+}

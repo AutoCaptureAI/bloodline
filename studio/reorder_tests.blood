@@ -1,0 +1,94 @@
+namespace studio
+
+priv fn shot_pointer(x:f32,width:f32=288.0) -> Mouse {
+    Mouse {x,y:52.0,time_rail:rr(0.0,0.0,width,180.0)}
+}
+
+test "reorder click and small pointer jitter seek without creating a project edit" {
+    let s=Studio {project:initial()}
+    let m=shot_pointer(164.0)
+    begin_reorder(mut s,mut m,1,rr(144.0,25.0,96.0,51.0))
+    m.x+=3.0
+    m.y+=2.0
+    drag_to(mut s,m)
+    assert !s.reorder.moving && s.revision==1
+    release_drag(mut s,mut m)
+    assert s.frame==164 && s.undo.is_empty() && s.saved && m.drag==""
+}
+
+test "reorder drop carries trims keyframes and voice then undoes in one step" {
+    let s=Studio {project:initial(),frame:160}
+    s.project.shots[0].offset=20
+    s.project.shots[0].frames=116
+    s.project.shots[0].narration=70
+    s.project.shots[0].voice_off=true
+    let before=std.json.encode(s.project)
+    let body=std.json.encode(s.project.shots[0])
+    let m=shot_pointer(41.0,260.0)
+    begin_reorder(mut s,mut m,0,rr(0.0,25.0,116.0,51.0))
+    for x in [119.0f32,202.0f32,252.0f32] {
+        m.x=x
+        drag_to(mut s,m)
+        assert s.undo.is_empty() && s.saved && s.frame==160 && s.revision==1
+        assert std.json.encode(s.project)==before
+    }
+    assert s.reorder.slot==3 && s.reorder.valid
+    release_drag(mut s,mut m)
+    assert std.json.encode(s.project.shots[2])==body
+    assert s.frame==185 && s.undo.len()==1 && s.revision==2 && !s.saved
+    history(mut s,false)
+    assert s.frame==160 && std.json.encode(s.project)==before && s.undo.is_empty()
+    history(mut s,true)
+    assert s.frame==185 && std.json.encode(s.project.shots[2])==body
+}
+
+test "reorder reverse drop and coalesced pointer movement preserve intermediate clips" {
+    let s=Studio {project:initial()}
+    let m=shot_pointer(260.0)
+    begin_reorder(mut s,mut m,2,rr(240.0,25.0,48.0,51.0))
+    m.x=22.0
+    release_drag(mut s,mut m)
+    assert s.project.shots[0].scene=="abstract" && s.project.shots[1].scene=="summit"
+    assert s.project.shots[2].scene=="orbit" && s.frame==20 && s.undo.len()==1
+}
+
+test "reorder abort outside, same-slot drop and escape keep original pan and frame" {
+    for op in ["outside","escape","same"] {
+        let s=Studio {project:initial(),frame:201,scale:2,pan:120}
+        let before=std.json.encode(s.project)
+        let m=shot_pointer(100.0)
+        begin_reorder(mut s,mut m,1,rr(48.0,25.0,192.0,51.0))
+        m.x=if op=="same" {150.0} else {285.0}
+        refresh_reorder(mut s,m,1000,true)
+        refresh_reorder(mut s,m,1220,true)
+        if op!="same" {assert s.pan>120}
+        if op=="outside" {m.y= -30.0}
+        if op=="escape" {cancel_drag(mut s,mut m)} else {release_drag(mut s,mut m)}
+        assert s.frame==201 && s.pan==120 && s.saved && s.undo.is_empty()
+        assert std.json.encode(s.project)==before && m.drag==""
+    }
+}
+
+test "reorder uses the visible timebase and can pan to hidden destinations" {
+    let s=Studio {project:initial(),frame:150,scale:4,pan:144}
+    let m=shot_pointer(92.0)
+    begin_reorder(mut s,mut m,1,rr(0.0,25.0,288.0,51.0))
+    assert s.reorder.local==23 && m.frame_step==4.0
+    m.x=287.0
+    for i in 0..85u64 {refresh_reorder(mut s,m,1000+i*35,true)}
+    assert s.pan==216 && s.reorder.slot==3
+    release_drag(mut s,mut m)
+    assert s.project.shots[2].scene=="orbit" && s.frame==215
+    assert s.pan<=s.frame && s.frame<s.pan+view_range(s)
+}
+
+test "reorder refuses stale drops after external project changes" {
+    let s=Studio {project:initial()}
+    let m=shot_pointer(20.0)
+    begin_reorder(mut s,mut m,0,rr(0.0,25.0,144.0,51.0))
+    s.project.shots[0].name="Updated"
+    modified(mut s)
+    m.x=285.0
+    release_drag(mut s,mut m)
+    assert s.project.shots[0].name=="Updated" && s.undo.is_empty() && m.drag==""
+}

@@ -1,0 +1,288 @@
+namespace studio
+
+// Exercise the same native tile targets and browser handoff as the editor.
+// No native picker or audio device is opened by this proof.
+priv fn bank_wait(mut s:Studio,mut sh:ui.Window,op:str="",arg:u64=0) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let t=now_ms()
+    if op!="" {media_action(mut s,mut sh,op,arg)}
+    loop {
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+        let v=s.media
+        let c=v.multicam
+        if v.err!="" || c.fault!="" || c.message!="" || now_ms()>t+45000 {
+            std.sys.Stdio.eprintln("Bank $op f${v.frame} · ${v.err} ${c.fault} ${c.message}")
+            return false
+        }
+        if !v.busy && !v.need && v.queued.is_none() && v.seen==v.frame && !v.monitor.id.is_none() && !c.pending {
+            if c.open {
+                for i in 0..c.angles.len() {
+                    let a=c.angles[i]
+                    if angle_visible(c,i) && (!a.ready || a.shown!=v.frame || a.plate.w!=640 || a.plate.h!=360 || a.duration!=72) {
+                        std.sys.Stdio.eprintln("Bank slot $i f${v.frame} · ${a.fault}")
+                        return false
+                    }
+                }
+            }
+            if op=="media-scrub" || op=="media-cam-page" {
+                let visible=if c.open {angle_count(c)} else {0u64}
+                std.sys.Stdio.eprintln("$op $arg · record ${v.frame} · $visible cameras · ${now_ms()-t}ms")
+            }
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+    }
+}
+
+priv fn bank_tile(mut s:Studio,mut sh:ui.Window,page:u64,file:str,take:bool=false) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Fs} {
+    let m=Mouse {}
+    let w=1440.0f32
+    let h=900.0f32
+    draw_studio(mut s,mut sh,mut m,w,h)
+    if !s.media.multicam.open || s.media.multicam.page!=page {return false}
+    let visible:Vec<u64>=[]
+    let rect=ui.Rect.zero()
+    for cell in m.cells {
+        if cell.action!="media-cam-cut" {continue}
+        visible.push(cell.arg)
+        if cell.arg==4 {rect=cell.r}
+    }
+    if std.json.encode(visible)!=if page==0 {"[0,1,2,3]"} else {"[4]"} {return false}
+    if !sh.screenshot(file) {return false}
+    if !take {return true}
+    if rect.w<1.0 || rect.h<1.0 {return false}
+    let a=((rect.x+rect.w*0.5)*16.0).to_i32()
+    let b=((rect.y+rect.h*0.5)*16.0).to_i32()
+    for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+        event(mut s,mut sh,mut m,ui.engine.HostEvent {kind,mods:0,a,b,t_ns:std.perf.now_ns()},mut w,mut h)
+    }
+    true
+}
+
+priv fn bank_order(v:Media,paths:Vec<str>) -> bool {
+    if v.multicam.angles.len()!=5 {return false}
+    for i in 0..5u64 {
+        let a=v.multicam.angles[i]
+        if a.path!=paths[i] || a.shift!=if i==4 { -5i64} else {0i64} {return false}
+    }
+    true
+}
+
+priv fn bank_cut(v:Media,paths:Vec<str>) -> bool {
+    let c=v.cut
+    if !c.banked || v.frames!=72 || c.clips.len()!=3 || !c.undo || std.json.encode(c.starts)!="[0,30]" ||
+        std.json.encode(c.offsets)!="[0,25]" || std.json.encode(c.cameras)!=std.json.encode(paths) ||
+        std.json.encode(c.camera_offsets)!="[0,0,0,0,-5]" {return false}
+    let a=c.clips[0]
+    let b=c.clips[1]
+    let bed=c.clips[2]
+    a.video && !a.audio && a.layer==0 && a.path==paths[0] && a.at==0 && a.offset==0 && a.frames==30 &&
+        b.video && !b.audio && b.layer==0 && b.path==paths[4] && b.at==30 && b.offset==25 && b.frames==42 &&
+        bed.id.starts_with("mastercam_") && !bed.video && bed.audio && bed.gain==100 && bed.layer>0 &&
+        bed.path==paths[0] && bed.at==0 && bed.frames==72 && bed.offset==0
+}
+
+priv fn bank_map(mut s:Studio,mut sh:ui.Window,ref:Vec<str>) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let frames=[29u64,30,31,71]
+    for i in 0..frames.len() {
+        if !bank_wait(mut s,mut sh,"media-scrub",frames[i]) || s.media.frame!=frames[i] ||
+            std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=ref[i] {
+            std.sys.Stdio.eprintln("Record mismatch at f${frames[i]}")
+            return false
+        }
+    }
+    bank_wait(mut s,mut sh,"media-scrub",30)
+}
+
+// Draw the live program at its real transport clock. Count distinct frame
+// numbers shown by the selected plate before natural end and final drain.
+priv fn bank_live(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,ref:Vec<str>,original:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !bank_wait(mut s,mut sh,"media-cam-page",1) || !s.media.sound.muted || s.media.frame!=30 {return false}
+    let revision=s.media.cut.revision
+    let seen:Vec<u64>=[]
+    let ticks:Vec<u64>=[]
+    let lag=0u64
+    let mouse=Mouse {}
+    let start=now_ms()
+    media_action(mut s,mut sh,"media-play",0)
+    media_action(mut s,mut sh,"media-cam-cut",4)
+    if !s.media.playing || s.media.multicam.live.decisions.len()!=1 {return false}
+    let first=s.media.multicam.live.decisions[0]
+    if first.frame!=30 || first.path!=paths[4] || first.value!=25 {return false}
+    while s.media.playing {
+        if now_ms()>start+8000 || !s.media.sound.muted || s.media.cut.revision!=revision ||
+            live_camera(s.media)!=4 || s.media.err!="" || s.media.multicam.fault!="" {return false}
+        let f=s.media.frame
+        if f<30 || f>71 {return false}
+        if !ticks.contains(f) {ticks.push(f)}
+        if s.dirty {
+            draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+            s.dirty=false
+            let camera=s.media.multicam.angles[4]
+            if camera.ready && !camera.plate.id.is_none() {
+                if camera.shown<30 || camera.shown>f {return false}
+                if !seen.contains(camera.shown) {seen.push(camera.shown)}
+                lag=std.num.max(lag,f-camera.shown)
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+    }
+    let elapsed=now_ms()-start
+    let receipt="Muted camera 5 · f30–71 · ${elapsed}ms · clock ${ticks.len()}/42 · live preview ${seen.len()}/42 · unshown ${42-seen.len()} · maximum lag ${lag}f"
+    std.sys.Stdio.eprintln(receipt)
+    if seen.len()<2 || !put_local(".runtime/bank-live",receipt) || s.media.frame!=71 ||
+        !bank_wait(mut s,mut sh) || !bank_cut(s.media,paths) || !bank_map(mut s,mut sh,ref) {return false}
+    if !bank_wait(mut s,mut sh,"media-undo") || !bank_wait(mut s,mut sh,"media-scrub",30) ||
+        std.json.encode(s.media.cut.clips)!=original || !bank_order(s.media,paths) ||
+        std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=ref[4] {return false}
+    std.sys.Stdio.eprintln("PASS camera 5 live · natural end · one undo · original clips restored")
+    true
+}
+
+priv fn bank_manual(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,ref:Vec<str>,original:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !bank_wait(mut s,mut sh,"media-cam-open") {return 10}
+    for i in 1..5u64 {
+        if i==4 && !bank_wait(mut s,mut sh,"media-cam-page",1) {return 11}
+        media_action(mut s,mut sh,"media-cam-browse",i)
+        if !s.media.browse || s.media.browse_op!="angle" || s.media.browse_value!=i {return 12}
+        s.media.browse=false
+        s.media.browse_op=""
+        multicam_add(mut s,paths[i],i)
+        if !bank_wait(mut s,mut sh) || s.media.multicam.angles.len()!=i+1 {return 13}
+    }
+    for _ in 0..5u64 {media_action(mut s,mut sh,"media-cam-early",4)}
+    if !bank_wait(mut s,mut sh) || !bank_order(s.media,paths) {return 14}
+    if !bank_wait(mut s,mut sh,"media-cam-page",0) || !bank_wait(mut s,mut sh,"media-scrub",25) {return 15}
+    let sample=std.enc.hex_32(std.crypto.sha256(s.media.multicam.angles[0].plate.pixels))
+    if !bank_wait(mut s,mut sh,"media-scrub",30) || sample==std.enc.hex_32(std.crypto.sha256(s.media.multicam.angles[0].plate.pixels)) ||
+        !bank_tile(mut s,mut sh,0,".runtime/bank-1.png") {return 16}
+    if !bank_wait(mut s,mut sh,"media-cam-page",1) || sample!=std.enc.hex_32(std.crypto.sha256(s.media.multicam.angles[4].plate.pixels)) ||
+        !bank_tile(mut s,mut sh,1,".runtime/bank-2.png",true) {return 17}
+    if !bank_wait(mut s,mut sh) || !bank_cut(s.media,paths) || !bank_map(mut s,mut sh,ref) {return 18}
+    if !bank_wait(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=original || !s.media.cut.redo ||
+        !bank_wait(mut s,mut sh,"media-scrub",30) || !bank_order(s.media,paths) ||
+        std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=ref[4] {return 19}
+    if !bank_live(mut s,mut sh,paths,ref,original) {return 26}
+    if !bank_wait(mut s,mut sh,"media-cam-close") || s.media.multicam.open {return 20}
+    let revision=s.media.cut.revision
+    media_action(mut s,mut sh,"media-director",0)
+    s.media.director.prompt="Cut to camera 5"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review || !direction_matches(s) ||
+        s.media.cut.revision!=revision || s.media.frame!=30 || std.json.encode(s.media.cut.clips)!=original {
+        std.sys.Stdio.eprintln("Camera review · ${s.media.director.answer}")
+        return 21
+    }
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/bank-review.png") || !proof_step(mut s,mut sh,"media-director-apply") ||
+        s.media.director.error || !bank_cut(s.media,paths) || !bank_map(mut s,mut sh,ref) {return 22}
+    if !select_command(mut s,mut sh,"Save cut",true) || !s.media.saved.ends_with(".json") ||
+        !put_local(".runtime/bank-cut",s.media.saved) {return 23}
+    let json=read_local(s.media.saved)
+    if json.contains("/Users/") {return 24}
+    for i in 2..=5u64 {if !json.contains("Camera $i.mov") {return 25}}
+    std.sys.Stdio.eprintln("PASS camera bank · pages 1–4 and 5 · manual undo and Local review · record f29/30/31/71 → source f29/25/26/66")
+    0
+}
+
+priv fn bank_reopen(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,ref:Vec<str>,original:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/bank-cut").trim()
+    if !saved.starts_with("exports/media-") || !saved.ends_with(".json") || saved.contains("..") {return 30}
+    let json=read_local(saved)
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || !bank_cut(s.media,paths) || !bank_map(mut s,mut sh,ref) {return 31}
+    let edited=std.json.encode(s.media.cut.clips)
+    if !s.media.multicam.angles.is_empty() {return 37}
+    let before=camera_bank_wire(s.media)
+    let revision=s.media.cut.revision
+    media_action(mut s,mut sh,"media-director",0)
+    s.media.director.prompt="Cut to camera 1"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review || !direction_matches(s) ||
+        !s.media.director.description.contains("source f30") || !proof_step(mut s,mut sh,"media-director-cancel") ||
+        s.media.director.review || s.media.cut.revision!=revision || std.json.encode(s.media.cut.clips)!=edited {return 38}
+    if !bank_wait(mut s,mut sh,"media-cam-open") || !bank_order(s.media,paths) || camera_bank_wire(s.media)!=before ||
+        !bank_wait(mut s,mut sh,"media-cam-page",1) || !bank_tile(mut s,mut sh,1,".runtime/bank-reopen.png") ||
+        !bank_wait(mut s,mut sh,"media-cam-close") {return 32}
+    if !select_command(mut s,mut sh,"Undo",true) || !s.media.cut.redo || std.json.encode(s.media.cut.clips)!=original ||
+        !bank_wait(mut s,mut sh,"media-scrub",30) || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=ref[4] {return 33}
+    if !select_command(mut s,mut sh,"Redo",true) || !bank_cut(s.media,paths) ||
+        std.json.encode(s.media.cut.clips)!=edited || !bank_map(mut s,mut sh,ref) {return 34}
+    if !select_command(mut s,mut sh,"Export WAV",true) || !s.media.saved.ends_with(".wav") ||
+        !put_local(".runtime/bank-mix",s.media.saved) {return 35}
+    if !select_command(mut s,mut sh,"Export MP4",true) || !s.media.saved.ends_with(".mp4") ||
+        !put_local(".runtime/bank-movie",s.media.saved) || json!=read_local(saved) {return 36}
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") ||
+        !put_local(".runtime/bank-master",s.media.saved) {return 46}
+    if !select_command(mut s,mut sh,"Export MP4 CRF 0",true) || !s.media.saved.ends_with(".mp4") ||
+        !put_local(".runtime/bank-crf",s.media.saved) || json!=read_local(saved) {return 47}
+    if !bank_wait(mut s,mut sh,"media-cam-open") || !bank_wait(mut s,mut sh,"media-cam-page",1) ||
+        !bank_wait(mut s,mut sh,"media-scrub",31) || !bank_wait(mut s,mut sh,"media-cam-early",4) ||
+        s.media.multicam.angles[4].shift!= -6 || !bank_wait(mut s,mut sh,"media-cam-cut",4) ||
+        s.media.cut.camera_offsets[4]!= -6 || s.media.cut.clips.len()!=4 {return 42}
+    let second=std.json.encode(s.media.cut.clips)
+    if !bank_wait(mut s,mut sh,"media-undo") || !bank_cut(s.media,paths) ||
+        !bank_order(s.media,paths) || s.media.multicam.page!=1 || std.json.encode(s.media.cut.clips)!=edited {return 43}
+    if !bank_wait(mut s,mut sh,"media-redo") || s.media.multicam.angles[4].shift!= -6 ||
+        s.media.cut.camera_offsets[4]!= -6 || s.media.multicam.page!=1 ||
+        std.json.encode(s.media.cut.clips)!=second || json!=read_local(saved) {return 44}
+    if !bank_wait(mut s,mut sh,"media-undo") || !bank_cut(s.media,paths) || !bank_order(s.media,paths) {return 45}
+    std.sys.Stdio.eprintln("PASS changed camera sync · -5 → -6 → undo → redo → undo · saved edit unchanged")
+    std.sys.Stdio.eprintln("PASS camera bank · separate process · reviewed camera 1 before opening Multicam · dismissed · order and offsets · undo/redo · WAV, MP4, ProRes and CRF 0")
+    0
+}
+
+pub fn bank_proof(restart:bool) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let paths:Vec<str>=[]
+    let hash=""
+    for i in 1..=5u64 {
+        let file=if i==1 {"Reference.mov"} else {"Camera $i.mov"}
+        let path=std.sys.Fs.resolve("exports/Clock media/$file") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,2_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if i==1 {hash=digest.clone()}
+        if digest!=hash || paths.contains(path) {return 4}
+        paths.push(move path)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Camera bank",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=paths[0].clone()
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 || !s.media.cut.audio {return 7}
+    s.media.sound.muted=true
+    let original=std.json.encode(s.media.cut.clips)
+    let ref:Vec<str>=[]
+    for f in [29u64,25,26,66,30] {
+        if !proof_step(mut s,mut sh,"media-scrub",f) || s.media.frame!=f {return 8}
+        let pixels=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if ref.contains(pixels) {return 9}
+        ref.push(move pixels)
+    }
+    let result=if restart {bank_reopen(mut s,mut sh,paths,ref,original)} else {bank_manual(mut s,mut sh,paths,ref,original)}
+    if result!=0 {
+        std.sys.Stdio.eprintln("Camera bank step $result · f${s.media.frame} · ${s.media.err} ${s.media.director.answer}")
+        return result
+    }
+    for path in paths {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,2_000_000) else {return 40}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hash {return 41}
+    }
+    0
+}

@@ -1,0 +1,54 @@
+namespace studio
+
+priv fn skyline_group(mut s:Studio,mut sh:ui.Window,mut m:Mouse) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let original=std.json.encode(s.media.cut.clips)
+    if !proof_step(mut s,mut sh,"media-scrub",43) || !proof_step(mut s,mut sh,"media-split") ||
+        !proof_step(mut s,mut sh,"media-scrub",36) || s.media.cut.clips.len()!=5 {return false}
+    let before=std.json.encode(s.media.cut.clips)
+    let expected=s.media.cut.clips.clone()
+    expected[1].offset=30
+    expected[2].offset=44
+    if !s.media.precision {media_action(mut s,mut sh,"media-precision",0)}
+    if s.media.preview_trims {media_action(mut s,mut sh,"media-precision-preview",0)}
+    media_action(mut s,mut sh,"media-group-more",0)
+    if s.media.slip_ids.len()!=2 {return false}
+    let revision=s.media.cut.revision
+    let rejected=cut_apply(mut s,CutProposal {op:"slip",frame:36,value:33})
+    if rejected.is_empty() || s.media.busy || s.media.cut.revision!=revision ||
+        std.json.encode(s.media.cut.clips)!=before {return false}
+    std.sys.Stdio.eprintln("Group refused +33 · $rejected")
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-group.png") {return false}
+    if !proof_step(mut s,mut sh,"media-precision-slip",1) ||
+        std.json.encode(s.media.cut.clips)!=std.json.encode(expected) || !s.media.slip_ids.is_empty() {return false}
+    let digest=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=before ||
+        !proof_step(mut s,mut sh,"media-scrub",36) {return false}
+    media_action(mut s,mut sh,"media-director",0)
+    for prompt in ["Group 2 clips","Slip +1"] {
+        command_draft(mut s,prompt)
+        if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+            std.json.encode(s.media.cut.clips)!=before || s.media.slip_view.valid {return false}
+        if prompt=="Slip +1" {
+            if !s.media.director.description.contains("Slip 2 shots") {return false}
+            draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+            if !sh.screenshot(".runtime/skyline-group-review.png") {return false}
+        }
+        if !proof_step(mut s,mut sh,"media-director-apply") {return false}
+    }
+    if std.json.encode(s.media.cut.clips)!=std.json.encode(expected) ||
+        std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=digest {return false}
+    media_action(mut s,mut sh,"media-director",0)
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=before ||
+        !proof_step(mut s,mut sh,"media-redo") || std.json.encode(s.media.cut.clips)!=std.json.encode(expected) ||
+        !proof_step(mut s,mut sh,"media-save") || !put_local(".runtime/skyline-group-cut",s.media.saved) {return false}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || std.json.encode(s.media.cut.clips)!=std.json.encode(expected) ||
+        !proof_step(mut s,mut sh,"media-export") || !put_local(".runtime/skyline-group-movie",s.media.saved) {return false}
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=before ||
+        !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=original {return false}
+    std.sys.Stdio.eprintln("Group slip matched · manual, reviewed Director, undo, redo, reopen and export. f36 $digest")
+    true
+}

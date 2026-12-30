@@ -1,0 +1,63 @@
+/// Alpha artwork above the moving monitor. Build studio.premiere_art.main
+/// from the studio directory and run it at the root of the installation.
+namespace studio.premiere_art
+
+priv fn brush(kind:u64) -> image.Image {
+    let p=Vec.filled<u8>(512*512*4,0u8)
+    for y in 0..512u64 {
+        for x in 0..512u64 {
+            let a=x.to_f32()/511.0
+            let b=y.to_f32()/511.0
+            let xx=(a-0.50).abs()
+            let yy=(b-0.50).abs()
+            let r=std.f32.sqrt(xx*xx+yy*yy)
+            let alpha=0.0f32
+            let white=0.0f32
+            if kind==0 {
+                // Vertical transport hairline with a triangular head.
+                alpha=0.51*std.f32.exp(-13.0*xx)+0.36*std.f32.exp(-64.0*xx)
+                if xx<0.019 || (b<0.058 && xx<0.20-b*2.9) {alpha=1.0}
+                white=if xx<0.007 && b>0.02 {0.55} else {0.0}
+            } else if kind==1 {
+                alpha=std.f32.exp(-16.0*r)+std.f32.exp(-6.0*r)*0.52
+                // Ease to transparent within the inscribed circle so the
+                // halo disappears before it reaches any edge of the map.
+                let edge=std.num.min(1.0f32,std.num.max(0.0f32,(0.48-r)/0.30))
+                alpha*=edge*edge*(3.0-2.0*edge)
+                if r<0.105 {alpha=1.0}
+                white=std.f32.exp(-24.0*r)
+                if r<0.052 {white=1.0}
+            } else if kind==2 {
+                // Eased optical wipe through a material or lighting variant.
+                alpha=0.62*std.f32.exp(-10.0*xx)+0.38*std.f32.exp(-52.0*xx)
+                white=0.72+0.28*std.f32.exp(-45.0*xx)
+                if xx<0.009 {alpha=1.0}
+            } else {
+                // Diagonal automation segment, including the glow beneath it.
+                let dist=((1.0-a)-b).abs()
+                alpha=0.45*std.f32.exp(-48.0*dist)
+                if dist<0.009 {alpha=1.0}
+                if dist<0.004 {white=0.70}
+                if a<0.01 || a>0.99 {alpha=0.0}
+            }
+            let i=(512*y+x)*4
+            p[i]=255u8
+            p[i+1]=(46.0+198.0*white).to_u8()
+            p[i+2]=(27.0+195.0*white).to_u8()
+            p[i+3]=(255.0*std.num.min(1.0f32,alpha)).to_u8()
+        }
+    }
+    image.Image {w:512,h:512,pixels:move p}
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let dir="assets/film/premiere"
+        std.sys.Fs.make_dir_all(dir) ?? return 1
+        for i in 0..4u64 {
+            let png=image.png_encode(brush(i)) ?? return 2
+            std.sys.Fs.write_atomic("$dir/ink$i.png",png) ?? return 3
+        }
+        0
+    }
+}

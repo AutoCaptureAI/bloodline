@@ -1,0 +1,102 @@
+namespace mediakit
+
+test "source logging survives relink, saved history, timeline edits and full delivery" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_LOG_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("logging-media.")
+        assert (std.path.parent(root) ?? "")==std.path.join(std.sys.Env.var("BL_PRIVATE") ?? "","tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        assert std.sys.Fs.lstat("Reference.mov")?.kind==.File
+        for path in [".runtime","exports","relocated"] {assert !std.sys.Fs.exists(path)?}
+        std.sys.Fs.make_dir_all(".runtime/media-921")?
+        std.sys.Fs.make_dir_all("exports/A")?
+        std.sys.Fs.make_dir_all("exports/B")?
+        std.sys.Fs.create_dir("relocated")?
+        let rt=runtime(921)?
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("Reference.mov",2_000_000)?
+        for file in ["exports/A/Clock.mov","exports/B/B-roll.mov","relocated/Clock.mov","relocated/B-roll.mov"] {
+            let _=std.sys.Fs.copy_file("Reference.mov",file)?
+        }
+        let body=r#"{"version":1,"size":[256,144],"rate":"24/1",
+            "media":{"src1":"A/Clock.mov","second":"B/B-roll.mov"},
+            "clips":[{"id":"end","src":"src1","track":0,"at":48,"in":48,"duration":24},
+                     {"id":"start","src":"src1","track":0,"at":0,"in":0,"duration":24},
+                     {"id":"other","src":"second","track":0,"at":24,"in":24,"duration":24}],
+            "events":{"src1":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,
+            "tags":[],"meta":{"future":"preserve me","extra":173}}]}}"#
+        std.sys.Fs.write_atomic("exports/log.json",body)?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("exports/log.json")?)?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        assert cut.current.info.source_ids==["src1","second","src1"] && cut.current.info.logs[0].stars== -1
+        let initial=cut.current.hash.clone()
+        let base=Job {op:"source-log",clip_id:"start",frame:4}
+        let steps=[
+            Job {value:1,..base.clone()},Job {value:7,..base.clone()},Job {value:9,..base.clone()},
+            Job {value:11,log_text:"01A",..base.clone()},Job {value:12,log_text:"Tight",..base.clone()},
+            Job {value:13,log_text:"007",..base.clone()},Job {value:14,log_text:"B2",..base.clone()},
+            Job {value:15,log_text:"Cam A",..base.clone()},Job {value:16,log_text:"Été",..base.clone()},
+            Job {value:16,log_text:"Été",op:"source-log",frame:24,clip_id:"other"}
+        ]
+        for i in 0..steps.len() {
+            change(rt,mut cut,Job {seq:i+2,revision:i+1,..steps[i].clone()},false)?
+            assert cut.current.info.frames==72 && cut.current.info.undo
+        }
+        let logged=cut.current.hash.clone()
+        let logs=std.json.encode(cut.current.info.logs)
+        assert initial!=logged && cut.current.info.logs.len()==2
+        assert cut.current.info.logs[0].stars==0 && cut.current.info.logs[1].stars== -1
+        assert cut.current.info.logs[0].take=="007" && cut.current.info.logs[0].favorite && cut.current.info.logs[0].flag
+        std.sys.Stdio.eprintln("Two direct sources · duplicate uses · $logs")
+        let stale=Job {seq:12,revision:10,value:2,..base.clone()}
+        let old:Option<()>=try change(rt,mut cut,stale,false)
+        let wrong:Option<()>=try change(rt,mut cut,Job {revision:11,clip_id:"other",..stale.clone()},false)
+        let same:Option<()>=try change(rt,mut cut,Job {revision:11,value:1,..stale.clone()},false)
+        assert old.is_none() && wrong.is_none() && same.is_none()
+        assert cut.current.rev==11 && cut.current.hash==logged && cut.past.len()==10
+        let save=export_cut(rt,cut,Job {seq:13,op:"save",revision:11,frame:4},false)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(save)?)?
+        let reopened=Cut {}
+        change(rt,mut reopened,Job {seq:14,op:"open"},false)?
+        assert reopened.current.hash==logged && reopened.current.info.frame==4 && reopened.past.len()==10
+        change(rt,mut reopened,Job {seq:15,op:"undo",revision:14,frame:4},false)?
+        assert reopened.current.info.logs.len()==1
+        change(rt,mut reopened,Job {seq:16,op:"redo",revision:15,frame:4},false)?
+        assert reopened.current.hash==logged && std.json.encode(reopened.current.info.logs)==logs
+        std.sys.Stdio.eprintln("Stale jobs and no-op rejected. Reopened $save with ten edits. Undo and redo restored hash $logged.")
+        change(rt,mut reopened,Job {seq:17,op:"roll",revision:16,frame:4,clip_id:"start",delta:1,rate:24,scale:1},false)?
+        change(rt,mut reopened,Job {seq:18,op:"trim-out",revision:17,frame:70,clip_id:"end"},false)?
+        change(rt,mut reopened,Job {seq:19,op:"split",revision:18,frame:10,clip_id:"start"},false)?
+        change(rt,mut reopened,Job {seq:20,op:"relink",revision:19,path:std.sys.Fs.resolve("relocated")?},false)?
+        assert reopened.current.info.frames==71 && reopened.current.info.clips.len()==4
+        assert reopened.current.info.source_ids==["src1","src1","second","src1"]
+        assert std.json.encode(reopened.current.info.logs)==logs
+        let current=portable_read(project(rt,20))?
+        let meta=std.json.Cursor.new(current).field("events")?.field("src1")?.index(0)?.field("meta")?
+        assert meta.field("future")?.as_str()?=="preserve me" && meta.field("extra")?.as_u64()?==173
+        assert current.contains("relocated/Clock.mov") && portable_read("exports/log.json")?==body
+        let output=export_cut(rt,reopened,Job {seq:21,op:"export",revision:20},false)?
+        std.sys.Stdio.eprintln("Roll, trim, split, relink preserved both logs and unknown scalar metadata · $output")
+        let package=collect_cut(rt,reopened,Job {seq:22,op:"collect",revision:20})?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(package)?)?
+        let collected=Cut {}
+        change(rt,mut collected,Job {seq:23,op:"open"},false)?
+        assert std.json.encode(collected.current.info.logs)==logs
+        let table=export_cut(rt,collected,Job {seq:24,op:"metadata",revision:23},false)?
+        let csv=portable_read(table)?
+        assert csv.contains("stars,favorite,flag,scene,shot,take,reel,camera,keywords_json\r\n")
+        assert csv.contains(",0,true,true,\"01A\",\"Tight\",\"007\",\"B2\",\"Cam A\",\"[\"\"Été\"\"]\"\r\n")
+        assert !csv.contains("preserve me") && !csv.contains("relocated/") && csv==metadata_csv(collected.current)?
+        std.sys.Stdio.eprintln("Verified extended metadata CSV after collection · $table")
+        for file in ["exports/A/Clock.mov","exports/B/B-roll.mov","relocated/Clock.mov","relocated/B-roll.mov"] {
+            let after=std.sys.Fs.read_regular_bounded_nofollow(file,2_000_000)?
+            assert after.view_of()==bytes.view_of()
+        }
+        std.sys.Stdio.eprintln("Verified collection reopened with both logs. All four source files unchanged.")
+    }
+}

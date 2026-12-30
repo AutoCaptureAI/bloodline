@@ -1,0 +1,103 @@
+namespace mediakit
+
+priv fn review_fixture() -> Version {
+    let path="/Volumes/Media/file.mp4"
+    let clip=MediaClip {path:path.clone(),video:true,audio:true,frames:24}
+    let i=MediaCut {width:1920,height:1080,rate:24,frames:24,audio:true,path,codec:"h264",clips:[move clip]}
+    Version {rev:1,sources:["src1"],info:move i,hash:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+}
+
+test "review cache: eligible single local source and exclusion of indirect or layered pictures" {
+    let v=review_fixture()
+    assert review_shape(v)
+    v.info.clips[0].layer=1
+    assert !review_shape(v)
+    v.info.clips[0].layer=0
+    v.info.clips[0].nested=true
+    assert !review_shape(v)
+    v.info.clips[0].nested=false
+    v.info.clips[0].path="/other.mp4"
+    assert !review_shape(v)
+    v=review_fixture()
+    v.info.banked=true
+    assert !review_shape(v)
+    v=review_fixture()
+    v.sources.push("another")
+    assert !review_shape(v)
+    v=review_fixture()
+    v.info.codec="hevc"
+    assert !review_shape(v)
+}
+
+test "review cache: reject replay, empty and oversized movie, wrong profile and stale header" {
+    let r=ReviewRecord {seq:15,sha:review_fixture().hash,bytes:REVIEW_MOVIE_CAP,header:"review-v1/valid"}
+    assert review_matches(r,"review-v1/valid",16)
+    assert !review_matches(r,"review-v1/new",16)
+    assert !review_matches(r,"review-v2/valid",16)
+    assert !review_matches(r,"review-v1/valid",15)
+    assert !review_matches(r,"review-v1/valid",14)
+    r.bytes=0
+    assert !review_matches(r,"review-v1/valid",16)
+    r.bytes=REVIEW_MOVIE_CAP+1
+    assert !review_matches(r,"review-v1/valid",16)
+    r.bytes=20
+    r.sha=""
+    assert !review_matches(r,"review-v1/valid",16)
+}
+
+test "review cache: revision, media, dimensions, clock and audio all invalidate" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.write_atomic("media","abc")?
+        let s=std.sys.Fs.lstat("media")?
+        let v=review_fixture()
+        let original=review_header(v,"first",s)
+        assert review_header(v,"second",s)!=original
+        v.hash="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        assert review_header(v,"first",s)!=original
+        v=review_fixture()
+        v.info.width=960
+        assert review_header(v,"first",s)!=original
+        v=review_fixture()
+        v.info.audio=false
+        assert review_header(v,"first",s)!=original
+        v=review_fixture()
+        v.info.scale=1001
+        assert review_header(v,"first",s)!=original
+    }
+}
+
+test "review cache: only exact gain fields on the approved cut shape can preserve a picture" {
+    let boundaries:[u64;34]=[0,78,186,252,336,408,474,516,653,696,743,792,876,960,1032,1188,1248,
+        1380,1464,1547,1641,1679,1709,1742,1781,1810,1836,1865,1903,1952,1993,2043,2178,2256]
+    let path="/Volumes/Media/file.mp4"
+    let project="{\"version\":1,\"size\":[1920,1080],\"rate\":\"24\",\"media\":{\"src1\":\"$path\"},\"clips\":["
+    for i in 0..33u64 {
+        if i>0 {project.push(",")}
+        let start=boundaries[i]
+        let dur=boundaries[i+1]-start
+        project.push("{\"id\":\"cut$i\",\"at\":$start,\"duration\":$dur,\"in\":$start,\"track\":0,\"src\":\"src1\"}")
+    }
+    project.push("]}")
+    let first=review_sound(project,path)?
+    assert !first.picture.is_empty()
+    let gain=project.replace("\"cut1\"","\"cut1\",\"gain_db\":-6.020599913279624,\"audio\":true")
+    let changed=review_sound(gain,path)?
+    assert first.picture==changed.picture && first.json!=changed.json
+    for variant in [project.replace("\"in\":78,","\"in\":77,"),
+                    project.replace("\"cut1\"","\"cut1\",\"gain_db\":30"),
+                    project.replace("\"cut1\"","\"cut1\",\"track\":1"),
+                    project.replace("\"cut1\"","\"cut1\",\"opacity\":0.4"),
+                    project.replace("\"cut1\"","\"cut1\",\"audio\":false"),
+                    project.replace("\"cut1\"","\"cut1\",\"video\":true"),
+                    project.replace("1920,1080","960,540"),project.replace("\"24\"","\"24000/1001\"")] {
+        let checked=review_sound(variant,path) ?? ReviewSound {}
+        assert checked.picture.is_empty()
+    }
+    let renamed=review_sound(project.replace("\"cut1\"","\"renamed\""),path)?
+    assert first.picture!=renamed.picture
+}
+
+test "review cache: epoch values are canonical unsigned integer tokens" {
+    assert number("101")==101
+    for text in ["0","-1","1\n"," 8","8 ","0008","7abc","18446744073709551616",""] {assert number(text)==0}
+}

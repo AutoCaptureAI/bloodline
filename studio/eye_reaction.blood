@@ -1,0 +1,36 @@
+namespace studio.eye_reaction
+
+@derive(std.Json)
+pub struct Cue {
+    frame:u64, x:f64, z:f64, power:f64, cam:f64, depth:f64,
+    target:f64, gaze:f64, lift:f64, blink:f64, turn:f64, tilt:f64,
+}
+
+priv fn ease(t:f64,a:f64,b:f64)->f64 {
+    let u=std.num.clamp((t-a)/(b-a),0.0,1.0)
+    u*u*(3.0-2.0*u)
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host} {
+        let cues:Vec<Cue>=[]
+        for i in 0u64..36u64 {
+            let t=i.to_f64()
+            let glide=ease(t,-4.0,41.0)
+            let light=ease(t,1.0,23.0)
+            let saccade=ease(t,6.0,9.0)
+            let track=ease(t,8.0,20.0)
+            let settle=ease(t,20.0,31.0)
+            let dip=ease(t,10.0,17.0)-ease(t,18.0,29.0)
+            let lid=ease(t,11.5,15.5)-ease(t,17.0,24.0)
+            cues.push(Cue {frame:i,x:-0.16+0.54*light,z:0.735-0.17*light,
+                power:0.48+0.74*ease(t,1.0,10.0)-0.66*ease(t,12.0,24.0),
+                cam:0.16-0.026*glide,depth:-1.43+0.06*glide,target:0.04+0.013*glide,
+                gaze:-0.32+0.86*saccade-0.27*track+0.035*settle,lift:0.08-0.22*light,
+                turn:-0.075+0.29*track-0.033*settle,tilt:0.026-0.048*dip+0.02*settle,
+                blink:0.055+0.945*lid-0.045*ease(t,24.0,27.0)+0.03*ease(t,27.0,34.0)})
+        }
+        std.sys.Stdio.eprintln(std.json.encode(cues))
+        0
+    }
+}

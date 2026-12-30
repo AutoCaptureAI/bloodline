@@ -1,0 +1,212 @@
+namespace studio
+
+priv const REVIEW_FIXTURE:str="1920x1080 60 0,89,90,239 | Deliberate highlights | glow"
+priv const REVIEW_REPLY:str=r#"{"take":5,"frame":90,"observation":"Top rim.","reason":"Try less light.","control":"glow","value":"1.2"}"#
+
+test "local review binds four distinct frame numbers to delivery and unlocks nothing by default" {
+    let .Some(req)=review_request_line(REVIEW_FIXTURE) else {assert false;return}
+    assert req.packet.fps==60 && req.packet.frames==[0,89,90,239] && req.allow==["glow"]
+    let .Some(locked)=review_request_line("1080x1920 24 4,5,6,7 | Seam") else {assert false;return}
+    assert locked.allow.is_empty() && locked.packet.width==1080 && review_numbers(locked.packet)=="4,5,6,7"
+    for invalid in ["","1080x1920 24 1,2,3,4","1080x1920 24 1,2,3,4 | | sweep",
+        "7680x7680 60 1,2,3,4 | Over budget","1920x1080 24 1,2,3,4 | x | glow,glow",
+        "1920x1080 24 1,2,3,4 | x | x | y","1920x1080 24 1,2,3,4 | x | --file",
+        "1920x1080 24 1,2,3,4 | x\nmore","1920x1080 24 1,2,3,4 | x | a=1"] {
+        assert review_request_line(invalid).is_none()
+    }
+    for frames in ["0,1,2","0,2,2,3","0,3,2,4","0,1,2,3,4","1,2,3,04","1,2,3,4294967296","0,1,-1,4"] {
+        assert review_request_line("1920x1080 60 $frames | Fine").is_none()
+    }
+}
+
+test "original parameters survive partial, unknown and reordered overrides" {
+    let .Some(page)=review_settings(FIRST_LIGHT_PARAMS,["sweep=7","glow=2"]) else {assert false;return}
+    assert native_values(page)==["sweep=7","glow=2"]
+    let cases:Vec<Vec<str>>=[["glow=2","sweep=7"],["sweep=7","sweep=8"],["sweep=7","glow=4.1"],["path=hi"]]
+    for edits in cases {
+        assert review_settings(FIRST_LIGHT_PARAMS,edits).is_none()
+    }
+    assert review_controls(page,["path"]).is_none()
+    let p=ReviewPacket {take:5,frames:[0,89,90,239],controls:review_controls(page,["glow"]) ?? []}
+    let note=std.json.decode<ReviewNote>(REVIEW_REPLY)?
+    assert review_candidate(page,p,note)==.Some(["sweep=7","glow=1.2"])
+    assert review_candidate(page,p,ReviewNote {control:"sweep",..note.clone()}).is_none()
+    assert review_candidate(page,p,ReviewNote {frame:11,..note.clone()}).is_none()
+    assert review_candidate(page,p,ReviewNote {value:"2.0",..note.clone()}).is_none()
+    assert review_candidate(page,p,ReviewNote {value:"NaN",..note.clone()}).is_none()
+    assert review_candidate(page,p,ReviewNote {value:"-1",..note.clone()}).is_none()
+    page.items[1].value="3"
+    assert review_candidate(page,p,note).is_none()
+}
+
+priv fn review_fixture_studio() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    let s=Studio {project:initial(),show_native:true}
+    std.sys.Fs.make_dir_all(".runtime")?
+    std.sys.Fs.make_dir_all("native/FirstLight")?
+    std.sys.Fs.write_atomic("native/FirstLight/film.blood","example")?
+    std.sys.Fs.write_atomic("native/FirstLight/film","test binary")?
+    native_refresh(mut s)
+    s.native.built=true
+    s.native.trusted_source=s.native.source.clone()
+    s.native.trusted_binary=.Some(std.sys.Fs.lstat("native/FirstLight/film")?)
+    s.native.request_slug="FirstLight"
+    s.native.review_mode=s.trace_mode.clone()
+    s.native.review_next=review_request_line(REVIEW_FIXTURE) ?? ReviewRequest {}
+    s.native.job=TaskInfo {id:5,kind:"reviewA",preview_inputs:"[]"}
+    for id in [5u64,6u64] {
+        let dir=review_folder(id)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/sheet.png","This is a fixture that tests byte identity only. $id")?
+        std.sys.Fs.write_atomic("$dir/params.json",FIRST_LIGHT_PARAMS)?
+    }
+    s
+}
+
+test "compare and explicit selection invalidate publication rights, restore prior controls" {
+    provide {std.sys.MemFs} {
+        let s=review_fixture_studio()?
+        s.native.clean=true
+        s.native.movie="exports/original.mp4"
+        assert review_finish(mut s,"OK CLEAN · 240 frames")
+        assert s.native.review.id==5 && s.native.clean && s.native.review.packet.controls.len()==1
+        assert !review_response(mut s,REVIEW_REPLY.replace("glow","sweep"))
+        assert !review_response(mut s,REVIEW_REPLY.replace("90","10"))
+        assert review_response(mut s,REVIEW_REPLY)
+        assert native_values(s.native.params).is_empty() && s.native.movie=="exports/original.mp4"
+        assert !review_choose(mut s,false)
+        s.native.review_next.packet=s.native.review.packet.clone()
+        s.native.job=TaskInfo {id:6,kind:"reviewB",preview_inputs:"[]"}
+        assert review_finish(mut s,"OK CLEAN · 240 frames")
+        assert s.native.review.trial==6 && s.native.review.show_b && !s.native.review.applied
+        assert s.native.clean && s.native.movie=="exports/original.mp4"
+        s.native.review.show_b=false
+        assert !review_choose(mut s,false)
+        s.native.review.show_b=true
+        s.native.review.scan_b.failed=true
+        assert !review_choose(mut s,false)
+        s.native.review.scan_b.failed=false
+        assert review_choose(mut s,false) && native_values(s.native.params)==["glow=1.2"]
+        assert !s.native.clean && s.native.movie=="" && !review_choose(mut s,false)
+        std.sys.Fs.remove("exports/6-review/sheet.png")?
+        assert review_choose(mut s,true) && native_values(s.native.params).is_empty()
+        assert !s.native.review.applied && !s.native.clean
+        assert native_set(mut s.native,0,"28") && s.native.review.id==0
+    }
+}
+
+test "reject stale program, stale values, missing frames and replaced bytes" {
+    provide {std.sys.MemFs} {
+        let s=review_fixture_studio()?
+        assert !review_finish(mut s,"OK CLEAN · 239 frames")
+        assert s.native.review.id==0
+        s.native.job=TaskInfo {id:5,kind:"reviewA",preview_inputs:"[]"}
+        assert review_finish(mut s,"OK CLEAN · 240 frames")
+        assert review_matches(s)
+        s.trace_mode="cpu"
+        assert !review_matches(s)
+        s.trace_mode="auto"
+        s.native.params.items[0].value="29"
+        assert !review_matches(s)
+        s.native.params.items[0].value="39.0"
+        assert review_matches(s)
+        std.sys.Fs.write_atomic("exports/5-review/sheet.png","changed bytes that no longer match the seen pixels")?
+        assert !review_response(mut s,REVIEW_REPLY)
+        std.sys.Fs.write_atomic("native/FirstLight/film.blood","replaced")?
+        assert !review_matches(s) && !trusted_film(s.native)
+        assert !review_ticket(0)
+        std.sys.Fs.write_atomic(".runtime/88.reply","OK previous")?
+        assert !review_ticket(88)
+    }
+}
+
+test "review never runs or sends untrusted source and ignores ordinary prompts" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=review_fixture_studio()?
+        assert !review_direct(mut s,"/bs render 1920x1080 60")
+        assert !review_direct(mut s,"please review the highlights")
+        assert review_direct(mut s,"/bs review $REVIEW_FIXTURE") && s.native.job.id==5
+        s.native.job=TaskInfo {}
+        s.native.built=false
+        assert review_direct(mut s,"/bs review $REVIEW_FIXTURE")
+        assert s.native.job.id==0 && std.sys.Fs.list(".runtime")?.is_empty()
+        assert !review_send(mut s)
+    }
+}
+
+test "review translates a selected 24 fps instant and protects both ends of a short shot" {
+    let page=NativeSettings {frames:96,frame:36}
+    assert review_nearby(page,true).unwrap_or(ReviewRequest {}).packet.frames==[89,90,91,92]
+    assert review_nearby(page,false).unwrap_or(ReviewRequest {}).packet.frames==[35,36,37,38]
+    page.frame=95
+    assert review_nearby(page,false).unwrap_or(ReviewRequest {}).packet.frames==[92,93,94,95]
+    assert review_nearby(page,true).unwrap_or(ReviewRequest {}).packet.frames==[234,235,236,237]
+    page.frame=0
+    assert review_nearby(page,true).unwrap_or(ReviewRequest {}).packet.frames==[0,1,2,3]
+    page.frames=3
+    assert review_nearby(page,false).is_none()
+}
+
+test "poses stay on the selected instant with evenly spaced samples inside the film" {
+    for n in 4..64u64 {
+        for i in 0..n {
+            let .Some(req)=review_poses(NativeSettings {frames:n,frame:i}) else {assert false;return}
+            let f=req.packet.frames
+            assert req.allow.is_empty() && req.packet.controls.is_empty()
+            assert f.len()==4 && f.contains(i*60/24) && f[3]<=(n-1)*60/24
+            assert f[0]<f[1] && f[1]<f[2] && f[2]<f[3]
+            assert f[1]-f[0]==f[2]-f[1] && f[1]-f[0]==f[3]-f[2] && f[3]-f[0]<=30
+        }
+    }
+    let .Some(q)=review_poses(NativeSettings {frames:96,frame:36}) else {assert false;return}
+    assert q.packet.frames==[70,80,90,100] && q.packet.fps==60 && q.packet.width==1920 && q.packet.height==1080
+    assert review_poses(NativeSettings {frames:3,frame:0}).is_none()
+    assert review_poses(NativeSettings {frames:96,frame:96}).is_none()
+    assert review_poses(NativeSettings {frames:4294967296,frame:4294967295}).is_none()
+}
+
+test "a black middle exposure needs visible neighbors and never changes the flash verdict" {
+    let packet=ReviewPacket {frames:[456,457,458,459],fps:60,width:2,height:1}
+    for mask in 0..16u64 {
+        let pixels:Vec<u8>=[]
+        for i in 0..4u64 {
+            let c=if (mask & (1u64<<i))!=0 {64u8} else {0u8}
+            for _ in 0..2 {pixels.push(c);pixels.push(c);pixels.push(c);pixels.push(255)}
+        }
+        let data=image.png_encode(image.Image {w:4,h:2,pixels})?
+        let scan=ReviewScan {label:"Original"}
+        assert review_blackout(packet,data.view_of(),mut scan)
+        assert scan.attention==(mask==9 || mask==11 || mask==13) && !scan.failed
+        if mask==9 {assert scan.label.contains("f457–458")}
+        if mask==11 {assert scan.label.contains("f458")}
+        if mask==13 {assert scan.label.contains("f457")}
+        if !scan.attention {assert scan.label=="Original"}
+        let sparse=ReviewPacket {frames:[0,1,2,4]}
+        let prior=ReviewScan {label:"Failed picture scan · 1 violation",failed:true,attention:true}
+        assert review_blackout(sparse,data.view_of(),mut prior) && prior.label=="Failed picture scan · 1 violation"
+        assert review_blackout(packet,data.view_of(),mut prior) && prior.failed && prior.attention
+        if mask==9 {assert prior.label.contains("Failed picture scan") && prior.label.contains("f457–458")}
+    }
+    let scan=ReviewScan {}
+    assert !review_blackout(packet,[],mut scan)
+}
+
+test "review reports warnings separately and refuses to infer a clean scan from missing or mismatched data" {
+    provide {std.sys.MemFs} {
+        let raw=r#"{"start_frame":89,"passed":false,"picture":{"width":1920,"height":1080,"fps":60,"frames":4,"passed":false,"flash_violations":1,"warning_count":3},"flicker":{"pairs":3,"triples":2,"total_pops":1}}"#
+        let p=ReviewPacket {width:1920,height:1080,fps:60,frames:[89,90,91,92]}
+        assert review_scan(p,"motion.json").is_none()
+        std.sys.Fs.write_atomic("motion.json",raw)?
+        let .Some(scan)=review_scan(p,"motion.json") else {assert false;return}
+        assert scan.failed && scan.attention && scan.label.contains("3 warnings")
+        p.fps=24
+        assert review_scan(p,"motion.json").is_none()
+        p.frames=[0,1,2,8]
+        let .Some(sparse)=review_scan(p,"motion.json") else {assert false;return}
+        assert sparse.label.contains("333 ms") && sparse.label.contains("skipped")
+        p.fps=0
+        assert review_scan(p,"motion.json").is_none()
+        p.fps=60
+        p.frames=[0,1,1,8]
+        assert review_scan(p,"motion.json").is_none()
+    }
+}

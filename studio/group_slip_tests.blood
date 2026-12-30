@@ -1,0 +1,151 @@
+namespace studio
+
+priv fn grouped_fixture() -> Media {
+    Media {id:5,seq:25,frames:40,frame:18,layers:[4],sync_layer:4,
+        cut:MediaCut {frames:40,revision:10,rate:30000,scale:1001,undo:true,redo:true,
+        starts:[0,8,15,24,35],clips:[
+            MediaClip {id:"A",video:true,at:0,frames:8,offset:2,source_frames:11}
+            MediaClip {id:"B",video:true,at:8,frames:7,offset:12,source_frames:23}
+            MediaClip {id:"C",video:true,at:15,frames:9,offset:30,source_frames:51}
+            MediaClip {id:"D",video:true,at:24,frames:11,offset:5,source_frames:23}
+            MediaClip {id:"E",video:true,at:35,frames:5,offset:2,source_frames:8}
+            MediaClip {id:"sound-B",audio:true,layer:4,at:8,frames:7,offset:3,source_frames:17}
+            MediaClip {id:"sound_C",audio:true,layer:4,at:15,frames:9,offset:17,source_frames:34}
+            MediaClip {id:"mic3",audio:true,layer:4,at:24,frames:11,offset:11,source_frames:24}
+        ]}}
+}
+
+test "group slip intersects every selected handle and shifts only selected neighbor source frames" {
+    let v=grouped_fixture()
+    let ids:Vec<str>=["B","C","D"]
+    let saved=std.json.encode(v.cut)
+    for link in [0u64,4] {
+        v.sync_layer=link
+        let earlier=if link==4 {3u64} else {5u64}
+        let later=if link==4 {2u64} else {4u64}
+        for n in 0..21u64 {
+            let d=n.to_i64()-10
+            let allowed=d>= -earlier.to_i64() && d<=later.to_i64()
+            let shift=if allowed {d} else {0i64}
+            for i in 1..4u64 {
+                let c=v.cut.clips[i]
+                for frame in [c.at,c.at+c.frames-1] {
+                    let r=group_slip(v,CutProposal {op:"slip",frame,value:d},ids)
+                    assert r.earlier==earlier && r.later==later && r.linked==(link!=0)
+                    assert r.error.is_empty()==allowed
+                    if !allowed {
+                        if link==4 {assert r.error.contains("Linked audio") && r.error.contains(if d<0 {"f8"} else {"f24"})}
+                        else {assert r.error.contains("Picture") && r.error.contains(if d<0 {"f24"} else {"f8"})}
+                    }
+                    assert r.in_frame==(c.offset.to_i64()+shift).to_u64()
+                    assert r.out_frame==r.in_frame+c.frames-1
+                    if link!=0 {
+                        assert r.sound_in==(v.cut.clips[i+4].offset.to_i64()+shift).to_u64()
+                        assert r.sound_out==r.sound_in+c.frames-1
+                    }
+                    if i==1 {assert r.before==.Some(9) && r.after==.Some((30+shift).to_u64())}
+                    if i==2 {assert r.before==.Some((18+shift).to_u64()) && r.after==.Some((5+shift).to_u64())}
+                    if i==3 {assert r.before==.Some((38+shift).to_u64()) && r.after==.Some(2)}
+                }
+            }
+        }
+    }
+    assert std.json.encode(v.cut)==saved && v.frame==18 && v.seq==25 && v.queued.is_none()
+}
+
+test "selection must be ordered, touching, unique, current and include the proposed cursor" {
+    let v=grouped_fixture()
+    let p=CutProposal {op:"slip",frame:18,value:-1}
+    let ids:Vec<str>=["B","C","D"]
+    let choices:Vec<Vec<str>>=[[],["C"],["D","C"],["C","C"],["B","D"],["sound-B","C"],
+        ["C",""],["B","C","/private/forged.mov"],["missing","C"],["D","E"]]
+    for bad in choices {
+        let e=group_slip(v,p,bad).error
+        assert e!="" && !e.contains("/private") && !e.contains("forged")
+    }
+    assert group_slip(v,p,["B","C"]).error==""
+    assert group_slip(v,CutProposal {op:"roll",frame:18,value:1},ids).error!=""
+    assert group_slip(v,CutProposal {op:"slip",layer:4,frame:18},ids).error!=""
+    assert group_slip(v,CutProposal {op:"slip",frame:std.u64.MAX},ids).error!=""
+    for n in 0..17u64 {
+        let bad=grouped_fixture()
+        if n==0 {bad.cut.clips[1].frames=6}
+        if n==1 {bad.cut.clips[1].frames=std.u64.MAX}
+        if n==2 {bad.cut.clips[3].offset=std.u64.MAX}
+        if n==3 {bad.cut.clips[7].video=true}
+        if n==4 {bad.cut.clips[5].frames=6}
+        if n==5 {bad.cut.clips[7].id="C"}
+        if n==6 {bad.cut.clips[0].id="sound_C"}
+        if n==7 {bad.cut.clips[7].source_frames=0}
+        if n==8 {bad.cut.clips[1].video=false}
+        if n==9 {bad.cut.clips[7].at=std.u64.MAX}
+        if n==10 {bad.cut.clips[5].id="/private/forged.mov"}
+        if n==11 {bad.sync_layer=2;bad.layers.push(2)}
+        if n==12 {bad.layers.clear()}
+        if n==13 {bad.links_stale=true}
+        if n==14 {bad.cut.revision=0}
+        if n==15 {bad.cut.rate=0}
+        if n==16 {bad.cut.clips[5].audio=false}
+        let e=group_slip(bad,p,ids).error
+        assert e!="" && !e.contains("forged") && !e.contains("/private")
+    }
+    v.cut.clips[1].id="/private/forged.mov"
+    let e=group_slip(v,p,["/private/forged.mov","C"]).error
+    assert e!="" && !e.contains("forged") && !e.contains("/private")
+}
+
+test "sixty four one-frame clips inspect zero handles safely and reject oversize selections and deltas" {
+    let v=Media {id:8,frames:65,cut:MediaCut {revision:1,rate:24,frames:65}}
+    let ids:Vec<str>=[]
+    for i in 0..65u64 {
+        v.cut.clips.push(MediaClip {id:"clip$i",at:i,video:true,offset:50000,frames:1,source_frames:90000})
+        if i<64 {ids.push("clip$i")}
+    }
+    let p=CutProposal {op:"slip",frame:63}
+    for d in [-10000i64,10000] {
+        let r=group_slip(v,CutProposal {value:d,..p.clone()},ids)
+        assert r.error=="" && r.in_frame==(50000+d).to_u64() && r.out_frame==r.in_frame
+        assert r.before==.Some(r.in_frame) && r.after==.Some(50000)
+    }
+    for d in [std.i64.MIN,-10001,10001,std.i64.MAX] {
+        let r=group_slip(v,CutProposal {value:d,..p.clone()},ids)
+        assert r.error!="" && r.earlier==50000 && r.later==39999 && r.in_frame==50000
+    }
+    v.cut.clips[0].offset=0
+    v.cut.clips[1].source_frames=50001
+    let still=group_slip(v,p,ids)
+    assert still.error=="" && still.earlier==0 && still.later==0
+    assert group_slip(v,CutProposal {value:-1,..p.clone()},ids).error.contains("f0 ")
+    assert group_slip(v,CutProposal {value:1,..p.clone()},ids).error.contains("f1 ")
+    ids.push("clip64")
+    assert group_slip(v,p,ids).error!=""
+}
+
+test "a grouped proposal queues the exact previewed IDs, audio lane and revision or nothing" {
+    provide {std.sys.MemFs} {
+        for delta in [-4i64,-3,-1,0,1,2,3] {
+            let s=Studio {project:initial(),show_media:true,media:grouped_fixture()}
+            s.media.slip_ids=["B","C","D"]
+            s.media.busy=true
+            s.media.op="seek"
+            let p=CutProposal {op:"slip",frame:s.media.frame,value:delta}
+            let saved=std.json.encode(s.media.cut)
+            let preview=group_slip(s.media,p,s.media.slip_ids)
+            let issue=cut_apply(mut s,p)
+            assert s.media.frame==18 && std.json.encode(s.media.cut)==saved
+            if delta==0 {
+                assert preview.error=="" && issue!="" && s.media.queued.is_none()
+            } else if delta< -3 || delta>2 {
+                assert preview.error!="" && issue==preview.error && s.media.queued.is_none()
+            } else {
+                assert issue=="" && preview.error==""
+                let .Some(job)=s.media.queued else {assert false;return}
+                assert job.op=="slip" && job.frame==18 && job.clip_id=="C" && job.layer==0
+                assert job.value==4 && job.delta==delta && job.revision==10
+                assert job.slip_ids==s.media.slip_ids && job.slip_ids.len()==3
+                assert preview.in_frame==(30+job.delta).to_u64()
+                assert preview.sound_in==(17+job.delta).to_u64()
+            }
+        }
+    }
+}

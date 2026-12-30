@@ -1,0 +1,65 @@
+namespace mediakit
+
+// "in" and "duration" use the sequence clock, including for mixed-rate footage.
+// Changing clocks behind the editor's back would move both ends of the select.
+priv fn select_request(v:Version,j:Job) fails {std.sys.IoError} {
+    if j.revision==0 || j.revision!=v.rev || j.frame>=v.info.frames {
+        fail std.sys.io(.Invalid,"The sequence changed. Select the range again.")
+    }
+    if j.rate==0 || j.scale==0 || j.rate>1_000_000_000 || j.scale>1_000_000_000 ||
+        j.rate*v.info.scale!=v.info.rate*j.scale {
+        fail std.sys.io(.Invalid,"This select belongs to a different sequence rate")
+    }
+    if j.duration==0 || j.value>1_000_000_000 || j.duration>1_000_000_000-j.value ||
+        j.duration>1_000_000_000-v.info.frames || !local_media(j.path,false) ||
+        j.path.len()>4096 {
+        fail std.sys.io(.Invalid,"Choose an intact source range from a local movie")
+    }
+}
+
+priv fn select_ops(v:Version,j:Job,frames:u64,w:u64,h:u64) -> str fails {std.sys.IoError} {
+    if j.value>=frames || j.duration>frames-j.value {
+        fail std.sys.io(.Invalid,"The source no longer contains the complete select")
+    }
+    let n=j.seq
+    if n>1_000_000_000 {fail std.sys.io(.Invalid,"Invalid select request number")}
+    while occupied(v,n) {n+=1}
+    let area=placement(v.info.width,v.info.height,w,h,4)?
+    let ops="[{\"op\":\"media\",\"id\":\"movie$n\",\"path\":${std.json.encode(j.path)}},"
+    ops.push("{\"op\":\"add\",\"clip\":{\"id\":\"shot$n\",\"src\":\"movie$n\",\"track\":0,")
+    ops.push("\"at\":${v.info.frames},\"in\":${j.value},\"duration\":${j.duration},\"rect\":${std.json.encode(area)}}}]")
+    move ops
+}
+
+priv fn select_apply(rt:Runtime,v:Version,j:Job) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    select_request(v,j)?
+    let dims=dimensions(rt,j.path)?
+    let file=std.path.join(rt.dir,"select-${j.seq}.json")
+    let result=invoke(rt,["init",j.path.clone(),"--rate","${v.info.rate}/${v.info.scale}",
+        "--size","${v.info.width}x${v.info.height}","-o",file.clone()])?
+    std.sys.Fs.remove(file) ?? ()
+    let length=std.json.Cursor.new(result).field("frames")?.as_u64()?
+    select_ops(v,j,length,dims.0,dims.1)?
+}
+
+priv fn verify_select(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    if after.frames!=before.frames+j.duration || after.clips.len()!=before.clips.len()+1 ||
+        after.rate!=before.rate || after.scale!=before.scale || after.width!=before.width ||
+        after.height!=before.height {
+        fail std.sys.io(.Invalid,"Bloodshot returned unexpected select timing")
+    }
+    let .Some(c)=selected(after,0,before.frames) else {fail std.sys.io(.Invalid,"Appended range is missing")}
+    if c.offset!=j.value || c.frames!=j.duration || c.at!=before.frames || !c.video ||
+        !std.text.eq_fold(c.path,j.path) {
+        fail std.sys.io(.Invalid,"The appended picture differs from the selected range")
+    }
+    let i=0u64
+    for item in after.clips {
+        if item.at==before.frames && item.layer==0 {continue}
+        if i>=before.clips.len() || std.json.encode(before.clips[i])!=std.json.encode(item) {
+            fail std.sys.io(.Invalid,"Appending this range would change existing clips")
+        }
+        i+=1
+    }
+}

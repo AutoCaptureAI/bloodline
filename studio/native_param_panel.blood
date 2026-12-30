@@ -1,0 +1,99 @@
+namespace studio
+
+priv fn native_track(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,i:u64,t:f32,enabled:bool) {
+    let hot=enabled && hit(mut m,r,"native-slide",i,"Drag to adjust",7.0)
+    let active=hot || (m.drag=="native-slide" && m.arg==i)
+    let w=std.num.clamp(t,0.0,1.0)*r.w
+    let y=r.y+r.h*0.5
+    bar(mut sh,r.x,y-2.0,r.w,4.0,0x393B46,2.0)
+    if w>0.0 {bar(mut sh,r.x,y-2.0,w,4.0,if enabled {ACCENT} else {FAINT},2.0)}
+    let d:f32=if active {7.0} else {5.5}
+    bar(mut sh,r.x+w-d,y-d,d*2.0,d*2.0,if enabled {INK} else {SUB},d)
+}
+
+priv fn native_row(n:NativeView,mut sh:ui.Window,mut m:Mouse,i:u64,r:ui.Rect,run:bool) {
+    let p=n.params.items[i]
+    let edited=n.params.original[i]!=p.value
+    let x=r.x+15.0
+    let end=r.x+r.w-15.0
+    let y=r.y
+    let sx=x+5.0
+    let w=end-x
+    let editable=native_editable(p)
+    let mode=if !editable {"read only"} else if p.domain=="all" {p.kind.clone()} else {"${p.domain}  ·  ${p.kind}"}
+    fill(mut sh,r,if edited {0x221E22} else {0x191A20},7.0,if edited {0x513339} else {LINE})
+    txt(mut sh,lib_short(p.name,((w-176.0)/7.5).to_u64()),x,y+18.0,w-177.0,13.0,if edited {ACCENT} else {INK},2)
+    txt(mut sh,mode,end-177.0,y+18.0,177.0,11.5,SUB,1,2)
+    let help=if p.help!="" {p.help.clone()} else {"Default  ·  ${p.initial}"}
+    txt(mut sh,lib_short(help,(w/6.5).to_u64()),x,y+38.0,w,11.5,SOFT)
+    let value_width=if native_numeric(p) {125.0f32} else {w-109.0}
+    let value_box=rr(x,y+52.0,value_width,25.0)
+    let hot=run && hit(mut m,value_box,"native-value-copy",i,"Copy  ·  ${p.value}")
+    fill(mut sh,value_box,if hot {HOVER} else {0x111217},4.0)
+    let text=if native_numeric(p) {"${p.value} ${p.unit}"} else {p.value.clone()}
+    txt(mut sh,lib_short(text,((value_width-11.0)/7.1).to_u64()),x+7.0,y+64.5,value_width-11.0,11.5,if edited {GOLD} else {INK},4)
+    if native_slider_bounds(p) is .Some(bounds) {
+        let v=std.num.parse_f64(p.value) ?? bounds.0
+        let t=((v-bounds.0)/(bounds.1-bounds.0)).to_f32()
+        native_track(mut sh,mut m,rr(sx+136.0,y+52.0,w-214.0,25.0),i,t,run)
+    } else if run && editable && (p.kind=="choice" || p.kind=="bool") {
+        native_arrow(mut sh,mut m,end-90.0,y+64.0,"native-value-prev",i,0xE76B,"Previous option")
+        native_arrow(mut sh,mut m,end-63.0,y+64.0,"native-value-next",i,0xE76C,"Next option")
+    }
+    if run && editable {
+        native_arrow(mut sh,mut m,end-36.0,y+64.0,"native-value-paste",i,0xE77F,"Paste an exact value")
+        if edited {native_arrow(mut sh,mut m,end-9.0,y+64.0,"native-value-reset",i,0xE777,"Reset  ·  ${n.params.original[i]}")}
+    }
+    let hint=if native_numeric(p) {"${p.min}  —  ${p.max}  ${p.unit}"} else if p.kind=="color" {"#RRGGBB or #RRGGBBAA"}
+        else if p.kind=="vec3" {"x, y, z  ·  ${p.min} to ${p.max}"} else if p.kind=="choice" {"${p.choices.len()} options"}
+        else if p.kind=="text" {"Edit in film.blood"} else {"true / false"}
+    txt(mut sh,lib_short("Default  ${p.initial}",(w*0.42/6.1).to_u64()),x,y+94.0,w*0.42,11.0,SUB)
+    txt(mut sh,lib_short(hint,(w*0.56/6.1).to_u64()),x+w*0.44,y+94.0,w*0.56,11.0,SUB,1,2)
+}
+
+priv fn native_param_panel(n:NativeView,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let run=n.built && n.job.id==0 && !n.armed
+    let right=r.x+r.w
+    let x=r.x+14.0
+    let y=r.y
+    let w=r.w-28.0
+    if !n.params.loaded {
+        let cy=r.y+r.h*0.46
+        let label=if !n.built {"Review and build the source first"} else {"Film parameters"}
+        txt(mut sh,label,r.x,cy-36.0,r.w,15.0,INK,2,1)
+        txt(mut sh,"Loading runs the trusted film to read its controls.",r.x,cy-9.0,r.w,12.0,SOFT,1,1)
+        native_btn(mut sh,mut m,rr(r.x+r.w*0.5-84.0,cy+14.0,168.0,32.0),
+            if n.job.kind=="params" {"Loading…"} else {"Load parameters"},"native-params",run,run)
+        return
+    }
+    let count=n.params.items.len()
+    let edited=native_values(n.params).len()
+    let rows=std.num.max(1,((r.h-108.0)/118.0).to_u64())
+    let top=std.num.min(n.params.offset,count.saturating_sub(rows))
+    let end=std.num.min(top+rows,count)
+    let heading=if count==1 {"1 control"} else {"$count controls"}
+    txt(mut sh,"$heading   ·   $edited changed",x,y+23.0,w-115.0,12.5,INK,2)
+    native_btn(mut sh,mut m,rr(right-103.0,y+10.0,89.0,26.0),"Reset all","native-value-reset-all",run && edited>0)
+    if count==0 {txt(mut sh,"This film exposes no controls.",r.x,y+88.0,r.w,13.0,SOFT,1,1)}
+    for i in top..end {
+        native_row(n,mut sh,mut m,i,rr(x,y+46.0+(i-top).to_f32()*118.0,w,110.0),run)
+    }
+    let foot=y+r.h-56.0
+    bar(mut sh,x,foot,w,1.0,LINE)
+    let cy=foot+19.0
+    if n.params.frames>1 {
+        let selected=n.params.frame
+        let last=n.params.frames-1
+        txt(mut sh,"Still  ·  f$selected",x,cy,132.0,12.0,SOFT,2)
+        native_track(mut sh,mut m,rr(x+139.0,cy-12.0,w-220.0,24.0),NATIVE_FRAME,
+            selected.to_f32()/last.to_f32(),run)
+    } else {
+        txt(mut sh,"Verify to select a still frame.",x,cy,w-80.0,12.0,SOFT)
+    }
+    if rows<count {
+        native_arrow(mut sh,mut m,right-57.0,cy,"native-page-up",rows,0xE70E,"Previous controls")
+        native_arrow(mut sh,mut m,right-25.0,cy,"native-page-down",rows,0xE70D,"Next controls")
+    }
+    let range=if count>rows {"${top+1}–$end of $count   ·   "} else {""}
+    txt(mut sh,"${range}Session only   ·   Select a value to copy it.",x,foot+42.0,w,11.0,SUB)
+}

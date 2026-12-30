@@ -1,0 +1,58 @@
+namespace mediakit
+
+test "Clean refs protects files and cameras, refuses stale or missing media, supports undo redo and export" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_UNUSED_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("unused-media.")
+        assert (std.path.parent(root) ?? "")==std.path.join(std.sys.Env.var("BL_PRIVATE") ?? "","tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        for path in ["Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(path)?.kind==.File}
+        for path in [".runtime","exports","fixture"] {assert !std.sys.Fs.exists(path)?}
+        std.sys.Fs.create_dir("fixture")?
+        let _=std.sys.Fs.copy_file("Reference.mov","fixture/Reference.mov")?
+        let _=std.sys.Fs.copy_file("Cues.wav","fixture/Cues.wav")?
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir(".runtime/media-819")?
+        std.sys.Fs.create_dir("exports")?
+        let rt=runtime(819)?
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("fixture/Reference.mov",2_000_000)?
+        let wav=std.sys.Fs.read_regular_bounded_nofollow("fixture/Cues.wav",2_000_000)?
+        let body=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","extra":"Reference.mov","unused":"Cues.wav","camref_1_0":"Reference.mov","bl_picture_2_3":"Reference.mov"},"clips":[{"id":"first","src":"src1","track":0,"at":0,"in":0,"duration":72}]}"#
+        std.sys.Fs.write_atomic("fixture/unused.json",body)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"source"),std.sys.Fs.resolve("fixture/unused.json")?)?
+        let cut=Cut{}
+        change(rt,mut cut,Job{seq:1,op:"open"},false)?
+        let initial=cut.current.hash.clone()
+        assert cut.current.info.unused==2 && unused_count(cut.current)==2
+        let bad=cut.current.clone()
+        bad.hash="changed"
+        let stale:Option<u64>=try prune_sources(rt,bad,project(rt,10))
+        assert stale.is_none() && !std.sys.Fs.exists(project(rt,10))?
+        std.sys.Fs.rename("fixture/Cues.wav","fixture/hidden.wav")?
+        let absent:Option<u64>=try prune_sources(rt,cut.current,project(rt,11))
+        assert absent.is_none() && !std.sys.Fs.exists(project(rt,11))?
+        std.sys.Fs.rename("fixture/hidden.wav","fixture/Cues.wav")?
+        change(rt,mut cut,Job{seq:2,op:"prune",revision:1},false)?
+        let saved=cut.current.hash.clone()
+        assert saved!=initial && cut.current.info.unused==0 && unused_count(cut.current)==0
+        assert cut.current.info.frames==72 && cut.current.info.clips.len()==1
+        assert cut.current.sources.len()==3 && cut.current.sources.contains("src1")
+        assert cut.current.sources.contains("camref_1_0") && cut.current.sources.contains("bl_picture_2_3")
+        let refused:Option<()>=try change(rt,mut cut,Job{seq:3,op:"prune",revision:2},false)
+        assert refused.is_none() && cut.current.rev==2
+        change(rt,mut cut,Job{seq:4,op:"undo",revision:2},false)?
+        assert initial==cut.current.hash && unused_count(cut.current)==2
+        change(rt,mut cut,Job{seq:5,op:"redo",revision:4},false)?
+        assert saved==cut.current.hash && unused_count(cut.current)==0
+        let result=export_cut(rt,cut,Job{seq:7,op:"export",revision:5},false)?
+        assert std.sys.Fs.lstat(result)?.len>0
+        assert portable_read("fixture/unused.json")?==body
+        let mov_after=std.sys.Fs.read_regular_bounded_nofollow("fixture/Reference.mov",2_000_000)?
+        let wav_after=std.sys.Fs.read_regular_bounded_nofollow("fixture/Cues.wav",2_000_000)?
+        assert bytes.view_of()==mov_after.view_of() && wav.view_of()==wav_after.view_of()
+    }
+}

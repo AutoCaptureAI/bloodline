@@ -1,0 +1,156 @@
+namespace studio
+
+// Keep the real 640x360 byte stride, worker sequence and stamp checks.
+// The high and low digits identify frames 256 and 512 unambiguously.
+priv fn burst_test_reply(mut s:Studio,n:u64) needs {std.sys.Fs} {
+    s.shared.sample_at=now_ms()+700
+    s.media.seq+=1
+    s.media.frame=n
+    s.shared.footage.request=s.media.seq
+    s.shared.footage.requested_frame=n
+    s.media.monitor.pixels[0]=(n/256).to_u8()
+    s.media.monitor.pixels[1]=(n%256).to_u8()
+    remember_footage(mut s,n)
+}
+
+priv fn burst_test_order(cache:FootageCache,first:u64,count:u64) -> bool {
+    if cache.items.len()!=count || cache.bytes!=count*921600 {return false}
+    for i in 0..count {
+        let pic=cache.items[i]
+        if pic.at!=first+i || pic.rgba.len()!=921600 ||
+            pic.rgba[0].to_u64()*256+pic.rgba[1].to_u64()!=pic.at {return false}
+    }
+    true
+}
+
+test "Maximum burst retains 512 exact replies, evicts two and returns to the smaller tier" {
+    provide {std.sys.MemFs} {
+        let s=maximum_fixture()?
+        s.shared.load.power_known=true
+        s.shared.load.battery=false
+        s.media.frames=514
+        s.media.cut.frames=514
+        s.media.cut.clips[0].frames=514
+        for n in 0..514u64 {
+            burst_test_reply(mut s,n)
+            assert s.shared.footage.request==0
+            assert s.shared.footage.items.len()==std.num.min(n+1,512u64)
+            assert s.shared.footage.bytes<=512*SHARED_MIB
+        }
+        assert burst_test_order(s.shared.footage,2,512)
+        let t=now_ms()
+        s.shared.sample_at=t+700
+        s.shared.load.ram_mib=3584
+        footage_maintenance(mut s.shared,t)
+        assert burst_test_order(s.shared.footage,2,512)
+        s.shared.load.ram_mib=3583
+        footage_maintenance(mut s.shared,t)
+        assert burst_test_order(s.shared.footage,258,256)
+        s.shared.load.ram_mib=4095
+        assert footage_slots(s.shared,921600,t)==256
+        s.shared.load.ram_mib=4096
+        assert footage_slots(s.shared,921600,t)==512
+        // A higher allowance cannot resurrect evicted frames.
+        assert burst_test_order(s.shared.footage,258,256)
+        let quota=shared_limits("Maximum",640).cache_mib*SHARED_MIB
+        s.shared.bytes=quota-41*921600+1
+        footage_maintenance(mut s.shared,t)
+        assert burst_test_order(s.shared.footage,474,40)
+        assert s.shared.bytes+s.shared.footage.bytes<=quota
+        s.shared.bytes=quota
+        footage_maintenance(mut s.shared,t)
+        assert burst_test_order(s.shared.footage,0,0)
+    }
+}
+
+test "Maximum burst needs a fresh nominal sample, confirmed AC and physical memory" {
+    let t=30000u64
+    let lane=maximum_lane(t)
+    lane.load.battery=false
+    assert footage_slots(lane,921600,t)==256
+    lane.load.power_known=true
+    lane.load.physical_mib=8192
+    assert footage_slots(lane,921600,t)==512
+    assert footage_slots(lane,2073600,t)==258
+    assert footage_slots(lane,921600,t+3000)==512
+    assert footage_slots(lane,921600,t+3001)==96
+    lane.load.physical_mib=8191
+    assert footage_slots(lane,921600,t)==256
+    lane.load.physical_mib=8192
+    lane.load.battery=true
+    assert footage_slots(lane,921600,t)==256 && footage_slots(lane,2073600,t)==129
+    lane.load.battery=false
+    lane.load.low_power=true
+    assert footage_slots(lane,921600,t)==96
+    lane.load.low_power=false
+    lane.load.thermal=1
+    assert footage_slots(lane,921600,t)==96
+    lane.load.thermal=2
+    assert footage_slots(lane,921600,t)==0
+    lane.load.thermal=0
+    lane.revoked=true
+    assert footage_slots(lane,921600,t)==96
+    lane.revoked=false
+    lane.unavailable=true
+    assert footage_slots(lane,921600,t)==96
+    lane.unavailable=false
+    lane.preset="Balanced"
+    assert footage_slots(lane,921600,t)==48
+    lane.preset="Quiet"
+    assert footage_slots(lane,921600,t)==24
+}
+
+test "Maximum burst transient headroom cannot latch without excess resident frames or bytes" {
+    let t=8000u64
+    let lane=maximum_lane(t)
+    lane.load.power_known=true
+    lane.load.battery=false
+    assert footage_slots(lane,921600,t)==512
+    lane.load.ram_mib=4095
+    assert footage_slots(lane,921600,t)==256
+    lane.load.ram_mib=3584
+    assert footage_slots(lane,921600,t)==256
+    // Capacity probes use metadata only. The 514-reply test covers real buffers.
+    for i in 0..256u64 {lane.footage.items.push(FootageFrame {at:i,rgba:[]})}
+    lane.footage.bytes=256*SHARED_MIB
+    assert footage_slots(lane,SHARED_MIB,t)==256
+    lane.footage.items.push(FootageFrame {at:256,rgba:[]})
+    lane.footage.bytes=257*921600
+    assert footage_slots(lane,921600,t)==512
+    lane.footage.items.clear()
+    for i in 0..130u64 {lane.footage.items.push(FootageFrame {at:i,rgba:[]})}
+    lane.footage.bytes=130*2073600
+    assert footage_slots(lane,2073600,t)==258
+    lane.load.battery=true
+    assert footage_slots(lane,2073600,t)==129
+    lane.load.battery=false
+    lane.load.power_known=false
+    assert footage_slots(lane,2073600,t)==129
+    lane.load.power_known=true
+    lane.load.ram_mib=3583
+    assert footage_slots(lane,2073600,t)==129
+    lane.load.ram_mib=3071
+    assert footage_slots(lane,2073600,t)==96
+    lane.load.ram_mib=2047
+    assert footage_slots(lane,2073600,t)==0
+}
+
+test "Maximum burst rounds partial slots down under the remaining combined quota" {
+    let t=12000u64
+    let lane=maximum_lane(t)
+    lane.load.power_known=true
+    lane.load.battery=false
+    let quota=shared_limits("Maximum",640).cache_mib*SHARED_MIB
+    lane.bytes=quota-512*921600
+    assert footage_slots(lane,921600,t)==512
+    lane.bytes+=1
+    assert footage_slots(lane,921600,t)==511
+    lane.bytes=quota-512*SHARED_MIB
+    assert footage_slots(lane,2073600,t)==258
+    lane.bytes=quota-258*2073600+1
+    assert footage_slots(lane,2073600,t)==257
+    for used in [quota-921599,quota,std.u64.MAX] {
+        lane.bytes=used
+        assert footage_slots(lane,921600,t)==0
+    }
+}

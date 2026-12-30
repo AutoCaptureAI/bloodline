@@ -1,0 +1,119 @@
+namespace mediakit
+
+priv fn canvas_fixture() -> (Version,str) {
+    let a="/Media/A.mov"
+    let b="/Media/B.mov"
+    let bed="/Media/Harbour.wav"
+    let v=Version {rev:7,info:MediaCut {revision:7,width:256,height:144,frames:72,rate:30000,scale:1001,
+        primary:a.clone(),banked:true,cameras:[b.clone(),a.clone()],camera_offsets:[-5,1],
+        source_ids:["src1","camref_2_-5","bed"],clips:[
+            MediaClip {id:"A",path:a.clone(),offset:1,frames:24,canvas_fill:true},
+            MediaClip {id:"B",path:b.clone(),at:24,offset:19,frames:48,canvas_fill:true},
+            MediaClip {id:"S",path:bed,layer:2,offset:4,frames:72,video:false,audio:true}
+        ]}}
+    let raw=r#"  {"version":1,"size" : [256, 144],"rate":"30000/1001","media":{"src1":"/Media/A.mov",
+        "bl_cam_v1_2_2_1":"/Media/A.mov","camref_2_-5":"/Media/B.mov","bl_cam_v1_2_1_-5":"/Media/B.mov",
+        "bed":"/Media/Harbour.wav"},
+        "clips":[{"id":"B","src":"camref_2_-5","at":24,"duration":48,"in":19,"track":0,"rect":[0,0,256,144]},
+           {"id":"S","src":"bed","at":0,"duration":72,"in":4,"track":2,"audio":true,"video":false,"gain_db":-3.1250e+00},
+           {"id":"A","src":"src1","at":0,"duration":24,"in":1,"track":0,"audio":false}],
+        "events":{"src1":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,"tags":["keep"],
+        "meta":{"camera":"A","vendor":"[256, 144] [0,0,256,144] /Media/A.mov","scene":"夜","flag":true}}]}}  "#
+    (move v,raw)
+}
+
+priv fn canvas_denied(v:Version,s:str,w:u64=144,h:u64=256,mode:str="fill") -> bool {
+    let out:Option<str>=try canvas_copy(v,s,w,h,mode)
+    out.is_none()
+}
+
+test "Fit and Fill change only output size, full aperture and picture fits in document order" {
+    let (v,s)=canvas_fixture()
+    assert canvas_eligible(s)
+    for mode in ["fit","fill"] {
+        let fit=if mode=="fit" {"contain"} else {"cover"}
+        let expected=s.replace("\"size\" : [256, 144]","\"size\" : [144,256]")
+            .replace("\"rect\":[0,0,256,144]}","\"rect\":[0,0,144,256],\"fit\":\"$fit\"}")
+            .replace("\"audio\":false}","\"audio\":false,\"fit\":\"$fit\"}")
+        let copy=canvas_copy(v,s,144,256,mode)?
+        assert copy==expected && canvas_eligible(copy)
+        verify_canvas_copy(v,s,copy,144,256,mode)?
+        let resized=v.clone()
+        resized.info.width=144
+        resized.info.height=256
+        let again=canvas_copy(resized,copy,256,256,"fit")?
+        assert again==copy.replace("[144,256]","[256,256]").replace("[0,0,144,256]","[0,0,256,256]")
+            .replace("\"fit\":\"cover\"","\"fit\":\"contain\"")
+    }
+}
+
+test "canvas portable copy retains source clocks, gain, logs, aliases and revised camera order" {
+    provide {std.sys.MemFs} {
+        let (v,s)=canvas_fixture()
+        std.sys.Fs.make_dir_all("/Media")?
+        for name in ["A.mov","B.mov","Harbour.wav"] {std.sys.Fs.write_atomic("/Media/$name","fixture")?}
+        let original=s.replace("\"/Media/A.mov\"","\"/Media/\\u0041.mov\"")
+        let copy=canvas_copy(v,original,720,1280,"fill")?
+        let path="/Media/tall.json"
+        let portable=portable_rewrite(copy,path,.Save)?
+        assert portable.contains("\"src1\":\"A.mov\"") && portable.contains("\"bed\":\"Harbour.wav\"")
+        std.sys.Fs.write_atomic(path,portable)?
+        let reopened=portable_open(portable_read(path)?,path)?
+        verify_canvas_copy(v,original,reopened,720,1280,"fill")?
+        let saved=canvas_source(reopened)?
+        assert saved.time.banked && saved.time.cameras==v.info.cameras && saved.time.camera_offsets==v.info.camera_offsets
+        for changed in [reopened.replace("-3.1250e+00","-3.0"),reopened.replace("B.mov","A.mov"),
+            reopened.replace("Harbour.wav","Other.wav"),reopened.replace("\"in\":4","\"in\":5"),
+            reopened.replace("cover","contain"),reopened.replace("30000/1001","30/1"),
+            reopened.replace("夜","day"),reopened.replace("bl_cam_v1_2_2_1","bl_cam_v1_2_2_0")] {
+            let verified:Option<()>=try verify_canvas_copy(v,original,changed,720,1280,"fill")
+            assert verified.is_none()
+        }
+    }
+}
+
+test "canvas rejects malformed, linked, nested, transformed, layered, custom-positioned and stale copies" {
+    let (v,s)=canvas_fixture()
+    for bad in [s.replace("\"track\":2","\"track\":1").replace("\"video\":false","\"video\":true").replace("Harbour.wav","Other.mov"),
+        s.replace("\"id\":\"A\"","\"id\":\"nest7\""),
+        s.replace("\"/Media/Harbour.wav\"","{\"type\":\"comp\",\"path\":\"/Media/child.json\"}"),
+        s.replace("[0,0,256,144]","[2,0,254,144]"),
+        s.replace("\"at\":24","\"at\":24,\"fit\":\"stretch\""),
+        s.replace("\"at\":24","\"at\":24,\"fit_align\":[0,1]"),
+        s.replace("\"at\":24","\"at\":24,\"opacity\":1"),
+        s.replace("\"at\":24","\"at\":24,\"transform\":{\"angle\":2}"),
+        s.replace("\"at\":24","\"at\":24,\"fit\":\"cover\",\"fit\":\"contain\""),
+        s.replace("\"at\":24","\"at\":24,\"at\":24"),
+        s.replace("\"in\":4","\"in\":4,\"fit\":\"cover\""),
+        s.replace("\"src\":\"src1\"","\"src\":\"bl_cam_v1_2_2_1\""),
+        s.replace("bl_cam_v1_2_2_1","bl_cam_v1_2_1_1"),"$s{}"] {
+        assert !canvas_eligible(bad) && canvas_denied(v,bad)
+    }
+    for changed in [s.replace("B.mov","C.mov"),s.replace("\"in\":19","\"in\":20"),
+        s.replace("\"id\":\"A\"","\"id\":\"C\""),s.replace("30000/1001","24/1")] {
+        assert canvas_denied(v,changed)
+    }
+    assert canvas_denied(v,s,256,144) && canvas_denied(v,s,512,512,"stretch")
+    for invalid in [0u64,14,15,17,7679,7681,7682,std.u64.MAX] {
+        assert canvas_denied(v,s,invalid,128) && canvas_denied(v,s,128,invalid)
+    }
+    assert !canvas_denied(v,s,16,7680) && !canvas_denied(v,s,7680,16)
+    v.info.position_locks=[0]
+    assert canvas_denied(v,s)
+    v.info.position_locks.clear()
+    v.info.full_locks=[0]
+    assert canvas_denied(v,s)
+    v.info.full_locks.clear()
+    v.info.revision+=1
+    assert canvas_denied(v,s)
+}
+
+test "canvas keeps unrelated locked sound untouched and guards inherited sound rects" {
+    let (v,s)=canvas_fixture()
+    let inherited=s.replace("\"video\":false","\"video\":false,\"rect\":[0,0,256,144]")
+    let copy=canvas_copy(v,inherited,96,96,"fill")?
+    assert copy.contains("\"video\":false,\"rect\":[0,0,96,96],\"gain_db\":-3.1250e+00")
+    verify_canvas_copy(v,inherited,copy,96,96,"fill")?
+    v.info.full_locks=[2]
+    assert canvas_denied(v,inherited) && !canvas_denied(v,s)
+}

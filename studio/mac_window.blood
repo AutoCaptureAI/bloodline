@@ -1,0 +1,134 @@
+namespace studio
+
+@repr(C)
+@derive(Copy)
+priv struct MacSize { width:f64,height:f64 }
+
+pub extern service FolderHost {
+    priv fn pool() -> u64 = "objc_autoreleasePoolPush"
+    priv fn drain(token:u64) = "objc_autoreleasePoolPop"
+    priv fn host() -> u32 = "mach_host_self"
+    priv fn task() -> u32 = "mach_task_self"
+    priv fn deallocate(task:u32,host:u32) -> i32 = "mach_port_deallocate"
+    priv fn page() -> i32 = "getpagesize"
+    priv fn vm(host:u32,flavor:i32,@ptr mut words:[u64],@ptr mut count:[u32]) -> i32 = "host_statistics64"
+    priv fn ticks(host:u32,flavor:i32,@ptr mut words:[u32],@ptr mut count:[u32]) -> i32 = "host_statistics"
+    priv fn task_info(task:u32,flavor:i32,@ptr mut words:[u64],@ptr mut count:[u32]) -> i32 = "task_info"
+    priv fn disk(root:std.ffi.CStr,@ptr mut words:[u64]) -> i32 = "statfs"
+    priv fn now(clock:i32) -> u64 = "clock_gettime_nsec_np"
+    priv fn match_service(name:std.ffi.CStr) -> Option<MacObject> = "IOServiceMatching"
+    priv fn service_id(port:u32,matching:MacObject) -> u32 = "IOServiceGetMatchingService"
+    priv fn property(device:u32,key:MacObject,allocator:u64,opts:u32) -> Option<MacObject> = "IORegistryEntryCreateCFProperty"
+    priv fn release_io(device:u32) -> i32 = "IOObjectRelease"
+    priv fn assertions(@ptr mut result:[u64]) -> i32 = "IOPMCopyAssertionsStatus"
+    priv fn sources() -> Option<MacObject> = "IOPSCopyPowerSourcesInfo"
+    priv fn source(info:MacObject) -> Option<MacObject> = "IOPSGetProvidingPowerSourceType"
+    priv fn cf_release(obj:MacObject) = "CFRelease"
+    priv fn lock(obj:MacObject) -> i32 = "objc_sync_enter"
+    priv fn unlock(obj:MacObject) -> i32 = "objc_sync_exit"
+    priv fn key(name:std.ffi.CStr) -> u64 = "sel_registerName"
+    priv fn get(owner:MacObject,key:u64) -> Option<MacObject> = "objc_getAssociatedObject"
+    priv fn set(owner:MacObject,key:u64,p:MacObject,policy:u64) = "objc_setAssociatedObject"
+    priv fn queue(qos:i64,flags:u64) -> u64 = "dispatch_get_global_queue"
+    priv fn enqueue(queue:u64,ctx:u64,cb:std.ffi.CFn<fn(u64)->()>) = "dispatch_async_f"
+    @c_symbol("bl_read_devices") priv fn reader() -> std.ffi.CFn<fn(u64)->()>
+    @objc_class("NSProcessInfo") priv fn processes() -> MacObject
+    @objc("processInfo") priv fn info(cls:MacObject) -> MacObject
+    @objc("activeProcessorCount") priv fn processors(info:MacObject) -> u64
+    @objc("thermalState") priv fn thermal(info:MacObject) -> i64
+    @objc("respondsToSelector:") priv fn responds(info:MacObject,sel:u64) -> bool
+    @objc("isLowPowerModeEnabled") priv fn low_power(info:MacObject) -> bool
+    @objc("physicalMemory") priv fn memory(info:MacObject) -> u64
+    @objc_class("NSDictionary") priv fn dictionaries() -> MacObject
+    @objc_class("NSNumber") priv fn numbers() -> MacObject
+    @objc("objectForKey:") priv fn field(dict:MacObject,k:MacObject) -> Option<MacObject>
+    @objc("isKindOfClass:") priv fn kind(obj:MacObject,cls:MacObject) -> bool
+    @objc("unsignedLongLongValue") priv fn number(obj:MacObject) -> u64
+    @objc("isEqual:") priv fn equal(a:MacObject,b:MacObject) -> bool
+    @objc_class("NSData") priv fn data() -> MacObject
+    @objc("dataWithBytes:length:") priv fn copy_data(cls:MacObject,@ptr words:[u64],n:u64) -> MacObject
+    @objc("getBytes:length:") priv fn read_data(data:MacObject,@ptr mut words:[u64],n:u64)
+    priv fn enter(path:std.ffi.CStr) -> i32 = "chdir"
+    @objc_class("NSApplication") priv fn app_class() -> MacObject
+    @objc("sharedApplication") priv fn app(cls:MacObject) -> MacObject
+    @objc("keyWindow") priv fn key_window(app:MacObject) -> Option<MacObject>
+    @objc("windows") priv fn windows(app:MacObject) -> MacObject
+    @objc("firstObject") priv fn first(list:MacObject) -> Option<MacObject>
+    @objc_class("NSAlert") priv fn alerts() -> MacObject
+    @objc_class("NSString") priv fn strings() -> MacObject
+    @objc_class("NSAppearance") priv fn appearances() -> MacObject
+    @objc_class("NSImage") priv fn images() -> MacObject
+    @objc("alloc") priv fn alloc(cls:MacObject) -> MacObject
+    @objc("new") priv fn create(cls:MacObject) -> MacObject
+    @objc("release") priv fn release(obj:MacObject)
+    @objc("stringWithUTF8String:") priv fn string(cls:MacObject,text:std.ffi.CStr) -> MacObject
+    @objc("initWithBytes:length:encoding:") priv fn text(obj:MacObject,@ptr bytes:[u8],n:u64,encoding:u64) -> MacObject
+    @objc("fileSystemRepresentation") priv fn file_name(obj:MacObject) -> Option<std.ffi.CStr>
+    @objc("setMessageText:") priv fn message(alert:MacObject,title:MacObject)
+    @objc("setInformativeText:") priv fn details(alert:MacObject,text:MacObject)
+    @objc("runModal") priv fn show(alert:MacObject) -> i64
+    @objc("appearanceNamed:") priv fn appearance(cls:MacObject,name:MacObject) -> Option<MacObject>
+    @objc("setAppearance:") priv fn apply(window:MacObject,theme:MacObject)
+    @objc("styleMask") priv fn style(window:MacObject) -> u64
+    @objc("setStyleMask:") priv fn set_style(window:MacObject,style:u64)
+    @objc("setTitlebarAppearsTransparent:") priv fn transparent(window:MacObject,value:bool)
+    @objc("setTitleVisibility:") priv fn visibility(window:MacObject,value:i64)
+    @objc("setContentSize:") priv fn size(window:MacObject,move size:MacSize)
+    @objc("center") priv fn center(window:MacObject)
+    @objc("initWithContentsOfFile:") priv fn image(obj:MacObject,name:MacObject) -> Option<MacObject>
+    @objc("setApplicationIconImage:") priv fn icon(app:MacObject,image:MacObject)
+}
+
+priv fn mac_text(s:str) -> MacObject needs {FolderHost} {
+    FolderHost.text(FolderHost.alloc(FolderHost.strings()),std.bytes.of_str(s).view_of(),s.len(),4)
+}
+
+priv fn mac_enter(root:str) -> bool needs {FolderHost} {
+    if root.is_empty() || root.contains("\0") {return false}
+    let pool=FolderHost.pool()
+    defer FolderHost.drain(pool)
+    let s=mac_text(root)
+    if s.raw==0 {return false}
+    defer FolderHost.release(s)
+    let .Some(name)=FolderHost.file_name(s) else {return false}
+    FolderHost.enter(name)==0
+}
+
+pub fn alert_user(text:str) needs {FolderHost} {
+    let pool=FolderHost.pool()
+    defer FolderHost.drain(pool)
+    let alert=FolderHost.create(FolderHost.alerts())
+    defer FolderHost.release(alert)
+    let body=mac_text(text)
+    defer FolderHost.release(body)
+    FolderHost.message(alert,FolderHost.string(FolderHost.strings(),c"Bloodline"))
+    if body.raw!=0 {FolderHost.details(alert,body)}
+    let _=FolderHost.show(alert)
+}
+
+priv fn mac_window() -> MacObject needs {FolderHost} {
+    let app=FolderHost.app(FolderHost.app_class())
+    let w=FolderHost.key_window(app) ?? mac_nil()
+    if w.raw!=0 {w} else {FolderHost.first(FolderHost.windows(app)) ?? mac_nil()}
+}
+
+priv fn set_caption(width:f32,height:f32) needs {FolderHost} {
+    let pool=FolderHost.pool()
+    defer FolderHost.drain(pool)
+    let w=mac_window()
+    if w.raw==0 {return}
+    let name=FolderHost.string(FolderHost.strings(),c"NSAppearanceNameDarkAqua")
+    if FolderHost.appearance(FolderHost.appearances(),name) is .Some(theme) {FolderHost.apply(w,theme)}
+    // Clear NSWindowStyleMaskFullSizeContentView, preserving other flags.
+    FolderHost.set_style(w,FolderHost.style(w) & 0xffffffffffff7fffu64)
+    FolderHost.transparent(w,false)
+    FolderHost.visibility(w,0)
+    FolderHost.size(w,MacSize {width:width.to_f64(),height:height.to_f64()})
+    FolderHost.center(w)
+    let file=FolderHost.string(FolderHost.strings(),c"assets/bloodline.png")
+    let image=FolderHost.image(FolderHost.alloc(FolderHost.images()),file) ?? mac_nil()
+    if image.raw!=0 {
+        FolderHost.icon(FolderHost.app(FolderHost.app_class()),image)
+        FolderHost.release(image)
+    }
+}

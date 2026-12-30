@@ -1,0 +1,154 @@
+namespace link
+
+// Both the release switch here and the independent transport gate are off.
+// No value from a peer, preferences, shell or command line can enable them.
+priv const APPROVED_BUILD: bool = false
+
+// The editor and the standalone status tool are built offline. This layer
+// has no network or credential authority, including on a direct method call.
+// The supervised peer process owns its separate platform transport.
+pub shareable service MacTLS {
+    priv fn enabled() -> u64
+    priv fn connect(local:u32,remote:u32,port:u64,client:[u8],n:u64,worker:[u8],m:u64,
+        timeout_ns:u64,mut nonce:[u8]) -> u64
+    priv fn read(token:u64,mut data:[u8],size:u64,wait:u64) -> u64
+    priv fn write(token:u64,data:[u8],size:u64,wait:u64) -> u64
+    priv fn stop(token:u64) -> u64
+    priv fn alive(token:u64) -> u64
+}
+
+pub layer Offline: MacTLS {
+    fn enabled() -> u64 {0}
+    fn connect(_local:u32,_remote:u32,_port:u64,_client:[u8],_n:u64,_worker:[u8],_m:u64,
+        _timeout_ns:u64,mut _nonce:[u8]) -> u64 {0}
+    fn read(_token:u64,mut _data:[u8],_size:u64,_wait:u64) -> u64 {0}
+    fn write(_token:u64,_data:[u8],_size:u64,_wait:u64) -> u64 {0}
+    fn stop(_token:u64) -> u64 {0}
+    fn alive(_token:u64) -> u64 {0}
+}
+
+@derive(Copy,Eq,Show)
+pub enum Error {
+    Disabled, Unapproved, BadAddress, BadPin, Unavailable, Expired,
+    Bounds, Dropped, Malformed, Rejected, Failed, Stale, Integrity, Cancelled
+}
+
+// Construct locally from independent approval records, never incoming bytes.
+// This package does not store pairing data or provision keys.
+pub struct Pair {
+    pub approved:bool=false, verified_both:bool=false, revoked:bool=true
+    pub local:str, remote:str, port:u64
+    pub client:str, peer:str
+    pub client_der:Vec<u8>, peer_der:Vec<u8>
+}
+
+priv fn private_host(s:str) -> Option<u32> {
+    if s.len()<7 || s.len()>15 {return .None}
+    let parts=s.split(".")
+    if parts.len()!=4 {return .None}
+    let value=0u32
+    for p in parts {
+        let n=std.num.parse_u64(p) ?? 256
+        if n>255 || "$n"!=p {return .None}
+        value=value*256+n.to_u32()
+    }
+    if (value>>24)!=10 && (value>>20)!=0xac1 && (value>>16)!=0xc0a8 {return .None}
+    .Some(value)
+}
+
+priv fn matches(data:[u8],expected:str) -> bool {
+    if data.is_empty() || data.len()>8192 || expected.len()!=64 {return false}
+    dispatch.digest(data)==expected
+}
+
+priv fn verify(p:Pair) -> (u32,u32) fails {Error} {
+    if !p.approved || !p.verified_both || p.revoked {fail .Unapproved}
+    let .Some(local)=private_host(p.local) else {fail .BadAddress}
+    let .Some(remote)=private_host(p.remote) else {fail .BadAddress}
+    if local==remote || p.port<1024 || p.port>65535 {fail .BadAddress}
+    if p.client==p.peer || !matches(p.client_der.view_of(),p.client) || !matches(p.peer_der.view_of(),p.peer) {
+        fail .BadPin
+    }
+    (local,remote)
+}
+
+@derive(Copy)
+priv struct Deadline { at:u64 }
+
+priv fn after(ms:u64) -> Deadline needs {std.sys.Clock} fails {Error} {
+    if ms==0 || ms>120000 {fail .Bounds}
+    Deadline {at:std.sys.Clock.now().saturating_add(ms*1000000)}
+}
+
+priv fn remaining(d:Deadline) -> u64 needs {std.sys.Clock} fails {Error} {
+    let left=d.at.saturating_sub(std.sys.Clock.now())
+    if left==0 || left>120000000000 {fail .Expired}
+    left
+}
+
+priv service Stream {
+    fn take(token:u64,offset:u64,mut out:[u8],wait:u64) -> u64
+    fn send(token:u64,offset:u64,data:[u8],wait:u64) -> bool
+    fn stop(token:u64)
+    fn alive(token:u64) -> bool
+}
+
+priv layer PlatformStream: Stream needs {MacTLS} {
+    fn take(token:u64,_offset:u64,mut out:[u8],wait:u64) -> u64 {
+        let n=out.len()
+        MacTLS.read(token,mut out,n,wait)
+    }
+    fn send(token:u64,_offset:u64,data:[u8],wait:u64) -> bool {
+        MacTLS.write(token,data,data.len(),wait)==data.len()
+    }
+    fn stop(token:u64) {let _=MacTLS.stop(token)}
+    fn alive(token:u64) -> bool {MacTLS.alive(token)==1}
+}
+
+@derive(Copy)
+priv struct Channel {
+    token:u64
+    received:u64=0
+    sent:u64=0
+}
+
+// This sentinel cannot be a valid byte count. The native read remains
+// outstanding across polls and must never be re-issued until it completes.
+priv const POLLING:u64=65537
+priv fn wait_for_reply() -> bool {false}
+
+priv fn read_exact(mut c:Channel,mut data:[u8],d:Deadline,stopped:()->bool)
+    needs {Stream,std.sys.Clock} fails {Error} {
+    let n=data.len()
+    if n==0 || n>65536 || n>std.u64.MAX-c.received {fail .Bounds}
+    let at=0u64
+    while at<n {
+        if stopped() {fail .Cancelled}
+        let wait=remaining(d)?
+        let count=Stream.take(c.token,c.received,mut data[at..n],wait)
+        if count==POLLING {continue}
+        if count==0 || count>n-at {fail .Dropped}
+        c.received+=count
+        at+=count
+    }
+    let _=remaining(d)?
+}
+
+priv fn send_control(mut c:Channel,raw:str,d:Deadline)
+    needs {Stream,std.sys.Clock} fails {Error} {
+    let .Some(frame)=dispatch.frame(raw) else {fail .Malformed}
+    if frame.len()>4100 || frame.len()>std.u64.MAX-c.sent {fail .Bounds}
+    if !Stream.send(c.token,c.sent,frame.view_of(),remaining(d)?) {fail .Dropped}
+    c.sent+=frame.len()
+    let _=remaining(d)?
+}
+
+priv fn control(mut c:Channel,d:Deadline,receipt:bool,stopped:()->bool) -> str
+    needs {Stream,std.sys.Clock} fails {Error} {
+    let header:[u8;4]=[0;4]
+    read_exact(mut c,mut header,d,stopped)?
+    let .Some(n)=dispatch.payload_size(header,receipt) else {fail .Bounds}
+    let data=std.bytes.Bytes.zeroed(n)
+    read_exact(mut c,mut data.slice_mut(0,n),d,stopped)?
+    data.to_str() catch {std.Malformed {..}=>fail .Malformed}
+}

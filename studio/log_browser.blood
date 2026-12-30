@@ -1,0 +1,75 @@
+namespace studio
+
+priv struct LogJump {
+    clip:Option<u64>=.None
+    error:str=""
+}
+
+priv fn log_browse_name(n:i64) -> str {
+    match n {
+        11=>"Next camera match",12=>"Previous camera match",13=>"Next take",14=>"Previous take",_=>""
+    }
+}
+
+priv fn log_browse_match(base:SourceLog,row:SourceLog,takes:bool) -> bool {
+    if !takes {return base.camera!="" && std.text.eq_fold(base.camera,row.camera)}
+    base.scene!="" && base.shot!="" && base.take!="" && row.take!="" &&
+        std.text.eq_fold(base.scene,row.scene) && std.text.eq_fold(base.shot,row.shot) &&
+        !std.text.eq_fold(base.take,row.take)
+}
+
+// Each camera source or distinct take has one representative on the
+// selected layer, its first picture use. Splits and second angles never
+// add an apparent new take. Keep e.g. 07 distinct from 7.
+priv fn log_browse(v:Media,n:i64) -> LogJump {
+    let cut=v.cut
+    let invalid=LogJump {error:"Reopen this cut to refresh its source IDs"}
+    let select=LogJump {error:"Select a direct picture clip on this layer"}
+    if n<11 || n>14 || cut.frames!=v.frames || v.frame>=v.frames || v.links_stale ||
+        cut.clips.len()!=cut.source_ids.len() {return invalid}
+    let .Some(i)=media_selected(v) else {return select}
+    let current=cut.clips[i]
+    if current.nested || !current.video || cut.source_ids[i]=="" {return select}
+    let base=source_log_at(cut,i)
+    let takes=n>=13
+    if takes && (base.scene=="" || base.shot=="" || base.take=="") {
+        return LogJump {error:"Set Scene, Shot and Take on this source first"}
+    }
+    if !takes && base.camera=="" {return LogJump {error:"Set Camera on this source first"}}
+    let seen:Set<str>=Set.new()
+    let matches:Map<str,str>=Map.new()
+    for row in cut.logs {
+        if row.key=="" || !seen.insert(row.key.clone()) {return invalid}
+        if row.key==base.key || !log_browse_match(base,row,takes) {continue}
+        let group=""
+        if takes {for ch in row.take.chars() {group.push_char(std.text.fold_char(ch))}}
+        else {group=row.key.clone()}
+        matches.insert(row.key.clone(),move group)
+    }
+    let forward=n==11 || n==13
+    let best:Option<u64>=.None
+    let wrap:Option<u64>=.None
+    let used:Set<str>=Set.new()
+    let end=0u64
+    for j in 0..cut.clips.len() {
+        let c=cut.clips[j]
+        if c.layer!=v.layer {continue}
+        if c.frames==0 || c.at<end || c.at>=cut.frames || c.frames>cut.frames-c.at {return invalid}
+        end=c.at+c.frames
+        let key=cut.source_ids[j]
+        if !c.video || c.nested {continue}
+        let .Some(group)=matches.lookup(key) else {continue}
+        if !used.insert(group.clone()) {continue}
+        if forward {
+            if wrap.is_none() {wrap=.Some(j)}
+            if best.is_none() && c.at>current.at {best=.Some(j)}
+        } else {
+            wrap=.Some(j)
+            if c.at<current.at {best=.Some(j)}
+        }
+    }
+    if best.is_some() {return LogJump {clip:best}}
+    if wrap.is_some() {return LogJump {clip:wrap}}
+    LogJump {error:if takes {"No different take for this scene and shot on this layer"}
+        else {"No other source with this camera on this layer"}}
+}

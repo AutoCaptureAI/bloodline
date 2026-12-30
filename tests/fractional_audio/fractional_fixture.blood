@@ -1,0 +1,108 @@
+namespace mediakit
+
+// Independently reduced clocks. At 24000/1001 each frame contains exactly
+// 2002 stereo samples. At 30000/1001 five frames contain 8008. Fifth-sample
+// positions cannot land on a half, so rounding never needs a tie breaker.
+priv fn probe_sample(rate:u64,frame:u64) -> u64 {
+    if rate==24000 {2002*frame} else {(8008*frame+2)/5}
+}
+
+priv fn probe_ceil(rate:u64,frame:u64) -> u64 {
+    if rate==24000 {2002*frame} else {(8008*frame+4)/5}
+}
+
+priv fn probe_session(rate:u64) -> Runtime needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError} {
+    let root=std.sys.Env.var("FRACTIONAL_AUDIO_ROOT") ?? ""
+    let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+    if root=="" || private=="" || root!=std.sys.Fs.resolve(".")? ||
+        (std.path.parent(root) ?? "")!=std.path.join(private,"tmp") ||
+        !(std.path.file_name(root) ?? "").starts_with("fractional.") || (rate!=24000 && rate!=30000) {
+        fail std.sys.io(.Invalid,"Requires a fresh private fractional.* copy")
+    }
+    for dir in [".engine",".engine/target",".runtime","exports"] {
+        if std.sys.Fs.lstat(dir)?.kind!=.Dir {fail std.sys.io(.Invalid,"Expected directory $dir")}
+    }
+    for file in ["project-mac","project_render","project_varispeed"] {
+        if std.sys.Fs.lstat(".engine/target/$file")?.kind!=.File {fail std.sys.io(.Invalid,"Expected private host $file")}
+    }
+    for ext in ["mov","json","rgb","pcm","decoded"] {
+        if std.sys.Fs.exists("exports/probe-$rate.$ext")? {fail std.sys.io(.Exists,"Use a new directory")}
+    }
+    std.sys.Fs.create_dir(".runtime/media-$rate")?
+    runtime(rate)?
+}
+
+priv fn probe_encode(move args:Vec<str>) needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=move args
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Fixture encode/decode failed · ${output.stderr}")
+        _=>?
+    }
+}
+
+// One-off diagnostic impulses, with different L/R heights at each source
+// frame. Adjacent pairs expose missing, inserted or duplicated edge samples.
+priv fn probe_source(rate:u64) -> std.bytes.Bytes
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root="exports/probe-$rate"
+    let rgb=std.bytes.Bytes.with_capacity(140*32*32*3)
+    let pcm=std.bytes.Bytes.with_capacity(140*2002*6)
+    for f in 0..140u64 {
+        for i in 0..1024u64 {
+            rgb.push_byte(if i%32==f%32 {228} else {36})
+            rgb.push_byte((40+f).to_u8())
+            rgb.push_byte(if i/32==(f/4)%32 {216} else {90})
+        }
+        let n=probe_sample(rate,f+1)-probe_sample(rate,f)
+        for j in 0..n {
+            let l=if j==0 {9000+f} else if j==1 {5000+f} else if j==17 {3000+f} else {0u64}
+            let r=if j==n-1 {12000+f} else if j==n-2 {7000+f} else if j==n-19 {4000+f} else {0u64}
+            pcm.push_byte(0)
+            pcm.push_u16_le(l.to_u16())
+            pcm.push_byte(0)
+            pcm.push_u16_le(r.to_u16())
+        }
+    }
+    std.sys.Fs.write_atomic("$root.rgb",rgb.view_of())?
+    std.sys.Fs.write_atomic("$root.pcm",pcm.view_of())?
+    probe_encode(["-nostdin","-v","error","-xerror","-n","-threads","1","-filter_threads","1",
+        "-f","rawvideo","-s","32x32","-pix_fmt","rgb24","-r","$rate/1001","-i","$root.rgb",
+        "-f","s24le","-ar","48000","-ac","2","-i","$root.pcm","-map","0:v:0","-map","1:a:0",
+        "-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-c:a","copy","$root.mov"])?
+    probe_encode(["-nostdin","-v","error","-xerror","-n","-threads","1","-i","$root.mov",
+        "-map","0:a:0","-f","s24le","$root.decoded"])?
+    let actual=std.sys.Fs.read_regular_bounded_nofollow("$root.decoded",pcm.len())?
+    if !std.bytes.eq(pcm.view_of(),actual.view_of()) {fail std.sys.io(.Invalid,"PCM source did not round-trip")}
+    move pcm
+}
+
+priv fn probe_cut(rt:Runtime,rate:u64) -> Cut
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let rows:Vec<str>=[]
+    let at=0u64
+    for i in 0..41u64 {
+        let first=3+(11*i)%19
+        let length=73+(17*i)%39
+        rows.push("{\"id\":\"q$i\",\"src\":\"src1\",\"track\":0,\"at\":$at,\"in\":$first,\"duration\":$length}")
+        at+=length
+    }
+    let body="{\"version\":1,\"size\":[32,32],\"rate\":\"$rate/1001\",\"media\":{\"src1\":\"probe-$rate.mov\"},\"clips\":[${std.text.join(rows,",")}]}"
+    let path="exports/probe-$rate.json"
+    std.sys.Fs.write_atomic(path,body)?
+    std.sys.Fs.write_atomic("${rt.dir}/source",std.sys.Fs.resolve(path)?)?
+    std.sys.Fs.write_atomic("${rt.dir}/proof","fractional")?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    if cut.current.info.rate!=rate || cut.current.info.scale!=1001 || cut.current.info.frames!=at ||
+        cut.current.info.clips.len()!=41 {fail std.sys.io(.Invalid,"Wrong imported rational rate or clip geometry")}
+    for i in [4u64,19,34] {
+        let c=cut.current.info.clips[i]
+        let rev=cut.current.rev
+        let d=if i==19 { -3} else {2}
+        let job=Job {op:"roll",frame:c.at+5,clip_id:c.id.clone(),delta:d,seq:rev+1,revision:rev,rate,scale:1001}
+        change(rt,mut cut,job,false)?
+    }
+    move cut
+}

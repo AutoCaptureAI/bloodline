@@ -1,0 +1,265 @@
+namespace studio
+
+// Construct capabilities and timing samples explicitly. None of these test
+// values represents the live Helios, independent pairing or a LAN transfer.
+priv fn policy_plan() -> SharedPlan {
+    SharedPlan {
+        mode:"Auto",paired:true,authenticated:true,online:true,compatible:true,
+        frames:4,width:640,
+        local:SharedLoad {ram_mib:6144,disk_mib:8192,threads:12,unified:true,power_known:true},
+        peer:SharedLoad {ram_mib:8192,disk_mib:8192,vram_mib:6144,threads:32,power_known:true},
+        costs:SharedCosts {local_frame_ms:50,peer_frame_ms:10,local_queue_ms:40,
+            peer_queue_ms:5,local_start_ms:20,peer_start_ms:10,rtt_ms:2,
+            verify_ms:3,bandwidth_kib_s:36000}
+    }
+}
+
+test "shared policy measures bytes in both directions, timing and cache" {
+    let p=policy_plan()
+    let d=shared_decide(p)
+    // Local 40+20+4*50. Peer 5+10+4*10+2+3+3600KiB/36000KiB/s.
+    assert d.lane=="peer" && d.local_ms==260 && d.peer_ms==160
+    p.costs.peer_cached=true
+    assert shared_decide(p).peer_ms==110
+    p.costs.missing_bytes=921600
+    let miss=shared_decide(p)
+    assert miss.peer_ms==135 && miss.lane=="local"
+    p.cached=true
+    p.revoked=true
+    assert shared_decide(p).lane=="cache"
+}
+
+test "shared policy never delays current Mac playhead or admits speculation over urgent work" {
+    let p=policy_plan()
+    p.interactive=true
+    assert shared_decide(p).lane=="local"
+    p.interactive=false
+    p.other_interactive=true
+    assert shared_decide(p).lane=="wait"
+    p.other_interactive=false
+    p.deadline_ms=160
+    assert shared_decide(p).lane=="local"
+    p.deadline_ms=161
+    assert shared_decide(p).lane=="peer"
+    p.paused=true
+    assert shared_decide(p).lane=="wait"
+}
+
+test "shared policy leaves strict Windows blocked until explicit fallback" {
+    let p=policy_plan()
+    p.mode="Windows Only"
+    p.paired=false
+    let unpaired=shared_decide(p)
+    assert unpaired.lane=="wait" && unpaired.reason.contains("Mac Only")
+    p.paired=true
+    p.online=false
+    assert shared_decide(p).lane=="wait"
+    p.online=true
+    p.authenticated=false
+    assert shared_decide(p).lane=="wait"
+    p.authenticated=true
+    p.age_ms=3001
+    assert shared_decide(p).lane=="wait"
+    p.age_ms=0
+    assert shared_decide(p).lane=="peer"
+    p.revoked=true
+    assert shared_decide(p).lane=="wait"
+    for m in ["Mac Only","Both","Auto"] {
+        p.mode=m.clone()
+        assert shared_decide(p).lane=="local"
+    }
+}
+
+test "shared policy renderer and continuity fences survive Maximum and simulation" {
+    let p=policy_plan()
+    p.preset="Maximum"
+    for sim in [true,false] {
+        p.simulation=sim
+        p.compatible=false
+        assert shared_decide(p).lane=="local"
+        p.compatible=true
+        p.continuous=true
+        assert shared_decide(p).lane=="local"
+        p.continuous=false
+        p.mac_text=true
+        assert shared_decide(p).lane=="local"
+        p.mac_text=false
+        p.metal_only=true
+        assert shared_decide(p).lane=="local"
+        p.metal_only=false
+        p.revoked=true
+        assert shared_decide(p).lane=="local"
+        p.revoked=false
+    }
+}
+
+test "shared policy cost brakes on transfer price, queue, uncertainty and small margins" {
+    let p=policy_plan()
+    p.costs.peer_queue_ms+=100
+    assert shared_decide(p).lane=="local"
+    p.costs.peer_queue_ms-=1
+    assert shared_decide(p).lane=="local"
+    p.mode="Both"
+    assert shared_decide(p).lane=="peer"
+    p.costs.bandwidth_kib_s=12000
+    assert shared_decide(p).lane=="local"
+    p.costs.bandwidth_kib_s=0
+    assert shared_decide(p).lane=="local"
+    p.simulation=true
+    p.costs=SharedCosts {}
+    assert shared_decide(p).lane=="peer"
+    p.mode="Auto"
+    assert shared_decide(p).lane=="local"
+}
+
+test "shared policy adapts observations and never counts invalid measurements" {
+    let c=SharedCosts {}
+    shared_observe(mut c,false,4,199,20,8)
+    shared_observe(mut c,true,4,40,10,3)
+    shared_bandwidth(mut c,3686400,100)
+    assert c.local_frame_ms==50 && c.peer_frame_ms==10 && c.verify_ms==3
+    assert c.local_verify_ms==8 && c.local_start_ms==20 && c.peer_start_ms==10 && c.bandwidth_kib_s==36000
+    shared_observe(mut c,false,4,40,4)
+    assert c.local_frame_ms==40 && c.local_start_ms==16
+    shared_bandwidth(mut c,3686400,200)
+    assert c.bandwidth_kib_s==18000
+    shared_bandwidth(mut c,3686400,100)
+    assert c.bandwidth_kib_s==22500
+    shared_bandwidth(mut c,std.u64.MAX,1)
+    shared_observe(mut c,true,std.u64.MAX,1)
+    shared_observe(mut c,true,1,std.u64.MAX)
+    assert c.bandwidth_kib_s==22500 && c.peer_frame_ms==10
+}
+
+test "shared policy hardware budgets reserve UI and playback capacity" {
+    let p=policy_plan()
+    p.preset="Maximum"
+    assert shared_decide(p).threads==12
+    p.peer.battery=true
+    assert shared_decide(p).threads==2
+    p.peer.battery=false
+    p.peer.low_power=true
+    assert shared_decide(p).threads==2
+    p.peer.low_power=false
+    p.peer.threads=7
+    assert shared_decide(p).threads==5
+    p.peer.thermal=1
+    assert shared_decide(p).threads==2
+    p.peer.thermal=2
+    assert shared_decide(p).lane=="local"
+    p.peer.thermal=0
+    p.peer.vram_mib=1300
+    assert shared_decide(p).reason=="VRAM reserve"
+    p.peer.vram_mib=6000
+    p.peer.ram_mib=1600
+    assert shared_decide(p).reason=="Memory reserve"
+    p.peer.ram_mib=8000
+    p.peer.disk_mib=2048
+    assert shared_decide(p).reason=="Disk reserve"
+    p.peer.disk_mib=8000
+    p.peer.busy=1
+    assert shared_decide(p).reason=="Queue occupied"
+    p.peer.busy=0
+    p.peer.cpu_percent=100
+    assert shared_decide(p).reason=="Busy device"
+    p.peer.cpu_percent=42
+    p.peer.gpu_percent=98
+    assert shared_decide(p).reason=="Busy device"
+    p.local.thermal=3
+    assert shared_decide(p).lane=="wait"
+    p.local.thermal=0
+    p.local.disk_mib=1
+    assert shared_decide(p).lane=="wait"
+}
+
+test "shared policy local simulation charges unified RAM and independent quotas" {
+    let p=policy_plan()
+    p.simulation=true
+    p.mode="Both"
+    p.local.ram_mib=2500
+    assert shared_decide(p).lane=="wait"
+    p.local.ram_mib=6144
+    for preset in ["Quiet","Balanced","Maximum"] {
+        p.preset=preset.clone()
+        p.width=1280
+        let lim=shared_limits(p.preset,p.width)
+        p.frames=lim.frames
+        p.attempt=lim.attempts
+        let n=p.frames*3686400
+        p.in_flight=lim.flight_mib*SHARED_MIB-n
+        p.cache_bytes=lim.cache_mib*SHARED_MIB-n
+        assert shared_decide(p).lane!="wait"
+        p.in_flight+=1
+        assert shared_decide(p).reason=="In-flight limit"
+        p.in_flight=0
+        p.cache_bytes+=1
+        assert shared_decide(p).reason=="Cache quota"
+        p.cache_bytes=0
+        p.attempt+=1
+        assert shared_decide(p).lane=="wait"
+        p.attempt=1
+        p.frames+=1
+        assert shared_decide(p).lane=="wait"
+    }
+}
+
+test "shared policy refuses malformed sizes, rates and unknown selections without overflow" {
+    let p=policy_plan()
+    p.frames=std.u64.MAX
+    assert shared_decide(p).lane=="wait"
+    p.frames=1
+    p.width=std.u64.MAX
+    assert shared_decide(p).lane=="wait"
+    p.width=640
+    p.job_ram_mib=std.u64.MAX
+    assert shared_decide(p).lane=="wait"
+    p.job_ram_mib=600
+    p.costs.missing_bytes=std.u64.MAX
+    assert shared_decide(p).lane=="local"
+    p.costs.missing_bytes=0
+    p.costs.bandwidth_kib_s=std.u64.MAX
+    assert shared_decide(p).lane=="local"
+    p.costs.bandwidth_kib_s=10000
+    p.costs.peer_frame_ms=std.u64.MAX
+    assert shared_decide(p).lane=="local"
+    p.mode="windows"
+    assert shared_decide(p).lane=="wait"
+    p.mode="Mac Only"
+    p.preset="Power"
+    assert shared_decide(p).lane=="wait"
+}
+
+test "shared policy native Mac counters report units without credentials" {
+    provide {FolderHost,std.sys.Host} {
+        let before=shared_local_load()
+        let after=shared_local_load()
+        std.sys.Stdio.eprintln("Native counter sample ${std.json.encode(after)}")
+        assert before.sampled_ms<=after.sampled_ms
+        assert after.physical_mib>0 && after.threads>0 && after.unified
+        assert after.cpu_percent<=101 && after.gpu_percent<=101 && after.thermal<=3
+        assert after.resident_mib>0
+    }
+}
+
+test "shared policy native cost and counter overhead" {
+    provide {FolderHost,std.sys.Host} {
+        let p=policy_plan()
+        let decisions:Vec<u64>=[]
+        let readings:Vec<u64>=[]
+        for i in 0..1000u64 {
+            p.costs.peer_queue_ms=i
+            let start=std.sys.Clock.now()
+            let d=shared_decide(p)
+            let split=std.sys.Clock.now()
+            let load=shared_local_load()
+            let end=std.sys.Clock.now()
+            assert d.peer_ms==155+i && load.threads>0
+            decisions.push(split-start)
+            readings.push(end-split)
+        }
+        decisions.sort()
+        readings.sort()
+        std.sys.Stdio.eprintln("Native policy 1000 trials (ns), p50=${decisions[499]} p95=${decisions[949]} max=${decisions[999]}")
+        std.sys.Stdio.eprintln("Native counters 1000 trials (ns), p50=${readings[499]} p95=${readings[949]} max=${readings[999]}")
+    }
+}

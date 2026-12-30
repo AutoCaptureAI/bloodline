@@ -1,0 +1,100 @@
+namespace mediakit
+
+test "held spanning audio and every clip on a held picture layer survive both ripple directions" {
+    let v=trim_fixture()?
+    // The audio bed spans both lift ranges and ends exactly at the
+    // shortened timeline boundary on ripple-out.
+    v.info.clips[6].frames=24
+    v.info.clips[7].id="mastercam_part_r18_6"
+    for op in ["ripple-in","ripple-out"] {
+        let j=trim_job(op)
+        j.ripple_hold=[8,6]
+        let head=op=="ripple-in"
+        let removed=if head {3u64} else {6u64}
+        let plan=precision_plan(v.info,j)?
+        assert plan.frames==30-removed && plan.clips.len()==9 && plan.ops.len()==2
+        assert plan.focus==if head {10u64} else {13u64}
+        for i in 0..2u64 {
+            let action=std.json.Cursor.new(plan.ops[i])
+            assert action.field("op")?.as_str()?=="lift"
+            assert action.field("track")?.as_u64()?==i*4
+        }
+        for i in 6..9u64 {
+            assert std.json.encode(plan.clips[i])==std.json.encode(v.info.clips[i])
+        }
+        for index in [1u64,4] {
+            assert plan.clips[index].frames==10-removed
+            assert plan.clips[index].offset==v.info.clips[index].offset+if head {removed} else {0u64}
+            assert plan.clips[index+1].at==20-removed
+        }
+        let after=MediaCut {clips:plan.clips.clone(),frame:plan.focus,frames:plan.frames,
+            width:320,height:180,rate:24000,scale:1001}
+        pack_timeline(mut after)?
+        verify_precision(v.info,after,j)?
+        after.clips[6].offset+=1
+        assert (try verify_precision(v.info,after,j)).is_err()
+        after.clips[6].offset-=1
+        after.clips[8].at-=1
+        assert (try verify_precision(v.info,after,j)).is_err()
+    }
+}
+
+test "holding selected layers preserves other split behavior and reserved IDs" {
+    let v=trim_fixture()?
+    v.info.clips[5].frames=4
+    v.info.clips[7].id="mastercam_part_r18_6"
+    let j=trim_job("ripple-in")
+    j.ripple_hold=[4,8]
+    let plan=precision_plan(v.info,j)?
+    assert plan.ops.len()==2 && plan.clips.len()==10
+    for k in 3..6u64 {assert std.json.encode(plan.clips[k])==std.json.encode(v.info.clips[k])}
+    assert plan.clips[6].frames==10 && plan.clips[6].id=="mastercam_52"
+    assert plan.clips[7].id=="mastercam_part_r18_6_1" && plan.clips[7].offset==33
+    assert plan.clips[7].at==10 && plan.clips[7].frames==17
+    for k in 7..9u64 {assert std.json.encode(plan.clips[k+1])==std.json.encode(v.info.clips[k])}
+    j.ripple_hold=[8,4]
+    assert precision_edit(v,j)?.0=="[${std.text.join(plan.ops,",")}]"
+}
+
+test "ripple holds reject unknown duplicate base and overrunning layers without trimming a held tail" {
+    let v=trim_fixture()?
+    let original=std.json.encode(v.info)
+    for op in ["ripple-in","ripple-out"] {
+        let j=trim_job(op)
+        // L4 only overflows on its final clip. L6 is a full-length bed.
+        let invalid:Vec<Vec<u64>>=[[0],[0,8],[8,8],[7],[8,7],[std.u64.MAX],[4],[6],[8,6]]
+        for layers in invalid {
+            j.ripple_hold=layers.clone()
+            assert (try precision_edit(v,j)).is_err()
+        }
+        j.ripple_hold=[8]
+        assert precision_edit(v,j)?.0!=""
+        j.value=4
+        assert (try precision_edit(v,j)).is_err()
+        j.value=0
+        j.delta=1
+        assert (try precision_edit(v,j)).is_err()
+        j.delta=0
+        j.revision=16
+        assert (try precision_edit(v,j)).is_err()
+    }
+    assert std.json.encode(v.info)==original
+}
+
+test "legacy jobs ripple all tracks and a hold list is invalid on other worker requests" {
+    let v=trim_fixture()?
+    let old=std.json.decode<Job>(r#"{"op":"ripple-in","frame":13,"seq":18,"revision":17,"clip_id":"two","rate":48000,"scale":2002}"#)?
+    assert old.ripple_hold.is_empty() && precision_plan(v.info,old)?.ops.len()==4
+    let j=trim_job("ripple-in")
+    assert precision_edit(v,j)?.0==precision_edit(v,old)?.0
+    j.ripple_hold=[8]
+    let wire=std.json.decode<Job>(std.json.encode(j))?
+    assert wire.ripple_hold.len()==1 && wire.ripple_hold[0]==8 && precision_plan(v.info,wire)?.ops.len()==3
+    for op in ["slip","roll","slide","trim-in","remove","move","split","open","seek","undo","export","mix","collect"] {
+        let bad=trim_job(op,1)
+        validate_ripple_use(bad)?
+        bad.ripple_hold=[8]
+        assert (try validate_ripple_use(bad)).is_err()
+        if is_precision(op) {assert (try precision_edit(v,bad)).is_err()}
+    }
+}

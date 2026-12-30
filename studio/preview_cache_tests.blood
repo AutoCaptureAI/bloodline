@@ -1,0 +1,106 @@
+namespace studio
+
+priv fn cached_cut() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    for path in [".runtime/.receipts",".runtime/19","assets/film","dist",".engine/target"] {
+        std.sys.Fs.make_dir_all(path)?
+    }
+    for path in ["assets/film/mark.png","dist/worker",".engine/target/bloodline"] {
+        std.sys.write_text(path,"producer")?
+    }
+    std.sys.Fs.write_atomic(".runtime/19.wav",Vec.filled<u8>(16044,0))?
+    let files:Vec<PreviewStamp> = []
+    let .Some(wave)=preview_stamp(".runtime/19.wav",2) else {assert false;return Studio {project:Project {}}}
+    files.push(move wave)
+    for i in 0..2u64 {
+        let path=".runtime/19/$i.bgra"
+        std.sys.Fs.write_atomic(path,Vec.filled<u8>(921600,0))?
+        let .Some(stamp)=preview_stamp(path,100+i) else {assert false;return Studio {project:Project {}}}
+        files.push(move stamp)
+    }
+    std.sys.write_text(PREVIEW_RECEIPT,std.json.encode(PreviewReceipt {id:19,files}))?
+    Studio {project:Project {shots:[Shot {frames:2}]},worker:true,frame:0,serial:42,trace_mode:"cpu",preview_width:640}
+}
+
+test "preview cache includes Premiere plates and rejects unknown directories" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        std.sys.Fs.make_dir_all("assets/film/premiere")?
+        std.sys.write_text("assets/film/premiere/inner.png","plate")?
+        assert remember_preview(s.project,19)
+        assert restore_preview(mut s)
+        let fresh=cached_cut()?
+        assert remember_preview(fresh.project,19)
+        std.sys.write_text("assets/film/premiere/inner.png","new plate")?
+        assert !restore_preview(mut fresh)
+        assert remember_preview(fresh.project,19)
+        std.sys.Fs.make_dir_all("assets/film/premiere/nested")?
+        assert !remember_preview(fresh.project,19)
+    }
+}
+
+test "preview cache restores playback and UI without queuing or changing verification" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        assert save_preview_index(s.project,19,preview_inputs() ?? "",[0.25,0.5])
+        s.verdict="Checking"
+        s.check_job=TaskInfo {id:22}
+        s.need_frame=false
+        s.still=TaskInfo {id:23}
+        s.strip_slot=7
+        s.dirty=false
+        assert playback_ready(mut s)
+        assert s.preview_id==19 && s.batch.id==0 && !s.auto_play && s.serial==42
+        assert s.peaks.len()==2 && s.peaks[1]==0.5 && s.need_frame && s.dirty
+        assert s.strip_slot==0 && s.strip_preview==19
+        assert s.verdict=="Checking" && s.check_job.id==22 && s.still.id==23
+        s.project.shots[0].light=9.0
+        modified(mut s)
+        assert !playback_ready(mut s)
+        assert s.preview_id==0 && s.batch.kind=="preview" && s.auto_play
+        assert !playback_ready(mut s) && s.serial==43
+    }
+}
+
+test "preview cache rejects stale producers, edits, incomplete frames and competing jobs" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        assert remember_preview(s.project,19)
+        s.batch=TaskInfo {kind:"render",id:4}
+        assert !playback_ready(mut s) && s.batch.id==4 && !s.auto_play
+        s.batch=TaskInfo {}
+        s.project.shots[0].voice_off=true
+        assert !restore_preview(mut s)
+        s.project.shots[0].voice_off=false
+        let before=preview_inputs() ?? ""
+        std.sys.write_text("assets/film/mark.png","changed asset")?
+        assert !restore_preview(mut s)
+        assert !save_preview_index(s.project,19,before,[])
+        assert remember_preview(s.project,19)
+        std.sys.write_text(".engine/target/bloodline","changed film")?
+        assert !restore_preview(mut s)
+        assert remember_preview(s.project,19)
+        std.sys.Fs.remove(".runtime/19/1.bgra")?
+        assert !restore_preview(mut s) && !remember_preview(s.project,19)
+        assert s.preview_id==0 && s.serial==42
+    }
+}
+
+test "preview cache rejects noncanonical IDs, mismatched receipts and changed wave files" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        assert !remember_preview(s.project,0) && !remember_preview(s.project,20)
+        assert remember_preview(s.project,19)
+        let src=read_local(PREVIEW_INDEX)
+        for bad in ["019","../19","19.0","0","+19"," 19"] {
+            std.sys.write_text(PREVIEW_INDEX,src.replace("\n19\n","\n$bad\n"))?
+            assert !restore_preview(mut s)
+        }
+        std.sys.write_text(PREVIEW_INDEX,src)?
+        let receipt=read_local(PREVIEW_RECEIPT)
+        std.sys.write_text(PREVIEW_RECEIPT,receipt.replace("\"slot\":100","\"slot\":101"))?
+        assert !restore_preview(mut s) && !remember_preview(s.project,19)
+        std.sys.write_text(PREVIEW_RECEIPT,receipt)?
+        std.sys.write_text(".runtime/19.wav","truncated")?
+        assert !restore_preview(mut s)
+    }
+}

@@ -1,0 +1,106 @@
+namespace studio
+
+test "trim controls and reviewed proposals enqueue identical revision and clip targets" {
+    provide {std.sys.MemFs} {
+        for verb in ["roll","slip","slide","in","out"] {
+            let ui_state=precision_session()
+            let local=precision_session()
+            precision_action(mut ui_state,"media-precision-$verb",0)
+            let words=if verb=="in" || verb=="out" {"ripple $verb here"} else {"$verb 1 frame earlier"}
+            let .Some(p)=cut_local(words,local.media) else {assert false;return}
+            assert cut_apply(mut local,p)==""
+            let .Some(a)=ui_state.media.queued else {assert false;return}
+            let .Some(b)=local.media.queued else {assert false;return}
+            assert std.json.encode(a)==std.json.encode(b)
+            assert a.revision==5 && a.rate==24000 && a.scale==1001 && a.clip_id=="two" && a.path==""
+        }
+    }
+}
+
+test "selecting different audio invalidates approval and resync is a source slip only" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        s.media_job=direction_snapshot(s)
+        precision_action(mut s,"media-precision-link",0)
+        assert !direction_matches(s) && s.media.sync_layer==3
+        s.media.layer=3
+        s.media.cut.clips[3].offset=15
+        assert audio_correction(s.media,15,3)==.Some(-3)
+        let .Some(p)=cut_local("Sync audio to picture",s.media) else {assert false;return}
+        assert cut_apply(mut s,p)==""
+        let .Some(job)=s.media.queued else {assert false;return}
+        assert job.op=="slip" && job.delta== -3 && job.value==0 && job.layer==3 && job.clip_id=="A"
+        s.media.cut.clips[3].offset=11
+        assert audio_correction(s.media,15,3)==.Some(1)
+        s.media.cut.clips[3].path="/wild.wav"
+        assert audio_correction(s.media,15,3).is_none()
+    }
+}
+
+test "source jump detection compares contiguous same-file frames in record order" {
+    let s=precision_session()
+    assert !event_matches(s.media.cut,1,3) && event_matches(s.media.cut,2,3)
+    assert event_matches(s.media.cut,2,5) && !event_matches(s.media.cut,2,4)
+    assert event_matches(s.media.cut,3,2) && !event_matches(s.media.cut,3,1)
+    let .Some(seek)=cut_local("next jump cut",s.media) else {assert false;return}
+    assert seek.op=="seek" && seek.frame==20 && seek.layer==0
+    s.media.cut.clips[2].path="/other.mov"
+    assert next_event(s.media,3).is_none()
+    s.media.cut.clips[2].frames=240
+    assert next_event(s.media,4)==.Some(20)
+}
+
+test "invalid steps, exhausted handles, unmatched sound and command tails cannot submit" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        for text in ["slip -13","slide 20","roll 0","roll -10","slip 10001","ripple out at 19"] {
+            let .Some(p)=cut_local(text,s.media) else {assert false;return}
+            assert cut_apply(mut s,p)!="" && s.media.queued.is_none()
+        }
+        for prompt in ["slip 1 and export","roll 1;open","slide here","slip -2 frames earlier","sync /tmp/m.mov"] {
+            assert cut_local(prompt,s.media).is_none()
+        }
+        s.media.sync_layer=3
+        s.media.cut.clips[3].frames=9
+        precision_action(mut s,"media-precision-slip",1)
+        assert s.media.queued.is_none()
+    }
+}
+
+test "outgoing and neighboring source handles stop a roll or slide before submission" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        s.media.cut.clips[1].source_frames=22
+        s.media.cut.clips[0].source_frames=12
+        for op in ["roll","slide"] {
+            assert cut_apply(mut s,CutProposal {op:op.clone(),frame:15,value:1})!=""
+            assert s.media.queued.is_none()
+        }
+        s.media.sync_layer=3
+        s.media.cut.clips[1].source_frames=50
+        assert cut_apply(mut s,CutProposal {op:"roll",frame:15,value:1})!=""
+        assert s.media.queued.is_none()
+    }
+}
+
+test "a portable save stays current after movie delivery until either document changes" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        let live=media_dir(7)
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.Fs.make_dir_all("exports")?
+        std.sys.Fs.write_atomic("$live/cut-5.json","absolute")?
+        std.sys.Fs.write_atomic("exports/cut.json","relative")?
+        s.media.saved="exports/out.mp4"
+        s.media.saved_cut_path="exports/cut.json"
+        s.media.autosaved=true
+        s.media.saved_active=cut_digest("$live/cut-5.json")
+        s.media.saved_document=cut_digest(s.media.saved_cut_path)
+        assert drop_can_replace(s.media)
+        std.sys.Fs.write_atomic("exports/cut.json","different")?
+        assert !drop_can_replace(s.media)
+        std.sys.Fs.write_atomic("exports/cut.json","relative")?
+        std.sys.Fs.write_atomic("$live/cut-5.json","changed")?
+        assert !drop_can_replace(s.media)
+    }
+}

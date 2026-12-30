@@ -1,0 +1,52 @@
+namespace studio
+
+// Exact frame starts in the pinned Clarity release. Prefer the next cut in
+// the direction of travel. At either end, return the nearest reverse cuts.
+priv fn scene_starts() -> Vec<u64> {
+    [0,78,186,252,336,408,474,516,653,696,743,792,876,960,1032,1188,1248,1380,1464,1547,1641,1679,1709,1742,1781,1810,1836,1865,1903,1952,1993,2043,2178]
+}
+
+priv fn scene_order(origin:u64,back:bool,limit:u64) -> Vec<u64> {
+    if origin>=2256 || limit==0 {return []}
+    let starts=scene_starts()
+    let out:Vec<u64>=[]
+    for direction in [back,!back] {
+        if out.len()>=std.num.min(limit,6u64) {break}
+        for i in 0..starts.len() {
+            let f=starts[if direction {starts.len()-1-i} else {i}]
+            if f==origin || (f<origin)!=direction {continue}
+            out.push(f)
+            if out.len()>=std.num.min(limit,6u64) {break}
+        }
+    }
+    move out
+}
+
+// User opened Scenes on an authenticated copy. Feed the idle worker up
+// to four more starts at a time. This never pushes a foreground frame out.
+priv fn scene_batch(cache:FootageCache,at:u64,back:bool,limit:u64) -> Vec<u64> {
+    if limit==0 || limit>4 || !cache.verified || cache.blocked || at>=2256 {return []}
+    let starts=scene_starts()
+    let next:Vec<u64>=[]
+    for direction in [back,!back] {
+        for i in 0..starts.len() {
+            let f=starts[if direction {starts.len()-i-1} else {i}]
+            if f==at || (f<at)!=direction || forecast_contains(cache,f) {continue}
+            next.push(f)
+            if next.len()==limit {return move next}
+        }
+    }
+    move next
+}
+
+priv fn scene_count(cache:FootageCache) -> u64 {
+    let n=0u64
+    for f in scene_starts() {if forecast_contains(cache,f) {n+=1}}
+    n
+}
+
+priv fn clarity_shortcut(s:Studio) -> bool {
+    !helios_build() && !s.shared.helios.issued && !s.shared.enabled && !s.shared.revoked &&
+        s.show_media && !s.media.busy && s.media.frames==0 && s.media.pending==0 &&
+        s.media.offline.is_empty() && s.media.queued.is_none()
+}

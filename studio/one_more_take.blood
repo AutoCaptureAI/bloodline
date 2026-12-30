@@ -1,0 +1,45 @@
+/// Initial timing pass. Save only into a fresh slot and keep Premiere unchanged.
+namespace studio.one_more_take
+
+priv fn beat(name:str,scene:str,seconds:u64,title:str,color:str,start:f64,end:f64)->studio.Shot {
+    let n=seconds*24
+    studio.Shot {name:name.clone(),scene:scene.clone(),frames:n,span:n,title:title.clone(),
+        palette:color.clone(),sun_x:if title=="BLOODSHOT" {50.0} else {66.0},sun_y:if title=="BLOODSHOT" {50.0} else {39.0},light:76.0,haze:18.0,drift:47.0,volume:32.0,
+        keys:[studio.Automation {frame:0,param:2,value:start},
+              studio.Automation {frame:n-1,param:2,value:end}]}
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host} {
+        let p=studio.Project {name:"One More Take",shots:[
+            beat("Emo Beancat - eye cue","optic",4,"","ember",175.0,112.0),
+            beat("Paw hits playhead","pulse",2,"","ember",85.0,144.0),
+            beat("The language","type",5,"BLOOD","mono",96.0,105.0),
+            beat("One curve","abstract",4,"","rose",120.0,83.0),
+            beat("The film engine","type",4,"BLOODSHOT","ember",108.0,100.0),
+            beat("Blades engage","optic",6,"","ember",75.0,154.0),
+            beat("Emonad - rim light","relic",5,"","ice",108.0,94.0),
+            beat("The editor","signature",5,"BLOODLINE","ember",125.0,100.0),
+            beat("Reveal the monitor","interface",5,"Direct the shot.","mono",129.0,98.0),
+            beat("Before direction","summit",4,"","ember",96.0,105.0),
+            beat("Cool the light","summit",5,"","ice",105.0,118.0),
+            beat("Into the fog","orbit",6,"","ice",90.0,123.0),
+            beat("Follow the red light","relay",7,"","rose",102.0,86.0),
+            beat("Thread of sparks","abstract",6,"","ember",90.0,160.0),
+            beat("Key the move","interface",5,"Key every move.","mono",98.0,117.0),
+            beat("Cut to sound","pulse",5,"","ember",89.0,110.0),
+            beat("Emo Beancat - rewind","relay",6,"","ice",138.0,79.0),
+            beat("Emonad - reaction","emo",4,"","mono",110.0,98.0),
+            beat("Reveal this timeline","interface",7,"One More Take","mono",153.0,88.0),
+            beat("The source","type",5,"WRITTEN IN BLOOD","ember",93.0,106.0),
+            beat("Closing mark","signature",6,"BLOODLINE","ember",105.0,100.0),
+            beat("Loop to the eye","optic",2,"","ember",105.0,175.0)
+        ]}
+        if !studio.valid_project(p) || studio.total(p)!=2592 {return 2}
+        if studio.project_name_taken(studio.list_projects(),p.name) || !studio.save_project(p) {return 3}
+        let .Some(saved)=studio.load_project(p.name) else {return 4}
+        if std.json.encode(saved)!=std.json.encode(p) {return 5}
+        std.sys.Stdio.eprintln("One More Take · 22 shots · 2592 frames · saved and reopened")
+        0
+    }
+}

@@ -1,0 +1,61 @@
+namespace setup
+
+priv fn native(root: str, path: str, move args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let target = std.path.join(root, "target")
+    let cmd = std.sys.command(std.path.join(target, path))
+    cmd.cwd = root.clone()
+    cmd.args = move args
+    let env: Vec<str> = [
+        "BLOODSHOT_NATIVE_ROOT=$root"
+        "BLOODSHOT_PROJECT_RENDER=$target\\project_render.exe"
+        "BLOODSHOT_PROJECT_VARISPEED=$target\\project_varispeed.exe"
+        "PATH=$target\\win\\bin"
+    ]
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                "PROGRAMDATA", "ProgramFiles", "ProgramFiles(x86)", "COMSPEC", "PATHEXT",
+                "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 120_000_000_000
+    run(cmd)?
+}
+
+priv fn clean_report(raw: str) -> bool fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    doc.field("clean")?.as_bool()? && doc.field("frames")?.as_u64()? == 144
+}
+
+// This exercises the compiled film through its public commands. No current
+// project is read or modified, and the recording is never sent to a service.
+priv fn smoke(base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    check_file("$base/.engine/target/bloodline.exe")?
+    let root = std.sys.Fs.resolve("$base/.engine")?
+    let temp = std.r#test.TempDir.new_in(std.path.join(root, "target"), "smoke")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let a = temp.join("a.png")?
+    let b = temp.join("b.png")?
+    let movie = temp.join("test.mp4")?
+    let report = native(root, "bloodline.exe", ["--lint", "--json"])?
+    require(clean_report(report) ?? false, "Expected a CLEAN 144-frame default shot. $report")?
+    log("Verified the 144-frame default shot.")
+    for path in [a.clone(), b.clone()] {
+        let _ = native(root, "bloodline.exe", [
+            "--still", path.clone(), "--at", "f72", "--size", "640x360", "--scale", "1"
+        ])?
+    }
+    require(std.sys.Fs.stat(a)?.len > 32 && checksum(a)? == checksum(b)?, "Independent frame 72 renders differed")?
+    log("Two independent frame 72 PNGs match.")
+    let _ = native(root, "bloodline.exe", [
+        "-o", movie.clone(), "--from", "f71", "--to", "f74", "--backend", "ffmpeg",
+        "--shutter-samples", "1", "--size", "640x360", "--scale", "1"
+    ])?
+    let streams = native(root, "win/bin/ffprobe.exe", [
+        "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+        "stream=width,height,r_frame_rate,nb_read_frames", "-of", "csv=p=0", movie.clone()
+    ])?
+    require(streams == "640,360,24/1,3", "Unexpected decoded video. $streams")?
+    log("Decoded 3 frames at 640x360 and 24 fps.")
+}

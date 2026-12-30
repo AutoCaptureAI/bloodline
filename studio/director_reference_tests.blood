@@ -1,0 +1,84 @@
+namespace studio
+
+test "Director lists a reviewed example for each installed command family and public verb" {
+    let count=0u64
+    for group in [DIRECTOR_TOOLS,DIRECTOR_FILMS,DIRECTOR_PICTURE,DIRECTOR_CHECKS] {
+        for key in group.split(" ") {
+            assert director_cli_example(key).starts_with(key)
+            assert director_cli("").contains(key)
+            count+=1
+        }
+    }
+    assert count==40
+    assert DIRECTOR_PROJECT.split(" ").len()==40
+    for (parent,children) in [("project",DIRECTOR_PROJECT),("performance",DIRECTOR_MOTION),
+        ("image",DIRECTOR_IMAGES),("flow",DIRECTOR_FLOW)] {
+        for verb in children.split(" ") {
+            assert director_cli(parent).contains(verb)
+            assert director_cli_example("$parent $verb").starts_with("$parent $verb")
+        }
+    }
+}
+
+test "CLI reference never evaluates arguments or forwards them into a Terminal handoff" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),remote:true,attach_frame:true}
+        let before=std.json.encode(s.project)
+        for raw in ["/bs cli render ; cmd","/bs cli project apply --ops cmd","/bs cli image crop\ncmd",
+            "/bs cli sync & cmd","/bs cli ../cmd","/bs cli --cmd","/bs cli view --open cmd"] {
+            assert catalog_direct(mut s,raw)
+            let note=s.chat[s.chat.len()-1].body
+            assert !note.contains("mac/bs") && !note.contains("cmd")
+        }
+        assert catalog_direct(mut s,"/BS CLI project inspect")
+        assert s.chat[s.chat.len()-1].body.ends_with("mac/bs project inspect cut.json --at f42")
+        assert catalog_direct(mut s,"/bs stats") && s.chat[s.chat.len()-1].body.contains("288 frames")
+        assert !catalog_direct(mut s,"Add a title saying /bs cli verify")
+        assert !catalog_direct(mut s,"/bs render")
+        assert !s.attach_frame && !s.native.armed && s.native.job.id==0 && s.ai.id==0
+        assert std.json.encode(s.project)==before
+    }
+}
+
+test "Director reads only bundled guide names and preserves UTF-8 across pages" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let root=".native-engine/skills/bloodshot/references"
+        std.sys.Fs.make_dir_all(root)?
+        let chapter="Camera"
+        for _ in 0..535u64 {chapter.push("光")}
+        std.sys.Fs.write_atomic("$root/camera.md",chapter)?
+        std.sys.Fs.write_atomic("$root/random.md","unlisted")?
+        let s=Studio {project:initial()}
+        assert catalog_direct(mut s,"/bs guide")
+        assert s.chat[0].body.contains("lighting")
+        assert catalog_direct(mut s,"/bs guide camera")
+        assert s.chat[1].body.contains("Camera") && s.chat[1].body.contains("Next · /bs guide camera 2")
+        assert catalog_direct(mut s,"/bs guide camera 2") && s.chat[2].body.ends_with("光")
+        assert director_guide("camera 3").contains("No such page")
+        for bad in ["camera 0","camera 65","camera 2 extra","../random","random","camera.md"] {
+            let note=director_guide(bad)
+            assert !note.contains("unlisted") && !note.contains("光")
+        }
+        assert director_guide("geometry").contains("unavailable")
+    }
+}
+
+test "film options and schema lookups return descriptions without reading catalog commands" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        let option=sample_feature("Film options","--shutter-deg","command")
+        option.signature="RUN ME"
+        option.summary="Shutter angle"
+        s.lib.push(move option)
+        s.lib.push(sample_feature("Project schema","key edit / address","command"))
+        assert catalog_direct(mut s,"/bs CLI options --shutter-deg")
+        assert s.chat[0].body.contains("Shutter angle") && !s.chat[0].body.contains("RUN ME")
+        assert catalog_direct(mut s,"/bs cli schema key_edit.address")
+        assert s.chat[1].body.contains("Fixture")
+        assert catalog_direct(mut s,"/bs help")
+        for command in ["/film [brief]","/revise [brief]","/bs cli","/bs guide","/bs diagnostics","/bs stats"] {
+            assert s.chat[2].body.contains(command)
+        }
+        assert s.native.job.id==0 && s.ai.id==0
+    }
+}

@@ -1,0 +1,266 @@
+namespace studio
+
+// Only same-source sync can be deduced from the edit. External recorder
+// offsets must never be silently zeroed. Compare at the common playhead,
+// including after independent trims or moves on the audio track.
+priv fn audio_correction(v:Media,frame:u64,layer:u64) -> Option<i64> {
+    if layer==0 {return .None}
+    let .Some(ai)=cut_target(v,CutProposal {layer,frame}) else {return .None}
+    let .Some(pi)=cut_target(v,CutProposal {layer:0,frame}) else {return .None}
+    let a=v.cut.clips[ai]
+    let p=v.cut.clips[pi]
+    if a.video || !a.audio || !p.video || p.audio || p.path.is_empty() || a.path!=p.path {return .None}
+    .Some((p.offset+frame-p.at).to_i64()-(a.offset+frame-a.at).to_i64())
+}
+
+priv fn precision_op(op:str) -> bool {
+    op=="roll" || op=="slip" || op=="slide" || op=="ripple-in" || op=="ripple-out"
+}
+
+priv fn precision_warning(v:Media,p:CutProposal,i:u64) -> str {
+    let c=v.cut.clips[i]
+    if c.id.is_empty() || v.cut.rate==0 || v.cut.scale==0 {return "Reopen this cut to load the source handles"}
+    if p.op=="ripple-in" {
+        if c.at==p.frame {return "Already at the first frame"}
+        return ripple_end_warning(v,p.frame-c.at)
+    }
+    if p.op=="ripple-out" {
+        if c.at+c.frames==p.frame+1 {return "Already at the last frame"}
+        return ripple_end_warning(v,c.at+c.frames-p.frame-1)
+    }
+    if p.op=="slip" {
+        if p.layer==0 && !v.slip_ids.is_empty() {return group_slip(v,p,v.slip_ids).error}
+        return slip_preview(v,p).error
+    }
+    if p.op=="slide" && p.layer==0 && !v.slip_ids.is_empty() {return group_slide(v,p).error}
+    if c.layer==0 && v.sync_layer!=0 {
+        let .Some(ix)=cut_target(v,CutProposal {layer:v.sync_layer,frame:p.frame}) else {return "The linked audio track has a gap here"}
+        let audio=v.cut.clips[ix]
+        if audio.video || !audio.audio || audio.at!=c.at || audio.frames!=c.frames {
+            return "Match the audio boundaries or turn off the audio link"
+        }
+        let problem=track_warning(v,p,ix)
+        if !problem.is_empty() {return "Audio · $problem"}
+        if p.op!="slip" {
+            for other in v.cut.clips {
+                if other.layer!=0 {continue}
+                if other.at==c.at+c.frames || (p.op=="slide" && other.at+other.frames==c.at) {
+                    let .Some(n)=cut_target(v,CutProposal {layer:v.sync_layer,frame:other.at}) else {
+                        return "Match the adjacent sound edits first"
+                    }
+                    let adjacent=v.cut.clips[n]
+                    if adjacent.video || !adjacent.audio || adjacent.at!=other.at || adjacent.frames!=other.frames {
+                        return "Match the adjacent sound edits first"
+                    }
+                }
+            }
+        }
+    }
+    track_warning(v,p,i)
+}
+
+priv fn track_warning(v:Media,p:CutProposal,i:u64) -> str {
+    let c=v.cut.clips[i]
+    if p.op=="slip" {
+        let start=c.offset.to_i64()+p.value
+        if start<0 || start.to_u64()+c.frames>c.source_frames {return "Slip exceeds the available source handles"}
+        return ""
+    }
+    let before=p.op=="roll"
+    let after=false
+    for clip in v.cut.clips {
+        if clip.layer!=c.layer {continue}
+        if clip.at+clip.frames==c.at && p.op=="slide" {
+            if clip.frames.to_i64()+p.value<=0 {return "Keep at least one frame on the left"}
+            if (clip.offset.to_i64()+clip.frames.to_i64()+p.value).to_u64()>clip.source_frames {
+                return "Not enough source frames on the left"
+            }
+            before=true
+        }
+        if clip.at==c.at+c.frames {
+            if clip.frames.to_i64()<=p.value || clip.offset.to_i64()+p.value<0 {return "Not enough frames on the right"}
+            after=true
+        }
+    }
+    if !before || !after {return if p.op=="slide" {"Slide needs clips on both sides"} else {"Select the outgoing clip at a cut"}}
+    if p.op=="roll" && c.frames.to_i64()+p.value<=0 {return "Keep at least one outgoing frame"}
+    if p.op=="roll" && (c.offset.to_i64()+c.frames.to_i64()+p.value).to_u64()>c.source_frames {
+        return "Not enough source frames on the outgoing clip"
+    }
+    ""
+}
+
+priv fn precision_description(v:Media,p:CutProposal,c:MediaClip,range:str) -> str {
+    let d=p.value
+    if p.op=="ripple-in" {return "${ripple_title(v)} · remove f${c.at}–${p.frame.saturating_sub(1)}"}
+    if p.op=="ripple-out" {return "${ripple_title(v)} · remove f${p.frame+1}–${c.at+c.frames-1}"}
+    let linked=if v.sync_layer!=0 && p.layer==0 {" + audio L${v.sync_layer}"} else {""}
+    if p.op=="slide" && p.layer==0 && !v.slip_ids.is_empty() {
+        let group=group_slide(v,p)
+        if group.error!="" {return group.error}
+        return "Slide ${v.slip_ids.len()} shots by ${p.value}f$linked · Record f${group.start}–${group.end}"
+    }
+    if p.op=="slip" {
+        if p.layer==0 && !v.slip_ids.is_empty() {
+            let group=group_slip(v,p,v.slip_ids)
+            if group.error!="" {return group.error}
+            return "Slip ${v.slip_ids.len()} shots by ${p.value}f$linked · Cursor source f${group.in_frame}–${group.out_frame}"
+        }
+        let preview=slip_preview(v,p)
+        if preview.error!="" {return preview.error}
+        let audio=if preview.linked {" · L${v.sync_layer} sound f${preview.sound_in}–${preview.sound_out}"} else {""}
+        return "Slip source to f${preview.in_frame}–${preview.out_frame} · $range$audio"
+    }
+    let action=match p.op {
+        "roll"=>"Roll cut to f${(c.at+c.frames).to_i64()+d}"
+        _=>"Slide start to f${c.at.to_i64()+d}"
+    }
+    "$action · $range$linked"
+}
+
+priv fn precision_action(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs} {
+    if action=="media-precision" {
+        s.media.trim_clock=TrimClock {}
+        s.media.index_open=false
+        s.media.selects.open=false
+        s.media.director.open=false
+        s.media.precision= !s.media.precision
+        return
+    }
+    if !s.media.precision {return}
+    if action.starts_with("media-precision-clock") {trim_clock_action(mut s,action,arg);return}
+    if s.media.trim_clock.open || !media_can_edit(s.media) {return}
+    if action.starts_with("media-precision-solo-") {solo_gesture(mut s,action,arg);return}
+    if action=="media-precision-preview" {s.media.preview_trims= !s.media.preview_trims;return}
+    if action=="media-precision-show" {review_slip(mut s,arg);return}
+    if action=="media-precision-show-roll" {review_slip(mut s,arg,"roll");return}
+    if action=="media-precision-show-slide" {review_slip(mut s,arg,"slide");return}
+    if action=="media-precision-near" {apply_nearest(mut s,arg);return}
+    if action=="media-precision-step" {
+        s.media.step=match s.media.step {1=>5,5=>10,_=>1}
+        return
+    }
+    if action=="media-precision-link" {
+        let next=0u64
+        for c in s.media.cut.clips {
+            if c.layer>s.media.sync_layer && c.audio && !c.video && (next==0 || c.layer<next) {next=c.layer}
+        }
+        if next==0 && s.media.sync_layer==0 {notify(mut s,"Add an audio layer with matching cuts first")}
+        s.media.sync_layer=next
+        return
+    }
+    let op=match action {
+        "media-precision-roll"=>"roll","media-precision-slip"=>"slip","media-precision-slide"=>"slide"
+        "media-precision-detach"=>"detach-audio"
+        "media-precision-sync"=>"sync-audio"
+        "media-precision-align"=>"align-audio"
+        "media-precision-in"=>"ripple-in","media-precision-out"=>"ripple-out",_=>return
+    }
+    let step=s.media.step.to_i64()
+    let delta=if !precision_op(op) || op.starts_with("ripple-") {0i64} else if arg==0 { -step} else {step}
+    let layer=if op.starts_with("ripple-") {0u64} else {s.media.layer}
+    let p=CutProposal {op:move op,value:delta,layer,frame:s.media.frame}
+    let issue=cut_apply(mut s,p)
+    if issue!="" {notify(mut s,issue)}
+}
+
+priv fn draw_precision(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if v.trim_clock.open {draw_trim_clock(v,mut sh,mut m,r);return}
+    let x=r.x+13.0
+    let w=r.w-26.0
+    let small=r.h<340.0
+    let h:f32=if small {22.0} else {28.0}
+    let spacing=std.num.clamp((r.h-48.0)/8.0,h+3.0,38.0)
+    let y=r.y+9.0
+    let segment=(w-66.0)*0.5
+    button(mut sh,mut m,rr(x,y,segment,h),"Timecode","media-precision-clock",0,false,"Roll, slip or slide by a signed timecode duration")
+    button(mut sh,mut m,rr(x+segment+5.0,y,segment,h),"Preview","media-precision-preview",0,v.preview_trims,
+        "Review roll, slip and slide before applying. One picture track for the frame comparison.")
+    button(mut sh,mut m,rr(x+w-56.0,y,56.0,h),"Done","media-precision")
+    y+=spacing
+    let info="Select a clip"
+    let align=false
+    let detach=false
+    if media_selected(v) is .Some(i) {
+        let c=v.cut.clips[i]
+        let tail=c.source_frames.saturating_sub(c.offset+c.frames)
+        info=if c.source_frames==0 {"Source length unknown"} else {"Handles   ${c.offset} in    $tail out"}
+        if !v.slip_ids.is_empty() && v.layer==0 {
+            let group=group_slip(v,CutProposal {op:"slip",frame:v.frame},v.slip_ids)
+            info=if group.error=="" {"Slip handles   −${group.earlier}    +${group.later}"} else {group.error.clone()}
+            if group.error=="" && w>=210.0 {
+                let slide=group_slide(v,CutProposal {op:"slide",frame:v.frame,value:1})
+                let limits=if slide.earlier==0 && slide.later==0 {"unavailable"} else {"−${slide.earlier} +${slide.later}"}
+                let both="Slip −${group.earlier} +${group.later}   ·   Slide $limits"
+                if both.len().to_f32()*6.0<=w {info=move both}
+            }
+        }
+        detach=c.layer==0 && c.video && c.audio && c.gain>0
+        if c.layer==0 && c.video && !c.audio {
+            let (n,_)=alignment_layer(v,CutProposal {frame:v.frame},c)
+            align=n>0 && audio_correction(v,v.frame,n).is_some()
+        } else if c.layer>0 {align=audio_correction(v,v.frame,c.layer).is_some()}
+    }
+    txt(mut sh,info,x,y+9.0,w,12.0,SKY,2)
+    y+=if small {21.0} else {29.0}
+    let gap=5.0
+    let pair=(w-gap)/2.0
+    button(mut sh,mut m,rr(x,y,pair,h),"${v.step} frame step","media-precision-step",0,false,"Cycle 1, 5 and 10 frames")
+    let link=if v.sync_layer==0 {"Audio link off"} else {"Link A${v.sync_layer+1}"}
+    if audio_correction(v,v.frame,v.layer) is .Some(correction) {
+        let label=if correction==0 {"In sync"} else if correction>0 {"${correction}f late"} else {"${-correction}f early"}
+        button(mut sh,mut m,rr(x+pair+gap,y,pair,h),label,"media-precision-sync",0,correction!=0,
+            "Slip sound to match the original picture at the playhead")
+    } else {
+        button(mut sh,mut m,rr(x+pair+gap,y,pair,h),link,"media-precision-link",0,v.sync_layer!=0,
+            "Cycle matching audio tracks for base roll, slip and slide. Embedded sound follows picture.")
+    }
+    y+=spacing
+    let grouped=v.layer==0 && !v.slip_ids.is_empty()
+    let labels=if grouped {["Roll out","Slip ×${v.slip_ids.len()}","Slide ×${v.slip_ids.len()}"]} else {["Roll out","Slip","Slide"]}
+    let names=if v.preview_trims {["media-precision-show-roll","media-precision-show","media-precision-show-slide"]}
+        else {["media-precision-roll","media-precision-slip","media-precision-slide"]}
+    let tips=if grouped {["Move this clip’s outgoing cut","Shift all selected sources","Move the selection and adjust the two outside cuts"]}
+        else {["Move this clip’s outgoing cut","Shift the source within this clip","Move this clip between its neighbors"]}
+    for i in 0..3u64 {
+        let bw=std.num.min(65.0,(w-80.0)/2.0)
+        txt(mut sh,labels[i],x,y+h*0.5,w-bw*2.0-gap,12.5,INK,2)
+        let hint=if grouped && i!=0 {""} else {" · Option for picture only"}
+        button(mut sh,mut m,rr(x+w-bw*2.0-gap,y,bw,h),"−${v.step}",names[i],0,false,"${tips[i]} earlier$hint")
+        button(mut sh,mut m,rr(x+w-bw,y,bw,h),"+${v.step}",names[i],1,false,"${tips[i]} later$hint")
+        y+=spacing
+    }
+    let edge=w*0.21
+    button(mut sh,mut m,rr(x,y,edge,h),"Left","media-precision-near",1,false,"[   Roll the left cut to the playhead")
+    button(mut sh,mut m,rr(x+edge+gap,y,w-2.0*(edge+gap),h),"Roll nearest","media-precision-near",0,false,"E   Roll the closest cut to the playhead")
+    button(mut sh,mut m,rr(x+w-edge,y,edge,h),"Right","media-precision-near",2,false,"]   Roll the right cut to the playhead")
+    y+=spacing
+    let scope=ripple_title(v)
+    button(mut sh,mut m,rr(x,y,pair,h),"Ripple in","media-precision-in",0,false,"Keep from the playhead · $scope")
+    button(mut sh,mut m,rr(x+pair+gap,y,pair,h),"Ripple out","media-precision-out",0,false,"Keep through the playhead · $scope")
+    y+=spacing
+    if y+2.0*h+21.0<r.y+r.h {
+        txt(mut sh,if v.layers.is_empty() {"Director · “Slip +2”"} else {"$scope   H"},x,y+11.0,w,12.0,SUB)
+    }
+    if y+2.0*h+41.0<r.y+r.h {
+        draw_slip_selection(v,mut sh,mut m,x,y+26.0,w,h)
+        if y+3.0*h+65.0<r.y+r.h {
+            button(mut sh,mut m,rr(x,y+h+32.0,pair,h),"J  Roll back","media-shuttle",0,false,"Shuttle backward · K reviews · Esc cancels")
+            button(mut sh,mut m,rr(x+pair+gap,y+h+32.0,pair,h),"L  Forward","media-shuttle",1,false,"Shuttle forward · K reviews · Esc cancels")
+        } else if y+2.0*h+62.0<r.y+r.h && v.preview_trims {
+            txt(mut sh,"Review each roll, slip or slide",x,y+h+45.0,w,12.0,SKY,2)
+        }
+    }
+    if align {
+        button(mut sh,mut m,rr(x,r.y+r.h-h-9.0,pair,h),"Move to sync","media-precision-align",0,false,
+            "Move separated sound to match the base picture. Keep the original source range.")
+    } else if detach {
+        button(mut sh,mut m,rr(x,r.y+r.h-h-9.0,pair,h),"Split audio","media-precision-detach",0,false,
+            "Separate all audible base clips onto one new audio track")
+    } else {
+        button(mut sh,mut m,rr(x,r.y+r.h-h-9.0,pair,h),"Add audio","media-bed",0,false,
+            "Add an audio layer at the playhead")
+    }
+    button(mut sh,mut m,rr(x+pair+gap,r.y+r.h-h-9.0,pair,h),"Relink folder…","media-relink",0,false,
+        "Replace all direct movies and audio by matching filenames. Undo restores available originals.")
+}

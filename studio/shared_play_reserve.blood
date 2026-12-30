@@ -1,0 +1,72 @@
+namespace studio
+
+// At the 512 MiB AC limit the ring has 258 HD monitor slots. Count only
+// unpresented predictions against its speculative half. A picture a user
+// has seen belongs to the foreground, including a play or scrub cache hit.
+priv fn play_pending(c:FootageCache) -> u64 {
+    let pending=0u64
+    for p in c.items {if p.prefetched {pending+=1}}
+    pending
+}
+
+priv fn play_room(c:FootageCache,slots:u64) -> u64 {
+    if slots<192 || play_extent(c)==0 || (c.verified && c.edit.is_none()) {
+        return (slots/2).saturating_sub(c.items.len())
+    }
+    std.num.min((slots/2).saturating_sub(play_pending(c)),slots.saturating_sub(c.items.len()+8))
+}
+
+priv fn play_expendable(p:FootageFrame,origin:u64,cuts:Vec<u64>) -> bool {
+    p.prefetched && !p.revisited && !p.frequent &&
+        (p.at.saturating_add(2)<origin || p.at>origin+96) && !cuts.contains(p.at)
+}
+
+// Only on a settled pause, never in the frame presentation path. Move
+// descriptors to preserve recency, relinquishing at most one idle packet.
+// Neither foreground frames nor shot starts are candidates for reclamation.
+priv fn play_reclaim(mut c:FootageCache,origin:u64,slots:u64,limit:u64=PLAY_BATCH) -> u64 {
+    let remaining=play_span(c,origin)
+    let charge=play_charge(c)
+    if limit==0 || limit>PLAY_BATCH || slots<192 || remaining==0 || charge==0 ||
+        (c.verified && (c.edit.is_none() || c.width!=960 || c.height!=540)) ||
+        c.items.len()>slots || c.request!=0 || c.bytes!=charge*c.items.len() {return 0}
+    // A gap near the cursor can coexist with 95 prepared pictures.
+    let bits=play_window(c,origin)
+    let need=0u64
+    for i in 1..remaining+1 {
+        if !play_has(bits,i) {need+=1}
+        if need==limit {break}
+    }
+    if need==0 {return 0}
+    // Hints and scene starts can already exceed the speculative half.
+    // Each released prediction reduces both deficits by one. Pay the
+    // larger deficit once and stop if a full batch buys no usable slot.
+    let reserved=c.items.len()+8
+    let pending=play_pending(c)
+    let debt=std.num.max(reserved.saturating_sub(slots),pending.saturating_sub(slots/2))
+    let target=std.num.min(PLAY_BATCH,std.num.max((reserved+need).saturating_sub(slots),
+        (pending+need).saturating_sub(slots/2)))
+    if target<=debt {return 0}
+    let cuts=if c.verified {scene_starts()} else {c.direct.starts.clone()}
+    // Reclaiming just the reserve would buy no new picture. Leave the
+    // ring unchanged unless at least one slot can actually be prepared.
+    if debt>0 {
+        let spare=0u64
+        for p in c.items {
+            if play_expendable(p,origin,cuts) {spare+=1}
+            if spare>debt {break}
+        }
+        if spare<=debt {return 0}
+    }
+    let keep=0u64
+    let count=c.items.len()
+    for i in 0..count {
+        let p=c.items[i]
+        if i-keep<target && play_expendable(p,origin,cuts) {continue}
+        if keep!=i {c.items.swap(keep,i)}
+        keep+=1
+    }
+    for n in keep..count {let _=c.items.try_remove(count-1-(n-keep))}
+    c.bytes=keep*charge
+    count-keep
+}

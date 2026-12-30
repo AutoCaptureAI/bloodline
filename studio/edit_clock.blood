@@ -1,0 +1,97 @@
+namespace studio
+
+// Bloodshot project rates are rational, from 1 through 240 fps inclusive.
+// A billion timeline frames and 1e9 clock limbs fit these decomposed products.
+priv fn valid_edit_rate(cut:MediaCut) -> bool {
+    cut.rate>0 && cut.scale>0 && cut.rate<=1_000_000_000 && cut.scale<=1_000_000_000 &&
+        cut.rate>=cut.scale && cut.rate<=240*cut.scale
+}
+
+// Match the project renderer's ties-to-even rule. Never sum frame durations.
+priv fn clock_round(n:u64,d:u64) -> u64 {
+    let whole=n/d
+    let twice=(n%d)*2
+    if twice>d || (twice==d && whole%2!=0) {whole+1} else {whole}
+}
+
+priv fn edit_sample(cut:MediaCut,frame:u64) -> u64 {
+    if !valid_edit_rate(cut) || frame>1_000_000_000 {return 0}
+    let ticks=frame*cut.scale
+    (ticks/cut.rate)*48000+clock_round((ticks%cut.rate)*48000,cut.rate)
+}
+
+priv fn skipped_labels(cut:MediaCut) -> u64 {
+    for n in [30u64,60,120] {
+        if cut.rate*1001==n*1000*cut.scale {return n/15}
+    }
+    0
+}
+
+// 0 elapsed, 1 non-drop, 2 drop when available, 3 absolute 48 kHz samples.
+// An elapsed project clock can exceed 24 hours. Do not wrap its labels.
+priv fn edit_clock(cut:MediaCut,frame:u64,mode:u64) -> str {
+    if !valid_edit_rate(cut) || frame>1_000_000_000 {return "—"}
+    if mode==0 {return movie_time(cut,frame)}
+    if mode==3 {return "s${edit_sample(cut,frame)}"}
+    let nominal=clock_round(cut.rate,cut.scale)
+    let skip=if mode==2 {skipped_labels(cut)} else {0u64}
+    let labels=frame
+    if skip>0 {
+        let block=600*nominal-9*skip
+        let within=frame%block
+        let short=within.saturating_sub(skip)/(60*nominal-skip)
+        labels+=(9*(frame/block)+short)*skip
+    }
+    let seconds=labels/nominal
+    let sep=if skip>0 {";"} else {":"}
+    let ff=labels%nominal
+    let field=if nominal>100 && ff<100 {"0${pair(ff)}"} else {pair(ff)}
+    "${pair(seconds/3600)}:${pair(seconds/60%60)}:${pair(seconds%60)}$sep$field"
+}
+
+priv fn sample_seek(cut:MediaCut,digits:str) -> Option<u64> {
+    if !command_digits(digits) {return .None}
+    let sample=std.num.parse_u64(digits) ?? std.u64.MAX
+    if sample>=edit_sample(cut,cut.frames) {return .None}
+    // Split the sample count before multiplying. The nearest frame wins,
+    // with an exact midpoint going forward and the final frame inclusive.
+    let ticks=(sample/48000)*cut.rate
+    let frac=(ticks%cut.scale)*48000+(sample%48000)*cut.rate
+    let frame=ticks/cut.scale+(frac+24000*cut.scale)/(48000*cut.scale)
+    .Some(std.num.min(frame,cut.frames-1))
+}
+
+priv fn clock_seek(cut:MediaCut,text:str) -> Option<u64> {
+    if !valid_edit_rate(cut) || cut.frames==0 || cut.frames>1_000_000_000 || text.len()>32 {return .None}
+    let label=text.trim()
+    if label.starts_with("sample ") {return sample_seek(cut,label[7..label.len()])}
+    if label.starts_with("s") {return sample_seek(cut,label[1..label.len()])}
+    let fields=label.split(":")
+    let drop=fields.len()==3
+    if drop {
+        let last=fields.pop() ?? ""
+        let parts=last.split(";")
+        if parts.len()!=2 {return .None}
+        fields.push(parts[0].clone())
+        fields.push(parts[1].clone())
+    }
+    if fields.len()!=4 || fields[0].len()<2 || fields[0].len()>6 ||
+        fields[1].len()!=2 || fields[2].len()!=2 || fields[3].len()<2 || fields[3].len()>3 {
+        return .None
+    }
+    for part in fields {if !command_digits(part) {return .None}}
+    let h=std.num.parse_u64(fields[0]) ?? 0
+    let m=std.num.parse_u64(fields[1]) ?? 0
+    let s=std.num.parse_u64(fields[2]) ?? 0
+    let f=std.num.parse_u64(fields[3]) ?? 0
+    let nominal=clock_round(cut.rate,cut.scale)
+    if m>=60 || s>=60 || f>=nominal || (fields[3].len()==3 && nominal<=100) {return .None}
+    let minute=h*60+m
+    let frame=(minute*60+s)*nominal+f
+    if drop {
+        let skip=skipped_labels(cut)
+        if skip==0 || (minute%10!=0 && s==0 && f<skip) {return .None}
+        frame-=skip*(minute-minute/10)
+    }
+    if frame>=cut.frames {.None} else {.Some(frame)}
+}

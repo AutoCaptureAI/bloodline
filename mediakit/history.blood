@@ -1,0 +1,108 @@
+namespace mediakit
+
+// Keep the lock policy, location and focus in live undo stacks. Every restored cut
+// passes the ordinary source, fingerprint, preflight and manifest checks.
+priv struct Bookmark {
+    locks:TrackLocks=TrackLocks {}
+    rev:u64=0
+    hash:str=""
+    frame:u64=0
+    layer:u64=0
+}
+
+@derive(std.Json)
+priv struct SavedEdit {
+    locks:TrackLocks=TrackLocks {}
+    body:str
+    hash:str
+    frame:u64
+    layer:u64
+}
+
+@derive(std.Json)
+priv struct SavedHistory {
+    locks:TrackLocks=TrackLocks {}
+    current:str
+    frame:u64
+    layer:u64
+    past:Vec<SavedEdit>=[]
+    future:Vec<SavedEdit>=[]
+}
+
+// A saved cut stays a normal Bloodshot document. History is private to
+// this installation. Never follow a sidecar path supplied by a project.
+priv fn history_path(path:str) -> str {
+    let key=std.enc.hex_32(std.crypto.sha256(path))
+    ".runtime/media-history-$key.json"
+}
+
+priv fn restore_snapshot(rt:Runtime,from:u64,to:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(project(rt,from),16_777_216)?
+    std.sys.Fs.write_atomic(project(rt,to),bytes.view_of())?
+}
+
+// Newest first. Never skip a large intermediate state to reach an older
+// edit. Stop at 16 entries or 2 MiB of project data in each direction.
+priv fn saved_stack(rt:Runtime,stack:Vec<Bookmark>) -> Vec<SavedEdit>
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let out:Vec<SavedEdit>=[]
+    let budget=2_097_152u64
+    for i in 0..std.num.min(16,stack.len()) {
+        let b=stack[stack.len()-1-i]
+        let file=project(rt,b.rev)
+        if std.sys.Fs.lstat(file)?.len>budget {break}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,budget)?
+        let body=std.text.from_utf8_slice(bytes.view_of()) ?? ""
+        if body.is_empty() {fail std.sys.io(.Invalid,"Unreadable undo revision")}
+        budget-=body.len()
+        out.push(SavedEdit {locks:b.locks.clone(),body:move body,hash:b.hash.clone(),frame:b.frame,layer:b.layer})
+    }
+    move out
+}
+
+// Keep this payload in memory until the output name is ours. A failed
+// preflight or a name collision must leave existing histories intact.
+priv fn encode_history(rt:Runtime,cut:Cut,job:Job) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let history=SavedHistory {locks:lane_locks(cut.current.info),current:cut.current.hash.clone(),frame:job.frame,layer:job.layer,
+        past:saved_stack(rt,cut.past)?,future:saved_stack(rt,cut.future)?}
+    let data=std.json.encode(history)
+    if data.len()>12_582_912 {fail std.sys.io(.Invalid,"History exceeds the reopen limit")}
+    move data
+}
+
+priv fn load_stack(rt:Runtime,rows:Vec<SavedEdit>,base:u64) -> Vec<Bookmark>
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad} {
+    if rows.len()>16 {fail std.sys.io(.Invalid,"Excess history")}
+    let out:Vec<Bookmark>=[]
+    for i in 0..rows.len() {
+        let row=rows[rows.len()-1-i]
+        let state=saved_cut(row.body,true)?
+        if !valid_locks(state.time,row.locks) || row.hash.is_empty() || row.frame>=state.time.frames || row.layer>1_000_000_000 {
+            fail std.sys.io(.Invalid,"Invalid undo bookmark")
+        }
+        let rev=base+i
+        std.sys.Fs.write_atomic(project(rt,rev),row.body)?
+        out.push(Bookmark {locks:row.locks.clone(),rev,hash:row.hash.clone(),frame:row.frame,layer:row.layer})
+    }
+    move out
+}
+
+priv fn resume_history(rt:Runtime,mut cut:Cut,mut next:Version) needs {std.sys.Fs} {
+    let .Ok(path)=try source_path(rt) else {return}
+    if !path.lower().ends_with(".json") {return}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(history_path(path),12_582_912) else {return}
+    let .Ok(h)=try std.json.decode<SavedHistory>(std.text.from_utf8_slice(data.view_of()) ?? "") else {return}
+    if h.current!=next.hash || h.frame>=next.info.frames || h.layer>1_000_000_000 {return}
+    if !valid_locks(next.info,h.locks) {return}
+    install_locks(mut next.info,h.locks)
+    // Imported bookmarks occupy a disjoint range. Always publish a new
+    // session revision on undo/redo so stale previews cannot match again.
+    let previous:Option<Vec<Bookmark>>=try load_stack(rt,h.past,2_000_000_000)
+    let following:Option<Vec<Bookmark>>=try load_stack(rt,h.future,2_000_000_016)
+    let .Some(past)=previous else {return}
+    let .Some(future)=following else {return}
+    cut.past=move past
+    cut.future=move future
+    next.info.frame=h.frame
+    next.info.layer=h.layer
+}

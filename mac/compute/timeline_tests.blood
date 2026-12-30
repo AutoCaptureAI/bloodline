@@ -1,0 +1,23 @@
+namespace helios
+
+test "review segments must consume exactly the approved sources and output duration" {
+    let plan=ReviewPlan {files:["/Users/test/a.mp4","/Users/test/b.mov"],
+        stamps:[fingerprint("a"),fingerprint("b")],lengths:[250,50],
+        pieces:[ReviewPiece {slot:0,first:10,count:240},ReviewPiece {slot:1,first:2,count:48}]}
+    assert review_valid(plan,288)
+    assert !review_valid(plan,287) && !review_valid(plan,289)
+    for fault in 0..10u64 {
+        let p=plan.clone()
+        if fault==0 {p.pieces[0].slot=1}
+        if fault==1 {p.pieces[1].slot=0}
+        if fault==2 {p.pieces[0].first=11}
+        if fault==3 {p.pieces[0].first=std.u64.MAX}
+        if fault==4 {p.files[1]=p.files[0].clone()}
+        if fault==5 {p.files[1]="/Users/test/../other.mp4"}
+        if fault==6 {p.stamps[1]=""}
+        if fault==7 {p.pieces[0].count=241;p.pieces[0].first=0;p.pieces[1].count=47}
+        if fault==8 {p.lengths[1]=90001}
+        if fault==9 {p.files.clear()}
+        assert !review_valid(p,288)
+    }
+}

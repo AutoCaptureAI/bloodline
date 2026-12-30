@@ -1,0 +1,163 @@
+namespace studio
+
+// Keep every caption outside the image. A review sheet has two rows in
+// reading order. The larger files stay available for individual inspection.
+priv fn review_caption(mut sh:ui.Window,text:str,x:f32,y:f32,w:f32,rows:u64,col:u32) {
+    let cap=(w/7.1).to_u64()
+    let lines=lib_wrap(text,cap)
+    for i in 0..std.num.min(rows,lines.len()) {
+        let last=i+1==rows && lines.len()>rows
+        let line=if last {lib_short(lines[i],cap.saturating_sub(1))} else {lines[i].clone()}
+        let label=if last && !line.ends_with("…") {"$line…"} else {line.clone()}
+        txt(mut sh,label,x,y+i.to_f32()*18.0,w,12.0,col)
+    }
+}
+
+priv fn review_consent(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,available:bool) {
+    let p=s.native.review.packet
+    let names:Vec<str>=[]
+    for c in p.controls {names.push("${c.name}  ${c.value}  [${c.min}, ${c.max}]")}
+    let fields=if names.is_empty() {"No controls selected"} else {std.text.join(names,"    ·    ")}
+    let rows=if r.h>170.0 {2u64} else {1u64}
+    let v=s.native.review
+    if contact_ready(v) {
+        let t=v.cursor.frame
+        let landing=if v.cursor.mode==.Join {"Loop"} else {"f$t"}
+        let base=r.x+r.w-320.0
+        let y=r.y+7.0
+        let local=available && !review_busy(s)
+        txt(mut sh,landing,r.x,r.y+20.0,r.w-323.0,11.5,SKY,4)
+        native_btn(mut sh,mut m,rr(base,y,44.0,26.0),"−1f","native-review-earlier",local && contact_step(v,"native-review-earlier").is_some())
+        native_btn(mut sh,mut m,rr(base+49.0,y,44.0,26.0),"+1f","native-review-later",local && contact_step(v,"native-review-later").is_some())
+        native_btn(mut sh,mut m,rr(base+98.0,y,65.0,26.0),"Scan 4","native-review-detail",local && contact_step(v,"native-review-detail").is_some())
+        native_btn(mut sh,mut m,rr(base+168.0,y,72.0,26.0),"Handoff","native-review-transfer",local && contact_step(v,"native-review-transfer").is_some())
+        native_btn(mut sh,mut m,rr(base+245.0,y,75.0,26.0),"Loop join","native-review-wrap",local && contact_step(v,"native-review-wrap").is_some())
+        if rows>1 {txt(mut sh,"Local scans only   ·   Controls locked   ·   See Details for acting notes",r.x,r.y+53.0,r.w,11.5,SUB)}
+    } else {
+        txt(mut sh,"Controls",r.x,r.y+20.0,73.0,12.0,SKY,2)
+        review_caption(mut sh,fields,r.x+76.0,r.y+20.0,r.w-76.0,rows,INK)
+    }
+    let y=r.y+r.h-101.0
+    let connected=s.remote && s.provider!="offline"
+    let label=if connected {"Send to ${lib_short(provider_name(s.provider),17)}"} else {"Send for critique"}
+    txt(mut sh,"Sending shares the sheet, take ID, frame numbers, size, fps and intent.",r.x,y,r.w,11.5,SOFT)
+    let what=if names.is_empty() {"No control data is included."} else {"Only listed control names, values and limits are included."}
+    txt(mut sh,what,r.x,y+18.0,r.w,11.5,SOFT)
+    txt(mut sh,"Source stays on this Mac. Check the full intent and controls in Details.",r.x,y+36.0,r.w,11.5,SOFT)
+    native_btn(mut sh,mut m,rr(r.x,r.y+r.h-44.0,170.0,30.0),label,"native-review-send",connected && available,true)
+    let status=if s.native.job.id!=0 {"Working…"} else if !connected {"Connect a provider in Settings."} else {"Review only. No edits are applied."}
+    txt(mut sh,status,r.x+184.0,r.y+r.h-29.0,r.w-184.0,11.5,SUB)
+}
+
+// Use distinct hit targets across transitions. A second click on Send,
+// Render B or Show B can never apply a change or restore another take.
+priv fn review_finding(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,available:bool) {
+    let v=s.native.review
+    let note=v.note
+    let rows=if r.h>170.0 {2u64} else {1u64}
+    let frame=if v.packet.frames.contains(note.frame) {"Take A   ·   Frame ${note.frame}"} else {"Take A"}
+    txt(mut sh,frame,r.x,r.y+18.0,r.w,12.0,SKY,2)
+    review_caption(mut sh,note.observation,r.x,r.y+40.0,r.w,rows,INK)
+    review_caption(mut sh,note.reason,r.x,r.y+44.0+18.0*rows.to_f32(),r.w,rows,SOFT)
+    let y=r.y+r.h-44.0
+    if note.control=="" {
+        txt(mut sh,"No control change proposed.",r.x,y+15.0,r.w,12.0,SUB)
+        return
+    }
+    let before=""
+    for c in v.packet.controls {if c.name==note.control {before=c.value.clone()}}
+    let change="B    ${note.control}    $before → ${note.value}"
+    txt(mut sh,lib_short(change,(r.w/7.8).to_u64()),r.x,y-18.0,r.w,12.0,GOLD,2)
+    if v.trial==0 {
+        let state=if s.native.job.id!=0 {"Working…"} else {"Compare locally before applying."}
+        txt(mut sh,state,r.x,y+15.0,r.w-143.0,12.0,SUB)
+        native_btn(mut sh,mut m,rr(r.x+r.w-131.0,y,131.0,30.0),"Render B locally","native-review-try",available && before!="",true)
+        return
+    }
+    let go=if v.show_b {"Show A"} else {"Show B"}
+    native_btn(mut sh,mut m,rr(r.x,y,100.0,30.0),go,"native-review-toggle",s.native.job.id==0)
+    if v.applied {
+        native_btn(mut sh,mut m,rr(r.x+r.w-113.0,y,113.0,30.0),"Restore A","native-review-restore",s.native.job.id==0)
+    } else {
+        native_btn(mut sh,mut m,rr(r.x+(r.w-105.0)*0.5,y,105.0,30.0),"Apply B","native-review-apply",available && v.show_b && !v.scan_b.failed && before!="",true)
+    }
+}
+
+priv fn review_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let n=s.native
+    let v=n.review
+    let p=v.packet
+    let x=r.x+14.0
+    let w=r.w-28.0
+    let right=x+w
+    let y=r.y
+    fill(mut sh,r,BASE)
+    bar(mut sh,r.x,y,r.w,44.0,0x111217)
+    native_btn(mut sh,mut m,rr(x,y+9.0,68.0,26.0),"Source","native-review-back",true)
+    if w<398.0 || r.h<380.0 {
+        txt(mut sh,"Enlarge the window to review takes.",x,y+76.0,w,12.0,SOFT)
+        return
+    }
+    let fresh=v.id!=0 && v.trial==0 && !v.applied && v.note.control.is_empty()
+    let title_w=if fresh {w-350.0} else {w-256.0}
+    if title_w>=122.0 {txt(mut sh,"Take review",x+84.0,y+22.0,title_w,14.0,INK,2)}
+    if v.id==0 {
+        let ready=n.job.id==0 && n.built && n.params.frames>=4
+        let poses=review_poses(n.params)
+        let hint=if ready {"Selected in Parameters   ·   f${n.params.frame} at 24 fps"} else {"Verify a film to inspect the selected moment."}
+        txt(mut sh,hint,x,y+73.0,w,12.0,SKY,2)
+        txt(mut sh,"Poses and weight",x,y+108.0,w,16.0,INK,3)
+        let samples=if ready && poses is .Some(req) {"1080p60   ·   Frames ${review_numbers(req.packet)}"}
+            else {"Compare four poses over up to half a second."}
+        txt(mut sh,samples,x,y+135.0,w-133.0,12.0,SOFT)
+        native_btn(mut sh,mut m,rr(right-124.0,y+106.0,124.0,32.0),"Check poses","native-review-poses",ready && poses.is_some(),true)
+        bar(mut sh,x,y+163.0,w,1.0,LINE)
+        txt(mut sh,"Contact and spacing",x,y+193.0,w,16.0,INK,3)
+        txt(mut sh,"Scan four frames or compare the grips before and after contact.",x,y+217.0,w,12.0,SOFT)
+        native_btn(mut sh,mut m,rr(x,y+237.0,135.0,31.0),"Scan 720p24","native-review-near",ready)
+        native_btn(mut sh,mut m,rr(x+145.0,y+237.0,140.0,31.0),"Scan 1080p60","native-review-hd",ready)
+        native_btn(mut sh,mut m,rr(x+295.0,y+237.0,101.0,31.0),"Handoff","native-review-handoff",ready && first_handoff(n.params).is_some())
+        let cue=if ready && first_handoff(n.params) is .Some(q) {"Handoff  ·  ${review_numbers(q.packet)} at 60 fps   ·   Local only"} else {"Choose an interior frame in Parameters for a handoff."}
+        txt(mut sh,cue,x,y+290.0,w,11.5,SUB)
+        bar(mut sh,x,y+309.0,w,1.0,LINE)
+        txt(mut sh,"Custom frames and controls in Director",x,y+332.0,w,12.0,SOFT)
+        txt(mut sh,REVIEW_HELP,x,y+355.0,w,11.5,SKY,4)
+        return
+    }
+    if fresh {native_btn(mut sh,mut m,rr(right-267.0,y+9.0,92.0,26.0),"New scan","native-review-new",n.job.id==0)}
+    lib_button(mut sh,mut m,rr(right-166.0,y+9.0,70.0,26.0),"Details","native-tab",1,false)
+    native_btn(mut sh,mut m,rr(right-89.0,y+9.0,89.0,26.0),"Show files","native-review-folder",n.job.id==0)
+    let b=v.show_b && v.trial>0
+    let active=v.applied==b
+    let caption=if active {"Current"} else if b {"Proposed"} else {"Original"}
+    let badge=if b {"B"} else {"A"}
+    fill(mut sh,rr(x,y+55.0,26.0,23.0),if active {0x16322D} else {0x33291F},5.0)
+    txt(mut sh,badge,x,y+66.5,26.0,13.0,if active {OKAY} else {GOLD},3,1)
+    txt(mut sh,caption,x+36.0,y+66.5,w-252.0,13.0,INK,2)
+    txt(mut sh,"${p.width} × ${p.height}   ·   ${p.fps} fps",right-210.0,y+66.5,210.0,12.0,SOFT,4,2)
+    txt(mut sh,lib_short(p.intent,(w/7.4).to_u64()),x,y+95.0,w,13.0,SOFT)
+    let height=if r.h>=675.0 {192.0f32} else {156.0f32}
+    let foot=y+r.h-height
+    let scan=if b {v.scan_b.clone()} else {v.scan_a.clone()}
+    txt(mut sh,scan.label,x,y+116.0,w,11.5,if scan.failed || scan.attention {GOLD} else {SUB},2)
+    let area=rr(x,y+133.0,w,foot-y-169.0)
+    let loaded=n.review_display.path=="${review_folder(if b {v.trial} else {v.id})}/sheet.png" && !n.review_display.id.is_none() && n.review_display.w>0 && n.review_display.h>0 && p.frames.len()==4
+    if loaded {
+        let _=n.review_display.draw(mut sh,area)
+        let first="Top    f${p.frames[0]}   ·   f${p.frames[1]}"
+        let last="Bottom    f${p.frames[2]}   ·   f${p.frames[3]}"
+        txt(mut sh,first,x,foot-18.0,w*0.5,11.5,SUB,4)
+        txt(mut sh,last,x+w*0.5,foot-18.0,w*0.5,11.5,SUB,4,2)
+    } else {
+        txt(mut sh,"Sheet unavailable. Check Details.",x,area.y+area.h*0.5,w,12.0,GOLD,2,1)
+    }
+    bar(mut sh,r.x,foot,r.w,height,PANEL)
+    bar(mut sh,r.x,foot,r.w,1.0,LINE)
+    let body=rr(x,foot,w,height)
+    let available=n.job.id==0 && loaded
+    if v.trial>0 || !v.note.observation.is_empty() {
+        review_finding(s,mut sh,mut m,body,available)
+    } else {
+        review_consent(s,mut sh,mut m,body,available && v.trial==0)
+    }
+}

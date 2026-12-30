@@ -1,0 +1,306 @@
+namespace studio
+
+// One producer, one consumer, one active renderer. No path or command comes
+// from a request. All pixel, receipt and input verification runs off the UI.
+priv const SHARED_BUILD:str="9faefe198757bbd8e0ffdda0791007f80a39c83c05e2df13725a5599d29a8e6b"
+priv const SCRATCH:str=".runtime/range-scratch"
+
+priv struct RangeTask {
+    forecast:Option<ForecastJob>=.None
+    pilot:Option<PilotRequest>=.None
+    pilot_uncached:bool=false // Only the paired headless analysis proof.
+    idle:bool=false
+    target:Option<PreviewPeer>=.None
+    id:u64=0, session:u64=0, rev:u64=0, first:u64=0, count:u64=0, width:u64=640
+    attempt:u64=1, simulated:bool=false, fault:str="", threads:u64=1
+    snapshot:str="", queued:u64=0
+}
+
+priv struct RangePacket {
+    scenes:SceneBank=SceneBank {}
+    predicted:bool=false
+    pilot:Option<Vec<u64>> = .None
+    pilot_us:u64=0,pilot_frames:u64=0,pilot_failed:bool=false
+    pilot_hits:u64=0,pilot_misses:u64=0,pilot_bytes:u64=0,pilot_hit:bool=false
+    invalidate:bool=false
+    remote:bool=false
+    tiles:Vec<RangeTile>=[]
+    id:u64=0, rev:u64=0, session:u64=0, attempt:u64=0
+    first:u64=0, width:u64=0, simulated:bool=false
+    frames:Vec<Vec<u8>>=[], receipt:str="", problem:str=""
+    first_ms:u64=0, reused:bool=false, queue_ms:u64=0, compute_ms:u64=0, verify_ms:u64=0
+}
+
+// Check the pinned catalog on the worker, including during cache-only
+// playback. A changed input invalidates every unit made with the old stamp.
+priv fn inputs_current(mut inputs:str,returns:std.sync.Channel<RangePacket>) -> bool needs {std.sys.Fs} {
+    if inputs.is_empty() || (nodecheck.stamp() ?? "")==inputs {return true}
+    inputs=""
+    let _=returns.send(RangePacket {invalidate:true})
+    false
+}
+
+priv fn wait_adjacent(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+    mut inputs:str) -> Option<RangeTask> needs {std.sys.Fs} {
+    let end=now_ms()+5000
+    while !jobs.is_closed() && now_ms()<end {
+        if jobs.recv_timeout(700000000) is .Ok(next) {return .Some(move next)}
+        if !inputs_current(mut inputs,returns) {break}
+    }
+    .None
+}
+
+priv fn range_reply(job:RangeTask) -> RangePacket {
+    RangePacket {remote:job.target.is_some(),id:job.id,rev:job.rev,session:job.session,attempt:job.attempt,first:job.first,
+        width:job.width,simulated:job.simulated,queue_ms:now_ms().saturating_sub(job.queued)}
+}
+
+priv fn interrupted(jobs:std.sync.Channel<RangeTask>) -> bool {
+    jobs.is_closed() || jobs.len()>0
+}
+
+// Only the editor holding the workspace lock may run this lane. A crash
+// leaves no durable lease, only a bounded directory of disposable plates.
+priv fn clear_scratch() needs {std.sys.Fs} {
+    if !project_directory(".runtime") || !project_directory(SCRATCH) {return}
+    let entries=std.sys.Fs.list(SCRATCH) ?? []
+    if entries.len()>28 {return}
+    for e in entries {
+        if e.kind!=.File {continue}
+        let file=e.name
+        let plate=false
+        if file.ends_with(".bgra") {
+            let n=std.num.parse_u64(file[0..file.len()-5]) ?? 1776
+            plate=n<1776 && file=="$n.bgra"
+        }
+        if plate || file=="plate.bgra" || file=="project.json" || file=="device.txt" {
+            std.sys.Fs.remove("$SCRATCH/$file") ?? ()
+        }
+    }
+    std.sys.Fs.remove(SCRATCH) ?? ()
+}
+
+priv fn range_request(job:RangeTask) -> Option<str> {
+    let identity=if job.simulated {"simulated-mac"} else {"local-mac"}
+    dispatch.make_request(job.snapshot,dispatch.Ticket {
+        session:dispatch.digest("offline-${job.session}"),peer:dispatch.digest(identity),
+        job:job.id,attempt:job.attempt,revision:job.rev,first:job.first,count:job.count,
+        width:job.width,backend:"metal",build:SHARED_BUILD
+    })
+}
+
+priv fn take_command(job:RangeTask,root:str) -> std.sys.Command {
+    let cmd=std.sys.command("$root/$ACTIVE_FILM")
+    cmd.cwd="$root/.engine"
+    let w=job.width
+    let h=w*9/16
+    let spp=if w==640 {1u64} else {4u64}
+    let bounces=if w==640 {3u64} else {4u64}
+    let threads=std.num.clamp(job.threads,1,8)
+    cmd.env=.Some(["HOME=$root/../.state/home","TMPDIR=$root/../.state/tmp/",
+        "CFFIXED_USER_HOME=$root/../.state/home","XDG_CACHE_HOME=$root/../.state/cache",
+        "BLOODSHOT_METAL_CACHE=$root/../.state/cache/metal",
+        "BLOODSHOT_ROOT=$root/.engine","PATH=/usr/bin:/bin","BLOOD_THREADS=$threads",
+        "BLOODSHOT_TRACE=auto","BLOODSHOT_GPU_INFO=1","BLOODSHOT_SPP=$spp","BLOODSHOT_BOUNCES=$bounces"])
+    cmd.args=["--take-source","${w}x$h","$root/$SCRATCH/plate.bgra","$root/$SCRATCH/project.json"]
+    cmd
+}
+
+priv fn exact_plate(line:str,f:u64,length:u64) -> bool fails {std.json.Bad} {
+    let c=std.json.Cursor.new(line)
+    c.field("frame")?.as_u64()? == f && c.field("frames")?.as_u64()? == length &&
+        c.field("fps")?.as_u64()? == 24 && c.field("samples")?.as_u64()? == 1 &&
+        c.field("degrees")?.as_u64()? == 180
+}
+
+priv fn request_plate(mut child:std.sys.IoChild,jobs:std.sync.Channel<RangeTask>,
+    f:u64,length:u64,stop:u64) -> bool {
+    if interrupted(jobs) || now_ms()>=stop {return false}
+    if (try child.write_all("{\"frame\":$f,\"sets\":[]}\n")) is .Err {return false}
+    let bytes=std.bytes.Bytes.new()
+    loop {
+        if interrupted(jobs) || now_ms()>=stop {return false}
+        let n=child.read_stdout_within(mut bytes,20000000) catch {
+            std.sys.IoError {kind:.TimedOut,..}=>continue
+            std.sys.IoError {..}=>return false
+        }
+        if n==0 || bytes.len()>65536 {return false}
+        if bytes.view_of()[bytes.len()-1]=='\n' {break}
+    }
+    exact_plate(bytes.to_str() ?? "",f,length) ?? false
+}
+
+priv fn verified_range(job:RangeTask,jobs:std.sync.Channel<RangeTask>,mut child:std.sys.IoChild,
+    inputs:str,mut reply:RangePacket) -> str needs {std.sys.Fs,std.sys.Clock} {
+    let start=now_ms()
+    if job.simulated && job.fault=="reject" {return "Peer rejected request"}
+    if job.simulated && job.fault=="disconnect" {return "Peer disconnected"}
+    if job.simulated && job.fault=="delay" {
+        for _ in 0..40u64 {
+            if interrupted(jobs) {return "Cancelled"}
+            std.sys.Clock.sleep(std.time.Duration {ns:10000000})
+        }
+    }
+    let .Some(raw)=range_request(job) else {return "Unsupported snapshot"}
+    if inputs.is_empty() || inputs!=(nodecheck.stamp() ?? "") {return "Renderer or asset changed"}
+    let .Ok(p)=try std.json.decode<Project>(job.snapshot) else {return "Bad local snapshot"}
+    let length=total(p)
+    let hashes:Vec<str>=[]
+    let frames:Vec<Vec<u8>>=[]
+    let before=now_ms()
+    for f in job.first..job.first+job.count {
+        if !request_plate(mut child,jobs,f,length,start+30000) {return "Render interrupted"}
+        let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow("$SCRATCH/plate.bgra",job.width*(job.width*9/16)*4)
+            else {return "Incomplete packet"}
+        if (try std.sys.Fs.remove("$SCRATCH/plate.bgra")) is .Err {return "Scratch failure"}
+        let .Some(hash)=dispatch.frame_hash(data.view_of(),job.width) else {return "Invalid pixels"}
+        if frames.is_empty() {reply.first_ms=now_ms()-before}
+        hashes.push(move hash)
+        frames.push(std.bytes.Bytes.into_vec(move data))
+    }
+    reply.compute_ms=now_ms()-before
+    let .Some(log)=preview_text("$SCRATCH/device.txt",65536) else {return "Missing diagnostics"}
+    if log.contains("trace:") || log.contains("fallback") {return "Unexpected tracing or fallback"}
+    let .Some(receipt)=dispatch.receipt(raw,hashes) else {return "Invalid receipt"}
+    // Simulate damage in transit *after* the producer sealed its receipt.
+    if job.simulated && job.fault=="corrupt" && !frames.is_empty() {frames[0][0]=frames[0][0]^1}
+    let actual:Vec<str>=[]
+    for pixels in mut frames {
+        let .Some(hash)=dispatch.frame_hash(pixels.view_of(),job.width) else {return "Invalid return"}
+        actual.push(move hash)
+        display_swizzle(mut pixels.view_of_mut())
+    }
+    if !dispatch.accept(raw,receipt,actual) || (nodecheck.stamp() ?? "")!=inputs {
+        return "Receipt or asset mismatch"
+    }
+    if job.simulated && job.fault=="late" {
+        std.sys.Clock.sleep(std.time.Duration {ns:600000000})
+    }
+    reply.receipt=move receipt
+    reply.frames=move frames
+    range_tiles(mut reply,p)
+    reply.verify_ms=now_ms()-start-reply.compute_ms
+    ""
+}
+
+priv fn range_error(job:RangeTask,returns:std.sync.Channel<RangePacket>,problem:str) {
+    let result=range_reply(job)
+    result.problem=problem.clone()
+    let _=returns.send(move result)
+}
+
+// Keep the renderer resident for adjacent ranges on exactly one trusted cut.
+// Reopen immediately on changes in identity, revision, resources or quality.
+priv fn resident_ranges(move job:RangeTask,jobs:std.sync.Channel<RangeTask>,
+    returns:std.sync.Channel<RangePacket>,mut inputs:str) -> Option<RangeTask>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let begin=now_ms()
+    let .Some(raw)=range_request(job) else {range_error(job,returns,"Unsupported snapshot");return .None}
+    let base=preview_text("mac/pilot/project.json",65536) ?? ""
+    if (dispatch.reconstruct(raw,base) ?? "")!=job.snapshot {
+        range_error(job,returns,"Snapshot mismatch")
+        return .None
+    }
+    if inputs.is_empty() {inputs=nodecheck.approved(SHARED_BUILD) ?? ""}
+    if inputs.is_empty() || inputs!=(nodecheck.stamp() ?? "") {
+        range_error(job,returns,"Renderer or asset changed")
+        return .None
+    }
+    if interrupted(jobs) {range_error(job,returns,"Cancelled");return .None}
+    if !project_directory(".runtime") || (try std.sys.Fs.create_dir_mode(SCRATCH,448)) is .Err {
+        range_error(job,returns,"Scratch unavailable")
+        return .None
+    }
+    defer clear_scratch()
+    let root=std.sys.Fs.resolve(".") ?? ""
+    if root.is_empty() || !put_local("$SCRATCH/project.json",job.snapshot) {
+        range_error(job,returns,"Check free disk space")
+        return .None
+    }
+    let child=std.sys.spawn_io(take_command(job,root),std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.File {path:"$root/$SCRATCH/device.txt"},own_group:true,reset_sigpipe:true
+    }) catch {std.sys.IoError {..}=>{range_error(job,returns,"Cannot start Bloodshot");return .None}}
+    defer std.sys.IoChild.abort(move child)
+    let reused=false
+    let budget=job.threads
+    loop {
+        let result=range_reply(job)
+        result.reused=reused
+        let setup=if reused {0u64} else {now_ms()-begin}
+        result.queue_ms=result.queue_ms.saturating_sub(setup)
+        let problem=verified_range(job,jobs,mut child,inputs,mut result)
+        result.problem=problem.clone()
+        result.verify_ms+=setup
+        if returns.send(move result) is .Err {return .None}
+        if !problem.is_empty() {return .None}
+        if job.simulated && job.fault=="duplicate" {let _=returns.try_send(range_reply(job))}
+        let .Some(next)=wait_adjacent(jobs,returns,mut inputs) else {return .None}
+        if next.id==0 {
+            if next.idle {inputs=""}
+            return .None
+        }
+        if next.forecast.is_some() || next.pilot.is_some() || next.target.is_some() || next.session!=job.session || next.rev!=job.rev || next.snapshot!=job.snapshot ||
+            next.width!=job.width || next.simulated!=job.simulated || next.threads<budget {
+            return .Some(move next)
+        }
+        job=move next
+        reused=true
+    }
+}
+
+priv fn range_worker(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,caller:u64)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock,link.MacTLS} {
+    if std.perf.thread_id()==caller {returns.close();return}
+    let inputs=""
+    let resident=ResidentPilot {}
+    let first=true
+    let pending:Option<RangeTask>=.None
+    loop {
+        let job=if pending is .Some(next) {next.clone()} else if !inputs.is_empty() {
+            let .Ok(next)=jobs.recv_timeout(700000000) else {
+                if jobs.is_closed() {return}
+                let _=inputs_current(mut inputs,returns)
+                continue
+            }
+            move next
+        } else {
+            let .Ok(fresh)=try jobs.recv() else {return}
+            move fresh
+        }
+        pending=.None
+        resident_gate(mut resident,job)
+        if job.id==0 {
+            if job.idle {inputs=""}
+            continue
+        }
+        if job.forecast is .Some(q) {
+            let packet=range_reply(job)
+            packet.predicted=true
+            packet.frames=forecast_decode(job,q,jobs) ?? []
+            if q.edit.is_some() && !q.verified && !packet.frames.is_empty() && !interrupted(jobs) {packet.scenes=scene_load()}
+            if returns.send(move packet) is .Err {return}
+            continue
+        }
+        if job.pilot is .Some(request) {
+            let start=std.perf.now_ns()
+            let packet=range_reply(job)
+            packet.pilot_frames=request.frames
+            resident_reply(mut resident,job,request,mut packet)
+            packet.pilot_us=(std.perf.now_ns()-start)/1000
+            if returns.send(move packet) is .Err {return}
+            continue
+        }
+        if first {clear_scratch();first=false}
+        if job.target.is_some() && !shared_capability(.Preview).live {
+            range_error(job,returns,"No approved live capability")
+            continue
+        }
+        if !inputs_current(mut inputs,returns) {continue}
+        if job.target.is_some() && inputs.is_empty() {
+            inputs=nodecheck.approved(SHARED_BUILD) ?? ""
+            if inputs.is_empty() {range_error(job,returns,"Renderer or asset changed");continue}
+        }
+        if job.target is .Some(peer) {deliver_peer(job,peer,jobs,returns);continue}
+        pending=resident_ranges(move job,jobs,returns,mut inputs)
+    }
+}

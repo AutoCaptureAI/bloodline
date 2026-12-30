@@ -1,0 +1,142 @@
+namespace manage
+
+priv fn tail(args:Vec<str>,n:u64) -> Vec<str> {
+    let rest:Vec<str>=[]
+    for i in n..args.len() {rest.push(args[i].clone())}
+    rest
+}
+
+priv fn value(c:Context,key:str,fallback:str) -> str {
+    for item in c.env {
+        if item.starts_with("$key=") {return item[key.len()+1..item.len()].clone()}
+    }
+    fallback.clone()
+}
+
+priv fn engine_root(mut c:Context,dir:str) {
+    setting(mut c.env,"BLOODSHOT_ROOT",dir)
+    setting(mut c.env,"BLOODSHOT_NATIVE_ROOT",dir)
+}
+
+priv fn project(c:Context,plates:bool,move args:Vec<str>,capture:bool)
+    -> str needs {std.sys.Process} fails {std.sys.IoError} {
+    let child=c.clone()
+    let engine=if plates {"${c.root}/mac/coverage/plates"} else {"${c.root}/mac/coverage/takes"}
+    engine_root(mut child,engine)
+    setting(mut child.env,"BLOODSHOT_WRAPPER","$engine/scripts/bloodshot")
+    if plates {
+        setting(mut child.env,"BLOODSHOT_PROJECT_HOST","$engine/target/project_render")
+        let runtime=value(c,"BLOODSHOT_PLATE_RUNTIME_DIR",value(c,"BAKU_RUNTIME_DIR","${c.state}/home/.baku"))
+        setting(mut child.env,"BLOODSHOT_PLATE_RUNTIME_DIR",runtime)
+    }
+    execute(child,engine,"$engine/target/project",move args,capture)?
+}
+
+priv fn valid_fps(s:str) -> bool {
+    let fps=std.num.parse_u64(s) ?? 0
+    fps>=10 && fps<=120 && "$fps"==s
+}
+
+priv fn solve(c:Context,move args:Vec<str>) needs {std.sys.Process} fails {std.sys.IoError} {
+    let child=c.clone()
+    let engine="${c.root}/.native-engine"
+    engine_root(mut child,engine)
+    let _=execute(child,engine,"${c.root}/mac/coverage/performance",move args)?
+}
+
+priv fn mocap(c:Context,args:Vec<str>) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let rapid=args.len()>=4 && args[args.len()-1]=="--rapid"
+    let n=if rapid {args.len()-1} else {args.len()}
+    require((n==3 || n==4) && valid_fps(args[1]),"Expected video, fps 10–120, new folder and optional model")?
+    let model=if n==4 {args[3].clone()} else {"standard"}
+    let solver=match model {
+        "motionbert"=>"model-export/mb-lift"
+        "motionagformer"=>"agformer-export/ag-lift"
+        "standard"=>""
+        _=>fail std.sys.io(.Invalid,"Unknown motion model")
+    }
+    regular(args[0])?
+    let video=std.sys.Fs.resolve(args[0])?
+    std.sys.Fs.create_dir_mode(args[2],448)?
+    let out=std.sys.Fs.resolve(args[2])?
+    let tmp="$out/.decode"
+    std.sys.Fs.create_dir_mode(tmp,448)?
+    defer {std.sys.Fs.remove("$tmp/input.rgb") ?? ();std.sys.Fs.remove(tmp) ?? ()}
+    let rgb="$tmp/input.rgb"
+    run(c,"ffmpeg",["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist","mov,matroska,avi","-i",video.clone(),
+        "-map","0:v:0","-an","-sn","-dn","-vf","fps=${args[1]},scale=256:256:force_original_aspect_ratio=decrease:reset_sar=1,pad=256:256:(ow-iw)/2:(oh-ih)/2",
+        "-frames:v","2049","-pix_fmt","rgb24","-f","rawvideo",rgb.clone()])?
+    let base="${c.root}/mac/coverage"
+    let _=execute(c,"$base/model-review","$base/model-review/pose256",[rgb.clone(),args[1].clone(),"$out/take.json"])?
+    let params:Vec<str>=["mocap","$out/take.json"]
+    if rapid {params.push("--rapid")}
+    if !solver.is_empty() {
+        let first=params.clone()
+        first.push("--lift-input")
+        first.push("motionagformer")
+        first.push("-o")
+        first.push("$out/observations.json")
+        solve(c,move first)?
+        let _=execute(c,parent("$base/$solver"),"$base/$solver",["$out/observations.json","$out/$model.json"])?
+        params.push("--depth-prior")
+        params.push("$out/$model.json")
+    }
+    params.push("-o")
+    params.push("$out/solved")
+    solve(c,move params)?
+}
+
+// Each invocation sets its own working directory and engine variables.
+// Model selection and draft settings cannot leak into an editor render.
+priv fn engine_cli(c:Context,args:Vec<str>) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let root=c.root
+    let op=args.get(0) ?? ""
+    let sub=args.get(1) ?? ""
+    if op=="view" {
+        let _=execute(c,std.sys.Fs.resolve(".")?,"$root/dist/bloodshot-view",tail(args,1))?
+        return
+    }
+    if op=="performance" && sub=="video-mocap" {mocap(c,tail(args,2))?;return}
+    if (op=="--plate-candidate" || op=="--live-candidate") && sub=="project" {
+        let _=project(c,op=="--plate-candidate",tail(args,2),false)?
+        return
+    }
+    let child=c.clone()
+    let engine="$root/.native-engine"
+    let index=0u64
+    if op=="--geometry-candidate" {
+        engine="$root/mac/coverage/engine"
+        regular("$engine/src/mac/shaders/pathtrace_ser.metal.inc")?
+        index=1
+    }
+    engine_root(mut child,engine)
+    if (args.get(index) ?? "")=="performance" {
+        let mode=args.get(index+1) ?? ""
+        // A clean source build delegates to the pinned upstream CLI.
+        // Development adapters are only used in a separately provisioned tree.
+        let runtime="$root/mac/runtime"
+        if absent("$root/mac/coverage/performance")? {
+            let _=execute(child,engine,"$engine/scripts/bloodshot",tail(args,index))?
+            return
+        }
+        if mode=="verify" {
+            for name in ["package-lock.json","verify.mjs"] {
+                require(read("$engine/scripts/performance/$name")?==read("$runtime/scripts/performance/$name")?,name)?
+            }
+            let verify:Vec<str>=["$runtime/scripts/performance/verify.mjs"]
+            for arg in tail(args,index+2) {verify.push(arg.clone())}
+            let _=execute(child,engine,"node",move verify)?
+            return
+        }
+        let godot=mode=="godot-check" || mode=="compile" || mode=="capture" || mode=="segment"
+        if godot {
+            engine_root(mut child,runtime)
+            require(!value(c,"GODOT_BIN","").is_empty(),"Set GODOT_BIN to the local Godot executable")?
+        }
+        if godot || mode=="preview-mesh" || mode=="mocap" {
+            let _=execute(child,engine,"$root/mac/coverage/performance",tail(args,index+1))?
+            return
+        }
+    }
+    let _=execute(child,engine,"$engine/scripts/bloodshot",tail(args,index))?
+}

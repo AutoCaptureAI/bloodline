@@ -1,0 +1,26 @@
+namespace setup
+
+test "BKU1 live plate keeps the direct cache but removes Unix descriptor I/O" {
+    let core=r#"#include "win/media_shared.h"
+    if (s->kind == BS_EP_STREAM_FD) {
+        bs_plate_fetch();
+    } else if (s->kind == BS_EP_STREAM_DIRECT) {
+        bs_ep_stream_materialize_locked();
+    }
+    if (origin + (int64_t)(count - 1) > 1048574 || !cfg || cfg_n < 7 || false) return 0;
+"#
+    live_plate_core(mut core)?
+    assert core.contains("#include \"plate_wire.h\"")
+    assert core.contains("bs_ep_stream_materialize_locked()") && !core.contains("bs_plate_fetch")
+    assert core.contains("origin > 1048574 - (int64_t)(count - 1)")
+    assert core.contains("cfg[3]>1") && core.contains("cfg[6]>1")
+    assert (try live_plate_core(mut core)).is_err()
+}
+
+test "BKU1 staging refuses missing or unfamiliar upstream codec and session handling" {
+    let wire="#include \"posix_ipc.h\"\n"
+    let stream="// Extract one top-level string field\nstatic inline bool bs_ep_stream_info("
+    assert (try live_plate_wire(mut wire)).is_err()
+    assert (try live_plate_stream(mut stream)).is_err()
+    assert (try live_plate_record("")).is_err()
+}

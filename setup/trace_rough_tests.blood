@@ -1,0 +1,20 @@
+namespace setup
+
+test "rough transmission only attaches after an intact thin slab on an unpatched host" {
+    let cpu="if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0)"
+    let shader="if(m.finish.w==0. && m.media.w>0.)"
+    for slab in [cpu,shader] {
+        let segment="$slab {continue;}\nsolid"
+        rough_hook(segment,slab,"solid")?
+        for changed in ["solid\n$slab {continue;}","$slab {}\nsolid","$segment\nsolid",
+            "$segment\n$slab","trRough=0;\n$segment","unrelated"] {
+            assert (try rough_hook(changed,slab,"solid")).is_err()
+        }
+    }
+}
+
+test "rough transmission refuses a Metal branch missing masking or hemisphere rejection" {
+    let fragment="float alpha=max(1e-4f,trRough*trRough);\nsmith(lo,a);\neyeChain=false;"
+    assert (try rough_scatter(fragment,false)).is_err()
+    assert (try rough_scatter(fragment,true)).is_err()
+}

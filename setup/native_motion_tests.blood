@@ -1,0 +1,91 @@
+namespace setup.native_jobs
+
+priv const MOTION_SAMPLE: str = r#"{"passed":true,"audio":null,"picture":{"passed":true,"width":1280,"height":720,"frames":4,"fps":24.000,"warning_count":1,"flash_warnings":1,"flash_violations":0},"flicker":{"pairs":3,"triples":2,"worst_pair_index":1,"worst_pop_frame":2,"total_pops":2,"mean_raw_std":0.12,"max_raw_std":0.14,"mean_comp_std":0.11,"max_comp_std":0.13,"max_blur3_std":0.03,"max_blur8_std":0.01,"max_pop_ratio":2.1,"max_pop_luma_delta":0.1,"max_pop_rgb_delta":0.2,"worst_pop_gx":1,"worst_pop_gy":1}}"#
+
+priv fn motion_sample(raw:str, code:u8 = 0, timeout:bool = false, err:str = "") -> std.sys.Output {
+    std.sys.Output {status:.Code {code},stdout:raw.clone(),stderr:err.clone(),timed_out:timeout}
+}
+
+priv fn rejected_motion(out:std.sys.Output) -> bool {
+    let answer:Option<MotionCheck> = try motion_report(out,MovieFormat {},9)
+    answer.is_none()
+}
+
+test "motion asks Bloodshot to sample ordered source frames across digit boundaries" {
+    assert consecutive([8,9,10,11])
+    assert !consecutive([1,3,4,5]) && !consecutive([0,1,2,4]) && !consecutive([0,1,2])
+    assert !consecutive([9,10,10,12]) && !consecutive([8,10,9,11])
+    assert motion_args("stage",[8,9,10,11],60) == ["--fps","60","--flicker","--json",
+        "../stage/f8.png","../stage/f9.png","../stage/f10.png","../stage/f11.png"]
+}
+
+test "motion preserves warnings, relative indices and a measured negative instead of hiding exit one" {
+    let warning = motion_report(motion_sample("$MOTION_SAMPLE\n"),MovieFormat {},9)?
+    let json = std.json.Cursor.new(warning.document)
+    assert json.field("start_frame")?.as_u64()? == 9
+    assert json.field("scope")?.as_str()?.contains("excludes flicker")
+    assert json.field("note")?.as_str()?.contains("2 local changes")
+    assert json.field("picture")?.field("warning_count")?.as_u64()? == 1
+    assert json.field("flicker")?.field("worst_pop_frame")?.as_u64()? == 2
+    let raw = MOTION_SAMPLE.replace("true","false").replace("\"flash_violations\":0","\"flash_violations\":1")
+    let negative = motion_report(motion_sample(raw,1),MovieFormat {},9)?
+    assert negative.summary.contains("FAILED") && !std.json.Cursor.new(negative.document).field("passed")?.as_bool()?
+    assert rejected_motion(motion_sample(raw,0))
+    assert rejected_motion(motion_sample(raw,1,false,"tool failed"))
+    assert rejected_motion(motion_sample(raw,2))
+    assert rejected_motion(motion_sample(MOTION_SAMPLE,1))
+    assert rejected_motion(motion_sample(MOTION_SAMPLE,0,true))
+}
+
+test "motion refuses malformed duplicate sparse and format mismatched CLI receipts" {
+    for raw in ["", "{}", "$MOTION_SAMPLE{}", MOTION_SAMPLE.replace("\"passed\":true","\"passed\":true,\"passed\":false"),
+        MOTION_SAMPLE.replace("\"pairs\":3","\"pairs\":2"), MOTION_SAMPLE.replace("\"triples\":2","\"triples\":1"),
+        MOTION_SAMPLE.replace("\"worst_pop_frame\":2","\"worst_pop_frame\":3"),
+        MOTION_SAMPLE.replace("\"frames\":4","\"frames\":3"), MOTION_SAMPLE.replace("1280","1920"),
+        MOTION_SAMPLE.replace("24.000","60.000"), MOTION_SAMPLE.replace("\"flicker\"","\"other\""),
+        MOTION_SAMPLE.replace("0.12","-0.12"), MOTION_SAMPLE.replace("2.1","null"), MOTION_SAMPLE.replace("null","{}")] {
+        assert rejected_motion(motion_sample(raw))
+    }
+    let large = MOTION_SAMPLE.clone()
+    while large.len() <= MOTION_LIMIT {let copy = large.clone(); large.push(copy)}
+    assert rejected_motion(motion_sample(large))
+}
+
+test "sparse review never calls QA and refuses a stray motion report" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Env.Test,std.sys.Stdio.Capture} {
+        let stage = ".runtime/sparse"
+        let params = r#"{"params":[]}"#
+        let frames:Vec<u64> = [0,1,3,4]
+        std.sys.Fs.make_dir_all(stage)?
+        for f in frames {std.sys.write_text("$stage/f$f.png","display")?}
+        std.sys.write_text("$stage/sheet.png","sheet")?
+        std.sys.write_text("$stage/params.json",params)?
+        assert review_motion("engine",stage,frames,MovieFormat {})?.is_none()
+        assert unused("$stage/motion.json")
+        review_contents(stage,frames,params)?
+        std.sys.write_text("$stage/motion.json",MOTION_SAMPLE)?
+        let extra:Option<()> = try review_contents(stage,frames,params)
+        assert extra.is_none()
+    }
+}
+
+test "adjacent review retains only the exact staged diagnostic" {
+    provide {std.sys.MemFs} {
+        let stage = ".runtime/motion"
+        let params = r#"{"params":[]}"#
+        let frames:Vec<u64> = [9,10,11,12]
+        let report = motion_report(motion_sample(MOTION_SAMPLE),MovieFormat {},9)?
+        std.sys.Fs.make_dir_all(stage)?
+        for f in frames {std.sys.write_text("$stage/f$f.png","display")?}
+        std.sys.write_text("$stage/sheet.png","sheet")?
+        std.sys.write_text("$stage/params.json",params)?
+        let missing:Option<()> = try review_contents(stage,frames,params)
+        assert missing.is_none()
+        std.sys.write_text("$stage/motion.json",report.document)?
+        let actual:Option<MotionCheck> = .Some(move report)
+        review_contents(stage,frames,params,actual)?
+        std.sys.write_text("$stage/motion.json","{}")?
+        let mismatch:Option<()> = try review_contents(stage,frames,params,actual)
+        assert mismatch.is_none()
+    }
+}

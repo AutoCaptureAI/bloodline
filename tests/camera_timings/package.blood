@@ -1,0 +1,7 @@
+Package {
+    name: "camera_timings"
+    entry: "camera_timings.main"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    caps: [.Fs,.Stdio,.Env,.Clock,.Process]
+}

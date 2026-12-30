@@ -1,0 +1,119 @@
+namespace studio
+
+priv const NATIVE_FRAME:u64=1024
+
+priv fn native_slider_bounds(p:NativeParam) -> Option<(f64,f64)> {
+    if !native_numeric(p) || !native_editable(p) {return .None}
+    let .Some(a)=native_float(p.min) else {return .None}
+    let .Some(b)=native_float(p.max) else {return .None}
+    if b<=a || !std.f64.is_finite(b-a) || a< -9.0e15 || b>9.0e15 {return .None}
+    .Some((a,b))
+}
+
+priv fn native_slider_value(p:NativeParam,t:f64) -> str {
+    let .Some((a,b))=native_slider_bounds(p) else {return p.value.clone()}
+    if t<=0.0 {return p.min.clone()}
+    if t>=1.0 {return p.max.clone()}
+    let x=a+(b-a)*t
+    if p.kind!="float" {
+        let n=std.f64.floor(x+0.5).to_i64()
+        return "$n"
+    }
+    if b-a<0.00001 {return std.json.encode(x)}
+    let value=""
+    std.text.push_f64_trimmed(mut value,x,if b-a<0.1 {7} else {4})
+    if native_value_ok(p,value) {move value} else {std.json.encode(x)}
+}
+
+pub fn native_begin_slider(mut s:Studio,mut m:Mouse,index:u64,box:ui.Rect) needs {std.sys.Fs} {
+    if !s.show_native || s.native.tab!="params" || s.native.armed || s.native.job.id!=0 || !s.native.params.loaded {return}
+    if !trusted_film(s.native) {
+        native_forget(mut s.native)
+        notify(mut s,"The film changed. Review and rebuild it.")
+        return
+    }
+    m.arg=index
+    s.native.params.drag_index=index
+    s.native.params.drag_frame=s.native.params.frame
+    if index<s.native.params.items.len() {
+        s.native.params.drag_value=s.native.params.items[index].value.clone()
+    }
+    m.area=box
+    m.before=.None
+    m.drag="native-slide"
+    native_drag(mut s,m)
+}
+
+pub fn native_cancel_slider(mut s:Studio) {
+    let i=s.native.params.drag_index
+    if !s.native.built || s.native.job.id!=0 || i>NATIVE_FRAME {return}
+    if i==NATIVE_FRAME {
+        s.native.params.frame=s.native.params.drag_frame
+    } else if i<s.native.params.items.len() {
+        let old=s.native.params.drag_value.clone()
+        let _=native_set(mut s.native,i,old)
+    }
+    s.native.params.drag_index=NATIVE_FRAME+1
+    s.dirty=true
+}
+
+pub fn native_drag(mut s:Studio,m:Mouse) {
+    if !s.show_native || s.native.tab!="params" || !s.native.built || s.native.armed ||
+        s.native.job.id!=0 || !s.native.params.loaded || m.area.w<=0.0 {return}
+    let t=std.num.clamp((m.x-m.area.x)/m.area.w,0.0,1.0).to_f64()
+    if !std.f64.is_finite(t) {return}
+    if m.arg==NATIVE_FRAME {
+        let n=s.native.params.frames
+        if n<2 {return}
+        let f=std.f64.floor((n-1).to_f64()*t+0.5).to_u64()
+        if f!=s.native.params.frame {
+            s.native.params.frame=f
+            s.native.still=""
+            s.native.meter=NativeMeter {}
+            s.dirty=true
+        }
+    } else if m.arg<s.native.params.items.len() {
+        let text=native_slider_value(s.native.params.items[m.arg],t)
+        if native_set(mut s.native,m.arg,text) {s.dirty=true}
+    }
+}
+
+priv fn native_choice(p:NativeParam,back:bool) -> str {
+    if p.kind=="bool" {return if p.value=="true" {"false"} else {"true"}}
+    let count=p.choices.len()
+    if p.kind!="choice" || count==0 {return p.value.clone()}
+    let here=0u64
+    for i in 0..count {if p.choices[i]==p.value {here=i;break}}
+    for step in 1..count {
+        let k=if back {(here+count-step)%count} else {(here+step)%count}
+        if native_argument(p.choices[k]) {return p.choices[k].clone()}
+    }
+    p.value.clone()
+}
+
+priv fn native_value_action(mut s:Studio,mut sh:ui.Window,action:str,i:u64) needs {ui.WindowHost} {
+    if !s.native.params.loaded || s.native.job.id!=0 {return}
+    if action=="native-value-reset-all" {
+        for k in 0..s.native.params.items.len() {
+            let original=s.native.params.original[k].clone()
+            let _=native_set(mut s.native,k,original)
+        }
+        return
+    }
+    if i>=s.native.params.items.len() {return}
+    let p=s.native.params.items[i].clone()
+    if action=="native-value-copy" {
+        notify(mut s,if sh.clipboard_write(p.value) {"Value copied"} else {"Unable to copy the value"})
+        return
+    }
+    let value=match action {
+        "native-value-reset"=>s.native.params.original[i].clone()
+        "native-value-next"|"native-value-prev"=>native_choice(p,action=="native-value-prev")
+        "native-value-paste"=>{
+            let text=(sh.clipboard_read() ?? "").trim()
+            if p.kind=="time" && text.ends_with("ms") {text[0..text.len()-2].clone()} else {text.clone()}
+        }
+        _=>return
+    }
+    if !native_set(mut s.native,i,value) {notify(mut s,"Check the value format and allowed range for ${p.name}.")}
+}

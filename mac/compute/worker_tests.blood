@@ -1,0 +1,170 @@
+namespace helios
+
+test "Mac and Windows agree on the immutable sample request" {
+    let j=Job {kind:"frames",source:"celadon",first:54,count:3}
+    let raw=std.json.encode(j)
+    assert j.id()=="9959072bcd062a98f596a02aaed355a159c7194fd8a0daff6d475206cbf19d6d"
+    let r=decode_job(raw,j.id())?
+    assert r.outputs()==["f54.png","f55.png","f56.png"]
+    assert r.valid() && r.lane()==0
+    assert (try decode_job("$raw ",fingerprint("$raw "))) is .Err
+    assert (try decode_job(raw,fingerprint("other"))) is .Err
+    let expanded=raw.replace("}",",\"flags\":\"x\"}")
+    assert (try decode_job(expanded,fingerprint(expanded))) is .Err
+}
+
+test "registered jobs exclude paths, shell commands, other films, empty and overflowing ranges" {
+    let j=Job {kind:"frames",source:"syzygy",first:168,count:24}
+    assert j.valid()
+    for bad in ["../syzygy","syzygy.exe","syzygy -o file","c:/x","secret",""] {
+        j.source=bad.clone()
+        assert !j.valid()
+    }
+    j.source="syzygy"
+    j.count=25
+    assert !j.valid()
+    j.count=0
+    assert !j.valid()
+    j.first=std.u64.MAX
+    j.count=1
+    assert !j.valid()
+    j.first=190
+    j.count=3
+    assert !j.valid()
+    j.first=0
+    j.kind="cmd"
+    assert !j.valid()
+}
+
+test "scene and video work are independent but reference the same staged video" {
+    let j=Job {kind:"scenes",source:fingerprint("x"),count:240}
+    let id=j.id()
+    assert j.valid() && j.lane()==1
+    j.kind="proxy"
+    assert j.valid() && j.id()!=id && j.lane()==2
+    j.first=1
+    assert !j.valid()
+    j.kind="review"
+    assert j.valid() && j.outputs()==["review.mp4"]
+    j.source="../outside"
+    assert !j.valid()
+    j.source=fingerprint("changed")
+    j.version=2
+    assert !j.valid()
+}
+
+test "refuse silent CPU fallback, missing adapter or unconfirmed GPU path tracing" {
+    let gpu="compute: NVIDIA GeForce RTX 4080 Laptop GPU\ntrace: wgpu 1920x1080, 32 spp"
+    assert backend(gpu,true)?=="NVIDIA-wgpu"
+    assert (try backend(gpu.replace("NVIDIA","Intel"),true)) is .Err
+    assert (try backend("$gpu\ntrace: CPU",true)) is .Err
+    assert (try backend("compute: NVIDIA",true)) is .Err
+    assert (try backend("trace: wgpu 1920x1080",false)) is .Err
+    assert backend("trace: pso max_threads=1024\ntrace: fixed 1920x1080 trace_ms=98",false)?=="MetalRT"
+}
+
+test "cuts are strictly ordered and never reference out-of-range frames" {
+    let raw="frame:0    pts:0\nlavfi.scd.score=0.000\nframe:1    pts:1\nlavfi.scd.score=12.200\n"
+    let csv=scores(raw,2)?
+    assert cut_list(csv,2)?==[1u64]
+    assert (try scores(raw,3)) is .Err
+    assert (try scores(raw.replace("frame:1","frame:3"),2)) is .Err
+    assert (try cut_list(csv.replace("12.200","105.000"),2)) is .Err
+    assert (try cut_list(csv.replace("1,","3,"),2)) is .Err
+}
+
+test "a cached file is reused only after its local digest matches" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        std.sys.Fs.make_dir_all("target")?
+        std.sys.Fs.write_atomic("target/cached","valid")?
+        assert transfer("target/missing","target/cached",fingerprint("valid"))?==0
+        let result:Option<u64>=try transfer("target/missing","target/cached",fingerprint("stale"))
+        assert result.is_none()
+    }
+}
+
+test "result receipts bind every file and job and detect a same-size substitution" {
+    provide {std.sys.MemFs} {
+        let j=Job {kind:"scenes",source:fingerprint("test"),count:1}
+        let q=Queue {root:"target",inputs:"target",requests:"target",results:"target"}
+        let dir=path(q.results,j.id())
+        std.sys.Fs.make_dir_all(dir)?
+        let r=Receipt {job:j.id(),backend:"CPU-scdet",tool_sha256:fingerprint("tool"),
+            hashes:[fingerprint("abc")],elapsed_ms:34,bytes:3}
+        std.sys.Fs.write_atomic(path(dir,"receipt.json"),std.json.encode(r))?
+        std.sys.Fs.write_atomic(path(dir,"scenes.csv"),"abc")?
+        assert check_result(q,j,true)?.bytes==3
+        std.sys.Fs.write_atomic(path(dir,"scenes.csv"),"bad")?
+        let result:Option<Receipt>=try check_result(q,j,true)
+        assert result.is_none()
+        r.job=fingerprint("different")
+        std.sys.Fs.write_atomic(path(dir,"receipt.json"),std.json.encode(r))?
+        let swapped:Option<Receipt>=try check_result(q,j,false)
+        assert swapped.is_none()
+    }
+}
+
+test "native film accepts an entire registered shot or excerpt with a separate result identity" {
+    let j=Job {kind:"film",source:"celadon",count:120}
+    assert j.valid() && j.lane()==0 && j.outputs()==["film.mp4"]
+    assert backend_ok(j,"NVIDIA-wgpu") && !backend_ok(j,"h264_nvenc")
+    j.count=121
+    assert !j.valid()
+    j.source="syzygy"
+    j.count=192
+    assert j.valid()
+    j.first=1
+    assert !j.valid()
+    j.count=3
+    let id=j.id()
+    j.kind="frames"
+    assert j.id()!=id && j.valid()
+    j.kind="film"
+    j.source="../path"
+    assert !j.valid()
+}
+
+test "idle queue wakes only for unpublished requests and ignores working directories" {
+    provide {std.sys.MemFs} {
+        let q=Queue {root:"target",inputs:"target",requests:"target/jobs",results:"target/results"}
+        std.sys.Fs.make_dir_all(q.requests)?
+        std.sys.Fs.make_dir_all(q.results)?
+        assert !has_pending(q)?
+        let key=fingerprint("request")
+        std.sys.Fs.write_atomic(path(q.requests,"$key.json"),"request")?
+        std.sys.Fs.create_dir(path(q.results,".working-$key"))?
+        assert has_pending(q)?
+        std.sys.Fs.create_dir(path(q.results,key))?
+        assert !has_pending(q)?
+    }
+}
+
+test "reuse requires this exact source stamp, length and a staged regular input in this queue" {
+    provide {std.sys.MemFs} {
+        let q=Queue {root:"q",inputs:"q/in",requests:"q/jobs",results:"q/results"}
+        let key=fingerprint("data")
+        let staged=Staged {stamp:"original",key:key.clone(),frames:42,bytes:4}
+        std.sys.Fs.make_dir_all(q.inputs)?
+        std.sys.Fs.write_atomic("q/index",std.json.encode(staged))?
+        assert cached_video(q,"q/index","original",42).is_none()
+        std.sys.Fs.write_atomic(path(q.inputs,"$key.mp4"),"data")?
+        assert cached_video(q,"q/index","original",42)==.Some(key.clone())
+        assert cached_video(q,"q/index","changed",42).is_none()
+        assert cached_video(q,"q/index","original",43).is_none()
+        std.sys.Fs.write_atomic(path(q.inputs,"$key.mp4"),"short")?
+        assert cached_video(q,"q/index","original",42).is_none()
+    }
+}
+
+test "editor sample cannot read an editor clip or request any other job" {
+    let s=Selection {folder:"offline",source:"@celadon",stamp:"celadon",frames:120,first:0,count:120}
+    assert sample_request(s)
+    s.source="/Users/example/movie.mp4"
+    assert !sample_request(s)
+    s.source="@celadon"
+    s.first=1
+    assert !sample_request(s)
+    s.first=0
+    s.count=3
+    assert !sample_request(s)
+}

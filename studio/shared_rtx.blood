@@ -1,0 +1,113 @@
+namespace studio
+
+// A second, explicit delivery route. It never changes what Cmd+E, Director,
+// Export MP4 or Review movie do. MediaKit alone verifies the media bytes.
+priv struct RtxChoice {
+    open:bool=false
+    owner:u64=0
+    revision:u64=0
+    profile:u64=0
+    seq:u64=0
+    session:u64=0
+    epoch:u64=0
+    saved:str=""
+    note:str=""
+}
+
+priv fn rtx_available(mask:u64,profile:u64) -> bool {
+    (profile==9 && (mask==1 || mask==3)) || (profile==10 && (mask==2 || mask==3))
+}
+priv fn rtx_workspace(v:Media) -> bool {
+    v.path.ends_with("/fixtures/Clarity/edit.json") && v.id!=0 && v.frames>0
+}
+priv fn rtx_unchanged(v:Media) -> bool {
+    if !rtx_workspace(v) || !clarity_saved(v) || !v.cut.audio || v.cut.codec!="h264" ||
+        v.cut.canvas_fitted || !v.cut.logs.is_empty() || v.cut.revision==0 ||
+        !v.cut.position_locks.is_empty() || !v.cut.full_locks.is_empty() {return false}
+    for clip in v.cut.clips {if !clip.audio || clip.gain!=100 {return false}}
+    true
+}
+priv fn rtx_issue(s:Studio,profile:u64,now:u64) -> str {
+    let v=s.media
+    if !v.deliver_open || !v.rtx.open || v.journal.open || v.shape.open || !rtx_unchanged(v) ||
+        v.id!=v.rtx.owner || v.cut.revision!=v.rtx.revision {return "Use the original Clarity edit."}
+    if !rtx_available(v.cut.rtx_profiles,profile) {return "Verified copy unavailable."}
+    if !pilot_enabled(s) || !review_permitted(s) || s.shared.failed || s.shared.helios.issued {
+        return "Enable Auto or Both in Shared."
+    }
+    if v.busy || v.queued.is_some() || v.playing || v.trim.active || v.multicam.open || v.shuttle.active ||
+        v.director.pending || v.director.review || s.media_job.submitting {return "Finish the current action first."}
+    let load=s.shared.load
+    // The host sample and editor timers have different clock origins.
+    // Use the editor refresh deadline, just as Maximum does.
+    let due=s.shared.sample_at
+    if load.sampled_ms==0 || due==0 || due.saturating_sub(now)>700 || now.saturating_sub(due)>2300 {
+        return "Wait for a fresh disk reading."
+    }
+    // Leave 2 GiB free even where staging and publication need two physical
+    // copies. The worker additionally requires exports on the session volume.
+    if load.disk_mib<2388 {return "Free 2.4 GiB before delivery."}
+    ""
+}
+
+priv fn rtx_expected(v:Media) -> str {
+    let r=v.rtx
+    "exports/Clarity-RTX-C${r.profile}-${r.owner}-${r.seq}.mp4"
+}
+priv fn rtx_dispatch(mut s:Studio,profile:u64) needs {std.sys.Fs} {
+    let issue=rtx_issue(s,profile,now_ms())
+    if issue!="" {
+        s.media.rtx.note=issue.clone()
+        notify(mut s,"$issue Choose Review movie for a Mac export.")
+        return
+    }
+    let seq=s.media.seq+1
+    let id=s.media.id
+    let epoch=review_export_epoch(mut s,id,seq)
+    if epoch==0 {notify(mut s,"Cannot verify this session. Choose Mac Review movie.");return}
+    let rev=s.media.cut.revision
+    s.media.rtx=RtxChoice {open:true,owner:id,revision:rev,profile,seq,session:s.shared.session,epoch}
+    media_send(mut s,MediaJob {op:"rtx-review",seq,revision:rev,value:profile,review_epoch:epoch,frame:0})
+}
+
+priv fn rtx_accept(s:Studio,path:str) -> bool needs {std.sys.Fs} {
+    let v=s.media
+    let r=v.rtx
+    v.op=="rtx-review" && r.seq==v.seq && r.owner==v.id && r.revision==v.cut.revision &&
+        r.session==s.shared.session && !v.review_gate.retired && r.epoch!=0 &&
+        v.review_gate.epoch==r.epoch && review_matches_gate(v.review_gate) &&
+        rtx_available(v.cut.rtx_profiles,r.profile) && path==rtx_expected(v) &&
+        review_permitted(s) && rtx_unchanged(v)
+}
+
+priv fn rtx_action(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs,std.sys.Process} {
+    if !s.media.deliver_open || !rtx_workspace(s.media) {return}
+    if action=="media-rtx-panel" {
+        if s.media.busy || s.media.queued.is_some() {notify(mut s,"Wait for the current operation");return}
+        s.media.rtx.open=!s.media.rtx.open
+        s.media.rtx.owner=s.media.id
+        s.media.rtx.revision=s.media.cut.revision
+        s.media.rtx.note=""
+        return
+    }
+    if !s.media.rtx.open {return}
+    if action=="media-rtx-export" {rtx_dispatch(mut s,arg);return}
+    if action=="media-rtx-cancel" {
+        if s.media.busy && s.media.op=="rtx-review" {
+            retire_review(mut s.media)
+            s.media.rtx.note="Cancellation requested."
+            notify(mut s,"Cancelling RTX copy")
+        }
+        return
+    }
+    if action!="media-rtx-open" {return}
+    let r=s.media.rtx.clone()
+    if r.saved=="" || r.saved!=rtx_expected(s.media) || s.media.saved!=r.saved ||
+        r.session!=s.shared.session || r.epoch!=s.media.review_gate.epoch || !review_matches_gate(s.media.review_gate) ||
+        rtx_issue(s,r.profile,now_ms())!="" || !drop_can_replace(s.media) {
+        notify(mut s,"The review or current edit changed. Save your cut and check delivery again.")
+        return
+    }
+    let .Ok(base)=try std.sys.Fs.resolve(".") else {return}
+    media_import(mut s,"$base/${r.saved}","@bloodline-rtx-copy/${r.profile}/${r.owner}/${r.seq}")
+}

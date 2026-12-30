@@ -1,0 +1,109 @@
+namespace studio
+
+// Match the worker's media_key. Errors identify a selection slot or a record
+// frame, keeping caller-provided IDs and media paths out of the inspector.
+priv fn group_slip_id(id:str) -> bool {
+    if id.is_empty() {return false}
+    for i in 0..id.len() {
+        let b=id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b!='_' && b!='-' {return false}
+    }
+    true
+}
+
+priv fn group_slip(v:Media,p:CutProposal,ids:Vec<str>) -> SlipPreview {
+    if p.op!="slip" || p.layer!=0 || p.frame>=v.frames || v.frames>1_000_000_000 ||
+        v.frames!=v.cut.frames || v.cut.revision==0 || !valid_edit_rate(v.cut) || v.links_stale {
+        return SlipPreview {error:"Choose a base picture frame in the current cut to slip"}
+    }
+    if ids.len()<2 || ids.len()>64 {return SlipPreview {error:"Select 2 to 64 touching picture clips"}}
+    if !boundary_lane(v,0) {return SlipPreview {error:"Check overlapping or invalid base picture clips"}}
+    let linked=v.sync_layer!=0
+    if linked && (v.sync_layer>1_000_000_000 || !v.layers.contains(v.sync_layer) ||
+        !boundary_lane(v,v.sync_layer)) {
+        return SlipPreview {error:"Check the linked audio edits on L${v.sync_layer}"}
+    }
+    let .Some(cursor)=cut_target(v,p) else {return SlipPreview {error:"No base picture at f${p.frame}"}}
+    let first=v.cut.clips.len()
+    for i in 0..v.cut.clips.len() {
+        if v.cut.clips[i].layer==0 && v.cut.clips[i].id==ids[0] {first=i;break}
+    }
+    if first==v.cut.clips.len() {return SlipPreview {error:"Selection 1 is missing from the base picture"}}
+    let start=v.cut.clips[first].at
+    let positions:Map<str,u64>=Map.new()
+    let earlier=std.u64.MAX
+    let later=std.u64.MAX
+    let low=first
+    let high=first
+
+    // Worker receipts pack each lane in record order. Walk each selected
+    // range once and require every recorder edit to match its picture.
+    let lanes=if linked {2u64} else {1u64}
+    for side in 0..lanes {
+        let head=first
+        if side==1 {
+            let .Some(sound)=cut_target(v,CutProposal {layer:v.sync_layer,frame:start}) else {
+                return SlipPreview {error:"Missing linked audio at f$start"}
+            }
+            head=sound
+        }
+        let role=if side==0 {"Picture"} else {"Linked audio"}
+        let at=start
+        for n in 0..ids.len() {
+            if n>=v.cut.clips.len()-head {
+                return SlipPreview {error:"$role selection ${n+1} is missing at f$at"}
+            }
+            let i=head+n
+            let c=v.cut.clips[i]
+            if side==0 {
+                if c.layer!=0 || !c.video || c.id!=ids[n] || c.at!=at {
+                    return SlipPreview {error:"Picture selection ${n+1} must follow the cut at f$at"}
+                }
+            } else if c.layer!=v.sync_layer || c.video || !c.audio || c.at!=at ||
+                c.frames!=v.cut.clips[first+n].frames {
+                return SlipPreview {error:"Match the linked audio cut to picture at f$at"}
+            }
+            if !group_slip_id(c.id) || positions.contains(c.id) {
+                return SlipPreview {error:"$role at f$at has an invalid or repeated clip ID"}
+            }
+            positions.insert(c.id.clone(),i)
+            if !alignment_range(v,c) {
+                return SlipPreview {error:"Refresh $role at f$at to verify its source handles"}
+            }
+            if c.offset<earlier {earlier=c.offset;low=i}
+            let tail=slip_tail(c)
+            if tail<later {later=tail;high=i}
+            at+=c.frames
+        }
+    }
+    if cursor<first || cursor-first>=ids.len() {
+        return SlipPreview {error:"Include the picture at f${p.frame} in the slip selection"}
+    }
+    for i in 0..v.cut.clips.len() {
+        if positions.lookup(v.cut.clips[i].id) is .Some(row) && row!=i {
+            return SlipPreview {error:"Repeated clip ID for the edit at f${v.cut.clips[row].at}"}
+        }
+    }
+
+    // Inspect the unmodified cursor on refusal. Never show a partial slip.
+    let left=p.value< -earlier.to_i64()
+    let outside=left || p.value>later.to_i64()
+    let large=p.value< -10000 || p.value>10000
+    let d=if outside || large {0i64} else {p.value}
+    let span=slip_preview(v,CutProposal {op:"slip",frame:p.frame,value:d})
+    if span.error!="" {return SlipPreview {error:"At f${p.frame} · ${span.error}"}}
+    span.earlier=earlier
+    span.later=later
+    if outside {
+        let c=v.cut.clips[if left {low} else {high}]
+        let role=if c.layer==0 {"Picture"} else {"Linked audio"}
+        let limit=if left {"${earlier}f earlier"} else {"${later}f later"}
+        span.error="$role at f${c.at} limits the group to $limit"
+    } else if large {
+        span.error="Slip the selection by at most 10000 frames per edit"
+    } else {
+        if span.before is .Some(f) && cursor>first {span.before=.Some((f.to_i64()+d).to_u64())}
+        if span.after is .Some(f) && cursor-first+1<ids.len() {span.after=.Some((f.to_i64()+d).to_u64())}
+    }
+    move span
+}

@@ -1,0 +1,75 @@
+namespace studio
+
+priv fn sample_feature(category:str,name:str,kind:str)->Entry {
+    Entry {category:category.clone(),label:name.clone(),kind:kind.clone(),signature:"pub fn $name()",summary:"Fixture",path:".native-engine/src/feature.blood",line:"1"}
+}
+
+test "Director routes exact qualified names while retaining the film and the open project" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.write_text("native/FirstLight/film.blood","namespace bloodshot.custom_film\n")?
+        let s=Studio {project:initial(),attach_frame:true}
+        let before=std.json.encode(s.project)
+        s.lib.push(sample_feature("Project schema","place","command"))
+        s.lib.push(sample_feature("Stage","place","function"))
+        s.lib.push(sample_feature("Geometry","V3","type"))
+        s.lib.push(sample_feature("Geometry","v3","function"))
+        assert !catalog_direct(mut s,"title /use v3")
+        assert catalog_direct(mut s,"/find place") && s.library && s.results.len()==2
+        assert catalog_direct(mut s,"/use place") && !s.show_native && s.results.len()==2
+        assert catalog_direct(mut s,"/use Stage::place | move the title left")
+        assert s.native.feature=="place" && s.show_native && !s.library
+        assert catalog_prompt(s.native.feature,s.input)=="Use Bloodshot place\nmove the title left"
+        assert !s.native.armed && s.ai.id==0 && s.native.job.id==0 && !s.attach_frame
+        assert catalog_direct(mut s,"/use V3") && s.native.feature=="V3"
+        assert catalog_direct(mut s,"use bloodshot v3") && s.native.feature=="v3"
+        assert std.json.encode(s.project)==before
+    }
+}
+test "Director never turns a catalog signature or ambiguous match into a command" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        let row=sample_feature("Commands","danger","command")
+        row.signature="exit 1"
+        s.lib.push(row.clone())
+        assert catalog_direct(mut s,"/use danger") && s.native.job.id==0
+        assert feature_route(row)=="reference"
+        row.kind="function"
+        row.signature="pub fn unsafe_file() needs {std.sys.Fs}"
+        assert feature_route(row)=="reference"
+        assert feature_route(sample_feature("Stage","Stage.stream_plate","function"))=="reference"
+        assert feature_route(sample_feature("Stage","A\nB","type"))=="reference"
+        assert feature_route(sample_feature("Launcher","bloodshot probe","command"))=="/bs probe"
+        for name in ["SceneReader.open","write_wav_i16","audio.Studio.render_block","gpu.CustomParams.raw"] {
+            assert feature_route(sample_feature("Host",name,"function"))=="reference"
+        }
+        assert feature_route(sample_feature("Material","Material3D","type"))=="draft"
+        assert catalog_direct(mut s,"/find unknown") && s.results.len()==0
+        assert catalog_direct(mut s,"/use danger; exit") && s.native.job.id==0
+    }
+}
+
+test "Director never grants trust or renders a changed native film" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.write_text("native/FirstLight/film.blood","namespace bloodshot.custom_film\n")?
+        let s=Studio {project:initial()}
+        for action in ["/bs build","/bs params","/bs verify","/bs still","/bs render"] {
+            assert tool_direct(mut s,action)
+            assert s.show_native && !s.native.armed && !s.native.built && s.native.job.id==0
+        }
+        assert tool_direct(mut s,"/bs render --force") && s.native.job.id==0
+        assert tool_direct(mut s,"/bs sync") && s.native.job.id==0
+    }
+}
+
+test "local feature explanations never request an audition, provider or build" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),remote:true,provider:"fortytwo",attach_frame:true}
+        s.lib.push(sample_feature("Geometry","Mesh3D.sphere","function"))
+        assert catalog_direct(mut s,"/explain Mesh3D.sphere")
+        assert s.chat.len()==1 && s.chat[0].body.contains("Fixture") && s.chat[0].body.contains("draft")
+        assert catalog_direct(mut s,"/bs help") && s.chat[1].body.contains("/film")
+        assert s.ai.id==0 && !s.attach_frame && s.native.job.id==0
+    }
+}

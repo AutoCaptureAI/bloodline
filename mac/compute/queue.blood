@@ -1,0 +1,175 @@
+namespace helios
+
+priv struct Error { message: str }
+priv fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+priv fn clock_ms() -> u64 needs {std.sys.Clock} { std.sys.Clock.now()/1000000 }
+priv fn fingerprint(bytes:[u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+priv fn key_ok(key:str) -> bool {
+    if key.len()!=64 {return false}
+    for c in key.chars() {
+        if !(c>='0' && c<='9' || c>='a' && c<='f') {return false}
+    }
+    true
+}
+
+priv fn path(root:str, leaf:str) -> str { std.path.join(root,leaf) }
+priv fn directory(root:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    std.sys.Fs.make_dir_all(root)?
+    if std.sys.Fs.stat(root)?.kind!=.Dir {fail problem("Expected a private directory at $root")}
+    std.sys.Fs.resolve(root)?
+}
+
+priv fn small_text(file:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(file,16384)?
+    raw.to_str() ?? fail problem("Non-text manifest")
+}
+
+priv fn identify(file:str) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let fd=std.sys.Fs.open(file,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st=std.sys.Fs.stat_fd(fd)?
+    if st.kind!=.File || st.len==0 || st.len>4294967296 {fail problem("File empty, irregular or over 4 GiB")}
+    let h=std.crypto.Sha256.new()
+    let buf=std.bytes.Bytes.with_capacity(1048576)
+    let off=0u64
+    while off<st.len {
+        buf.clear()
+        let n=std.sys.Fs.read_at(fd,off,std.num.min(st.len-off,1048576u64),mut buf)?
+        if n==0 {fail problem("Short file while hashing")}
+        h.update(buf.view_of())
+        off+=n
+    }
+    if std.sys.Fs.stat_fd(fd)?.len!=st.len {fail problem("File changed while hashing")}
+    std.enc.hex_32(h.finish())
+}
+
+priv fn transfer(file:str, dest:str, expected:str) -> u64
+    needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,Error} {
+    if std.sys.Fs.exists(dest)? {
+        if identify(dest)?!=expected {fail problem("Existing file failed verification at $dest")}
+        return 0
+    }
+    if std.sys.Fs.stat(file)?.kind!=.File || std.sys.Fs.stat(file)?.len>4294967296 {
+        fail problem("Expected regular source up to 4 GiB")
+    }
+    let part="$dest.${std.sys.Clock.now()}.partial"
+    let bytes=std.sys.Fs.copy_file(file,part)?
+    if identify(part)?!=expected {
+        std.sys.Fs.remove(part)?
+        fail problem("Copy failed verification")
+    }
+    std.sys.Fs.rename(part,dest)?
+    bytes
+}
+
+// No executable, arguments, filters, network addresses or remote paths on the wire.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct Job {
+    version:u64=1, kind:str, source:str, first:u64=0, count:u64
+}
+
+pub fn Job.id(j:Job) -> str {fingerprint(std.json.encode(j))}
+pub fn Job.lane(j:Job) -> u64 {
+    match j.kind {"frames"=>0, "film"=>0, "scenes"=>1, _=>2}
+}
+pub fn Job.valid(j:Job) -> bool {
+    if j.version!=1 || j.count==0 || j.first>=90000 || j.count>90000-j.first {return false}
+    if j.kind=="frames" || j.kind=="film" {
+        let end=match j.source {"celadon"=>120u64,"syzygy"=>192u64,_=>0u64}
+        return (j.kind=="film" || j.count<=24) && j.first+j.count<=end
+    }
+    key_ok(j.source) && (j.kind=="review" || (j.kind=="proxy" || j.kind=="scenes") && j.first==0)
+}
+pub fn Job.outputs(j:Job) -> Vec<str> {
+    if j.kind=="scenes" {return ["scenes.csv"]}
+    if j.kind!="frames" {return ["${j.kind}.mp4"]}
+    let files:Vec<str>=[]
+    for i in j.first..j.first+j.count {files.push("f$i.png")}
+    move files
+}
+priv fn decode_job(raw:str,id:str) -> Job fails {Error} {
+    if raw.len()>512 || !key_ok(id) || fingerprint(raw)!=id {fail problem("Damaged or oversized request")}
+    let job=std.json.decode<Job>(raw) ?? fail problem("Invalid request JSON")
+    if !job.valid() || std.json.encode(job)!=raw {fail problem("Unsupported request or range")}
+    move job
+}
+
+priv struct Queue {root:str, inputs:str, requests:str, results:str}
+priv fn open_queue(root:str) -> Queue needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let q=directory(root)?
+    Queue {root:q.clone(),inputs:directory(path(q,"inputs"))?,
+        requests:directory(path(q,"jobs"))?,results:directory(path(q,"results"))?}
+}
+priv fn submit(q:Queue,j:Job) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    if !j.valid() {fail problem("Unsupported film, input key or frame range")}
+    let file=path(q.requests,"${j.id()}.json")
+    let body=std.json.encode(j)
+    if std.sys.Fs.exists(file)? {
+        if small_text(file)?!=body {fail problem("Existing request is corrupt")}
+    } else {std.sys.Fs.write_atomic(file,body)?}
+    std.sys.Stdio.eprintln("${j.kind}  ${j.id()}")
+}
+priv fn has_pending(q:Queue) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let done:Set<str>=Set.new()
+    for entry in std.sys.Fs.list(q.results)? {
+        if entry.kind==.Dir && key_ok(entry.name) {
+            let _=done.insert("${entry.name}.json")
+        }
+    }
+    for entry in std.sys.Fs.list(q.requests)? {
+        if entry.name.ends_with(".json") && !done.contains(entry.name) {return true}
+    }
+    false
+}
+priv fn requests(q:Queue) -> Vec<Job> needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let names:Vec<str>=[]
+    for entry in std.sys.Fs.list(q.requests)? {
+        if !entry.name.ends_with(".json") {continue}
+        if entry.kind!=.File || entry.name.len()!=69 || names.len()>=512 {
+            fail problem("Bad job file or more than 512 requests")
+        }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    let jobs:Vec<Job>=[]
+    for name in names {
+        let id=name[0..name.len()-5]
+        jobs.push(decode_job(small_text(path(q.requests,name))?,id)?)
+    }
+    move jobs
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Receipt {
+    job:str, backend:str, tool_sha256:str, hashes:Vec<str>, elapsed_ms:u64, bytes:u64
+}
+priv fn backend_ok(j:Job,backend:str) -> bool {
+    match j.kind {
+        "film" => backend=="MetalRT" || backend=="NVIDIA-wgpu"
+        "frames" => backend=="MetalRT" || backend=="NVIDIA-wgpu"
+        "scenes" => backend=="CPU-scdet"
+        _ => backend=="h264_nvenc" || backend=="h264_videotoolbox" || backend=="libx264"
+    }
+}
+priv fn check_result(q:Queue,j:Job,full:bool) -> Receipt needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    let dir=path(q.results,j.id())
+    if std.sys.Fs.stat(dir)?.kind!=.Dir {fail problem("Unexpected result path")}
+    let body=small_text(path(dir,"receipt.json"))?
+    let r=std.json.decode<Receipt>(body) ?? fail problem("Malformed receipt")
+    let names=j.outputs()
+    if std.json.encode(r)!=body || r.job!=j.id() || !backend_ok(j,r.backend) ||
+        !key_ok(r.tool_sha256) || names.len()!=r.hashes.len() {fail problem("Mismatched receipt")}
+    let bytes=0u64
+    for i in 0..names.len() {
+        let file=path(dir,names[i])
+        let st=std.sys.Fs.stat(file)?
+        if st.kind!=.File || st.len==0 || st.len>4294967296 || !key_ok(r.hashes[i]) ||
+            (full && identify(file)?!=r.hashes[i]) {fail problem("Damaged result at $file")}
+        bytes+=st.len
+    }
+    if bytes!=r.bytes {fail problem("Wrong result size")}
+    move r
+}

@@ -1,0 +1,79 @@
+namespace studio
+
+test "Mac sampling wraps ticks and expires stale load" {
+    let state:[u64;11]=[0;11]
+    assert mac_cpu(mut state,[4294967294,1,5,0],true,1)==101
+    assert mac_cpu(mut state,[1,2,9,0],true,200000001)==101
+    assert mac_cpu(mut state,[1,2,9,0],true,250000001)==50
+    assert mac_cpu(mut state,[1,2,9,0],false,300000001)==50
+    assert mac_cpu(mut state,[1,2,9,0],false,3250000002)==101
+    assert mac_cpu(mut state,[2,3,10,1],true,3250000003)==101
+    assert mac_cpu(mut state,[3,4,11,2],true,3500000003)==75
+}
+
+test "Mac counters publish device snapshots and valid system sizes" {
+    provide {FolderHost} {
+        let pool=FolderHost.pool()
+        defer FolderHost.drain(pool)
+        mac_refresh_devices()
+        let owner=FolderHost.info(FolderHost.processes())
+        let _=FolderHost.lock(owner)
+        let state=mac_cache(owner)
+        let _=FolderHost.unlock(owner)
+        assert state[6]>0 && state[7]<=101 && state[8]<=2 && state[9]<=2
+        let initial=mac_sample()
+        assert initial[0]>0 && initial[1]>0 && initial[2]>0 && initial[6]>=initial[5] && initial[5]>0
+    }
+}
+
+test "Mac audio rejects invalid slots and falls back on missing files" {
+    provide {SoundHost} {
+        assert audio_open(2,"audio.wav")==0 && audio_start(2,0)==0
+        assert audio_open(0,"bad\0name")==0
+        assert audio_open(0,"missing/invalid.wav")==0
+        assert audio_start(0,0)==0 && audio_position()==-1
+        audio_stop(0)
+        audio_stop(1)
+        audio_stop(2)
+    }
+}
+
+priv extern service DropTest {
+    @objc("hitTest:") priv fn hit(view:MacObject,move point:MacSize) -> Option<MacObject>
+    @objc("draggingEntered:") priv fn enter(view:MacObject,sender:MacObject) -> u64
+    @objc("URLWithString:") priv fn url(cls:MacObject,s:MacObject) -> MacObject
+    @objc("arrayByAddingObject:") priv fn append(items:MacObject,item:MacObject) -> MacObject
+}
+
+test "Mac drop view passes through clicks and consumes exactly one local Unicode path" {
+    provide {DropTest,DropHost,SoundHost,FolderHost} {
+        let pool=FolderHost.pool()
+        defer FolderHost.drain(pool)
+        let parent=FolderHost.create(DropHost.views())
+        defer FolderHost.release(parent)
+        let handle=mac_attach_drop(parent)
+        assert handle!=0
+        defer drop_stop(handle)
+        let view=MacObject {raw:handle}
+        assert DropTest.hit(view,MacSize {width:0.0,height:0.0}).is_none()
+        assert DropTest.enter(view,parent)==1
+        let path=mac_text("/tmp/Été 🐈.mov")
+        defer FolderHost.release(path)
+        let file=SoundHost.file(SoundHost.urls(),path)
+        let one=DropHost.list(DropHost.arrays(),file)
+        let web=DropTest.url(SoundHost.urls(),DropHost.string(DropHost.strings(),c"https://example.invalid/"))
+        assert !mac_drop_files(view,DropHost.list(DropHost.arrays(),web))
+        assert !mac_drop_files(view,DropTest.append(one,file))
+        assert mac_drop_files(view,one)
+        assert !mac_drop_files(view,one)
+        assert drop_take(0).is_none()
+        // NSURL.path uses the decomposed filesystem spelling on this Mac.
+        assert (drop_take(handle) ?? "")=="/tmp/E\u{301}te\u{301} 🐈.mov"
+        assert drop_take(handle).is_none()
+        drop_stop(handle)
+        assert drop_take(handle).is_none()
+        let next=mac_attach_drop(parent)
+        assert next!=0
+        drop_stop(next)
+    }
+}

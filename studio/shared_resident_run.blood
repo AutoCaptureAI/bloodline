@@ -1,0 +1,56 @@
+namespace studio
+
+// Native integration harness only. The production event loop does not inject
+// input. Drive the same Media seek and draw handlers while the approved
+// isolated coordinator works on an immutable copy of the same revision.
+priv struct ResidentVisits {
+    targets:Vec<u64>=[],refs:Vec<str>=[]
+    started:bool=false,next:u64=0,count:u64=0,hits:u64=0
+    rows:str="utc_ns,elapsed_ms,state,frame,draw_us,ram_hit,hash\n"
+}
+
+priv fn resident_targets(mut v:ResidentVisits) -> bool needs {std.sys.Fs} {
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow("../fixtures/Clarity/monitor.csv",2048) else {return false}
+    if dispatch.digest(raw.view_of())!="7e4a5a52e4c83a20fdc1db46171e45c97516e15de8ce6129924f8a2b6bfff147" {return false}
+    let .Ok(text)=try raw.to_str() else {return false}
+    for line in text.lines() {
+        if line.is_empty() {continue}
+        let fields=line.split(",")
+        if fields.len()!=2 || !helios_digest(fields[1]) {return false}
+        let n=std.num.parse_u64(fields[0]) ?? 2256
+        if n>=2256 {return false}
+        v.targets.push(n)
+        v.refs.push(fields[1].clone())
+    }
+    v.targets.len()==24
+}
+
+priv fn resident_visit(mut v:ResidentVisits,mut s:Studio,mut sh:ui.Window,mut m:Mouse,begin:u64,demo:bool)
+    -> bool needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if !v.started {
+        if !demo && s.shared.helios.message!="Helios · staging source" && !s.shared.helios.submitted {return true}
+        let .Some(path)=clarity_open_source() else {return false}
+        v.started=true
+        s.show_media=true
+        media_import(mut s,path)
+    }
+    if s.media.busy || s.media.need || s.media.pending!=0 {media_tick(mut s,mut sh)}
+    if !s.media.err.is_empty() {return false}
+    if s.media.busy || s.media.need || s.media.pending!=0 || now_ms()<v.next || v.count>=1800 {return true}
+    if !clarity_saved(s.media) {return false}
+    let i=v.count%24
+    let n=v.targets[i]
+    let hits=s.shared.footage.hits
+    s.shared.load=shared_local_load()
+    let utc=std.time.wall_ns().to_u64()
+    let elapsed=now_ms()-begin
+    let us=visit_footage(mut s,mut sh,mut m,n)
+    let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+    if us==0 || hash!=v.refs[i] {return false}
+    let hit=s.shared.footage.hits>hits
+    v.rows.push("$utc,$elapsed,${s.shared.helios.message},$n,$us,$hit,$hash\n")
+    if hit {v.hits+=1}
+    v.count+=1
+    v.next=now_ms()+(if demo {0u64} else {200u64})
+    true
+}

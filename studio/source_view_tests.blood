@@ -1,0 +1,130 @@
+namespace studio
+
+priv fn dual_view_fixture() -> Studio {
+    let s=precision_session()
+    s.media.busy=false
+    s.media.precision=false
+    s.media.selects.open=true
+    s.media.source_view=SourceView {open:true,session:7,revision:5,clip:1,frame:13,seen:13,ready:true}
+    // The record viewer is on a different shot from the marked source.
+    s.media.frame=25
+    s.media.seen=25
+    move s
+}
+
+test "the split monitor fits both rails, step controls and source marks at compact and desktop sizes" {
+    provide {ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=dual_view_fixture()
+        for w in [456.0f32,700.0,1050.0] {
+            let m=Mouse {}
+            let r=rr(12.0,56.0,w,250.0)
+            draw_source_view(s.media,mut sh,mut m,r)
+            let found=Set.new<str>()
+            let endpoints:Vec<u64>=[]
+            for c in m.cells {
+                assert c.r.x>=r.x && c.r.x+c.r.w<=r.x+w && c.r.y>=r.y && c.r.y+c.r.h<=r.y+r.h
+                assert c.r.w>=17.0 && c.r.h>=18.0
+                let _=found.insert(c.action.clone())
+                if c.action=="media-source-seek" {endpoints.push(c.arg)}
+                if c.action=="media-source-scrub" {assert c.r.x+c.r.w<r.x+w*0.5}
+                if c.action=="media-scrub" {assert c.r.x>r.x+w*0.5}
+            }
+            for op in ["media-source-prev","media-source-next","media-source-in","media-source-out",
+                "media-source-scrub","media-source-close","media-scrub","media-select-record"] {assert found.contains(op)}
+            assert endpoints==[10u64,19]
+        }
+        assert source_view_position(s.media.cut.clips[1],13)==15
+    }
+}
+
+test "source drags coalesce, preserve the independent record cursor and refuse stale gestures" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let s=dual_view_fixture()
+        let m=Mouse {}
+        let _=hit(mut m,rr(100.0,0.0,600.0,28.0),"media-source-scrub",1)
+        let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:1600,b:160,mods:0,t_ns:1}
+        s.focus="select-name"
+        s.input="Test range"
+        assert source_view_event(mut s,mut m,ev)
+        assert s.focus=="" && s.media.selects.name=="Test range" && s.media.source_view.frame==10
+        assert s.media.busy && s.media.op=="source-view" && m.drag!=""
+        let raw=read_local(".runtime/media-7/request")
+        let j=std.json.decode<MediaJob>(raw)?
+        assert j.op=="source-view" && j.frame==10 && j.clip_id=="two" && j.layer==0
+        assert source_view_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_MOVE,a:12900,..ev})
+        assert s.media.source_view.frame==19
+        assert source_view_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_UP,a:6400,..ev})
+        assert s.media.source_view.frame==15 && m.drag==""
+        assert s.media.frame==25 && s.media.seen==25 && s.media.seq==10 && !s.media.need
+        assert read_local(".runtime/media-7/request")==raw
+        assert source_view_event(mut s,mut m,ev)
+        s.media.cut.revision+=1
+        assert source_view_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_UP,a:8800,..ev})
+        assert m.drag=="" && s.media.source_view.frame==10 && !source_current(s.media)
+    }
+}
+
+test "keyboard and Selects marks stay with the open source even after the record cursor changes clips" {
+    provide {std.sys.MemFs,ui.WindowHost,SoundHost,std.sys.Process.Test} {
+        let sh=ui.Window.headless(.Dark)
+        let s=dual_view_fixture()
+        let m=Mouse {}
+        let ev=ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:105,b:0,mods:0,t_ns:1}
+        key_event(mut s,mut sh,mut m,ev)
+        assert s.media.selects.marks.clip==1 && s.media.selects.marks.start==.Some(13)
+        assert source_mark_label(s.media,s.media.selects.marks,true)==.Some(15)
+        s.media.source_view.frame=16
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:111,..ev})
+        assert s.media.selects.marks.end.is_none()
+        s.media.source_view.seen=16
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:111,..ev})
+        assert s.media.selects.marks.end==.Some(16)
+        s.media.source_view.frame=17
+        s.media.source_view.seen=17
+        selects_action(mut s,mut sh,"media-select-out",0)
+        assert s.media.selects.marks.end==.Some(17)
+        selects_action(mut s,mut sh,"media-select-record",10)
+        assert s.media.record.start==.Some(25) && s.media.frame==25 && s.media.seq==9
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {a:27,..ev})
+        assert !s.media.source_view.open && s.media.selects.open && s.media.frame==25
+        assert source_mark_label(s.media,s.media.selects.marks,true)==.Some(13)
+    }
+}
+
+test "opening the source viewer completes Selects text input and binds the new source to the current base shot" {
+    provide {std.sys.MemFs,ui.WindowHost,SoundHost,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let sh=ui.Window.headless(.Dark)
+        let s=dual_view_fixture()
+        s.media.source_view=SourceView {}
+        s.focus="select-search"
+        s.input="test search"
+        media_action(mut s,mut sh,"media-source-open",0)
+        assert s.focus=="" && s.media.selects.search=="test search"
+        assert source_current(s.media) && s.media.source_view.clip==2 && s.media.source_view.frame==25
+        assert s.media.frame==25 && s.media.op=="source-view" && s.media.busy
+    }
+}
+
+test "source scrubber stays inside one clip and ignores stale cells, modal windows and lost focus" {
+    provide {std.sys.MemFs} {
+        let s=dual_view_fixture()
+        let m=Mouse {area:rr(12.0,0.0,200.0,23.0)}
+        m.x= -20.0
+        assert source_view_at(s.media,m)==.Some(10)
+        m.x=212.0
+        assert source_view_at(s.media,m)==.Some(19)
+        let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:1280,b:160,mods:0,t_ns:1}
+        let _=hit(mut m,m.area,"media-source-scrub",2)
+        assert source_view_event(mut s,mut m,ev) && m.drag==""
+        let _=hit(mut m,m.area,"media-source-scrub",1)
+        s.settings_open=true
+        assert !source_view_event(mut s,mut m,ev)
+        s.settings_open=false
+        assert source_view_event(mut s,mut m,ev) && m.drag!=""
+        assert !source_view_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_BLUR,..ev})
+        assert m.drag=="" && s.media.frame==25 && s.media.source_view.frame==13
+    }
+}

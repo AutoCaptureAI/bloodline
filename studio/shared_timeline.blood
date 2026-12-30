@@ -1,0 +1,108 @@
+namespace studio
+
+// Each video input is bound once, in first-use order. The clip table
+// indexes those inputs. Audio lanes never become compute inputs.
+@derive(std.Eq)
+priv struct TimelineSources {
+    document:str="", stamp:Option<PilotStamp>=.None
+    files:Vec<str>=[], stamps:Vec<PilotStamp>=[], lengths:Vec<u64>=[]
+    indices:Vec<u64>=[]
+}
+
+priv const TIMELINE_LIMIT:u64=8
+
+priv fn timeline_path(path:str) -> bool {
+    path.starts_with("/Users/") && path.len()<4096 && !path.contains("/../") &&
+        !path.contains("/./") && !path.contains("//") && !path.contains("\n") && !path.contains("\r")
+}
+
+// One continuous base picture track, optionally accompanied by audio.
+// Keep composites, nested edits and other dependencies on the normal path.
+priv fn timeline_shape(v:Media) -> bool {
+    let c=v.cut
+    if v.id==0 || c.revision==0 || !timeline_path(v.path) || !v.path.ends_with(".json") ||
+        v.frames==0 || v.frames!=c.frames || c.frames>1000000000 || c.banked || c.canvas_fitted ||
+        c.width<2 || c.height<2 || c.pixels_w<2 || c.pixels_h<2 || c.pixels_w>960 || c.pixels_h>540 ||
+        !play_rate(c.rate,c.scale) || c.clips.len()>128 || c.starts.len()<2 ||
+        c.starts.len()>c.clips.len() || c.starts.len()!=c.offsets.len() ||
+        c.cameras.len()!=1 || c.cameras[0]!=c.primary || c.clips[0].path!=c.primary {return false}
+    let next=0u64
+    let several=false
+    for i in 0..c.clips.len() {
+        let row=c.clips[i]
+        if row.nested {return false}
+        if i>=c.starts.len() {
+            if row.layer==0 || row.video || !row.audio {return false}
+            continue
+        }
+        if row.layer!=0 || !row.video || !timeline_path(row.path) || !import_suffix(row.path) ||
+            row.at!=next || c.starts[i]!=next || row.offset!=c.offsets[i] ||
+            row.source_frames==0 || row.source_frames>1000000000 || row.offset>=row.source_frames ||
+            row.frames==0 || row.frames>row.source_frames-row.offset || row.frames>c.frames-next {return false}
+        if row.path!=c.primary {several=true}
+        next+=row.frames
+    }
+    several && next==c.frames
+}
+
+priv fn timeline_bind(v:Media) -> Option<TimelineSources> needs {std.sys.Fs} {
+    if !timeline_shape(v) {return .None}
+    let doc=pilot_stamp(v.path,3)?
+    let map=TimelineSources {document:v.path.clone(),stamp:.Some(move doc)}
+    for i in 0..v.cut.starts.len() {
+        let row=v.cut.clips[i]
+        let index=map.files.len()
+        for j in 0..map.files.len() {
+            if map.files[j]==row.path {index=j;break}
+        }
+        if index==map.files.len() {
+            if index>=TIMELINE_LIMIT {return .None}
+            let st=pilot_stamp(row.path,index)?
+            map.files.push(row.path.clone())
+            map.lengths.push(row.source_frames)
+            map.stamps.push(move st)
+        } else if map.lengths[index]!=row.source_frames {return .None}
+        map.indices.push(index)
+    }
+    .Some(move map)
+}
+
+priv fn timeline_bound(map:TimelineSources,primary:str,count:u64) -> bool {
+    let n=map.files.len()
+    if n<2 || n>TIMELINE_LIMIT || n!=map.stamps.len() || n!=map.lengths.len() ||
+        map.indices.len()!=count || count>128 || !timeline_path(map.document) ||
+        map.stamp.is_none() || map.files[0]!=primary {return false}
+    let .Some(doc)=map.stamp else {return false}
+    if doc.slot!=3 || doc.changed==0 || doc.len==0 {return false}
+    let used=0u64
+    for slot in map.indices {
+        if slot>=n || slot>used {return false}
+        if slot==used {
+            if map.stamps[slot].slot!=slot || map.stamps[slot].changed==0 || map.stamps[slot].len==0 ||
+                !timeline_path(map.files[slot]) || !import_suffix(map.files[slot]) ||
+                map.lengths[slot]==0 || map.lengths[slot]>1000000000 {return false}
+            used+=1
+        }
+    }
+    used==n
+}
+
+priv fn timeline_matches(map:TimelineSources,v:Media) -> bool {
+    if map.document!=v.path || !timeline_bound(map,v.cut.primary,v.cut.starts.len()) || !timeline_shape(v) {return false}
+    for i in 0..map.indices.len() {
+        let row=v.cut.clips[i]
+        let slot=map.indices[i]
+        if row.path!=map.files[slot] || row.source_frames!=map.lengths[slot] {return false}
+    }
+    true
+}
+
+priv fn timeline_fresh(map:TimelineSources) -> bool needs {std.sys.Fs} {
+    if map.files.is_empty() {return true}
+    if map.files.len()!=map.stamps.len() || map.files.len()>TIMELINE_LIMIT ||
+        !clarity_current(map.stamp,map.document) {return false}
+    for i in 0..map.files.len() {
+        if !pilot_same(map.stamps[i],map.files[i],i) {return false}
+    }
+    true
+}

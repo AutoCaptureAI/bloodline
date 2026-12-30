@@ -1,0 +1,242 @@
+namespace studio
+
+// Provider requests contain a bounded choice. File names, directories,
+// native commands and destination policy stay outside the model schema.
+pub fn media_tool_allowed(op:str,n:i64) -> bool {
+    match op {
+        "camera-grid"=>n==1 || n==2 || n==4
+        "camera-cut"|"camera-audio"=>n>=1 && n<=8
+        "source-view"=>n>=0 && n<=8
+        "source-frame"=>n>=0 && n<=1_000_000_000
+        "source-log"=>n>=0 && n<=17
+        "source-find"=>n>=1 && n<=14
+        "deliver"=>n>=1 && n<=9
+        "zoom"=>n>=0 && n<=2
+        "scope"=>n>=0 && n<=7
+        "index"=>n>=0 && n<=6
+        "display-clock"=>n>=0 && n<=3
+        "audio-link"=>n>=0 && n<=65535
+        "ripple-hold"|"ripple-follow"=>n>0 && n<=1_000_000_000
+        "group-size"=>n>=1 && n<=64
+        "find-media"|"previous-cut"=>n==0
+        "long-shots"=>n>=1 && n<=120
+        "short-shots"=>n>=50 && n<=1000 && n%50==0
+        "next-event"=>n>=3 && n<=6
+        "match-use"=>n==1 || n==2
+        _=>false
+    }
+}
+
+priv fn monitoring_tool(op:str) -> bool {
+    source_tool(op) || op=="camera-grid" || op=="zoom" || op=="source-find" || op=="scope" || op=="index" || op=="display-clock" || op=="long-shots" ||
+        op=="short-shots" || op=="next-event" || op=="match-use"
+}
+
+priv fn delivery_op(n:u64) -> str {
+    match n {1=>"save",2=>"still",3=>"export",4=>"edl",5=>"collect",6=>"master",7=>"metadata",8=>"mix",9=>"crf0",_=>""}
+}
+
+priv fn delivery_number(op:str) -> u64 {
+    match op {"save"=>1,"still"=>2,"export"=>3,"edl"=>4,"collect"=>5,"master"=>6,"metadata"=>7,"mix"=>8,"crf0"=>9,_=>0}
+}
+
+priv fn tool_description(p:CutProposal) -> str {
+    if !media_tool_allowed(p.op,p.value) {return ""}
+    if p.op=="camera-grid" {return grid_description(p.value)}
+    if p.op=="camera-audio" {return "Use audio from camera ${p.value} at f${p.frame} · keep picture"}
+    if p.op=="camera-cut" {return "Cut to camera ${p.value} at f${p.frame} · keep sound"}
+    if source_tool(p.op) {return source_description(p)}
+    if source_log_op(p.op) {return source_log_description(p)}
+    if p.op=="zoom" {
+        return match p.value {0=>"Fit the full timeline",1=>"Zoom in at the playhead",_=>"Zoom out at the playhead"}
+    }
+    let n=p.value.to_u64()
+    if p.op=="deliver" {
+        let output=["","Save cut JSON","Save PNG at f${p.frame}","Export MP4 with sound if present",
+            "Export source-relative EDL","Collect originals and project · 1 GiB cap","Export ProRes MOV",
+            "Export clip metadata CSV","Export full stereo WAV mix","Export H.264 CRF 0 · Large file, limited player support"]
+        return "${output[n]} · New item in exports/"
+    }
+    if p.op=="scope" {
+        let scopes=["Histograms","Luma waveform","RGB parade","Vectorscope","Red waveform",
+            "Green waveform","Blue waveform","Y′CbCr parade"]
+        return "${scopes[n]} · Preview at f${p.frame}"
+    }
+    if p.op=="display-clock" {
+        let clocks=["Elapsed time","Non-drop timecode","Drop-frame timecode","Samples at 48 kHz"]
+        return clocks[n].clone()
+    }
+    if p.op=="audio-link" {return if n==0 {"Unlink audio trims"} else {"Couple picture trims to audio layer $n"}}
+    if p.op=="ripple-hold" {return "Hold layer $n in place during ripple edits"}
+    if p.op=="group-size" {
+        return if n==1 {"Clear the clip group"} else {"Select $n pictures for slip or slide, starting at f${p.frame}"}
+    }
+    if p.op=="ripple-follow" {return "Let layer $n follow ripple edits"}
+    if p.op=="find-media" {return "Choose a folder to relink this cut by exact file name"}
+    if p.op=="previous-cut" {return "Open the previous session’s recovery cut"}
+    if p.op=="long-shots" {return "Show shots lasting at least $n s"}
+    if p.op=="short-shots" {return "Show shots shorter than $n ms"}
+    if p.op=="match-use" {return if n==1 {"Next use of this source frame"} else {"Previous use of this source frame"}}
+    let names=["all events","picture","audible clips","source jumps","long shots","short shots","duplicate frames"]
+    if p.op=="next-event" {"Find next · ${names[n]}"} else {"Edit index · ${names[n]}"}
+}
+
+priv fn local_media_tool(text:str,v:Media) -> Option<CutProposal> {
+    let op=""
+    let n=0u64
+    let groups:Vec<Vec<str>>=[
+        ["zoom","fit timeline","zoom in","zoom out"]
+        ["deliver","save cut","export png","export mp4","export edl","collect media","export prores","export metadata","export wav","export mp4 crf 0"]
+        ["scope","show levels","show waveform","show rgb parade","show vectorscope","show red waveform",
+            "show green waveform","show blue waveform","show ycbcr parade"]
+        ["index","show index","show picture edits","show audible clips","show jump cuts","show long shots",
+            "show short shots","show duplicates"]
+        ["display-clock","show elapsed time","show timecode","show drop-frame timecode","show samples"]
+    ]
+    for group in groups {
+        for i in 1..group.len() {
+            if text!=group[i] {continue}
+            op=group[0].clone()
+            n=if op=="deliver" {i} else {i-1}
+        }
+    }
+    let source=["close source","source viewer","source previous","source next","source in","source out"]
+    for i in 0..source.len() {if text==source[i] {op="source-view";n=i}}
+    if text.starts_with("source frame ") {
+        let .Some(original)=cut_uint(text[13..]) else {return .None}
+        op="source-frame";n=original
+    }
+    if text=="show 1 camera tile" {op="camera-grid";n=1}
+    if text=="show 2 camera tiles" {op="camera-grid";n=2}
+    if text=="show 4 camera tiles" {op="camera-grid";n=4}
+    if text.starts_with("cut to camera ") || text.starts_with("use audio from camera ") {
+        let audio=text.starts_with("use audio from camera ")
+        let tail=if audio {text["use audio from camera ".len()..]} else {text[14..]}
+        let .Some(angle)=cut_uint(tail) else {return .None}
+        if tail!="$angle" {return .None}
+        op=if audio {"camera-audio"} else {"camera-cut"}
+        n=angle
+    }
+    if text=="relink sources" {op="find-media"}
+    if text=="open previous cut" {op="previous-cut"}
+    if text=="export csv" {op="deliver";n=7}
+    if text=="export audio mix" {op="deliver";n=8}
+    if text=="unlink audio trims" {op="audio-link"}
+    if text=="next use" || text=="next use of this frame" {op="match-use";n=1}
+    if text=="previous use" || text=="previous use of this frame" {op="match-use";n=2}
+    if text=="clear group" {op="group-size";n=1}
+    if text.starts_with("group ") && text.ends_with(" clips") && text.len()>12 {
+        let .Some(size)=cut_uint(text[6..text.len()-6]) else {return .None}
+        if size<2 {return .None}
+        op="group-size";n=size
+    }
+    for prefix in ["link audio layer ","long shots seconds ","short shots ms ","hold layer ","follow layer "] {
+        if !text.starts_with(prefix) {continue}
+        let .Some(number)=cut_uint(text[prefix.len()..]) else {return .None}
+        op=match prefix {
+            "link audio layer "=>"audio-link","long shots seconds "=>"long-shots"
+            "hold layer "=>"ripple-hold","follow layer "=>"ripple-follow",_=>"short-shots"
+        }
+        n=number
+    }
+    if op=="" || n>1_000_000_000 || !media_tool_allowed(op,n.to_i64()) {return .None}
+    let p=CutProposal {op:move op,frame:v.frame,layer:v.layer,value:n.to_i64()}
+    p.message=tool_description(p)
+    .Some(move p)
+}
+
+priv fn media_tool_warning(v:Media,p:CutProposal) -> str {
+    if p.frame!=v.frame || p.layer!=v.layer || v.links_stale {return "Choose the current frame and layer first"}
+    if p.op=="camera-grid" {
+        return if grid_available(v) {""} else {"Pause on the base picture with a registered camera bank"}
+    }
+    if p.op=="camera-cut" {return camera_warning(v,p)}
+    if p.op=="camera-audio" {return sound_review(v,p)}
+    if source_tool(p.op) {return source_warning(v,p)}
+    if source_log_op(p.op) {return source_log_warning(v,p)}
+    if p.op=="previous-cut" && !v.prior_available {return "No previous cut is available"}
+    let n=p.value.to_u64()
+    if p.op=="group-size" {return slip_selection_warning(v,n)}
+    if p.op=="match-use" {
+        if p.layer!=0 {return "Select the base picture for source matching"}
+        if source_match(v,n==1).is_none() {return "No other base edit uses this source frame"}
+    }
+    if p.op=="ripple-hold" || p.op=="ripple-follow" {
+        if !v.layers.contains(n) {return "Choose an existing upper layer"}
+        let held=v.ripple_hold.contains(n)
+        if p.op=="ripple-hold" && held {return "Layer $n is already held"}
+        if p.op=="ripple-follow" && !held {return "Layer $n already follows the ripple"}
+        if p.op=="ripple-hold" && v.ripple_hold.len()>=64 {return "Up to 64 layers can stay fixed"}
+    }
+    if p.op=="display-clock" && n==2 && skipped_labels(v.cut)==0 {return "This frame rate has no drop-frame labels"}
+    if p.op=="deliver" && n==4 && v.cut.canvas_fitted {return "EDL cannot represent fitted pictures."}
+    if p.op=="deliver" && n==5 && media_has_links(v.cut) {return "Insert linked cuts as snapshots before collecting"}
+    if p.op=="deliver" && n==8 && !v.cut.audio {return "There is no sequence sound to export"}
+    if p.op=="deliver" && (n==6 || n==9) {
+        for c in v.cut.clips {
+            if c.video && c.layer>0 && (n!=6 || std.os.target_os()!=1u8 || !c.canvas_fill ||
+                c.nested || v.cut.cameras.len()>1 || media_has_links(v.cut)) {
+                return "Choose Review movie for layered pictures."
+            }
+        }
+    }
+    if p.op=="audio-link" && n!=0 {
+        for clip in v.cut.clips {if clip.layer==n && clip.audio && !clip.video {return ""}}
+        return "Choose an existing audio-only layer"
+    }
+    if p.op=="next-event" && next_event(v,n).is_none() {return "No later matching edit"}
+    ""
+}
+
+priv fn apply_media_tool(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    if p.op=="camera-grid" {return show_camera_grid(mut s,p)}
+    if p.op=="camera-cut" {return camera_apply(mut s,p)}
+    if p.op=="camera-audio" {return sound_apply(mut s,p)}
+    if source_tool(p.op) {return apply_source_view(mut s,p)}
+    if source_log_op(p.op) {return apply_source_log(mut s,p)}
+    let n=p.value.to_u64()
+    if p.op=="deliver" {
+        let seq=s.media.seq
+        s.media.playing=false
+        media_submit(mut s,delivery_op(n))
+        if s.media.seq==seq && s.media.queued.is_none() {return "Could not submit this output"}
+    } else if p.op=="find-media" || p.op=="previous-cut" {
+        s.media.browse_op=if p.op=="find-media" {"relink"} else {"previous-cut"}
+        s.media.browse=true
+    } else if p.op=="audio-link" {
+        s.media.sync_layer=n
+    } else if p.op=="group-size" {
+        s.media.slip_ids=slip_selection(s.media,n)
+    } else if p.op=="ripple-hold" || p.op=="ripple-follow" {
+        change_ripple_hold(mut s.media,n,p.op=="ripple-hold")
+    } else if p.op=="display-clock" {
+        s.media.clock_mode=n
+    } else if p.op=="zoom" {
+        let action=match n {0=>"media-fit",1=>"media-zoom-in",_=>"media-zoom-out"}
+        media_zoom(mut s.media,action)
+    } else if p.op=="match-use" {
+        let .Some(at)=source_match(s.media,n==1) else {return "No other use of this frame"}
+        return cut_apply(mut s,CutProposal {op:"seek",frame:at,layer:0})
+    } else if p.op=="next-event" {
+        let .Some(at)=next_event(s.media,n) else {return "No later matching edit"}
+        return cut_apply(mut s,CutProposal {op:"seek",layer:0,frame:at})
+    } else {
+        s.media.director.open=false
+        s.media.precision=false
+        if p.op=="scope" {
+            if !s.media.scopes.open {scopes_action(mut s.media,"media-scopes",0)}
+            scopes_action(mut s.media,"media-scopes-mode",n)
+            s.media.index_open=false
+        } else {
+            s.media.scopes.open=false
+            s.media.index_open=true
+            s.media.index_filter=n
+            if p.op=="long-shots" {s.media.long_seconds=n;s.media.index_filter=4}
+            if p.op=="short-shots" {s.media.short_ms=n;s.media.index_filter=5}
+            s.media.index_start=0
+            refresh_event_index(mut s.media)
+        }
+    }
+    s.dirty=true
+    ""
+}

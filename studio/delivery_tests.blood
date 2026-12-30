@@ -1,0 +1,75 @@
+namespace studio
+
+test "delivery rate defaults from the opening shot and never changes project timing" {
+    let s=Studio {project:initial()}
+    assert s.render_fps==24 && delivery_count(s)==288
+    let cut=Project {shots:[Shot {frames:13,premiere:true},Shot {frames:13}]}
+    switch_project(mut s,cut.clone())
+    assert s.render_fps==60 && total(s.project)==26 && delivery_count(s)==65
+    assert start_frame(s.project,1)==13
+    let before=project_source(s.project)
+    let rev=s.revision
+    s.checked=rev
+    s.verdict="CLEAN"
+    s.check_job=TaskInfo {id:401,rev}
+    s.preview_id=101
+    s.frame=7
+    select_render_fps(mut s,24)
+    assert s.render_fps==24 && delivery_count(s)==26
+    assert s.revision==rev && s.preview_id==101 && s.frame==7
+    assert s.checked==0 && s.check_job.id==0 && s.need_check && s.verdict=="Pending"
+    assert project_source(s.project)==before
+    s.queued_export=true
+    select_render_fps(mut s,60)
+    assert s.render_fps==24 && s.queued_export
+    s.queued_export=false
+    s.batch=TaskInfo {id:402,kind:"render"}
+    select_render_fps(mut s,60)
+    assert s.render_fps==24
+    s.batch=TaskInfo {}
+    select_render_fps(mut s,30)
+    assert s.render_fps==24
+    select_render_fps(mut s,60)
+    assert s.render_fps==60
+    switch_project(mut s,Project {name:"New"})
+    assert s.render_fps==24 && delivery_count(s)==0
+    switch_project(mut s,Project {shots:[Shot {},Shot {premiere:true}]})
+    assert s.render_fps==24
+}
+
+test "delivery rate tickets leave quality, stills, wave and preview on their original clock" {
+    let s=Studio {project:initial(),frame:8,quality:2}
+    let preview=ticket(s,"preview",640)
+    select_render_fps(mut s,60)
+    assert ticket(s,"verify",1280)=="verify\n8\n1280\ntransient\nfps=60\n"
+    assert ticket(s,"render",1280)=="render\n8\n1280\ntransient\nfps=60\n"
+    assert ticket(s,"preview",640)==preview
+    s.project.shots[0].scene="optic"
+    assert ticket(s,"render",1920).ends_with("transient\nfine\nfps=60\n")
+    assert ticket(s,"save",1920).ends_with("transient\nfine\n")
+    s.quality=0
+    assert ticket(s,"render",960).ends_with("transient\ndraft\nfps=60\n")
+    for kind in ["still","refine","save","strip","wave","params","scout","layout","scrub","preview"] {
+        assert !ticket(s,kind,960).contains("fps=")
+    }
+    select_render_fps(mut s,24)
+    assert ticket(s,"render",960).ends_with("transient\ndraft\n")
+    assert ticket(s,"verify",960).ends_with("transient\n")
+}
+
+test "delivery verification accepts the full 60 fps cut and maps defects to the 24 fps timeline" {
+    let s=Studio {project:Project {shots:[Shot {frames:25}]},render_fps:60}
+    let data=r#"{"clean":true,"frames":63,"findings":{"total":0}}"#
+    s.report="OK CLEAN · 63 frames\n\n$data"
+    assert confirmed_report(s)
+    assert delivery_clock(63,60)=="00:01:03"
+    assert delivery_clock(144,24)==tc(144)
+    assert source_for_issue(62,60)==24 && source_for_issue(24,24)==24
+    s.report=s.report.replace("63","25")
+    assert !confirmed_report(s)
+    let error=r#"{"clean":false,"frames":63,"findings":{"total":1},"first_defect":{"frame":62}}"#
+    s.report="ERROR Defect\n\n$error"
+    let .Some(v)=verification_summary(s) else {assert false;return}
+    assert v.fps==60 && v.defect==.Some(62)
+    assert source_for_issue(v.defect ?? 0,v.fps)==24
+}

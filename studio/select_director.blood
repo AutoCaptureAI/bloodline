@@ -1,0 +1,166 @@
+namespace studio
+
+// This vocabulary is local. A row number always refers to the saved bin in
+// newest-first order. A prompt can neither supply nor override a media path.
+priv fn select_local(text:str,v:Media) -> Option<CutProposal> {
+    let code=match text {
+        "mark in"|"mark in here"=>1i64
+        "mark out"|"mark out here"=>2
+        "clear marks"|"clear in and out"=>3
+        "go to in"|"go to mark in"=>4
+        "go to out"|"go to mark out"=>5
+        "save select"=>6
+        "list selects"=>7
+        "expand select"=>8
+        "restore select"=>9
+        "set record in"|"mark record in"=>10
+        "set record out"|"mark record out"=>11
+        "go to record in"=>12
+        "go to record out"=>13
+        "clear record marks"=>14
+        _=>0
+    }
+    for verb in ["locate select ","append select "] {
+        if !text.starts_with(verb) {continue}
+        let n=cut_uint(text[verb.len()..])?
+        if n==0 || n>512 {return .None}
+        code=n.to_i64()+if verb=="locate select " {100} else {1000}
+    }
+    if code==0 {return .None}
+    .Some(CutProposal {op:"selects",value:code,frame:v.frame,layer:v.layer})
+}
+
+priv fn select_contract(n:i64) -> bool {
+    (n>=1 && n<=14) || (n>=101 && n<=612) || (n>=1001 && n<=1512)
+}
+
+priv fn mark_key(v:Media) -> str {
+    if !selects_active(v) {return ""}
+    let m=v.selects.marks
+    "${m.full}:${m.clip}:${m.start ?? 1_000_000_001}:${m.end ?? 1_000_000_001}:${v.selects.name}"
+}
+
+priv fn select_warning(v:Media,p:CutProposal) -> str {
+    let n=p.value
+    if !select_contract(n) || p.layer!=v.layer || p.frame!=v.frame {return "Choose the current frame first"}
+    let m=v.selects.marks
+    let active=selects_active(v)
+    if n>=10 && n<=14 {return record_warning(v,n)}
+    if n==8 || n==9 {return handles_warning(v,n==8)}
+    if handles_full(v) && (n==1 || n==2 || n==4 || n==5) {return "Restore or clear the full source range first"}
+    if n==1 || n==2 {
+        let .Some(i)=media_selected(v) else {return "Choose a picture clip"}
+        let c=v.cut.clips[i]
+        if !c.video || c.nested || !dropped_movie(c.path) {return "Choose a direct picture source"}
+        if n==2 && active && m.start is .Some(start) && (m.clip!=i || start>v.frame) {
+            return "Mark Out on the same clip at or after In"
+        }
+    }
+    if n==3 && !active {return "There are no marks to clear"}
+    if n==4 && (!active || m.start.is_none()) {return "Mark In first"}
+    if n==5 && (!active || m.end.is_none()) {return "Mark Out first"}
+    if n==6 && selects_current(v).is_none() {return "Mark In and Out on one picture clip first"}
+    ""
+}
+
+priv fn select_description(n:i64) -> str {
+    match n {
+        1=>"Mark In",2=>"Mark Out",3=>"Clear marks",4=>"Go to In",5=>"Go to Out"
+        6=>"Save select",7=>"List selects",8=>"Expand select",9=>"Restore select"
+        10=>"Set record In",11=>"Set record Out",12=>"Go to record In",13=>"Go to record Out",14=>"Clear record marks"
+        _=>if n>1000 {"Append select ${n-1000}"} else {"Locate select ${n-100}"}
+    }
+}
+
+priv fn select_snapshot(v:Media,bin:SelectBin) -> str {
+    let data=std.json.encode(bin)
+    "${std.enc.hex_32(std.crypto.sha256(data))}:${mark_key(v)}"
+}
+
+priv fn select_list(bin:SelectBin) -> str {
+    let n=bin.ranges.len()
+    if n==0 {return "No selects yet. Mark In, mark Out, then save select."}
+    let answer="$n saved · newest first"
+    for i in 0..std.num.min(8u64,n) {
+        let row=bin.ranges[i]
+        answer.push("\n${i+1}   ${row.name} · ${row.frames}f")
+    }
+    if n>8 {answer.push("\nOpen Selects for the full bin.")}
+    move answer
+}
+
+// Navigation and marks do not touch the cut or the bin. Preflight and
+// explicitly approve writes, including the bin and mark state being reviewed.
+priv fn selects_intent(mut s:Studio,p:CutProposal) needs {std.sys.Fs} {
+    if s.remote || !s.show_media || !s.media.director.open || s.media.playing {
+        direction_fail(mut s,"Pause and use Local commands for Selects.")
+        return
+    }
+    let n=p.value
+    let answer=select_description(n)
+    if n==1 || n==2 {answer=selects_mark(mut s.media,n==1)}
+    else if n==3 {s.media.selects.marks=SelectMarks {}}
+    else if n==8 || n==9 {answer=change_handles(mut s.media,n==8)}
+    else if n>=10 && n<=14 {answer=record_action(mut s.media,n)}
+    else if n==4 || n==5 {
+        let m=s.media.selects.marks
+        let at=if n==4 {m.start ?? 0} else {m.end ?? 0}
+        let layer=s.media.cut.clips[m.clip].layer
+        media_select(mut s.media,layer)
+        media_seek(mut s.media,at)
+        answer.push(" · f$at")
+    } else {
+        let .Some(bin)=selects_read(s.headless) else {direction_fail(mut s,"Cannot read Selects. The bin was left intact.");return}
+        if n==7 {answer=select_list(bin)}
+        else if n==6 || n>1000 {
+            if n==6 {
+                if bin.ranges.len()>=512 {direction_fail(mut s,"The Selects bin is full.");return}
+                let .Some(row)=selects_current(s.media) else {direction_fail(mut s,"Mark a complete range first.");return}
+                answer.push(" · source f${row.first}–${row.first+row.frames-1} · local bin")
+            } else {
+                let i=(n-1001).to_u64()
+                if i>=bin.ranges.len() {direction_fail(mut s,"No such select. Use List selects.");return}
+                let row=bin.ranges[i]
+                if !selects_rate(s.media,row) {direction_fail(mut s,"The select uses a different frame rate.");return}
+                answer.push(" · ${row.name} · +${row.frames}f")
+            }
+            s.media_job.select_key=select_snapshot(s.media,bin)
+            s.media_job.proposal=.Some(p.clone())
+            s.media.director.description=move answer
+            s.media.director.review=true
+            s.media.director.output=n==6
+            direction_feedback(mut s,if n==6 {"Adds to the local bin. Timeline Undo does not remove a saved select."}
+                else {"Append this source range to the picture track."},false)
+            return
+        } else {
+            let i=(n-101).to_u64()
+            if i>=bin.ranges.len() {direction_fail(mut s,"No such select. Use List selects.");return}
+            if selects_location(s.media,bin.ranges[i]).is_none() {
+                let problem=selects_location_error(s.media,bin.ranges[i])
+                direction_fail(mut s,problem)
+                return
+            }
+            answer=selects_seek(mut s.media,bin.ranges[i])
+        }
+    }
+    direction_clear(mut s)
+    direction_feedback(mut s,answer,false)
+}
+
+priv fn apply_saved_select(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    if !s.media_job.submitting || s.remote || (p.value!=6 && p.value<=1000) {return "Review the local select first"}
+    let .Some(bin)=selects_read(s.headless) else {return "Could not read the Selects bin"}
+    if s.media_job.select_key!=select_snapshot(s.media,bin) {return "The marks or bin changed. Review the select again."}
+    if p.value==6 {
+        s.media.selects.bin=bin.clone()
+        s.media.selects.unreadable=false
+        let result=selects_save(mut s.media,s.headless)
+        if s.media.selects.bin.ranges.len()!=bin.ranges.len()+1 {return move result}
+        return ""
+    }
+    let i=(p.value-1001).to_u64()
+    if i>=bin.ranges.len() || !selects_rate(s.media,bin.ranges[i]) {return "Choose a select matching the current rate"}
+    selects_append(mut s,bin.ranges[i])
+    if !s.media.busy && s.media.queued.is_none() {return "The worker could not append this select"}
+    ""
+}

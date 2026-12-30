@@ -1,0 +1,84 @@
+namespace dispatch
+
+/// One in-flight assignment per authenticated session. A strict high-water
+/// mark fences older jobs without an unbounded table. Never resume after a
+/// restart. A fresh authenticated session must use a fresh nonce.
+@derive(Copy,Eq)
+pub enum State { Idle, Running, Cancelled, Failed, Committed, Closed }
+
+@derive(Copy,Eq)
+pub enum Admission { Start, Repeat, Conflict, Refused }
+
+pub struct Lease {
+    priv offer:Hello
+    priv status:State=.Idle
+    priv current:str=""
+    priv committed:str=""
+}
+
+pub fn lease(h:Hello) -> Option<Lease> {
+    if !fits(h) {return .None}
+    .Some(Lease {offer:h.clone()})
+}
+
+pub fn Lease.state(l:Lease) -> State {l.status}
+
+/// Invoke only after positive independent authentication, resource and parity
+/// checks. Reconstruct also rechecks the pinned JSON and resulting hash.
+pub fn Lease.admit(mut l:Lease,raw:str,base:str) -> Admission {
+    if l.status==.Closed || !allowed(l.offer,raw) {return .Refused}
+    if raw==l.current {return .Repeat}
+    let .Some(request)=parse(raw) else {return .Refused}
+    let t=request.ticket
+    if l.status==.Idle {
+        if t.attempt!=1 {return .Refused}
+    } else {
+        let .Some(old)=parse(l.current) else {return .Refused}
+        if t.job<old.ticket.job || t.revision<old.ticket.revision {return .Refused}
+        if t.revision==old.ticket.revision && request.snapshot_sha256!=old.snapshot_sha256 {return .Conflict}
+        if t.job==old.ticket.job {
+            if t.attempt==old.ticket.attempt {return .Conflict}
+            if l.status!=.Failed || t.attempt!=old.ticket.attempt+1 {return .Refused}
+            old.ticket.attempt=t.attempt
+            if std.json.encode(old)!=raw {return .Conflict}
+        } else if l.status==.Running || t.attempt!=1 {return .Refused}
+    }
+    if reconstruct(raw,base).is_none() {return .Refused}
+    l.current=raw.clone()
+    l.status=.Running
+    l.committed=""
+    .Start
+}
+
+pub fn Lease.cancel(mut l:Lease,raw:str) -> bool {
+    if l.status!=.Running || raw!=l.current {return false}
+    l.status=.Cancelled
+    true
+}
+
+pub fn Lease.failed(mut l:Lease,raw:str) -> bool {
+    if l.status!=.Running || raw!=l.current {return false}
+    l.status=.Failed
+    true
+}
+
+/// Verify on the same serialized lane as the final generation check and
+/// atomic cache promotion. A repeat never gets a second commit token.
+pub fn Lease.commit(mut l:Lease,raw:str,reply:str,hashes:Vec<str>) -> bool {
+    if l.status!=.Running || raw!=l.current || !accept(raw,reply,hashes) {return false}
+    l.committed=reply.clone()
+    l.status=.Committed
+    true
+}
+
+pub fn Lease.committed_reply(l:Lease,raw:str) -> Option<str> {
+    if l.status!=.Committed || raw!=l.current {return .None}
+    .Some(l.committed.clone())
+}
+
+/// Also use this on revocation, sleep, disconnect or unexpected transport EOF.
+pub fn Lease.close(mut l:Lease) {
+    l.status=.Closed
+    l.current=""
+    l.committed=""
+}

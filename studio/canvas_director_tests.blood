@@ -1,0 +1,128 @@
+namespace studio
+
+priv fn canvas_review_fixture() -> Studio {
+    let s=precision_session()
+    s.media.cut.width=256
+    s.media.cut.height=144
+    s.media.cut.canvas_copy=true
+    for c in mut s.media.cut.clips {c.canvas_fill=c.video}
+    s.media.seen=s.media.frame
+    s.media.busy=false
+    s.media.saved_active="original-active"
+    s.media.saved_document="original-save"
+    s.media.saved_cut_path="exports/parent.json"
+    move s
+}
+
+test "canvas commands require one explicit mode and two even dimensions in range" {
+    let s=canvas_review_fixture()
+    let v=s.media
+    for text in ["Fit a copy to 1080x1920","Please fit a copy at 16×7680.","Fill a copy at 1080X1080",
+        "Fill a copy to 214x132","Fit a copy at 7680x16"] {
+        let .Some(p)=cut_local(text,v) else {assert false;return}
+        assert cut_contract(p) && canvas_warning(v,p)=="" && cut_warning(v,p)==""
+        assert canvas_job(v,p).is_some() && p.frame==v.frame
+    }
+    for text in ["Fit a copy to 15x1080","Fit a copy to 7682x18","Fit a copy to 18x17",
+        "Fill a copy at 16x0","Fit a copy at 90.5x160","Fill a copy at 90x160 and export MP4",
+        "Fit a copy to 090x160","Fit a copy at 1080","Fill a copy to -1080x1920",
+        "Fill a copy to 1080x1920x720","Fit a copy to 1080x1920 on layer 0"] {
+        assert cut_local(text,v).is_none()
+    }
+    let same=CutProposal {op:"canvas-fit",frame:15,layer:256,value:144}
+    assert canvas_job(v,same).is_none() && cut_warning(v,same)!=""
+    assert media_catalog(v,"canvas").len()==2
+}
+
+test "manual, Local and anonymous output approvals issue identical copy requests without replacing the cut" {
+    provide {std.sys.MemFs,std.sys.Process.Test,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let dir=media_dir(7)
+        std.sys.Fs.make_dir_all(dir)?
+        for op in ["canvas-fit","canvas-fill"] {
+            let fill=op=="canvas-fill"
+            let h=if fill {1080u64} else {1920u64}
+            let wire=""
+            for kind in 0..3u64 {
+                let s=canvas_review_fixture()
+                let before=std.json.encode(s.media.cut)
+                let context=cut_context(s.media)
+                assert std.json.decode<CutContext>(context)?.can_copy_canvas && !context.contains("/x.mov")
+                if kind==0 {
+                    s.remote=true
+                    s.media.director.prompt="Draft for later"
+                    s.media.deliver_open=true
+                    assert canvas_review(mut s,op,1080,h)==""
+                    assert s.media.director.prompt=="Draft for later" && !s.media.deliver_open && s.media_job.id==0
+                } else if kind==1 {
+                    s.media.director.open=true
+                    s.remote=false
+                    s.media.director.prompt=if fill {"Fill a copy at 1080x1080"} else {"Fit a copy to 1080x1920"}
+                    direction_request(mut s)
+                } else {
+                    s.remote=true
+                    s.media.director.open=true
+                    s.media_job=direction_snapshot(s)
+                    let p=CutProposal {op:op.clone(),frame:s.media.frame,layer:1080,value:h.to_i64(),message:"Replace everything"}
+                    direction_receive(mut s,"OK ${std.json.encode(p)}")
+                }
+                assert s.media.director.review && s.media.director.output && !s.media.busy
+                assert s.media.director.description.contains("1080 × $h") && s.media.director.description.contains("New JSON")
+                assert !s.media.director.answer.contains("Replace everything") && s.media.director.answer.contains("centered crop")==fill
+                assert !std.sys.Fs.exists("$dir/request")?
+                direction_commit(mut s)
+                assert s.media_job.submitting && s.media.busy && s.media.layer==0 && s.media.frame==15
+                let raw=read_local("$dir/request")
+                let j=std.json.decode<MediaJob>(raw)?
+                if kind==0 {wire=raw.clone()} else {assert raw==wire}
+                assert j.op==op && j.seq==10 && j.revision==5 && j.rate==24000 && j.scale==1001
+                assert j.value==1080 && j.duration==h && j.layer==0 && j.frame==15 && j.path=="" && j.clip_id==""
+                media_reply(mut s,mut sh,dir,"10\nSAVED exports/copy.json")
+                assert s.media.saved=="exports/copy.json" && s.media.saved_active=="original-active"
+                assert s.media.saved_document=="original-save" && s.media.saved_cut_path=="exports/parent.json"
+                assert !s.media.busy && !s.media.director.review && !s.media_job.submitting
+                assert s.media.director.answer.contains("current cut stays open") && std.json.encode(s.media.cut)==before
+                std.sys.Fs.remove("$dir/request")?
+            }
+        }
+    }
+}
+
+test "resized copies reject stale approval, links, placement changes and locks" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(media_dir(7))?
+        for fault in 0..14u64 {
+            let s=canvas_review_fixture()
+            let p=CutProposal {op:"canvas-fit",layer:90,value:160,frame:15}
+            let .Some(job)=canvas_job(s.media,p) else {assert false;return}
+            assert current_canvas_job(s.media,job)
+            assert !current_canvas_job(s.media,MediaJob {path:"/overwrite.json",..job.clone()})
+            assert !current_canvas_job(s.media,MediaJob {revision:2,..job.clone()})
+            assert cut_apply(mut s,p)!=""
+            assert canvas_review(mut s,"canvas-fit",90,160)==""
+            assert canvas_review(mut s,"canvas-fill",90,160)!=""
+            if fault==0 {s.media.cut.revision+=1}
+            if fault==1 {s.media.cut.position_locks=[0u64]}
+            if fault==2 {s.media.cut.full_locks=[0u64]}
+            if fault==3 {s.media.cut.clips[3].video=true}
+            if fault==4 {s.media.cut.clips[0].canvas_fill=false}
+            if fault==5 {s.media.cut.clips[1].nested=true}
+            if fault==6 {s.media.cut.canvas_copy=false}
+            if fault==7 {s.media.seen-=1}
+            if fault==8 {s.media.frame+=1}
+            if fault==9 {s.media.cut.clips[2].path="/child.json"}
+            if fault==10 {s.media.cut.width=512}
+            if fault==11 {s.media.cut.scale=1000}
+            if fault==12 {s.media.links_stale=true}
+            if fault==13 {s.media.layer=3}
+            let before=std.json.encode(s.media.cut)
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.director.review && !s.media.busy && s.media.seq==9
+            assert std.json.encode(s.media.cut)==before && !std.sys.Fs.exists(".runtime/media-7/request")?
+        }
+        let s=canvas_review_fixture()
+        assert canvas_review(mut s,"canvas-fill",90,160)==""
+        media_director_cancel(mut s)
+        assert !s.media.director.review && !s.media.busy && !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}

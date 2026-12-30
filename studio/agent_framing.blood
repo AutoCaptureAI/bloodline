@@ -1,0 +1,63 @@
+namespace studio.agent
+
+// Check the rendered camera transform over the visible source span. Keep one
+// correction per channel for the entire shot so easing and timing survive.
+priv fn allow_fit(prompt:str) -> bool {
+    let text=prompt.lower()
+    for token in ["crop","close up","close-up","closeup","offscreen","off screen","off-screen",
+        "edge to edge","edge-to-edge","oversize","full bleed","full-bleed","off center","off-center",
+        "left","right","lower third","upper third","exact","sun_x","sun_y","%","zoom to","size to"] {
+        if text.contains(token) {return false}
+    }
+    true
+}
+
+priv fn fit_titles(mut shot:studio.Shot) -> bool {
+    if shot.hidden || shot.premiere || (shot.scene!="signature" && shot.scene!="type") || shot.span==0 {return false}
+    let fx=1.0f64
+    let fy=1.0f64
+    let scale=1.0f64
+    let logo=shot.scene=="signature"
+    for frame in shot.offset..shot.offset+shot.frames {
+        let phase=frame.to_f64()/shot.span.to_f64()
+        let motion=(phase-0.5)*studio.evaluated(shot,frame,3)/100.0
+        let z=studio.evaluated(shot,frame,2)*0.01*(1.0+0.135*motion)
+        let x=(studio.evaluated(shot,frame,4)-50.0)*9.6*z
+        let y=(studio.evaluated(shot,frame,5)-50.0)*5.4*z
+        let size=studio.evaluated(shot,frame,6)*z*0.01
+        // Signature spans roughly 305 units either side after the reveal.
+        // Allow for the outward travel of the letters as they arrive.
+        if logo && phase>=0.25 && size>1.14 {scale=std.num.min(scale,1.14/size)}
+        let room_x=if logo {456.0-365.0*std.num.min(1.14,size)} else {47.0}
+        let room_y=if logo {112.0} else {80.0}
+        let dx=if x<0.0 {-x} else {x}
+        let dy=if y<0.0 {-y} else {y}
+        if dx>room_x {fx=std.num.min(fx,room_x/dx)}
+        if dy>room_y {fy=std.num.min(fy,room_y/dy)}
+    }
+    if fx>=1.0 && fy>=1.0 && scale>=1.0 {return false}
+    if fx<1.0 {shot.sun_x=50.0+(shot.sun_x-50.0)*fx}
+    if fy<1.0 {shot.sun_y=50.0+(shot.sun_y-50.0)*fy}
+    if scale<1.0 {shot.size=std.num.max(20.0,shot.size*scale)}
+    for i in 0..shot.keys.len() {
+        let v=shot.keys[i].value
+        match shot.keys[i].param {
+            4=>if fx<1.0 {shot.keys[i].value=50.0+(v-50.0)*fx}
+            5=>if fy<1.0 {shot.keys[i].value=50.0+(v-50.0)*fy}
+            6=>if scale<1.0 {shot.keys[i].value=std.num.max(20.0,v*scale)}
+            _=>()
+        }
+    }
+    true
+}
+
+test "signature preflight catches a middle zoom peak and leaves timing alone" {
+    let shot=studio.Shot {scene:"signature",sun_x:80.0,sun_y:50.0}
+    studio.set_key(mut shot,0,2,100.0)
+    studio.set_key(mut shot,60,2,190.0)
+    studio.set_key(mut shot,120,2,100.0)
+    assert fit_titles(mut shot)
+    assert shot.size<70.0 && shot.sun_x<60.0
+    assert studio.evaluated(shot,60,2)==190.0 && shot.keys.len()==3
+    assert !allow_fit("Intentional close-up crop") && allow_fit("make a clean title")
+}

@@ -1,0 +1,140 @@
+namespace studio
+
+// Exercise the real Local prompt and Apply button through the native event path.
+priv fn select_command(mut s:Studio,mut sh:ui.Window,phrase:str,review:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+    s.media.director.prompt=phrase.clone()
+    if !proof_step(mut s,mut sh,"media-director-send") {return false}
+    if s.media.director.error || s.media.director.review!=review {
+        std.sys.Stdio.eprintln("Rejected $phrase · ${s.media.director.answer}")
+        return false
+    }
+    if review && !proof_step(mut s,mut sh,"media-director-apply") {return false}
+    std.sys.Stdio.eprintln("$phrase · ${s.media.director.answer}")
+    !s.media.director.error && !s.media.director.review && !s.media.director.pending
+}
+
+priv fn selects_demo() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Source and cut",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.project.name!="Bloodline Premiere" || s.remote || s.provider!="offline" {return 3}
+    let mouse=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(read_local(".runtime/skyline-cut").trim()) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=96 || s.media.cut.clips.len()!=4 {return 4}
+    let base=std.json.encode(s.media.cut.clips)
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !put_local(".runtime/clean-movie",s.media.saved) {return 31}
+    if !select_command(mut s,mut sh,"Zoom in",false) || media_span(s.media)!=48 {return 32}
+    if !select_command(mut s,mut sh,"Go to shot 2",false) || s.media.frame!=29 || s.media.first!=5 {return 33}
+    if !select_command(mut s,mut sh,"Fit timeline",false) || media_span(s.media)!=96 {return 34}
+    if !select_command(mut s,mut sh,"Go to frame 43",false) {return 35}
+    media_action(mut s,mut sh,"media-director",0)
+    s.focus=""
+    // Keyboard alone selects the independent audio, splits it, undoes and
+    // selects the picture again. The event carries the host command mask.
+    key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:63232,b:0,mods:0,t_ns:1})
+    if s.media.layer!=1 {return 36}
+    key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:115,b:115,mods:0,t_ns:2})
+    if !shuttle_wait(mut s,mut sh,43) || s.media.cut.clips.len()!=5 || s.media.layer!=1 {return 37}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/keyboard-layer.png") {return 38}
+    key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:122,b:0,mods:1,t_ns:3})
+    if !shuttle_wait(mut s,mut sh,43) || base!=std.json.encode(s.media.cut.clips) {return 39}
+    key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:63233,b:0,mods:0,t_ns:4})
+    if s.media.layer!=0 {return 40}
+    std.sys.Stdio.eprintln("PASS keyboard · Up selected L1 · S split audio · Command Z restored cut · Down selected picture")
+    if !select_command(mut s,mut sh,"Link audio layer 1",true) ||
+        !select_command(mut s,mut sh,"Slip +1 picture only",true) {return 41}
+    if s.media.sync_layer!=1 || s.media.cut.clips[1].offset!=30 || s.media.cut.clips[3].offset!=0 {return 42}
+    if !select_command(mut s,mut sh,"Undo",true) || base!=std.json.encode(s.media.cut.clips) ||
+        !select_command(mut s,mut sh,"Unlink audio trims",true) {return 43}
+    for phrase in ["Rate 0","Unrate source","Rate 5","Scene 001","Shot B","Take 007","Reel A02","Camera A",
+        "Favorite source","Flag source","Keyword crépuscule"] {
+        if !select_command(mut s,mut sh,phrase,true) {return 5}
+    }
+    if base!=std.json.encode(s.media.cut.clips) || s.media.cut.logs.len()!=1 {return 6}
+    let log=source_log_at(s.media.cut,0)
+    if log.take!="007" || log.scene!="001" || log.shot!="B" || log.reel!="A02" || log.camera!="A" ||
+        !log.flag || !log.favorite || log.stars!=5 || !log.tags.contains("crépuscule") {return 7}
+    if !select_command(mut s,mut sh,"Go to frame 1",false) {return 8}
+    for phrase in ["Next keyword crépuscule","Next favorite","Next flagged","Next rating 5"] {
+        if !select_command(mut s,mut sh,phrase,false) {return 9}
+    }
+    if s.media.frame!=29 {return 10}
+    media_action(mut s,mut sh,"media-director",0)
+    media_action(mut s,mut sh,"media-log",0)
+    if !s.media.log_open {return 11}
+    media_action(mut s,mut sh,"media-log-field",13)
+    if s.focus!="source-log-input" || s.input!="007" {return 44}
+    s.input="009"
+    if !proof_step(mut s,mut sh,"media-log-apply") || source_log_at(s.media.cut,0).take!="009" {return 45}
+    if !proof_step(mut s,mut sh,"media-undo") || source_log_at(s.media.cut,1).take!="007" {return 46}
+    std.sys.Stdio.eprintln("PASS inspector · 007 to 009 · restored 007 across source uses")
+    media_action(mut s,mut sh,"media-zoom-in",0)
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/logged.png") {return 12}
+    media_action(mut s,mut sh,"media-fit",0)
+    media_action(mut s,mut sh,"media-log",0)
+    media_action(mut s,mut sh,"media-selects",0)
+    for mark in [31u64,35] {
+        if !proof_step(mut s,mut sh,"media-scrub",mark) {return 13}
+        media_action(mut s,mut sh,if mark==31 {"media-select-in"} else {"media-select-out"},0)
+    }
+    if !proof_step(mut s,mut sh,"media-scrub",46) {return 14}
+    media_action(mut s,mut sh,"media-select-handles",0)
+    if !handles_full(s.media) {return 53}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/expanded.png") {return 54}
+    media_action(mut s,mut sh,"media-select-handles",0)
+    if handles_full(s.media) {return 55}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/marked.png") {return 15}
+    if !proof_step(mut s,mut sh,"media-select-smart") || s.media.frames!=101 {return 16}
+    let manual=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    let geometry=std.json.encode(s.media.cut.starts)
+    media_action(mut s,mut sh,"media-selects",0)
+    if !proof_step(mut s,mut sh,"media-undo") || base!=std.json.encode(s.media.cut.clips) {return 17}
+    for phrase in ["Go to frame 31","Mark In","Go to frame 35","Mark Out","Go to In","Go to Out"] {
+        if !select_command(mut s,mut sh,phrase,false) {return 18}
+    }
+    if !select_command(mut s,mut sh,"Save select",true) || !select_command(mut s,mut sh,"List selects",false) ||
+        !select_command(mut s,mut sh,"Locate select 1",false) || !select_command(mut s,mut sh,"Go to frame 46",false) {return 19}
+    if !select_command(mut s,mut sh,"Expand select",false) {return 47}
+    let .Some(full)=selects_current(s.media) else {return 48}
+    if full.first!=0 || full.frames!=96 || s.media.frames!=96 {return 49}
+    if !select_command(mut s,mut sh,"Restore select",false) {return 50}
+    let .Some(short)=selects_current(s.media) else {return 51}
+    if short.first!=31 || short.frames!=5 {return 52}
+    s.media.director.prompt="Smart insert"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review {return 20}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/smart-review.png") {return 21}
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.frame!=29 || s.media.frames!=101 ||
+        geometry!=std.json.encode(s.media.cut.starts) || manual!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 22}
+    let clips=s.media.cut.clips
+    if clips.len()!=6 || clips[1].at!=29 || clips[1].offset!=31 || clips[1].frames!=5 || clips[2].at!=34 ||
+        clips[3].at!=69 || clips[4].frames!=29 || clips[5].at!=34 || clips[5].offset!=29 {return 23}
+    let result=std.json.encode(clips)
+    let logs=std.json.encode(s.media.cut.logs)
+    if logs=="[]" || source_log_at(s.media.cut,1).take!="007" {return 24}
+    if !select_command(mut s,mut sh,"Save cut",true) || !put_local(".runtime/logged-cut",s.media.saved) {return 25}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || result!=std.json.encode(s.media.cut.clips) ||
+        logs!=std.json.encode(s.media.cut.logs) || manual!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 26}
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !put_local(".runtime/logged-movie",s.media.saved) {return 27}
+    if !select_command(mut s,mut sh,"Undo",true) || base!=std.json.encode(s.media.cut.clips) {return 28}
+    if !select_command(mut s,mut sh,"Redo",true) || result!=std.json.encode(s.media.cut.clips) {return 29}
+    if !select_command(mut s,mut sh,"Append select 1",true) || s.media.frames!=106 ||
+        !select_command(mut s,mut sh,"Undo",true) || result!=std.json.encode(s.media.cut.clips) {return 30}
+    std.sys.Stdio.eprintln("PASS metadata, marks, manual and offline Smart Insert, save, reopen, export, undo and append")
+    0
+}

@@ -1,0 +1,133 @@
+namespace studio
+
+// Synthetic timelines only. Pairs share 12 source frames. Successive pairs
+// never overlap. The accepted preview is generated without a decoder.
+priv fn bench_cut() -> Studio {
+    let s=Studio {project:initial(),show_media:true}
+    s.media=Media {precision:true,id:9,frame:2888,frames:5760,seq:1,busy:true,op:"seek",
+        cut:MediaCut {rate:24000,scale:1001,frames:5760,revision:41}}
+    for i in 0..240u64 {
+        let pair_id=i/2
+        s.media.cut.clips.push(MediaClip {id:"test$i",path:"fixture_${pair_id%4}.mov",frames:24,
+            offset:100+pair_id*72+(i%2)*12,at:i*24,source_frames:12000,video:true})
+        s.media.cut.starts.push(i*24)
+    }
+    media_ready(mut s.media)
+    move s
+}
+
+priv fn bench_report(name:str,mut times:Vec<u64>) needs {std.sys.Stdio} {
+    assert times.len()==101
+    times.sort()
+    // Nearest-rank percentiles. Keep nanoseconds to avoid rounding away
+    // short validation calls. No timing assertions on a shared host.
+    std.sys.Stdio.eprintln("$name   median_ns=${times[50]}   p95_ns=${times[95]}   n=101")
+}
+
+priv fn bench_proposal(mut s:Studio,kind:u64) -> Option<CutProposal> {
+    if kind==0 {return nearest_roll(s.media,0,s.media.frame,0)}
+    cut_local("Roll nearest to playhead",s.media)
+}
+
+priv fn bench_actions() needs {std.sys.Clock,std.sys.Stdio,std.sys.Fs} {
+    let s=bench_cut()
+    for kind in 0..2u64 {
+        let parse:Vec<u64>=[]
+        let validate:Vec<u64>=[]
+        let submit:Vec<u64>=[]
+        let full:Vec<u64>=[]
+        for n in 0..117u64 {
+            s.media.frame=2888+n%2
+            let start=std.sys.Clock.now()
+            let .Some(p)=bench_proposal(mut s,kind) else {assert false;return}
+            let parsed=std.sys.Clock.now()
+            let warning=cut_warning(s.media,p)
+            let checked=std.sys.Clock.now()
+            let result=cut_apply(mut s,p)
+            let queued=std.sys.Clock.now()
+            assert warning=="" && result==""
+            let .Some(job)=s.media.queued else {assert false;return}
+            assert job.frame==2879 && job.clip_id=="test119" && job.op=="roll"
+            assert job.delta==8+(n%2).to_i64() && job.revision==41
+            s.media.queued=.None
+            let begin=std.sys.Clock.now()
+            if kind==0 {precision_action(mut s,"media-precision-near",0)}
+            else {
+                let .Some(local)=cut_local("Roll nearest to playhead",s.media) else {assert false;return}
+                let issue=cut_apply(mut s,local)
+                assert issue==""
+            }
+            let end=std.sys.Clock.now()
+            let .Some(whole)=s.media.queued else {assert false;return}
+            assert whole.clip_id==job.clip_id && whole.delta==job.delta && whole.revision==job.revision
+            s.media.queued=.None
+            if n<16 {continue}
+            parse.push(parsed-start)
+            validate.push(checked-parsed)
+            submit.push(queued-checked)
+            full.push(end-begin)
+        }
+        let name=if kind==0 {"manual"} else {"director"}
+        bench_report("$name.propose",mut parse)
+        bench_report("$name.validate",mut validate)
+        bench_report("$name.apply_and_queue",mut submit)
+        bench_report("$name.complete",mut full)
+    }
+}
+
+priv fn bench_index() needs {std.sys.Clock,std.sys.Stdio} {
+    let s=bench_cut()
+    s.media.index_open=true
+    for filter in [0u64,6] {
+        let times:Vec<u64>=[]
+        s.media.index_filter=filter
+        for n in 0..117u64 {
+            s.media.cut.revision+=1
+            let start=std.sys.Clock.now()
+            refresh_event_index(mut s.media)
+            let end=std.sys.Clock.now()
+            assert index_current(s.media) && s.media.index_cache.rows.len()==240
+            let first=s.media.index_cache.rows[0]
+            if filter==0 {assert first.at==0 && first.frames==24}
+            else {assert first.at==12 && first.frames==12}
+            if n>=16 {times.push(end-start)}
+        }
+        let label=if filter==0 {"all"} else {"duplicates"}
+        bench_report("index.$label",mut times)
+    }
+}
+
+priv fn bench_scopes() needs {std.sys.Clock,std.sys.Stdio} {
+    let v=Media {id:9,frame:22,seen:22,frames:240,playing:true,cut:MediaCut {revision:13},
+        scopes:MediaScopes {open:true}}
+    let d=Display {id:ui.ImageId {raw:1},w:960,h:540,pixels:Vec.filled<u8>(960*540*4,255)}
+    for i in 0..960u64*540 {
+        d.pixels[i*4]=(i%256).to_u8()
+        d.pixels[i*4+1]=(i/960%256).to_u8()
+        d.pixels[i*4+2]=((i*29+i/960)%256).to_u8()
+    }
+    v.monitor=move d
+    let labels=["histogram","luma","rgb_parade","vectorscope","red","green","blue","ycbcr_parade"]
+    for mode in 0..8u64 {
+        let times:Vec<u64>=[]
+        v.scopes.mode=mode
+        for n in 0..117u64 {
+            v.seen=n
+            let start=std.sys.Clock.now()
+            update_scopes(mut v)
+            let end=std.sys.Clock.now()
+            assert v.scopes.levels.opaque==216*128 && v.scopes.frame==n
+            assert v.scopes.mode==mode && (mode==0 || v.scopes.peak>0)
+            if n>=16 {times.push(end-start)}
+        }
+        bench_report("scope.${labels[mode]}",mut times)
+    }
+}
+
+test "native warm Media timings on synthetic inputs" {
+    provide {std.sys.Host} {
+        bench_actions()
+        bench_index()
+        bench_scopes()
+    }
+}

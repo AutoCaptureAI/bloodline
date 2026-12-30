@@ -1,0 +1,99 @@
+namespace studio
+
+test "Maximum Record accelerates only the current seek and only briefly" {
+    provide {std.sys.MemFs} {
+        let s=maximum_fixture()?
+        let t=now_ms()
+        let m=Mouse {}
+        s.shared.load.power_known=true
+        s.shared.sample_at=t+700
+        s.media.busy=true
+        s.media.sent=t
+        s.shared.footage.request=s.media.seq
+        s.shared.footage.requested_frame=s.media.frame
+        assert monitor_wait(s,m,t)==2 && record_poll_ms(s,t)==2
+        assert monitor_wait(s,m,t+39)==2 && record_poll_ms(s,t+39)==2
+        assert monitor_wait(s,m,t+40)==5 && record_poll_ms(s,t+40)==5
+        assert monitor_wait(s,m,t+149)==5 && monitor_wait(s,m,t+150)==26
+        s.media.playing=true
+        assert record_poll_ms(s,t)==5
+        s.media.playing=false
+        s.media.multicam.open=true
+        assert record_poll_ms(s,t)==5
+        s.media.multicam.open=false
+        s.media.source_view.open=true
+        assert record_poll_ms(s,t)==5
+        s.media.source_view.open=false
+        assert record_poll_ms(s,t)==2
+        s.media.frame+=1
+        assert record_poll_ms(s,t)==5
+        s.media.frame-=1
+        s.media.seq+=1
+        assert record_poll_ms(s,t)==5
+        s.media.seq-=1
+        s.media.cut.revision+=1
+        assert record_poll_ms(s,t)==5
+        s.media.cut.revision-=1
+        s.shared.footage.session+=1
+        assert record_poll_ms(s,t)==5
+    }
+}
+
+test "Maximum Record respects pause, power and pressure while waiting" {
+    provide {std.sys.MemFs} {
+        for n in 0..15u64 {
+            let s=maximum_fixture()?
+            let t=now_ms()
+            s.shared.sample_at=t+700
+            s.shared.load.power_known=true
+            s.media.busy=true
+            s.media.sent=t
+            s.shared.footage.request=s.media.seq
+            s.shared.footage.requested_frame=s.media.frame
+            assert record_poll_ms(s,t)==2
+            if n==0 {s.shared.paused=true}
+            if n==1 {s.shared.suspended=true}
+            if n==2 {s.shared.revoked=true}
+            if n==3 {s.shared.load.battery=true}
+            if n==4 {s.shared.load.low_power=true}
+            if n==5 {s.shared.load.power_known=false}
+            if n==6 {s.shared.sample_at=0}
+            if n==7 {s.shared.load.ram_mib=2000}
+            if n==8 {s.shared.load.thermal=1}
+            if n==9 {s.shared.enabled=false}
+            if n==10 {s.shared.preset="Balanced"}
+            if n==11 {s.shared.mode="Windows Only"}
+            if n==12 {s.shared.unavailable=true}
+            if n==13 {s.media.op="export"}
+            if n==14 {s.shared.footage.blocked=true}
+            assert record_poll_ms(s,t)==5
+        }
+    }
+}
+
+test "Maximum Record honors the wake already scheduled before the slow seek threshold" {
+    provide {std.sys.MemFs} {
+        let s=maximum_fixture()?
+        let m=Mouse {}
+        let t=now_ms()
+        s.shared.load.power_known=true
+        s.shared.sample_at=t+700
+        s.media.busy=true
+        s.media.sent=t
+        s.shared.footage.request=s.media.seq
+        s.shared.footage.requested_frame=s.media.frame
+        for elapsed in [38u64,39] {
+            s.media.polled=t+elapsed
+            let wake=s.media.polled+monitor_wait(s,m,s.media.polled)
+            assert wake==t+elapsed+2
+            assert wake>=s.media.polled+record_poll_ms(s,wake)
+            assert record_poll_ms(s,t+45)==5
+            s.shared.paused=true
+            assert record_poll_ms(s,wake)==5
+            s.shared.paused=false
+            s.media.polled=wake
+            assert record_poll_ms(s,wake)==5 && monitor_wait(s,m,wake)==5
+            assert monitor_wait(s,m,t+150)==26
+        }
+    }
+}

@@ -1,0 +1,56 @@
+namespace studio
+
+// The completion names no paths. Bind the tiny, display-only report to the
+// exact current Mac wave lease. Older workers retain the original behavior.
+priv fn decode_peaks(body:str,id:u64,n:u64,result:str) -> Option<Vec<f32>> {
+    if n==0 || n>FULL_TAKE || id==0 || body.len()>n*6+1 {return .None}
+    let hash=dispatch.digest("$id/$n/$body")
+    if !result.starts_with("OK ") || !result.ends_with(" peaks=$hash") {return .None}
+    let .Ok(values)=try std.json.decode<Vec<u64>>(body) else {return .None}
+    if values.len()!=n || body!=std.json.encode(values) {return .None}
+    let out:Vec<f32>=Vec.with_capacity(n)
+    let audible=false
+    for peak in values {
+        if peak>32768 {return .None}
+        if peak>1 {audible=true}
+        out.push(peak.to_f32()/32768.0)
+    }
+    if !audible {out.clear()}
+    .Some(move out)
+}
+
+priv fn shared_peaks(id:u64,n:u64,result:str) -> Option<Vec<f32>> needs {std.sys.Fs} {
+    if !result.contains(" peaks=") || !patch_wave(PreviewPatch {wave:id},n) {return .None}
+    let body=preview_text(".runtime/$id.jsonreport",10801)?
+    decode_peaks(body,id,n,result)
+}
+
+priv fn prove_peaks(s:Studio,id:u64) -> bool needs {std.sys.Fs,std.sys.Stdio} {
+    let n=total(s.project)
+    let prefix=".runtime/$id"
+    let result=read_local("$prefix.done")
+    let before=std.perf.now_ns()
+    let reference=waveform("$prefix.wav")
+    let middle=std.perf.now_ns()
+    let .Some(peaks)=shared_peaks(id,n,result) else {return false}
+    let end=std.perf.now_ns()
+    if peaks.len()!=n || reference.len()!=n || s.peaks.len()!=n {return false}
+    for i in 0..n {if reference[i]!=peaks[i] || peaks[i]!=s.peaks[i] {return false}}
+    let body=preview_text("$prefix.jsonreport",10801) ?? ""
+    std.sys.Stdio.write_out("wave_bins=$n identical=true full_read_us=${(middle-before)/1000} report_read_us=${(end-middle)/1000} report_bytes=${body.len()}\n") ?? ()
+    put_local("$PROOF_DIR/peaks.json",body)
+}
+
+test "peaks match an exact local lease, reject oversized and stale samples, ignore dither" {
+    let body="[32768,1]"
+    let result="OK peaks=${dispatch.digest("10/2/$body")}"
+    let .Some(values)=decode_peaks(body,10,2,result) else {assert false;return}
+    assert values[0]==1.0 && values[1]==1.0/32768.0
+    assert decode_peaks(body,11,2,result).is_none()
+    assert decode_peaks(body,10,3,result).is_none()
+    assert decode_peaks("[32767,1]",10,2,result).is_none()
+    let high="[32769,1]"
+    assert decode_peaks(high,10,2,"OK peaks=${dispatch.digest("10/2/$high")}").is_none()
+    let .Some(silent)=decode_peaks("[1]",10,1,"OK peaks=${dispatch.digest("10/1/[1]")}") else {assert false;return}
+    assert silent.is_empty()
+}

@@ -1,0 +1,89 @@
+namespace bank_aac
+
+// A 72-frame, 24 fps Clock cut contains 2,000 sample pairs per frame.
+// Record first crossings only, merging the oscillations of each tick.
+@derive(Copy)
+priv struct Cues {
+    count:u64=0
+    first:u64=0
+    second:u64=0
+    peak53:i64=0
+}
+
+priv fn detect(pcm:[u8],channel:u64) -> Cues {
+    let result=Cues {}
+    let last=0u64
+    for i in 0..144000u64 {
+        let sample=std.bytes.load_i16_le(pcm,4*i+channel*2).to_i64()
+        let level=if sample<0 { -sample} else {sample}
+        if i>=106000-32 && i<108000+32 {result.peak53=std.num.max(result.peak53,level)}
+        if level<328 {continue}
+        if result.count==0 || i-last>=4800 {
+            if result.count==0 {result.first=i}
+            if result.count==1 {result.second=i}
+            result.count+=1
+        }
+        last=i
+    }
+    result
+}
+
+priv fn matches(a:Cues,b:Cues) -> bool {
+    if a.count!=2 || b.count!=2 || a.peak53>=328 || b.peak53>=328 {return false}
+    for i in 0..2u64 {
+        let target=if i==0 {48000i64} else {96000i64}
+        let ref=if i==0 {a.first.to_i64()} else {a.second.to_i64()}
+        let got=if i==0 {b.first.to_i64()} else {b.second.to_i64()}
+        if ref<target-32 || ref>target+32 || got<target-32 || got>target+32 || got<ref-32 || got>ref+32 {return false}
+    }
+    true
+}
+
+test "both clocks must agree within 32 samples and camera five must stay silent" {
+    let a=Cues {count:2,first:48000,second:96000}
+    let b=Cues {count:2,first:47968,second:96032,peak53:327}
+    assert matches(a,b)
+    b.first-=1
+    assert !matches(a,b)
+    b.first=47968
+    a.first+=1
+    assert !matches(a,b)
+    a.first-=1
+    b.peak53=328
+    assert !matches(a,b)
+    b.peak53=0
+    b.count=3
+    assert !matches(a,b)
+    b.count=1
+    assert !matches(a,b)
+}
+
+priv fn compare(source:[u8],delivery:[u8]) -> u8 needs {std.sys.Stdio} {
+    if source.len()!=576000 || delivery.len()!=576000 {
+        std.sys.Stdio.eprintln("Expected 144000 stereo sample pairs per input at 48 kHz")
+        return 2
+    }
+    let ok=true
+    for channel in 0..2u64 {
+        let name=if channel==0 {"L"} else {"R"}
+        let a=detect(source,channel)
+        let b=detect(delivery,channel)
+        let pass=matches(a,b)
+        let verdict=if pass {"OK"} else {"FAIL"}
+        std.sys.Stdio.eprintln("$name $verdict · cue counts ${a.count}/${b.count} · first two onsets · reference ${a.first}, ${a.second} · delivery ${b.first}, ${b.second} · f53 peak ${a.peak53}/${b.peak53}")
+        if !pass {ok=false}
+    }
+    if !ok {return 3}
+    std.sys.Stdio.eprintln("PASS · both channels · f24 and f48 within 32 samples of reference and clock · f53 below −40 dBFS")
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 {std.sys.Stdio.eprintln("Usage: bank-aac reference.pcm delivery.pcm");return 1}
+        let a=std.sys.Fs.read_regular_bounded_nofollow(args[0],600000)?
+        let b=std.sys.Fs.read_regular_bounded_nofollow(args[1],600000)?
+        compare(a.view_of(),b.view_of())
+    }
+}

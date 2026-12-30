@@ -1,0 +1,31 @@
+namespace studio.eye_cue
+
+@derive(std.Json)
+pub struct Cue {
+    frame:u64, x:f64, z:f64, power:f64, cam:f64, depth:f64,
+    target:f64, gaze:f64, lift:f64, blink:f64,
+}
+
+priv fn ease(t:f64,a:f64,b:f64)->f64 {
+    let u=std.num.clamp((t-a)/(b-a),0.0,1.0)
+    u*u*(3.0-2.0*u)
+}
+
+pub fn main()->u8 {
+    provide {std.sys.Host} {
+        let cues:Vec<Cue>=[]
+        for i in 0u64..36u64 {
+            let t=i.to_f64()
+            let dolly=ease(t,-5.0,44.0)
+            let pass=ease(t,4.0,21.0)
+            let glance=ease(t,10.0,14.0)-0.28*ease(t,14.0,20.0)
+            let close=ease(t,23.0,25.0)-ease(t,25.0,29.0)
+            cues.push(Cue {frame:i,x:0.026+0.141*pass,z:0.708+0.042*pass*(1.0-pass)-0.009*pass,
+                power:0.07+0.12*ease(t,1.0,11.0)-0.09*ease(t,13.0,21.0),
+                cam:0.133-0.055*dolly,depth:-0.63+0.102*dolly,target:0.085+0.027*dolly,
+                gaze:-0.24+0.82*glance,lift:0.06+0.07*glance,blink:close})
+        }
+        std.sys.Stdio.eprintln(std.json.encode(cues))
+        0
+    }
+}

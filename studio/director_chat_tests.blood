@@ -1,0 +1,41 @@
+namespace studio
+
+test "director multiline paste keeps paragraph boundaries through undo and redo" {
+    let s=Studio {project:Project {},focus:"prompt"}
+    insert_text(mut s,"Close up.\r\n\nThen pull back.\n",10,true,false)
+    assert s.prompt=="Close up.\n\nThen pull back.\n"
+    insert_text(mut s,"\n",11,true,false)
+    assert s.prompt=="Close up.\n\nThen pull back.\n\n"
+    let _=edit_key(mut s,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:122,b:0,mods:1,t_ns:12})
+    assert s.prompt=="Close up.\n\nThen pull back.\n"
+    let _=edit_key(mut s,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:121,b:0,mods:1,t_ns:13})
+    assert s.prompt=="Close up.\n\nThen pull back.\n\n"
+    s.cursor=TextCursor {}
+    insert_text(mut s,"Finish.",14,false,false)
+    assert s.prompt.ends_with("back.\n\nFinish.")
+}
+
+test "director scrolls a long reply even when it is the only chat message" {
+    let s=Studio {project:Project {},panel:"director"}
+    say(mut s,"Director","A long response")
+    let m=Mouse {x:10.0,y:10.0,director_view:DirectorView {limit:5,first:4,max_first:8,box:rr(0.0,100.0,200.0,110.0)}}
+    director_scroll(mut s,m,true)
+    assert s.chat_offset==3
+    director_scroll(mut s,m,true)
+    assert s.chat_offset==5
+    m.y=120.0
+    director_scroll(mut s,m,true)
+    assert s.prompt_scroll==3 && s.chat_offset==5
+    director_scroll(mut s,m,false)
+    assert s.prompt_scroll==5
+}
+
+test "director suggested offline first shots produce one scene" {
+    let s=Studio {project:Project {name:"Draft"}}
+    for i in 0..4u64 {
+        let cut=s.project.clone()
+        let _=direct(mut cut,0,direction_hint(s,i))
+        assert cut.shots.len()==1
+        if i==0 {assert cut.shots[0].scene=="stage"}
+    }
+}

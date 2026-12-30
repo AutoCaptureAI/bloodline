@@ -1,0 +1,261 @@
+namespace studio
+
+// Leave space for foreground frames. A hint may never evict a displayed frame.
+priv fn forecast_slots(lane:PreviewLane,length:u64,t:u64) -> u64 {
+    let load=lane.load
+    if !maximum_ready(lane,t) || lane.paused || lane.suspended || lane.simulation ||
+        lane.cancel || lane.active.id!=0 || lane.failed || !load.power_known || load.battery ||
+        load.disk_mib<2048 || load.physical_mib<8192 || load.ram_mib<4096 ||
+        load.busy!=0 || load.threads<=2 || load.threads>4096 || load.cpu_percent>75 ||
+        (load.gpu_percent>=85 && load.gpu_percent!=101) || length==0 {return 0}
+    footage_slots(lane,length,t)
+}
+
+priv fn forecast_capacity(lane:PreviewLane,length:u64,t:u64) -> u64 {
+    let spare=forecast_slots(lane,length,t).saturating_sub(lane.footage.items.len())
+    std.num.min(4u64,spare.saturating_sub(8))
+}
+
+// Start the budget when the editor dispatches the job. Time spent queued,
+// decoding and waiting for the next UI wake all count towards admission.
+priv fn forecast_in_time(sent:u64,t:u64,budget:u64) -> bool {
+    sent!=0 && t>=sent && t-sent<budget
+}
+
+priv fn forecast_contains(cache:FootageCache,n:u64) -> bool {
+    for p in cache.items {if p.at==n {return true}}
+    false
+}
+
+priv fn forecast_targets(cache:FootageCache,at:u64,total_frames:u64,back:bool,
+                         anchors:Vec<u64>,limit:u64) -> Vec<u64> {
+    let next:Vec<u64>=[]
+    if at>=total_frames || limit==0 || limit>4 || anchors.len()>2 {return []}
+    // Authenticated and locally checked cut offsets only affect priority.
+    for n in anchors {
+        if next.len()>=limit {break}
+        if n<total_frames && n!=at && !forecast_contains(cache,n) &&
+            (next.is_empty() || next[0]!=n) {next.push(n)}
+    }
+    for i in 1..5u64 {
+        if next.len()>=limit {break}
+        if (back && at<i) || (!back && total_frames-at<=i) {break}
+        let n=if back {at-i} else {at+i}
+        if forecast_contains(cache,n) {continue}
+        let known=for f in next {if n==f {break true}} else {false}
+        if !known {next.push(n)}
+    }
+    move next
+}
+
+priv fn forecast_can_run(s:Studio,m:Mouse) -> bool {
+    let v=s.media
+    s.shared.enabled && s.shared.preset=="Maximum" && s.prefetch && !idle_compute_busy(s) &&
+        !s.playing && !s.auto_play && !v.need &&
+        !v.sound.active && v.sound.mix!="preparing" &&
+        !v.busy && !s.queued_export && s.batch.id==0 && !s.show_native && !s.settings_open &&
+        m.drag=="" && v.seen==v.frame && v.frames==v.cut.frames && !s.shared.footage.blocked &&
+        s.shared.footage.request==0 && !v.selects.open && !v.log_open && !v.browse &&
+        ((v.cut.clips.len()==1 && v.cut.clips[0].video) || clarity_saved(v) || import_shape(v) ||
+            timeline_shape(v)) && footage_allowed(s)
+}
+
+priv fn forecast_cancel(mut lane:PreviewLane) {
+    if lane.forecast.token!=0 && !lane.forecast.received {lane.cancel=true}
+    lane.forecast=Forecast {}
+}
+
+priv fn forecast_receipt(mut lane:PreviewLane,move p:RangePacket) {
+    let a=lane.forecast
+    if p.id==0 || a.received || p.id!=a.token || !p.predicted || p.remote || p.simulated ||
+        p.invalidate || p.pilot.is_some() || p.attempt!=1 || p.session!=a.session ||
+        p.rev!=a.revision || p.width!=a.plan.w || p.first!=a.origin ||
+        p.session!=lane.session || !p.problem.is_empty() || !p.receipt.is_empty() {return}
+    let expected=a.plan.clone()
+    lane.forecast.received=true
+    if !forecast_shape(expected) || expected.positions.len()!=p.frames.len() {return}
+    for pic in p.frames {if pic.len()!=expected.w*expected.h*4 {return}}
+    lane.forecast.pictures=move p.frames
+    if expected.edit.is_some() && !expected.verified {lane.forecast.scenes=move p.scenes}
+}
+
+priv fn forecast_matches(a:Forecast,v:Media,session:u64) -> bool {
+    a.media==v.id && a.revision==v.cut.revision && a.origin==v.frame &&
+        a.marks.start==v.record.start && a.marks.end==v.record.end &&
+        a.marks.revision==v.record.revision && a.marks.session==v.record.session &&
+        a.sequence==v.seq && a.session==session
+}
+
+priv fn forecast_install(mut s:Studio,limit:u64) needs {std.sys.Fs} {
+    let q=s.shared.forecast.plan.clone()
+    let moving=s.media.playing && rolling_matches(s.shared.forecast,s.media,s.shared.session)
+    if s.shared.forecast.rolling_start!=0 && !moving {return}
+    let count=q.positions.len()
+    if !forecast_in_time(s.shared.forecast.after,now_ms(),2400) ||
+        limit<count || !s.shared.forecast.received || (!moving && !forecast_matches(s.shared.forecast,s.media,s.shared.session)) ||
+        s.shared.forecast.pictures.len()!=count || !forecast_current(q) ||
+        q.sequence!=s.media.seq || q.media!=s.media.id || q.revision!=s.media.cut.revision ||
+        (!moving && q.origin!=s.media.frame) || q.length!=s.media.frames || q.path!=s.shared.footage.path ||
+        q.edit!=s.shared.footage.edit || q.document!=s.shared.footage.document ||
+        q.verified!=s.shared.footage.verified || q.stamps!=s.shared.footage.stamps ||
+        q.direct!=s.shared.footage.direct || (q.direct.rate!=0 && !import_current(s.shared.footage,s.media)) ||
+        q.w!=s.media.cut.pixels_w || q.h!=s.media.cut.pixels_h ||
+        !footage_matches(s.shared.footage,s.media) {return}
+    for i in 0..count {
+        if forecast_contains(s.shared.footage,q.positions[i]) ||
+            s.shared.forecast.pictures[i].len()!=q.w*q.h*4 {return}
+    }
+    if q.edit.is_some() && !q.verified {
+        let file=record_plan_path(q.media,q.revision)
+        let .Some(key)=play_plan_hash(file,q.stamps[1]) else {return}
+        if !forecast_current(q) {return}
+        s.shared.footage.plan_hash=move key
+    }
+    // Validate the entire packet before the first insertion.
+    if !q.direct.timeline.files.is_empty() {s.shared.footage.timeline_checked=true}
+    for i in 0..count {
+        let pixels=std.mem.take(mut s.shared.forecast.pictures[i])
+        s.shared.footage.items.push(FootageFrame {at:q.positions[i],prefetched:true,rgba:move pixels})
+    }
+    s.shared.footage.bytes+=count*q.w*q.h*4
+    if q.edit.is_some() && !q.verified {s.shared.footage.scenes=move s.shared.forecast.scenes;s.shared.forecast.scenes=SceneBank {}}
+    if q.edit.is_some() {s.shared.footage.verified=true}
+    s.shared.forecast.loaded+=count
+    if q.edit.is_some() || q.direct.rate!=0 {
+        s.shared.forecast.more_at=now_ms()+if s.scenes.open || !q.runway {100u64} else {24u64}
+        s.dirty=true
+    }
+}
+
+// Verified pauses can continue in small batches, giving the open Scenes browser priority.
+priv fn forecast_tick(mut s:Studio,m:Mouse,jobs:std.sync.Channel<RangeTask>) needs {std.sys.Fs} {
+    if s.media.playing {rolling_tick(mut s,m,jobs);return}
+    if s.shared.forecast.rolling_start!=0 {forecast_cancel(mut s.shared)}
+    if !forecast_can_run(s,m) {
+        // An uncached seek temporarily owns the foreground mailbox. Preserve
+        // only its last settled origin for direction, never outstanding bytes.
+        let prior=s.shared.forecast
+        if s.media.busy && s.media.op=="seek" && s.show_media && !s.media.playing &&
+            prior.media!=0 && prior.media==s.media.id && prior.revision==s.media.cut.revision &&
+            prior.session==s.shared.session && s.shared.enabled && !s.shared.revoked {
+            let previous=Forecast {media:prior.media,revision:prior.revision,origin:prior.origin,marks:prior.marks,
+                session:prior.session,sequence:prior.sequence,loaded:prior.loaded,after:now_ms()+200}
+            forecast_cancel(mut s.shared)
+            s.shared.forecast=move previous
+            return
+        }
+        if s.shared.forecast.media!=0 {forecast_cancel(mut s.shared)}
+        return
+    }
+    // The worker may be idle once the play window is full. Recheck for
+    // source replacements once per load sample while paused.
+    if s.shared.forecast.buffered && s.shared.forecast.checked_sample!=s.shared.sample_at {
+        s.shared.forecast.checked_sample=s.shared.sample_at
+        if !footage_matches(s.shared.footage,s.media) {
+            forecast_cancel(mut s.shared)
+            block_footage(mut s)
+            s.dirty=true
+            return
+        }
+    }
+    let t=now_ms()
+    let v=s.media
+    let slots=forecast_slots(s.shared,v.cut.pixels_w*v.cut.pixels_h*4,t)
+    let limit=std.num.min(4u64,slots.saturating_sub(s.shared.footage.items.len()+8))
+    let a=s.shared.forecast
+    // At the reserve boundary an idle, settled Record pause may trade
+    // superseded predictions for new ones. Never reclaim to admit a reply.
+    let tight=limit==0 && slots>=192 && a.token==0 && s.shared.footage.items.len()<=slots &&
+        play_buffer_ready(s,m,t)
+    if (limit==0 && !tight) || jobs.is_closed() {
+        if a.media!=0 {forecast_cancel(mut s.shared)}
+        return
+    }
+    if !forecast_matches(a,v,s.shared.session) {
+        let back=a.media==v.id && a.revision==v.cut.revision && v.frame<a.origin
+        let loaded=if a.media==v.id && a.revision==v.cut.revision {a.loaded} else {0u64}
+        forecast_cancel(mut s.shared)
+        s.shared.forecast=Forecast {media:v.id,revision:v.cut.revision,session:s.shared.session,
+            sequence:v.seq,origin:v.frame,marks:v.record,reverse:back,after:t+200,loaded}
+        return
+    }
+    if a.token!=0 {
+        let room=if a.editing {edit_capacity(s,m,t)} else if a.plan.runway {play_capacity(s.shared,t)} else {limit}
+        if (a.plan.runway && !play_buffer_ready(s,m,t)) || room<a.plan.positions.len() {
+            forecast_cancel(mut s.shared)
+            return
+        }
+        if !forecast_in_time(a.after,t,2400) {
+            if !a.received {s.shared.cancel=true}
+            s.shared.forecast.token=0
+            s.shared.forecast.pictures.clear()
+            return
+        }
+        if a.received {
+            forecast_install(mut s,room)
+            s.shared.forecast.token=0
+            s.shared.forecast.pictures.clear()
+        }
+        return
+    }
+    let ready=a.asked && a.more_at!=0 && t>=a.more_at
+    let more=ready && s.scenes.open && scene_ready(s)
+    let buffer=(ready || tight) && !a.buffered && play_buffer_ready(s,m,t)
+    let editing=ready && a.buffered && a.edit_batches<3 && !s.scenes.open && t>=m.motion.until
+    if (a.asked && !more && !buffer && !editing) || t<a.after || jobs.len()>0 || s.shared.pilot.stage=="pending" ||
+        s.shared.pilot.stage=="checking" {return}
+    let back=a.reverse
+    s.shared.forecast.asked=true
+    s.shared.forecast.more_at=0
+    if !ensure_footage(mut s) {return}
+    if editing {
+        forecast_edits(mut s,m,t,jobs)
+        return
+    }
+    let media=s.media
+    let cuts:Vec<u64>=[]
+    if !more && !buffer {
+        if s.shared.footage.edit.is_some() {cuts=clarity_hints(s.shared.footage,media.frame,back)}
+        if pilot_visible(s) && pilot_current(s.shared.pilot.request) {cuts=s.shared.pilot.cuts.clone()}
+        if cuts.is_empty() {cuts=exchange_hints(s,back)}
+        s.shared.forecast.anchors=cuts.clone()
+        cuts=forecast_marked(media,s.shared.footage,cuts)
+    }
+    if buffer {
+        let batch=if s.shared.load.ram_mib>=4224 {PLAY_BATCH} else {4u64}
+        let _=play_reclaim(mut s.shared.footage,media.frame,slots,batch)
+    }
+    let positions=if more {scene_batch(s.shared.footage,media.frame,back,limit)}
+        else if buffer {play_buffer(s.shared.footage,media.frame,play_capacity(s.shared,t),
+            slots,true)}
+        else {forecast_targets(s.shared.footage,media.frame,media.frames,back,cuts,limit)}
+    if positions.is_empty() && (buffer || (!more && play_extent(s.shared.footage)>0)) {
+        // A full play window may still leave cold starts for the Scenes browser.
+        s.shared.forecast.buffered=buffer
+        s.shared.forecast.more_at=t+100
+    }
+    if positions.is_empty() {return}
+    forecast_submit(mut s,jobs,t,move positions,buffer,false)
+}
+
+priv fn forecast_submit(mut s:Studio,jobs:std.sync.Channel<RangeTask>,t:u64,
+                        move positions:Vec<u64>,buffer:bool,editing:bool) {
+    let media=s.media
+    let session=s.shared.forecast.session
+    let q=ForecastJob {media:media.id,revision:media.cut.revision,sequence:media.seq,origin:media.frame,
+        length:media.frames,w:media.cut.pixels_w,h:media.cut.pixels_h,path:s.shared.footage.path.clone(),
+        document:s.shared.footage.document.clone(),edit:s.shared.footage.edit.clone(),verified:s.shared.footage.verified,
+        direct:s.shared.footage.direct.clone(),stamps:s.shared.footage.stamps.clone(),
+        positions:move positions,runway:buffer}
+    let id=s.serial+1
+    let task=RangeTask {id,session,rev:q.revision,first:media.frame,count:q.positions.len(),width:q.w,
+        queued:t,forecast:.Some(q.clone())}
+    if jobs.try_send(move task) is .Err {return}
+    s.serial=id
+    s.shared.forecast.editing=editing
+    if editing {s.shared.forecast.edit_batches+=1}
+    s.shared.forecast.plan=move q
+    s.shared.forecast.received=false
+    s.shared.forecast.after=t
+    s.shared.forecast.token=id
+}

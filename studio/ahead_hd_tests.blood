@@ -1,0 +1,44 @@
+namespace studio
+
+test "HD prefetch stops at published boundary and follows a seek" {
+    let cache=HotCache {}
+    reset_hot(mut cache,77,100)
+    cache.partial=true
+    let .Some(plan)=hd_page(cache,35,38,0) else {assert false;return}
+    assert plan.first==35 && plan.length==3 && plan.partial
+    assert hd_page(cache,38,38,0).is_none()
+    cache.partial=false
+    let .Some(last)=hd_page(cache,99,100,0) else {assert false;return}
+    assert last.first==99 && last.length==1
+    cache.cells[99].tried=true
+    let .Some(looped)=hd_page(cache,99,100,0) else {assert false;return}
+    assert looped.first==0 && looped.length==6
+    for i in 10..58 {cache.cells[i].tried=true}
+    let .Some(reverse)=hd_page(cache,10,100,0) else {assert false;return}
+    assert reverse.first==9
+}
+
+test "HD prefetch validates originals without relying on JPEGs" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        transport_test_take(8,1280)?
+        let source=hot_source(HotRequest {id:8,epoch:1,count:2,originals:true})
+        assert source.is_some()
+        let .Some(data)=hd_pixels(8,0,source) else {assert false;return}
+        assert data.len()==HD_BYTES && data[0]==80
+        assert hd_pixels(8,2,source).is_none()
+        std.sys.write_text(".runtime/8/0.bgra","short")?
+        assert hd_pixels(8,0,source).is_none()
+    }
+}
+
+test "24 fps polling wakes on each fractional boundary" {
+    let s=Studio {project:initial(),playing:true,play_start:1000,play_base:12,frame:12}
+    let m=Mouse {}
+    assert monitor_wait(s,m,1000)==7
+    assert monitor_wait(s,m,1041)==1
+    assert monitor_wait(s,m,1042)==0
+    s.frame=13
+    assert monitor_wait(s,m,1083)==1
+    s.frame=14
+    assert monitor_wait(s,m,1125)==0
+}

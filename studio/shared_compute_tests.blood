@@ -1,0 +1,119 @@
+namespace studio
+
+test "the editor gives only its compute helper a fixed Homebrew media path" {
+    let cmd=exchange_command("/tmp/Space Here/Bloodline",123)
+    assert cmd.program=="dist/helios" && cmd.args==["editor","123"]
+    let .Some(env)=cmd.env else {assert false;return}
+    assert env.contains("PATH=/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    assert env.contains("TMPDIR=/tmp/Space Here/Bloodline/../.state/tmp/")
+    assert env.contains("HOME=/tmp/Space Here/Bloodline/../.state/home")
+}
+
+test "compute job errors distinguish missing Mac tools without displaying raw logs" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.write_atomic(".runtime/compute-1.log","Missing ffmpeg on the worker PATH\n")?
+        std.sys.Fs.write_atomic(".runtime/compute-2.log","Missing ffprobe on the worker PATH\n")?
+        std.sys.Fs.write_atomic(".runtime/compute-3.log","untrusted media text")?
+        assert exchange_error(1)=="Mac helper could not find FFmpeg"
+        assert exchange_error(2)=="Mac helper could not find FFprobe"
+        assert exchange_error(3)=="Job unsuccessful · see compute-3.log"
+        assert exchange_error(4)=="Job unsuccessful · see compute-4.log"
+    }
+}
+
+test "paired jobs require the same live connection and the exact ticket" {
+    let s=pc_test_panel()
+    shared_control(mut s,"shared-enable",0)
+    s.pc=DeskPC {online:true,want:true,paired:true,active:7,job:991}
+    s.exchange=Exchange {link:7,ticket:991,sent:true}
+    assert compute_available(s)
+    assert compute_ack(7,991,"JOB,992,1\n").is_none()
+    assert compute_ack(7,991,"JOB,991,1\nX\n").is_none()
+    assert compute_ack(7,991,"JOB,991,01\n").is_none()
+    assert compute_ack(7,991,"JOB,991,1\n").is_some()
+    desk_accept(mut s,DeskEvent {owner:6,id:991,kind:"compute",text:"refused"})
+    desk_accept(mut s,DeskEvent {owner:7,id:992,kind:"compute",text:"refused"})
+    assert s.pc.job==991 && !s.exchange.refused
+    let .Some(event)=compute_ack(7,991,"JOB,991,0\n") else {assert false;return}
+    desk_accept(mut s,event)
+    assert s.exchange.refused && s.pc.job==0 && s.pc.online
+    s.pc.closing=true
+    assert !compute_available(s)
+}
+
+test "a queued request cannot cross a disconnect or replay on a replacement connection" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=pc_test_panel()
+        shared_control(mut s,"shared-enable",0)
+        s.pc=DeskPC {online:true,want:true,paired:true,active:8}
+        s.exchange=Exchange {link:7,ticket:12,waiting:true}
+        std.sys.Fs.write_atomic(".runtime/compute-12.request","local")?
+        exchange_tick(mut s)
+        assert !s.exchange.waiting && s.exchange.ticket==0
+        assert !std.sys.Fs.exists(".runtime/compute-12.request")?
+        s.exchange=Exchange {link:8,ticket:13,sent:true}
+        s.pc.job=13
+        pc_release(mut s,false)
+        exchange_tick(mut s)
+        assert !s.pc.want && s.exchange.ticket==0
+    }
+}
+
+test "queued video checks the clip and edit again before dispatch between polls" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=pc_test_panel()
+        shared_control(mut s,"shared-enable",0)
+        s.pc=DeskPC {online:true,want:true,paired:true,active:18,seen:now_ms()}
+        let jobs=std.sync.Channel.new<DeskCommand>(2)
+        let events=std.sync.Channel.new<DeskEvent>(2)
+        defer std.sync.Channel.release<DeskCommand>(move jobs)
+        defer std.sync.Channel.release<DeskEvent>(move events)
+        for i in 0..2u64 {
+            s.media.id=31
+            s.media.cut.revision=21
+            s.exchange=Exchange {link:18,ticket:504,waiting:true,owner:31,revision:21,poll:now_ms()+30000}
+            std.sys.Fs.write_atomic(".runtime/compute-504.request","local")?
+            s.pc.checking=true
+            desk_tick(mut s,jobs,events)
+            assert jobs.len()==0 && s.exchange.waiting
+            if i==0 {s.media.id+=1} else {s.media.cut.revision+=1}
+            s.pc.checking=false
+            desk_tick(mut s,jobs,events)
+            assert jobs.len()==0 && s.pc.job==0 && !s.exchange.sent
+            exchange_tick(mut s)
+            assert !s.exchange.waiting && s.exchange.ticket==0 && s.exchange.status=="Edit changed · nothing sent"
+            assert !std.sys.Fs.exists(".runtime/compute-504.request")?
+        }
+        s.exchange=Exchange {link:18,ticket:505,waiting:true,owner:s.media.id,revision:s.media.cut.revision}
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==1 && s.pc.job==505 && s.exchange.sent
+        jobs.close()
+        events.close()
+    }
+}
+
+test "a long GPU job suspends idle timeout and dispatches exactly once" {
+    let s=pc_test_panel()
+    shared_control(mut s,"shared-enable",0)
+    s.pc=DeskPC {online:true,want:true,paired:true,active:18,seen:now_ms()}
+    s.exchange=Exchange {link:18,ticket:503,waiting:true,sample:true,owner:s.media.id+1}
+    let jobs=std.sync.Channel.new<DeskCommand>(2)
+    let events=std.sync.Channel.new<DeskEvent>(2)
+    defer std.sync.Channel.release<DeskCommand>(move jobs)
+    defer std.sync.Channel.release<DeskEvent>(move events)
+    desk_tick(mut s,jobs,events)
+    let .Ok(job)=jobs.try_recv() else {assert false;return}
+    assert job.id==503 && job.owner==18 && job.kind=="compute" && job.pixels.is_empty()
+    s.pc.seen=0
+    desk_tick(mut s,jobs,events)
+    assert jobs.len()==0 && s.pc.online && s.pc.job==503
+    let .Some(event)=compute_ack(18,503,"JOB,503,1\n") else {assert false;return}
+    desk_accept(mut s,event)
+    desk_tick(mut s,jobs,events)
+    assert s.pc.online && s.pc.job==0 && s.pc.seen>0 && jobs.len()==0
+    jobs.close()
+    events.close()
+}

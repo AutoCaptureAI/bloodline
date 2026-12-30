@@ -1,0 +1,209 @@
+namespace studio
+
+// A separate, explicit offline exercise of the editor. Use real Metal window
+// rendering, project loader, actions, Bloodshot processes and viewer texture.
+// No simulated latency is reported as a network or display measurement.
+priv const PROOF_DIR:str="../evidence/editor"
+
+priv fn exercise_unit(mut s:Studio,mut sh:ui.Window,jobs:std.sync.Channel<RangeTask>,
+    returns:std.sync.Channel<RangePacket>,label:str) -> bool
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let m=Mouse {}
+    seek(mut s,1500)
+    let start=std.perf.now_ns()
+    let stop=now_ms()+40000
+    let prior=s.shared.completed
+    let first=0u64
+    let load=shared_local_load()
+    while s.shared.completed==prior {
+        pump_ranges(mut s,m,jobs,returns)
+        if s.shared.active.id!=0 && first==0 {first=now_ms()}
+        if s.shared.failed || now_ms()>stop {
+            std.sys.Stdio.eprintln("$label failed: ${s.shared.reason} ${std.json.encode(s.shared.load)}")
+            return false
+        }
+        if first>0 && (now_ms()-first)%250<5 {load=shared_local_load()}
+        std.sys.Clock.sleep(std.time.Duration {ns:5000000})
+    }
+    let ready=std.perf.now_ns()
+    if s.shared.cache.is_empty() {return false}
+    let p=s.shared.cache[0]
+    let hashes=if p.width==640 {"draft"} else {"hd"}
+    if p.frames.len()!=24 || p.first!=1500 || !put_local("$PROOF_DIR/$label-receipt.json",p.receipt) {return false}
+    let stage=std.json.encode(s.project)
+    let samples:Vec<u64>=[]
+    let m2=Mouse {drag:"scrub"}
+    let before=s.shared.hits
+    let late=0u64
+    let displayed=""
+    let cold=0u64
+    for index in 0..25u64 {
+        let frame=if index==0 {1500u64} else {1500+(index*7)%24}
+        let input=std.perf.now_ns()
+        seek(mut s,frame)
+        poll_picture(mut s,mut sh,m2)
+        draw_studio(mut s,mut sh,mut m2,1360.0,846.0)
+        let end=std.perf.now_ns()
+        if s.shown_rev!=s.revision || s.shown_frame!=frame || !s.poster.path.starts_with("verified/") {return false}
+        if !have_range_strip(s,16) {return false}
+        if index==0 {cold=(end-start)/1000}
+        else {samples.push((end-input)/1000)}
+        if end-input>41666666 {late+=1}
+        if index==2 && !sh.screenshot("$PROOF_DIR/$label.png") {return false}
+        if index>0 {
+            let rgba=s.poster.pixels.clone()
+            display_swizzle(mut rgba.view_of_mut())
+            displayed.push("$frame ${dispatch.digest(rgba.view_of())}\n")
+        }
+    }
+    if !put_local("$PROOF_DIR/$label-viewer.txt",displayed) {return false}
+    let .Some(reference)=preview_text("mac/shared/references/$hashes.sha256",1800) else {return false}
+    let expected=reference.lines()
+    if expected.len()!=24 {return false}
+    for line in displayed.lines() {
+        let fields=line.split(" ")
+        let frame=std.num.parse_u64(fields[0]) ?? 0
+        if frame<1500 || frame>1523 || fields[1]!=expected[frame-1500] {return false}
+    }
+    if !put_local("$PROOF_DIR/$label-us.json",std.json.encode(samples)) {return false}
+    samples.sort()
+    let elapsed=(ready-start)/1000000
+    let latest=shared_local_load()
+    let peak=std.num.max(load.resident_mib,latest.resident_mib)
+    let result="$label,${s.shared.mode},${p.simulated},${p.width},$elapsed,$cold,${p.reused},${p.first_ms},${p.queue_ms},${p.compute_ms},${p.verify_ms},${samples[11]},${samples[22]},${s.shared.hits-before},$late,$peak,${latest.cpu_percent},${latest.gpu_percent},0,${dispatch.digest(stage)}\n"
+    std.sys.Stdio.write_out(result) ?? ()
+    if label=="both" {
+        s.settings_open=true
+        s.shared.page=true
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot("$PROOF_DIR/controls.png") {return false}
+        s.settings_open=false
+    }
+    true
+}
+
+priv fn offline_view(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} {
+    let sh=ui.Window.open(1360.0,846.0,"Shared computing QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    startup_project(mut s)
+    if s.project.name!="Bloodline Premiere" || s.shared.enabled || total(s.project)!=1776 {return 3}
+    s.trace_mode="auto"
+    s.preview_width=640
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/startup.png") {return 4}
+    seek(mut s,1506)
+    shot_action(mut s,"trim_in",0)
+    if s.project.shots[16].offset!=6 || total(s.project)!=1770 || s.undo.len()!=1 {return 5}
+    let raw=std.json.encode(s.project)
+    if !put_local("$PROOF_DIR/edited.json",raw) || dispatch.digest(raw)!="708408442be4ff95ebf793d1d355073aa12f904b268e597b34c27af23b901c9f" {return 6}
+    act(mut s,mut sh,mut m,"settings",0,ui.Rect.zero())
+    for step in ["shared-page","shared-enable","shared-preset","shared-mode"] {
+        let arg=if step=="shared-preset" {2u64} else if step=="shared-enable" {0u64} else {1u64}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        let box=for cell in m.cells {
+            if cell.action==step && cell.arg==arg {break cell.r}
+        } else {return 15}
+        m.x=box.x+box.w/2.0
+        m.y=box.y+box.h/2.0
+        let .Some(hit)=mouse_cell(m) else {return 16}
+        if hit.action!=step || hit.arg!=arg {return 17}
+        act(mut s,mut sh,mut m,step,arg,box)
+    }
+    if !s.shared.enabled || !s.shared.page || s.shared.preset!="Maximum" || s.shared.mode!="Windows Only" {return 18}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/unavailable.png") {return 7}
+    s.settings_open=false
+    std.sys.Stdio.write_out("trial,mode,offline_peer,width,ready_ms,first_present_us,reused,first_plate_ms,queue_ms,compute_ms,validation_and_setup_ms,warm_p50_us,warm_p95_us,hits,presents_over_41ms,editor_rss_mib,cpu_pct,gpu_pct,lan_bytes,snapshot\n") ?? ()
+    for trial in ["mac","resident","both","disconnected","auto","test-only","mac-hd"] {
+        if trial=="mac" {shared_control(mut s,"shared-mode",0)}
+        if trial=="resident" {purge_units(mut s.shared)}
+        if trial=="both" {shared_control(mut s,"shared-test",0);shared_control(mut s,"shared-mode",2)}
+        if trial=="disconnected" {shared_control(mut s,"shared-disconnect",0)}
+        if trial=="auto" {shared_control(mut s,"shared-mode",3)}
+        if trial=="test-only" {shared_control(mut s,"shared-test",0);shared_control(mut s,"shared-mode",1)}
+        if trial=="mac-hd" {shared_control(mut s,"shared-disconnect",0);shared_control(mut s,"shared-mode",0);s.preview_width=1280}
+        if !exercise_unit(mut s,mut sh,jobs,returns,trial) {return 8}
+        if s.shared.cache[0].simulated!=(trial=="both" || trial=="test-only") {return 9}
+    }
+    history(mut s,false)
+    if total(s.project)!=1776 || range_cached(s,1500) {return 10}
+    history(mut s,true)
+    if std.json.encode(s.project)!=raw || range_cached(s,1500) {return 11}
+    history(mut s,false)
+    if !rose_proof(mut s,mut sh,jobs,returns) {return 19}
+    0
+}
+
+// A second, genuinely different edit. These are native Mac reference pixels.
+// Do not admit the historical Windows text variant by visual similarity.
+priv fn rose_proof(mut s:Studio,mut sh:ui.Window,jobs:std.sync.Channel<RangeTask>,
+    returns:std.sync.Channel<RangePacket>) -> bool
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    s.preview_width=640
+    seek(mut s,887)
+    shot_action(mut s,"palette",2)
+    let digest=dispatch.digest(std.json.encode(s.project))
+    if digest!="554fa5ebae2c08e0f4594091d9a17a88b8ae13f955d063571074bc3c1a84d9c6" {return false}
+    shared_control(mut s,"shared-mode",0)
+    shared_control(mut s,"shared-preset",0)
+    let start=now_ms()
+    while !range_cached(s,887) {
+        pump_ranges(mut s,Mouse {},jobs,returns)
+        if s.shared.failed || now_ms()-start>40000 {return false}
+        std.sys.Clock.sleep(std.time.Duration {ns:5000000})
+    }
+    let age=now_ms()-start
+    let m=Mouse {drag:"scrub"}
+    let hashes=""
+    for f in 887..890u64 {
+        seek(mut s,f)
+        poll_picture(mut s,mut sh,m)
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if s.shown_frame!=f || !s.poster.path.starts_with("verified/") {return false}
+        let pixels=s.poster.pixels.clone()
+        display_swizzle(mut pixels.view_of_mut())
+        hashes.push("${dispatch.digest(pixels.view_of())}\n")
+        if f==888 && !sh.screenshot("$PROOF_DIR/rose.png") {return false}
+    }
+    if hashes!=(preview_text("mac/shared/references/rose.sha256",300) ?? "") {return false}
+    std.sys.Stdio.eprintln("Keyframes rose · f887–889 exact · ${s.shared.cache[0].frames.len()} frames ready in $age ms")
+    put_local("$PROOF_DIR/rose-viewer.sha256",hashes) &&
+        put_local("$PROOF_DIR/rose-receipt.json",s.shared.cache[0].receipt)
+}
+
+priv fn shared_proof(mode:str) -> u8
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks,link.MacTLS} {
+    std.sys.Fs.make_dir_all(PROOF_DIR) catch {std.sys.IoError {..}=>return 12}
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/editor") catch {std.sys.IoError {..}=>return 13} else {return 14}
+    defer std.sys.Fs.Lock.release(move lock)
+    if mode=="--shared-autolink" {return helios_proof()}
+    if mode=="--shared-review" {return footage_proof(true)}
+    if mode=="--shared-footage" {return footage_proof()}
+    let jobs=std.sync.Channel.new<RangeTask>(2)
+    let returns=std.sync.Channel.new<RangePacket>(2)
+    defer std.sync.Channel.release<RangeTask>(move jobs)
+    defer std.sync.Channel.release<RangePacket>(move returns)
+    let caller=std.perf.thread_id()
+    scope {
+        let worker=fork {range_worker(jobs,returns,caller)}
+        let status=if mode=="--shared-switch" {switch_proof(jobs,returns)}
+            else if mode=="--compute-exchange" || mode=="--compute-film" {exchange_proof(jobs,returns,mode=="--compute-film")}
+            else if mode=="--compute-clock" {compute_clock(jobs,returns)}
+            else if mode=="--compute-cut" {compute_clock(jobs,returns,true)}
+            else if mode=="--compute-replay" {compute_clock(jobs,returns,true,true)}
+            else if mode=="--compute-revisit" || mode=="--compute-batch" {timeline_proof(jobs,returns,mode=="--compute-batch")}
+            else if mode=="--shared-clarity" {clarity_proof(jobs,returns)}
+            else if mode=="--shared-ahead" {shared_ahead_proof(jobs,returns)}
+            else if mode=="--shared-analysis" {pilot_proof(jobs,returns)}
+            else if mode=="--shared-playback" {playback_proof(jobs,returns)} else if mode=="--shared-faults" {fault_proof(jobs,returns)} else {offline_view(jobs,returns)}
+        jobs.close()
+        returns.close()
+        let _=std.tasks.Task.join(move worker)
+        status
+    }
+}

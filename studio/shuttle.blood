@@ -1,0 +1,207 @@
+namespace studio
+
+// While rolling, position is the proposed *incoming* record frame. The
+// resident decoder shows the side whose source mapping has not changed.
+pub struct TrimShuttle {
+    active:bool=false
+    review:bool=false
+    prior_open:bool=false
+    selection:CutDirection=CutDirection {}
+    cursor:u64=0
+    first:u64=0
+    rate:u64=0
+    scale:u64=0
+    frames:u64=0
+    left:u64=0
+    outgoing:str=""
+    incoming:str=""
+    edge:u64=0
+    earlier:u64=0
+    later:u64=0
+    delta:i64=0
+    speed:i64=0
+    last:u64=0
+    phase:u64=0
+}
+
+priv fn shuttle_local(text:str,v:Media) -> Option<CutProposal> {
+    if text!="shuttle roll forward" && text!="shuttle roll backward" {return .None}
+    .Some(CutProposal {op:"shuttle",layer:0,frame:v.frame,value:if text.ends_with("forward") {1} else { -1}})
+}
+
+priv fn shuttle_description(p:CutProposal) -> str {
+    if p.value==1 {"Shuttle roll forward"} else {"Shuttle roll backward"}
+}
+
+priv fn shuttle_warning(v:Media,p:CutProposal) -> str {
+    if p.op!="shuttle" || p.layer!=0 || v.layer!=0 || p.frame!=v.frame || (p.value!=1 && p.value!= -1) {
+        return "Select the outgoing shot on the picture track"
+    }
+    if v.playing || v.shuttle.active || v.trim_clock.open {return "Pause and finish the current trim first"}
+    if v.err!="" {return "Scrub to a decoded frame or reopen the cut before shuttling"}
+    if v.links_stale || media_has_links(v.cut) {return "Choose a cut without linked projects"}
+    if !v.slip_ids.is_empty() {return "Clear the slip group first"}
+    for c in v.cut.clips {
+        if c.layer>0 && c.video {return "Shuttle requires a single picture track"}
+    }
+    let span=boundary_preview(v,CutProposal {op:"roll",frame:v.frame,layer:0,value:p.value})
+    span.error.clone()
+}
+
+// boundary_preview has verified both adjacent clips on each relevant lane.
+// Rolling earlier uses incoming headroom and outgoing duration. Rolling later
+// uses outgoing tailroom, incoming duration and the incoming offset ceiling.
+priv fn shuttle_limits(mut t:TrimShuttle,left:MediaClip,right:MediaClip) {
+    t.earlier=std.num.min(t.earlier,std.num.min(left.frames-1,right.offset))
+    t.later=std.num.min(t.later,std.num.min(right.frames-1,left.source_frames-left.offset-left.frames))
+    t.later=std.num.min(t.later,1_000_000_000-right.offset)
+}
+
+priv fn shuttle_start(mut s:Studio,p:CutProposal,now:u64) {
+    if !s.show_media || s.media_job.submitting || s.media.director.pending || s.media.director.review {
+        notify(mut s,"Finish the current Director request first")
+        return
+    }
+    if p.op!="shuttle" {return}
+    let issue=cut_warning(s.media,p)
+    if issue!="" {notify(mut s,issue);return}
+    let .Some(i)=cut_target(s.media,p) else {return}
+    let left=s.media.cut.clips[i]
+    let right=s.media.cut.clips[i+1]
+    let t=TrimShuttle {active:true,prior_open:s.media.director.open,selection:direction_snapshot(s),
+        cursor:s.media.frame,first:s.media.first,rate:s.media.cut.rate,scale:s.media.cut.scale,
+        frames:s.media.frames,left:i,outgoing:left.id.clone(),incoming:right.id.clone(),
+        edge:right.at,earlier:10_000,later:10_000,speed:p.value,last:now}
+    shuttle_limits(mut t,left,right)
+    if s.media.sync_layer!=0 {
+        let .Some(a)=cut_target(s.media,CutProposal {layer:s.media.sync_layer,frame:p.frame}) else {return}
+        shuttle_limits(mut t,s.media.cut.clips[a],s.media.cut.clips[a+1])
+    }
+    direction_clear(mut s)
+    if s.focus=="media-prompt" || s.focus=="media-path" {media_prompt_blur(mut s)}
+    s.media.director.open=false
+    s.media.shuttle=move t
+    s.dirty=true
+}
+
+priv fn shuttle_current(s:Studio) -> bool {
+    let v=s.media
+    let t=v.shuttle
+    let a=t.selection
+    t.active && s.show_media && !s.model_open && !s.settings_open && !s.show_native &&
+        v.id==a.session && v.cut.revision==a.revision && v.cut.rate==t.rate && v.cut.scale==t.scale &&
+        v.frames==t.frames && v.cut.frames==t.frames && v.frame==t.cursor && v.layer==a.layer &&
+        a.route==s.provider && v.sync_layer==a.sync_layer && v.ripple_hold==a.ripple_hold &&
+        v.slip_ids==a.slip_ids && !v.links_stale && v.pending==0 && v.queued.is_none() &&
+        (!v.busy || v.op=="seek") && !v.trim.active && !v.playing && !v.browse &&
+        !v.multicam.open && !v.selects.open && !v.director.pending && !v.director.review &&
+        !s.media_job.submitting && v.err=="" && t.left+1<v.cut.clips.len() &&
+        v.cut.clips[t.left].id==t.outgoing && v.cut.clips[t.left+1].id==t.incoming &&
+        v.cut.clips[t.left+1].at==t.edge
+}
+
+priv fn shuttle_cancel(mut s:Studio) {
+    if !s.media.shuttle.active {return}
+    let t=s.media.shuttle
+    let restore=s.media.id==t.selection.session && s.media.cut.revision==t.selection.revision &&
+        s.media.frame==t.cursor && s.media.pending==0 && s.media.queued.is_none() && s.media.err=="" &&
+        !s.media.playing && (!s.media.busy || s.media.op=="seek")
+    let frame=t.selection.frame
+    let first=t.first
+    let open=t.prior_open
+    s.media.shuttle=TrimShuttle {}
+    if restore {
+        media_seek(mut s.media,frame)
+        s.media.first=first
+        s.media.director.open=open
+    }
+    s.dirty=true
+}
+
+priv fn shuttle_advance(mut t:TrimShuttle,amount:i64) {
+    t.delta+=amount
+    if t.delta<= -t.earlier.to_i64() || t.delta>=t.later.to_i64() {
+        t.delta=if t.delta<0 { -t.earlier.to_i64()} else {t.later.to_i64()}
+        t.speed=0
+        t.phase=0
+    }
+}
+
+// Even 1 fps can traverse the entire ±10,000f range in 20,000 seconds.
+// This cap keeps elapsed * rate * 8 within u64 at the maximum rate limb.
+priv fn shuttle_elapsed(mut t:TrimShuttle,now:u64) {
+    if now<=t.last {return}
+    let elapsed=std.num.min(now-t.last,20_000_000u64)
+    t.last=now
+    if t.speed==0 {return}
+    let magnitude=if t.speed<0 {(-t.speed).to_u64()} else {t.speed.to_u64()}
+    let units=elapsed*t.rate*magnitude+t.phase
+    let divisor=1000*t.scale
+    let steps=(units/divisor).to_i64()
+    t.phase=units%divisor
+    if steps>0 {shuttle_advance(mut t,if t.speed<0 { -steps} else {steps})}
+}
+
+priv fn shuttle_boundary(t:TrimShuttle) -> u64 {(t.edge.to_i64()+t.delta).to_u64()}
+
+priv fn shuttle_seek(mut s:Studio) {
+    if s.media.busy || s.media.need {return}
+    let t=s.media.shuttle
+    let position=shuttle_boundary(t)
+    let frame=if t.delta<0 || (t.delta==0 && t.speed<0) {position-1} else {position}
+    if frame==s.media.frame {return}
+    s.media.shuttle.cursor=frame
+    media_seek(mut s.media,frame)
+    s.dirty=true
+}
+
+priv fn shuttle_tick(mut s:Studio,now:u64) {
+    if !s.media.shuttle.active {return}
+    if !shuttle_current(s) {
+        shuttle_cancel(mut s)
+        notify(mut s,"Selection changed or playback stopped. Shuttle cancelled.")
+        return
+    }
+    let before=s.media.shuttle.delta
+    shuttle_elapsed(mut s.media.shuttle,now)
+    if before!=s.media.shuttle.delta {s.dirty=true}
+    shuttle_seek(mut s)
+}
+
+priv fn shuttle_ready(s:Studio) -> bool {
+    let v=s.media
+    let t=v.shuttle
+    let view=v.slip_view
+    let .Some(p)=s.media_job.proposal else {return false}
+    t.review && v.director.review && !v.busy && !v.need && direction_matches(s) &&
+        t.selection.session==v.id && t.selection.revision==v.cut.revision &&
+        p.op=="roll" && p.value==t.delta && p.frame==t.selection.frame && p.layer==0 &&
+        view.valid && view.seq==v.seq && view.op=="roll" && view.delta==t.delta &&
+        view.message=="" && view.end==shuttle_boundary(t) && view.plates.len()==4 &&
+        !view.plates[1].id.is_none() && !view.plates[2].id.is_none()
+}
+
+priv fn shuttle_review(mut s:Studio) needs {std.sys.Fs} {
+    if !shuttle_current(s) || s.media.shuttle.delta==0 {shuttle_cancel(mut s);return}
+    let origin=s.media.shuttle.selection.frame
+    let first=s.media.shuttle.first
+    let delta=s.media.shuttle.delta
+    let manual= !s.media.shuttle.prior_open
+    s.media.shuttle.active=false
+    s.media.shuttle.speed=0
+    media_seek(mut s.media,origin)
+    s.media.first=first
+    let p=CutProposal {op:"roll",frame:origin,layer:0,value:delta}
+    s.media.director.open=true
+    s.media.director.attach=false
+    s.media.director.details=false
+    if manual {
+        s.media.director.sent="Shuttle roll · ${delta}f"
+        s.media.director.provider="Trim tools"
+    }
+    let span=boundary_preview(s.media,p)
+    if span.error!="" {direction_fail(mut s,span.error);return}
+    s.media_job=direction_snapshot(s)
+    direction_intent(mut s,p)
+    s.media.shuttle.review=s.media.director.review
+}

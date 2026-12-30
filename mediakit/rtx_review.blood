@@ -1,0 +1,41 @@
+namespace mediakit
+
+// A sealed review is a local, flattened movie. The worker verifies it away
+// from the UI. No remote path or setting participates in this open request.
+priv fn rtx_pin(path:str,bytes:u64,digest:str) -> Option<std.sys.Stat> needs {std.sys.Fs} {
+    let .Ok(st)=try std.sys.Fs.lstat(path) else {return .None}
+    if st.kind!=.File || st.len!=bytes || bytes==0 || st.nlink!=1 {return .None}
+    if (collection_digest(path,st) ?? "")!=digest {return .None}
+    let .Ok(after)=try std.sys.Fs.lstat(path) else {return .None}
+    if after!=st {return .None}
+    .Some(st)
+}
+
+priv fn open_rtx_review(rt:Runtime,out:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let root=std.sys.Fs.resolve("..")?
+    let path="$root/fixtures/Review/Afterburn-RTX.mp4"
+    if source_path(rt)?!=path || std.sys.Fs.resolve(path)?!=path {
+        fail std.sys.io(.Invalid,"Choose the local Clarity review copy")
+    }
+    let .Some(st)=rtx_pin(path,177907565,"c1b51b0bc4fe9c075069b99ac2c59931467a01a99cd32941a394b893f53691b4")
+        else {fail std.sys.io(.Invalid,"The Clarity review copy failed verification")}
+    // The source is fixed here as well as before and after normal import.
+    let _=import_source(rt,out,"",path)?
+    if std.sys.Fs.lstat(path)?!=st || source_path(rt)?!=path || std.sys.Fs.resolve(path)?!=path {
+        fail std.sys.io(.Invalid,"The Clarity review changed while opening")
+    }
+}
+
+test "RTX review rejects length changes and same-size substitutions" {
+    provide {std.sys.MemFs} {
+        let path="review.mp4"
+        let sha="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert rtx_pin(path,3,sha).is_none()
+        std.sys.Fs.write_atomic(path,"abc")?
+        assert rtx_pin(path,3,sha).is_some()
+        assert rtx_pin(path,4,sha).is_none()
+        std.sys.Fs.write_atomic(path,"abd")?
+        assert rtx_pin(path,3,sha).is_none()
+    }
+}

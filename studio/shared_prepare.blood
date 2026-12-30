@@ -1,0 +1,265 @@
+namespace studio
+
+// A single approval applies to these exact source files for this edit only.
+// The normal Helios helper still stages and authenticates one movie per job.
+priv struct PreparedSource {
+    slot:u64, name:str, encoder:str, cuts:Vec<u64>, elapsed:u64
+}
+priv struct CutPreparation {
+    render:bool=false, pieces:u64=0, plan:Option<PilotStamp>=.None
+    owner:u64=0, revision:u64=0, session:u64=0, link:u64=0, folder:str=""
+    map:TimelineSources=TimelineSources {}, ready:Vec<PreparedSource>=[]
+    reviewing:bool=false, running:bool=false, slot:u64=0, ticket:u64=0
+    since:u64=0, last:u64=0, status:str=""
+}
+
+priv fn preparation_busy(p:CutPreparation) -> bool {p.reviewing || p.running}
+
+priv fn preparation_same(s:Studio) -> bool {
+    let p=s.preparation
+    let v=s.media
+    p.owner!=0 && p.owner==v.id && p.revision==v.cut.revision && p.session==s.shared.session &&
+        s.show_media && s.shared.enabled && !s.shared.revoked && !s.shared.simulation &&
+        !s.shared.paused && !s.shared.suspended && s.shared.mode!="Mac Only" &&
+        !v.links_stale && v.pending==0 && v.offline.is_empty() && v.err.is_empty() &&
+        v.queued.is_none() && (!v.busy || v.op=="seek") && !v.trim.active &&
+        !v.director.pending && !v.director.review && timeline_matches(p.map,v) &&
+        (if p.link!=0 {compute_available(s) && p.link==s.pc.active}
+            else {!p.folder.is_empty() && p.folder==s.exchange.folder})
+}
+
+priv fn prepared(p:CutPreparation,slot:u64) -> bool {
+    for item in p.ready {if item.slot==slot {return true}}
+    false
+}
+
+// Re-evaluate priority at each handoff. A seek changes the next assignment
+// without restarting a movie already under way. Wrap once for earlier cuts.
+priv fn preparation_next(p:CutPreparation,v:Media) -> Option<u64> {
+    let map=p.map
+    if !timeline_matches(map,v) || v.frame>=v.frames {return .None}
+    let start=0u64
+    for i in 0..map.indices.len() {
+        if v.cut.starts[i]>v.frame {break}
+        start=i
+    }
+    for i in 0..map.indices.len() {
+        let slot=map.indices[(start+i)%map.indices.len()]
+        if !prepared(p,slot) {return .Some(slot)}
+    }
+    .None
+}
+
+priv fn preparation_bytes(map:TimelineSources) -> u64 {
+    let total=0u64
+    for st in map.stamps {total=total.saturating_add(st.len)}
+    total
+}
+
+priv fn preparation_stop(mut s:Studio,reason:str) needs {std.sys.Fs} {
+    let id=s.preparation.ticket
+    if id!=0 && s.preparation.render {std.sys.Fs.remove(".runtime/checked-cut-$id.mp4") ?? ()}
+    if id!=0 && id==s.exchange.ticket {
+        std.sys.Fs.remove(".runtime/compute-$id.request") ?? ()
+        s.exchange.ticket=0
+        s.exchange.waiting=false
+    }
+    s.preparation=CutPreparation {}
+    s.exchange.status=reason.clone()
+    s.dirty=true
+}
+
+priv fn preparation_review(mut s:Studio,paired:bool) needs {std.sys.Fs} {
+    if !s.settings_open || !s.shared.page || !s.show_media || s.media.playing || s.media.busy ||
+        s.media.need || s.exchange.ticket!=0 || preparation_busy(s.preparation) ||
+        (paired && (s.compute_page!=1 || !compute_available(s) || s.pc.job!=0)) ||
+        (!paired && (s.compute_page!=2 || !exchange_folder_ok(s.exchange.folder))) {return}
+    s.dirty=true
+    s.exchange.status="Check source files and available storage"
+    let .Some(map)=timeline_bind(s.media) else {return}
+    if !timeline_matches(map,s.media) || !timeline_fresh(map) {return}
+    for i in 0..map.files.len() {
+        if map.lengths[i]>90000 || map.stamps[i].len>256*SHARED_MIB ||
+            (std.sys.Fs.resolve(map.files[i]) ?? "")!=map.files[i] {
+            s.exchange.status="Use local originals up to 256 MiB and 90,000 frames each"
+            return
+        }
+    }
+    if preparation_bytes(map)>512*SHARED_MIB {
+        s.exchange.status="Use a smaller cut · 512 MiB total source limit"
+        return
+    }
+    let link=if paired {s.pc.active} else {0u64}
+    s.preparation=CutPreparation {owner:s.media.id,revision:s.media.cut.revision,
+        session:s.shared.session,link,folder:if paired {"@paired"} else {s.exchange.folder.clone()},
+        map:move map,reviewing:true}
+    s.exchange.status=""
+    if !preparation_same(s) {preparation_stop(mut s,"Enable shared computing in Auto or Both first")}
+}
+
+priv fn preparation_action(mut s:Studio,arg:u64) needs {std.sys.Fs} {
+    if !s.settings_open || !s.shared.page {return}
+    if arg==0 {preparation_review(mut s,s.compute_page==1);return}
+    if arg==3 && s.compute_page==1 && !preparation_busy(s.preparation) {
+        preparation_review(mut s,true)
+        if !s.preparation.reviewing {return}
+        let file=record_plan_path(s.media.id,s.media.cut.revision)
+        let stamp=pilot_stamp(file,1)
+        if stamp.is_none() || cut_request(s.media,s.preparation.map).is_none() {
+            preparation_stop(mut s,"Cut review requires plain 1080p24 video without effects or transforms")
+            return
+        }
+        s.preparation.pieces=cut_intervals(s.media,s.preparation.map).len()
+        s.preparation.plan=move stamp
+        s.preparation.render=true
+        return
+    }
+    let p=s.preparation
+    if !preparation_busy(p) || s.compute_page!=(if p.link!=0 {1u64} else {2u64}) {return}
+    if arg==2 {
+        let label=if p.reviewing {"No video sent"} else if s.exchange.sent || p.link==0 {
+            "Queue stopped · work already dispatched may finish"} else {"Queue stopped"}
+        preparation_stop(mut s,label)
+        return
+    }
+    if arg!=1 || !p.reviewing || p.running || s.exchange.ticket!=0 {return}
+    if !preparation_same(s) || !timeline_fresh(p.map) {
+        preparation_stop(mut s,"Selection changed · review the sources again")
+        return
+    }
+    s.preparation.reviewing=false
+    s.preparation.running=true
+    s.preparation.since=now_ms()
+    s.preparation.status="Waiting for capacity"
+    s.dirty=true
+}
+
+// Cancel before the link's dispatch step, including during a slow remux.
+// A prepared file can finish checking locally after cancellation, but can
+// never supply scene hints to a different edit or a replacement session.
+priv fn preparation_guard(mut s:Studio) needs {std.sys.Fs} {
+    let p=s.preparation
+    if !preparation_busy(p) {return}
+    if p.reviewing && (!s.settings_open || !s.shared.page || s.compute_page!=(if p.link!=0 {1u64} else {2u64})) {
+        preparation_stop(mut s,"No video sent")
+        return
+    }
+    if !preparation_same(s) || (s.exchange.waiting && !preparation_fresh(p)) {
+        preparation_stop(mut s,"Edit or connection changed · queue stopped")
+    }
+}
+
+priv fn preparation_tick(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    let p=s.preparation
+    if !p.running || s.exchange.ticket!=0 {return}
+    if p.ticket!=0 {
+        let status=s.exchange.status.clone()
+        preparation_stop(mut s,"Queue stopped · $status")
+        return
+    }
+    let now=now_ms()
+    if now.saturating_sub(p.last)<250 {return}
+    s.preparation.last=now
+    let pending=s.preparation
+    if !preparation_same(s) || !preparation_fresh(pending) || now.saturating_sub(pending.since)>3600000 {
+        preparation_stop(mut s,"Source or session changed · queue stopped")
+        return
+    }
+    let .Some(slot)=preparation_next(pending,s.media) else {
+        preparation_stop(mut s,"No eligible source")
+        return
+    }
+    let load=s.shared.load
+    if load.thermal>=2 || load.ram_mib<2048 || load.disk_mib<3072 ||
+        load.sampled_ms==0 || now.saturating_sub(s.shared.sample_at)>2300 ||
+        s.queued_export || s.batch.id!=0 || s.media.busy || s.media.need ||
+        (pending.link!=0 && (s.pc.job!=0 || s.pc.busy || s.pc.checking || s.pc.check)) {return}
+    let map=pending.map
+    let paired=pending.link!=0
+    let request=if pending.render {
+        let .Some(req)=cut_request(s.media,map) else {preparation_stop(mut s,"Cut changed · review stopped");return}
+        move req
+    } else {ExchangeClip {folder:pending.folder.clone(),source:map.files[slot].clone(),
+        stamp:exchange_stamp(map.files[slot],map.stamps[slot]),frames:map.lengths[slot],first:0,count:0}}
+    exchange_start(mut s,request,false,paired)
+    if s.exchange.ticket==0 {
+        let status=s.exchange.status.clone()
+        preparation_stop(mut s,status)
+        return
+    }
+    s.preparation.slot=slot
+    s.preparation.ticket=s.exchange.ticket
+}
+
+priv fn preparation_accept(mut s:Studio,r:ExchangeReply,id:u64,elapsed:u64) needs {std.sys.Fs} {
+    let p=s.preparation
+    let slot=p.slot
+    let map=p.map
+    if p.render {
+        if !p.running || p.ticket!=id || p.link==0 || p.link!=s.exchange.link ||
+            !preparation_same(s) || !preparation_fresh(p) || !cut_accounted(s.exchange,p.pieces,r.reused) ||
+            s.pc.job!=0 || r.stamp!=s.exchange.stamp ||
+            r.name!="helios-cut-$id.mp4" || r.encoder!="h264_nvenc" || !r.cuts.is_empty() ||
+            !project_directory("exports") || !project_directory("exports/Helios") ||
+            pilot_stamp(".runtime/checked-cut-$id.mp4",0).is_none() ||
+            (std.sys.Fs.exists("exports/Helios/${r.name}") ?? true) ||
+            (try std.sys.Fs.rename(".runtime/checked-cut-$id.mp4","exports/Helios/${r.name}")) is .Err {
+            preparation_stop(mut s,"Cut review failed verification")
+            return
+        }
+        s.preparation=CutPreparation {}
+        s.exchange.output=r.name.clone()
+        s.exchange.status="Silent 1080p24 review · ${s.media.frames} frames · ${r.reused} ranges reused · ${elapsed/1000}s"
+        notify(mut s,"Cut review ready in exports/Helios")
+        return
+    }
+    if !p.running || p.ticket!=id || !preparation_same(s) || !timeline_fresh(map) ||
+        slot>=map.files.len() || prepared(p,slot) || r.name!="proxy-$id.mp4" ||
+        s.exchange.link!=p.link || (p.link!=0 && (!s.exchange.checked || !s.exchange.sent || s.exchange.refused || r.encoder!="h264_nvenc")) ||
+        !exchange_accept(r,exchange_stamp(map.files[slot],map.stamps[slot]),map.lengths[slot],id) {
+        preparation_stop(mut s,"Source or reply changed · queue stopped")
+        return
+    }
+    s.preparation.ready.push(PreparedSource {slot,name:r.name.clone(),encoder:r.encoder.clone(),cuts:r.cuts.clone(),elapsed})
+    s.preparation.ticket=0
+    s.exchange.output=r.name.clone()
+    let n=s.preparation.ready.len()
+    let total=s.preparation.map.files.len()
+    if n==total {
+        s.preparation.running=false
+        s.exchange.status="$total proxies ready · exports/Helios · ${now_ms().saturating_sub(s.preparation.since)/1000}s"
+        notify(mut s,"$total source proxies ready")
+    } else {
+        s.preparation.status="$n of $total ready · waiting for capacity"
+        s.exchange.status=s.preparation.status.clone()
+    }
+    s.dirty=true
+}
+
+// Convert only changes inside each used source interval. Keep at most the
+// two closest predictions in the requested direction. Never present a proxy
+// in place of the verified local Record picture.
+priv fn preparation_hints(s:Studio,back:bool) -> Vec<u64> {
+    let p=s.preparation
+    let c=s.shared.footage
+    let v=s.media
+    if p.ready.is_empty() || c.direct.timeline!=p.map || c.session!=p.session ||
+        c.id!=p.owner || c.rev!=p.revision || !timeline_matches(p.map,v) {return []}
+    let out:Vec<u64>=[]
+    for j in 0..p.map.indices.len() {
+        let i=if back {p.map.indices.len()-1-j} else {j}
+        let row=v.cut.clips[i]
+        for item in p.ready {
+            if item.slot!=p.map.indices[i] {continue}
+            for k in 0..item.cuts.len() {
+                let n=if back {item.cuts[item.cuts.len()-1-k]} else {item.cuts[k]}
+                if n<row.offset || n-row.offset>=row.frames {continue}
+                let at=row.at+(n-row.offset)
+                if (if back {at>=v.frame} else {at<=v.frame}) || forecast_contains(c,at) {continue}
+                out.push(at)
+                if out.len()==2 {return move out}
+            }
+        }
+    }
+    move out
+}

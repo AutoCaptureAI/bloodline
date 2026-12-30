@@ -1,0 +1,106 @@
+namespace studio
+
+// Portable, editable copy. Use the accepted Record plan and the same Mac
+// renderer as a manual seek. No source or path can be supplied by a peer.
+priv const CLARITY_EDIT:str="../fixtures/Clarity/edit.json"
+priv const CLARITY_MOVIE:str="../fixtures/Clarity/Afterburn.mp4"
+priv const CLARITY_EDIT_HASH:str="020fc518b75cb94aca9e892d60005c9b5ee093646c68098cb0039ce75b7643b9"
+priv const CLARITY_MOVIE_HASH:str="22a4ad4c890805aac64a9cf383676cd6dc9fb4683d9c730bda9c686e2e647926"
+priv const CLARITY_BYTES:u64=182945832
+
+priv fn clarity_open_source() -> Option<str> needs {std.sys.Fs} {
+    if !project_directory("../fixtures") || !project_directory("../fixtures/Clarity") {return .None}
+    let stamp=pilot_stamp(CLARITY_EDIT,3)?
+    let src=pilot_stamp(CLARITY_MOVIE,0)?
+    if src.len!=CLARITY_BYTES || src.changed==0 || stamp.changed==0 {return .None}
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(CLARITY_EDIT,8192) else {return .None}
+    if dispatch.digest(raw.view_of())!=CLARITY_EDIT_HASH || !pilot_same(stamp,CLARITY_EDIT,3) {return .None}
+    let .Ok(path)=try std.sys.Fs.resolve(CLARITY_EDIT) else {return .None}
+    .Some(move path)
+}
+
+// The ordinary footage cache requires a single direct path. Permit the
+// saved document only for this exact contiguous one-source Record clock.
+priv fn clarity_saved(v:Media) -> bool {
+    let c=v.cut
+    if !v.path.ends_with("/fixtures/Clarity/edit.json") || !c.primary.ends_with("/fixtures/Clarity/Afterburn.mp4") ||
+        c.frames!=2256 || v.frames!=2256 || c.clips.len()!=33 || c.starts.len()!=33 ||
+        c.offsets.len()!=33 || c.rate!=24 || c.scale!=1 || c.banked || c.cameras.len()!=1 ||
+        c.cameras[0]!=c.primary || c.camera_offsets.len()!=1 || c.camera_offsets[0]!=0 ||
+        c.width!=1920 || c.height!=1080 || c.pixels_w!=960 || c.pixels_h!=540 {return false}
+    let authored=scene_starts()
+    if c.starts!=authored || c.offsets!=authored {return false}
+    for i in 0..authored.len() {
+        let clip=c.clips[i]
+        let end=if i+1==authored.len() {2256u64} else {authored[i+1]}
+        if clip.at!=authored[i] || clip.offset!=authored[i] || clip.frames!=end-authored[i] ||
+            clip.layer!=0 || clip.nested || !clip.video || clip.path!=c.primary {return false}
+    }
+    true
+}
+
+priv fn clarity_attach(v:Media,source:PilotStamp) -> Option<PilotStamp> needs {std.sys.Fs} {
+    if !clarity_saved(v) || source.len!=CLARITY_BYTES || source.changed==0 {return .None}
+    let stamp=pilot_stamp(CLARITY_EDIT,3)?
+    let .Ok(movie)=try std.sys.Fs.resolve(CLARITY_MOVIE) else {return .None}
+    if movie!=v.cut.primary || clarity_open_source()?!=v.path || !pilot_same(stamp,v.path,3) ||
+        !pilot_same(source,movie,0) {return .None}
+    .Some(move stamp)
+}
+
+priv fn clarity_current(edit:Option<PilotStamp>,document:str) -> bool needs {std.sys.Fs} {
+    let .Some(stamp)=edit else {return document.is_empty()}
+    !document.is_empty() && stamp.changed!=0 && pilot_same(stamp,document,3)
+}
+
+// One descriptor and bounded reads. The queue and the worker deadline
+// interrupt the initial authentication even before the decoder starts.
+priv fn clarity_digest(fd:std.os.Fd,stamp:PilotStamp,jobs:std.sync.Channel<RangeTask>,sent:u64)
+    -> Option<str> needs {std.sys.Fs} {
+    let .Ok(before)=try std.sys.Fs.stat_fd(fd) else {return .None}
+    if before.kind!=.File || before.len!=stamp.len || before.changed.ns!=stamp.changed ||
+        before.modified.ns!=stamp.time || before.dev!=stamp.dev ||
+        before.inode!=stamp.inode || before.inode_hi!=stamp.inode_hi {return .None}
+    let hash=std.crypto.Sha256.new()
+    let at=0u64
+    while at<stamp.len {
+        if interrupted(jobs) || !forecast_in_time(sent,now_ms(),1800) {return .None}
+        let size=std.num.min(1048576u64,stamp.len-at)
+        let .Ok(chunk)=try std.sys.Fs.read_exact_at(fd,at,size) else {return .None}
+        std.crypto.Sha256.update(mut hash,chunk.view_of())
+        at+=size
+    }
+    let .Ok(after)=try std.sys.Fs.stat_fd(fd) else {return .None}
+    if after!=before || interrupted(jobs) || !forecast_in_time(sent,now_ms(),1800) {return .None}
+    .Some(std.enc.hex_32(std.crypto.Sha256.finish(mut hash)))
+}
+
+// Verify once per ring, on the existing background worker. A cancelled or
+// rejected result cannot set the verified flag. No movie bytes are retained.
+priv fn clarity_verify(q:ForecastJob,jobs:std.sync.Channel<RangeTask>,sent:u64) -> bool needs {std.sys.Fs} {
+    if q.edit.is_none() {return !q.verified && q.document.is_empty()}
+    if q.stamps.len()!=3 || q.stamps[0].changed==0 || q.stamps[0].len!=CLARITY_BYTES ||
+        q.length!=2256 || q.w!=960 || q.h!=540 || !clarity_current(q.edit,q.document) {return false}
+    if q.verified {return true}
+    let .Some(doc)=clarity_open_source() else {return false}
+    let .Ok(path)=try std.sys.Fs.resolve(CLARITY_MOVIE) else {return false}
+    if q.document!=doc || path!=q.path || interrupted(jobs) || !forecast_current(q) {return false}
+    let .Ok(fd)=try std.sys.Fs.open(CLARITY_MOVIE,.ReadNonBlockNoFollow) else {return false}
+    defer std.sys.Fs.close_quiet(move fd)
+    clarity_digest(fd,q.stamps[0],jobs,sent)==.Some(CLARITY_MOVIE_HASH) && forecast_current(q)
+}
+
+// Reserve the rest of the four-picture budget for small steps at the cursor.
+// These are tentative requests. The worker authenticates the movie before
+// consuming the list, and the UI checks all four file identities again.
+priv fn clarity_hints(cache:FootageCache,origin:u64,back:bool) -> Vec<u64> {
+    let out:Vec<u64>=[]
+    if cache.edit.is_none() || origin>=2256 {return []}
+    let allowed=scene_starts()
+    for at in scene_order(origin,back,6) {
+        if at==origin || !allowed.contains(at) || out.contains(at) || forecast_contains(cache,at) {continue}
+        out.push(at)
+        if out.len()==2 {break}
+    }
+    move out
+}

@@ -1,0 +1,170 @@
+namespace studio
+
+test "Premiere opens at frame zero by default without replacing last work or recovery" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let film=initial()
+        film.name="Bloodline Premiere"
+        assert save_project(film)
+        let fresh=Studio {project:initial()}
+        startup_project(mut fresh)
+        assert fresh.project.name==film.name && fresh.frame==0 && fresh.panel=="shots"
+        assert !fresh.resume_last && read_local(".runtime/current").is_empty()
+        assert open_project(mut fresh,Project {name:"Blank"})
+        assert fresh.project.shots.is_empty() && fresh.panel=="director"
+        std.sys.write_text(".runtime/recovery.blood","working copy")?
+        let s=Studio {project:initial()}
+        startup_project(mut s)
+        assert s.project.name==film.name && s.frame==0 && !s.resume_last
+        assert read_local(".runtime/current")=="Blank" && read_local(".runtime/recovery.blood")=="working copy"
+        toggle_resume_last(mut s)
+        assert s.resume_last && s.project.name==film.name && s.saved
+        let resume=Studio {project:initial()}
+        startup_project(mut resume)
+        assert resume.resume_last && resume.project.name=="Blank" && resume.frame==0 && resume.panel=="director"
+        toggle_resume_last(mut resume)
+        let again=Studio {project:initial()}
+        startup_project(mut again)
+        assert again.project.name==film.name && !again.resume_last
+    }
+}
+
+test "saved Media launch is independent of Studio history and Media recovery" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let film=initial()
+        film.name="Bloodline Premiere"
+        assert save_project(film)
+        assert save_project(Project {name:"Work"})
+        std.sys.write_text(".runtime/current","Work")?
+        std.sys.write_text(".runtime/media-last.json","earlier edit")?
+        let cut="/Volumes/Cuts/Afterburn - Clarity.json"
+        std.sys.write_text(STARTUP_MEDIA,cut)?
+        let first=Studio {project:initial()}
+        startup_project(mut first)
+        assert !first.start_media && first.startup_cut==cut
+        select_startup(mut first,2)
+        let next=Studio {project:initial()}
+        startup_project(mut next)
+        assert next.start_media && !next.resume_last && next.project.name==film.name
+        next.show_media=true
+        next.media.opening_startup=true
+        media_error(mut next,"Missing source")
+        assert !next.show_media && !next.media.opening_startup && next.project.name==film.name
+        select_startup(mut next,1)
+        startup_project(mut next)
+        assert next.resume_last && !next.start_media && next.project.name=="Work"
+        select_startup(mut next,0)
+        startup_project(mut next)
+        assert !next.start_media && !next.resume_last && next.project.name==film.name
+        assert read_local(".runtime/current")=="Work" && read_local(".runtime/media-last.json")=="earlier edit"
+        assert read_local(STARTUP_MEDIA)==cut
+        for path in ["relative.json","/a/../broken.json","/a/movie.mp4","/a/source.blood"] {
+            std.sys.write_text(STARTUP_MEDIA,path)?
+            assert startup_media_path().is_empty()
+        }
+    }
+}
+
+test "startup skips missing or invalid cuts without overwriting the files" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.make_dir_all("projects/Bloodline Premiere")?
+        let bad="projects/Bloodline Premiere/project.blood"
+        std.sys.write_text(bad,"unreadable cut")?
+        assert save_project(Project {name:"Last edit"})
+        std.sys.write_text(".runtime/current","Last edit")?
+        let s=Studio {project:initial()}
+        startup_project(mut s)
+        assert s.project.name=="Last edit" && read_local(bad)=="unreadable cut"
+        let launch=initial()
+        launch.name="Bloodline Launch"
+        assert save_project(launch)
+        std.sys.write_text(".runtime/current","Missing")?
+        let fallback=Studio {project:initial()}
+        startup_project(mut fallback)
+        assert fallback.project.name==launch.name && read_local(bad)=="unreadable cut"
+    }
+}
+
+test "switching from a cached cut to an empty project clears the timeline and all published frames" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:initial(),frame:220,scale:4,pan:200,checked:1,verdict:"CLEAN",
+            shown_rev:1,shown_frame:220,preview_id:380,peaks:[0.72],cached_frames:108,show_media:true,library:true,
+            wide:true,picker:true,auto_play:true,queued_export:true,render_path:"exports/test.png"}
+        s.still=next_task(mut s,"still")
+        s.check_job=next_task(mut s,"verify")
+        s.wave_job=next_task(mut s,"wave")
+        let before=std.json.encode(s.project)
+        assert persist(mut s)
+        assert open_project(mut s,Project {name:"Untitled 2"})
+        assert s.project.shots.is_empty() && s.frame==0 && s.pan==0 && s.scale==1 && s.saved
+        assert s.verdict=="Empty" && !s.need_frame && !s.need_check && !s.queued_export && s.checked==0
+        assert s.shown_rev==0 && s.cached_frames==0 && s.peaks.is_empty() && s.preview_id==0 && !s.auto_play
+        assert s.still.id==0 && s.check_job.id==0 && s.wave_job.id==0 && s.render_path==""
+        assert !s.show_media && !s.library && !s.picker && !s.wide && s.panel=="director"
+        let .Some(saved)=load_project(read_local(".runtime/current")) else {assert false;return}
+        assert saved.shots.is_empty()
+        let .Some(first)=load_project("Into the Quiet") else {assert false;return}
+        assert std.json.encode(first)==before
+        let n=s.serial
+        s.worker=true
+        for kind in ["render","verify","preview","wave","still","strip","save"] {
+            assert submit(mut s,kind,1280).id==0
+            batch_job(mut s,kind)
+            assert s.batch.id==0 && s.serial==n
+        }
+    }
+}
+
+test "editing shortcuts on an empty sequence are safe and adding a first shot is reversible" {
+    let s=Studio {project:initial()}
+    switch_project(mut s,Project {name:"Blank"})
+    seek(mut s,std.u64.MAX)
+    zoom_time(mut s,true)
+    let m=Mouse {time_rail:rr(0.0,0.0,1024.0,100.0)}
+    begin_gesture(mut s,mut m,"edge-in",0)
+    assert m.drag.is_empty() && s.frame==0 && view_range(s)==0
+    for action in ["delete","duplicate","split","key","trim_in","trim_out","scene","mute","hide","palette","actor","reset"] {
+        shot_action(mut s,action,0)
+        assert s.undo.is_empty() && s.project.shots.is_empty() && !s.need_check
+    }
+    shot_action(mut s,"add",0)
+    assert s.need_check && s.need_frame && s.project.shots.len()==1 && s.frame==0
+    let before=std.json.encode(s.project)
+    history(mut s,false)
+    assert s.project.shots.is_empty() && s.verdict=="Empty" && !s.need_frame
+    history(mut s,true)
+    assert std.json.encode(s.project)==before && s.need_check
+    shot_action(mut s,"delete",0)
+    assert s.project.shots.is_empty() && s.frame==0 && s.verdict=="Empty"
+    history(mut s,false)
+    assert std.json.encode(s.project)==before
+}
+
+test "each visible first direction inserts a single shot on the expected scene" {
+    let choices=["stage","relic","summit","orbit"]
+    for i in 0..4u64 {
+        let s=Studio {project:Project {name:"Test"},frame:0}
+        let hint=direction_hint(s,i)
+        let (pos,_)=direct_at(mut s.project,0,hint)
+        assert pos==0 && s.project.shots.len()==1 && s.project.shots[0].scene==choices[i]
+    }
+}
+
+test "source builds can switch between the starter cut and the last saved edit" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        assert save_project(initial())
+        assert save_project(Project {name:"My cut"})
+        std.sys.write_text(".runtime/current","My cut")?
+        let s=Studio {project:initial()}
+        startup_project(mut s)
+        assert s.project.name=="Into the Quiet"
+        toggle_resume_last(mut s)
+        let next=Studio {project:initial()}
+        startup_project(mut next)
+        assert next.project.name=="My cut"
+    }
+}

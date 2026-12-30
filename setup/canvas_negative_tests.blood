@@ -1,0 +1,17 @@
+namespace setup
+
+test "Windows negative retains the film guard and rejects stale or duplicate patch anchors" {
+    let stub="#include \"../linux/negative.h\"\nNegative film;\nbool ok = frame.ready && frame.w == w && frame.h == h\nuint64_t bloodshot_canvas_negative(\nlinear negative capture is unavailable on the Windows canvas\nuint32_t bloodshot_viewer_mouse("
+    let source="uint64_t bloodshot_canvas_negative(\n!frame.finished || !frame.film.active || frame.w != w || frame.h != h\nbs_save_negative(path, n, w, h, frame.film.sum.px\nextern uint64_t bloodshot_cinema_post_slice("
+    let host=stub.clone()
+    windows_negative_writer(mut host,source)?
+    assert host.contains("../mac/negative_exr.h")
+    assert host.contains("!frame.drawn || !frame.ready || !frame.film.active || frame.w != w || frame.h != h")
+    assert host.contains("frame.film.sum.px") && !host.contains("frame.finished")
+    assert host.ends_with("uint32_t bloodshot_viewer_mouse(")
+    assert (try windows_negative_writer(mut host,source)).is_err()
+    let changed=stub.clone()
+    assert (try windows_negative_writer(mut changed,source.replace("sum.px","sample.px"))).is_err()
+    let duplicate="$stub\n$stub"
+    assert (try windows_negative_writer(mut duplicate,source)).is_err()
+}

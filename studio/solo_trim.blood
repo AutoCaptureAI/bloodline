@@ -1,0 +1,134 @@
+namespace studio
+
+// The platform event carries Option or Alt in bit 2. Only these six
+// buttons change behavior. A proposal records the exception until Apply.
+priv fn solo_action(action:str,mods:u32) -> str {
+    if (mods & 4)==0 {return action.clone()}
+    match action {
+        "media-precision-slip"=>"media-precision-solo-slip"
+        "media-precision-roll"=>"media-precision-solo-roll"
+        "media-precision-slide"=>"media-precision-solo-slide"
+        "media-precision-show"=>"media-precision-solo-show-slip"
+        "media-precision-show-roll"=>"media-precision-solo-show-roll"
+        "media-precision-show-slide"=>"media-precision-solo-show-slide"
+        _=>action.clone()
+    }
+}
+
+priv fn solo_op(op:str) -> bool {
+    op=="solo-slip" || op=="solo-roll" || op=="solo-slide"
+}
+
+// Reuse the existing trim/preview primitives. The exception affects only
+// this worker request. The persistent audio link stays in the snapshot.
+priv fn solo_base(p:CutProposal) -> CutProposal {
+    if !solo_op(p.op) {return p.clone()}
+    CutProposal {op:p.op[5..].clone(),frame:p.frame,layer:p.layer,value:p.value}
+}
+
+priv fn solo_span(v:Media,p:CutProposal) -> SlipPreview {
+    if v.id==0 || !solo_op(p.op) || p.frame!=v.frame || p.layer!=0 || v.layer!=0 || !cut_contract(p) {
+        return SlipPreview {error:"Choose a single picture trim on the base track"}
+    }
+    if v.sync_layer==0 || !v.layers.contains(v.sync_layer) || v.sync_layer>1_000_000_000 {
+        return SlipPreview {error:"Choose an Audio link first or trim normally with the link off"}
+    }
+    if !v.slip_ids.is_empty() && (p.op=="solo-slip" || p.op=="solo-slide") {
+        return SlipPreview {error:"Clear the group to adjust one picture"}
+    }
+    if v.links_stale || media_has_links(v.cut) {return SlipPreview {error:"Choose a direct cut for a picture-only trim"}}
+    let partner=false
+    for c in v.cut.clips {
+        if c.layer!=v.sync_layer {continue}
+        if c.video || !c.audio {return SlipPreview {error:"Choose an audio-only link"}}
+        partner=true
+    }
+    if !partner {return SlipPreview {error:"Choose an available audio layer"}}
+    let .Some(i)=cut_target(v,p) else {return SlipPreview {error:"Select a picture at the playhead"}}
+    let base=solo_base(p)
+    // Include the entire cut for source-handle and neighbor checks, never
+    // clone the monitor textures or preview buffers for this calculation.
+    let picture=Media {id:v.id,frames:v.frames,frame:v.frame,
+        cut:MediaCut {revision:v.cut.revision,frames:v.cut.frames,rate:v.cut.rate,scale:v.cut.scale,clips:v.cut.clips.clone()}}
+    let span=if base.op=="slip" {slip_preview(picture,base)} else {boundary_preview(picture,base)}
+    if span.error!="" {return move span}
+    let start=if base.op=="slide" {i-1} else {i}
+    let end=if base.op=="slip" {i} else {i+1}
+    for ix in start..end+1 {
+        let c=v.cut.clips[ix]
+        if c.nested {return SlipPreview {error:"Choose direct picture clips for this trim"}}
+        if c.audio {return SlipPreview {error:"Split embedded sound on the affected picture clips first"}}
+    }
+    move span
+}
+
+priv fn solo_warning(v:Media,p:CutProposal) -> str {
+    solo_span(v,p).error
+}
+
+priv fn solo_description(v:Media,p:CutProposal) -> str {
+    let span=solo_span(v,p)
+    if span.error!="" {return span.error}
+    let .Some(i)=cut_target(v,p) else {return "Choose a base picture"}
+    let c=v.cut.clips[i]
+    let what=match p.op {
+        "solo-slip"=>"Slip to source f${span.in_frame}–${span.out_frame}"
+        "solo-roll"=>"Roll cut to f${(c.at+c.frames).to_i64()+p.value}"
+        _=>"Slide start to f${c.at.to_i64()+p.value}"
+    }
+    "Picture only · $what · Keep L${v.sync_layer} sound in place"
+}
+
+priv fn solo_note(v:Media,p:CutProposal) -> str {
+    let delta=if p.value>0 {"+${p.value}"} else {"${p.value}"}
+    "Change picture by ${delta}f. Audio link L${v.sync_layer} stays enabled. Check sync before the next linked trim."
+}
+
+priv fn solo_local(text:str,v:Media) -> Option<CutProposal> {
+    if !text.ends_with(" picture only") {return .None}
+    let body=text[0..text.len()-" picture only".len()].trim()
+    for name in ["slip","roll","slide"] {
+        if !body.starts_with("$name ") {continue}
+        let value=cut_local_nudge(body[name.len()+1..])?
+        let p=CutProposal {op:"solo-$name",frame:v.frame,layer:v.layer,value}
+        p.message=solo_note(v,p)
+        return .Some(move p)
+    }
+    .None
+}
+
+priv fn solo_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    // cut_apply has already run cut_warning on this exact proposal.
+    if !solo_op(p.op) || p.layer!=0 {return "Select a base picture trim"}
+    let .Some(i)=cut_target(s.media,p) else {return "Choose a base picture"}
+    let job=MediaJob {op:solo_base(p).op,seq:s.media.seq+1,frame:p.frame,layer:0,delta:p.value,value:0,
+        revision:s.media.cut.revision,clip_id:s.media.cut.clips[i].id.clone(),rate:s.media.cut.rate,scale:s.media.cut.scale}
+    s.media.playing=false
+    s.dirty=true
+    if s.media.busy {s.media.queued=.Some(move job)} else {media_send(mut s,job)}
+    if !s.media.busy && s.media.queued.is_none() {return "The media worker could not accept the trim"}
+    ""
+}
+
+priv fn solo_gesture(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs} {
+    if arg>1 || !s.show_media || !s.media.precision || !action.starts_with("media-precision-solo-") {return}
+    if s.media.director.pending || s.media.director.review || s.media_job.submitting {
+        notify(mut s,"Finish the current review before trimming picture")
+        return
+    }
+    let preview=action.starts_with("media-precision-solo-show-")
+    let name=if preview {action["media-precision-solo-show-".len()..].clone()} else {action["media-precision-solo-".len()..].clone()}
+    let op="solo-$name"
+    if !solo_op(op) {return}
+    if preview {
+        for c in s.media.cut.clips {
+            if c.layer>0 && c.video {notify(mut s,"Trim preview needs a single picture track");return}
+        }
+        review_slip(mut s,arg,op)
+        return
+    }
+    let n=s.media.step.to_i64()
+    let p=CutProposal {op:move op,frame:s.media.frame,layer:s.media.layer,value:if arg==0 { -n} else {n}}
+    let issue=cut_apply(mut s,p)
+    notify(mut s,if issue=="" {"Picture only · Audio link stays on"} else {issue.clone()})
+}

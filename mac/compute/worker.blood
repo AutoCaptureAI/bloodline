@@ -1,0 +1,182 @@
+namespace helios
+
+priv fn film_binary(j:Job) -> str needs {std.sys.Fs} fails {std.sys.IoError,Error} {
+    if j.lane()!=0 || !j.valid() {fail problem("Unregistered film")}
+    let ext=if std.os.target() is .Windows {".exe"} else {""}
+    let file=path("target","${j.source}$ext")
+    if std.sys.Fs.stat(file)?.kind!=.File {fail problem("Need verified worker-local film at $file")}
+    std.sys.Fs.resolve(file)?
+}
+priv fn backend(log:str,windows:bool) -> str fails {Error} {
+    if log.contains("trace: CPU") || log.contains("trace: failed") {fail problem("GPU trace rejected")}
+    if windows {
+        let nvidia=for line in log.lines() {
+            if line.starts_with("compute: ") && line.contains("NVIDIA") {break true}
+        } else {false}
+        if nvidia && log.contains("trace: wgpu ") {return "NVIDIA-wgpu"}
+    } else if log.contains("trace: pso ") && log.contains("trace_ms=") {return "MetalRT"}
+    fail problem("Missing hardware trace evidence")
+}
+priv fn trace(j:Job,out:str,exe:str,t:Tools) -> str
+    needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let ticks:Vec<str>=[]
+    for n in j.first..j.first+j.count {ticks.push("f$n")}
+    let _=run(exe,["--lint"],t)?
+    let report=run(exe,["--stills",out.clone(),"--at",std.text.join(ticks,","),
+        "--size","1920x1080","--scale","2","--no-audio"],t)?
+    let label=backend(report.stderr,std.os.target() is .Windows)?
+    for name in j.outputs() {
+        let file=path(out,name)
+        let p=run(t.probe,["-v","error","-count_frames","-select_streams","v:0","-show_entries",
+            "stream=width,height,nb_read_frames,codec_name","-of","default=nw=1",file.clone()],t)?
+        if !p.stderr.trim().is_empty() || field(p.stdout,"width")?!="1920" || field(p.stdout,"height")?!="1080" ||
+            field(p.stdout,"nb_read_frames")?!="1" || field(p.stdout,"codec_name")?!="png" {fail problem("Bad render $name")}
+    }
+    move label
+}
+
+priv struct Source {key:str, local:str, movie:Movie}
+priv fn prepare(q:Queue,cache:str,key:str,t:Tools) -> Source
+    needs {std.sys.Clock,std.sys.Stdio,std.sys.Process,std.sys.Fs} fails {Error,std.sys.IoError} {
+    let file=path(cache,"$key.mp4")
+    let bytes=transfer(path(q.inputs,"$key.mp4"),file,key)?
+    let movie=inspect(file,t,false)?
+    std.sys.Stdio.eprintln("source $key  fetched_bytes=$bytes")
+    Source {key:key.clone(),local:file.clone(),movie:move movie}
+}
+
+priv fn execute(q:Queue,cache:str,sources:Vec<Source>,j:Job,t:Tools,start:u64)
+    needs {std.sys.Clock,std.sys.Stdio,std.sys.Process,std.sys.Fs} fails {Error,std.sys.IoError} {
+    let id=j.id()
+    let begin=clock_ms()
+    let scratch=path(cache,"run-$id-${std.sys.Clock.now()}")
+    std.sys.Fs.create_dir(scratch)?
+    std.sys.Stdio.eprintln("+${begin-start} ms  start ${j.kind} $id")
+    let tool=t.ffhash.clone()
+    let label=if j.lane()==0 {
+        let exe=film_binary(j)?
+        tool=identify(exe)?
+        if j.kind=="film" {render_film(j,scratch,exe,t)?} else {trace(j,scratch,exe,t)?}
+    } else {
+        let index=for i in 0..sources.len() {
+            if sources[i].key==j.source {break i}
+        } else {fail problem("Missing staged source")}
+        process_video(j,sources[index].local,scratch,sources[index].movie,t)?
+    }
+    // Publish a complete directory in one rename, never expose partial files as finished.
+    let files=j.outputs()
+    let temp=path(q.results,".working-$id-${std.sys.Clock.now()}")
+    std.sys.Fs.create_dir(temp)?
+    let hashes:Vec<str>=[]
+    let bytes=0u64
+    for file in files {
+        let local=path(scratch,file)
+        let hash=identify(local)?
+        bytes+=transfer(local,path(temp,file),hash)?
+        hashes.push(move hash)
+    }
+    let duration=clock_ms()-begin
+    let receipt=Receipt {job:id.clone(),backend:label.clone(),tool_sha256:move tool,
+        hashes:move hashes,elapsed_ms:duration,bytes}
+    std.sys.Fs.write_atomic(path(temp,"receipt.json"),std.json.encode(receipt))?
+    std.sys.Fs.rename(temp,path(q.results,id))?
+    for file in files {std.sys.Fs.remove(path(scratch,file))?}
+    std.sys.Fs.remove(scratch)?
+    std.sys.Stdio.eprintln("+${clock_ms()-start} ms  done ${j.kind} $label  ${duration} ms  $bytes bytes")
+}
+
+priv fn lane(q:Queue,cache:str,sources:Vec<Source>,jobs:Vec<Job>,t:Tools,start:u64,slot:u64) -> u64
+    needs {std.sys.Clock,std.sys.Stdio,std.sys.Process,std.sys.Fs} {
+    let failed=0u64
+    for job in jobs {
+        if job.lane()!=slot {continue}
+        try {execute(q,cache,sources,job,t,start)?} catch {
+            Error {message}=>{failed+=1;std.sys.Stdio.eprintln("${job.kind} failed · $message")}
+            std.sys.IoError {path:p,kind:k,..}=>{failed+=1;std.sys.Stdio.eprintln("${job.kind} failed · $p $k")}
+        }
+    }
+    failed
+}
+priv fn sample_gpu(t:Tools) needs {std.sys.Process,std.sys.Stdio} {
+    if t.smi.is_empty() {return}
+    let cmd=std.sys.command(t.smi)
+    cmd.args=["--query-gpu=index,name,utilization.gpu,utilization.encoder,utilization.decoder,memory.used,memory.total,temperature.gpu,power.draw","--format=csv,noheader,nounits"]
+    cmd.timeout_ns=2000000000
+    let report:Option<std.sys.Output>=try std.sys.Process.run(cmd)
+    if report is .Some(result) {
+        std.sys.Stdio.eprintln("GPU · ${result.stdout.trim()}")
+    } else {std.sys.Stdio.eprintln("GPU counters unavailable")}
+}
+
+priv fn work(q:Queue,cache:str,t:Tools,serial:bool) -> u64
+    needs {std.sys.Clock,std.sys.Stdio,std.sys.Process,std.sys.Fs,std.tasks.Tasks} fails {Error,std.sys.IoError} {
+    let start=clock_ms()
+    let jobs:Vec<Job>=[]
+    let seen:Set<str>=Set.new()
+    let sources:Vec<Source>=[]
+    let skipped=0u64
+    for j in requests(q)? {
+        if std.sys.Fs.exists(path(q.results,j.id()))? {
+            let _=check_result(q,j,false)?
+            skipped+=1
+            continue
+        }
+        if j.lane()!=0 && seen.insert(j.source.clone()) {
+            sources.push(prepare(q,cache,j.source,t)?)
+        }
+        jobs.push(j.clone())
+    }
+    if jobs.is_empty() {return 0}
+    let failed=0u64
+    let ready=clock_ms()
+    if serial || std.tasks.Tasks.width()<2 {
+        for slot in 0..3u64 {failed+=lane(q,cache,sources,jobs,t,start,slot)}
+    } else {
+        let done=std.sync.WaitFlag.new()
+        scope {
+            let stats=fork {
+                while !done.is_set() {
+                    if t.smi.is_empty() {break}
+                    sample_gpu(t)
+                    for _ in 0..10u64 {
+                        if done.is_set() {break}
+                        std.sys.Clock.sleep(std.time.millis(100))
+                    }
+                }
+            }
+            let render=fork {lane(q,cache,sources,jobs,t,start,0)}
+            let cpu=fork {lane(q,cache,sources,jobs,t,start,1)}
+            failed=lane(q,cache,sources,jobs,t,start,2)
+            failed+=cpu.join_ok()
+            failed+=render.join_ok()
+            done.notify_all()
+            stats.join_ok()
+        }
+        std.sync.WaitFlag.close(move done)
+    }
+    std.sys.Stdio.eprintln("jobs=${jobs.len()} failed=$failed reused=$skipped stage_ms=${ready-start} wall_ms=${clock_ms()-start}")
+    if failed!=0 {fail problem("One or more jobs failed. Successful results were retained.")}
+    jobs.len()
+}
+
+// Use the worker-local film's native canvas, verification, shutter and
+// soundtrack. Only the worker chooses its executable and output directory.
+priv fn render_film(j:Job,out:str,exe:str,t:Tools) -> str
+    needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,Error} {
+    let movie=path(out,"film.mp4")
+    let _=run(exe,["--lint"],t)?
+    let report=run(exe,["--render",movie.clone(),"--from","f${j.first}","--to","f${j.first+j.count}"],t,7200)?
+    let label=backend(report.stderr,std.os.target() is .Windows)?
+    let m=inspect(movie,t,true)?
+    if m.frames!=j.count || m.rate!="60/1" || m.width!=1920 || m.height!=1080 {
+        fail problem("Film frame count, rate or dimensions changed")
+    }
+    let p=run(t.probe,["-v","error","-select_streams","a","-show_entries","stream=codec_name",
+        "-of","default=nw=1",movie.clone()],t)?
+    let expected=if j.source=="syzygy" {"codec_name=aac"} else {""}
+    if !p.stderr.trim().is_empty() || p.stdout.trim()!=expected {fail problem("Film soundtrack mismatch")}
+    let decode=run(t.ffmpeg,["-nostdin","-v","error","-xerror","-i",movie.clone(),
+        "-map","0","-f","null","-"],t)?
+    if !decode.stderr.trim().is_empty() {fail problem("Film did not decode cleanly")}
+    move label
+}

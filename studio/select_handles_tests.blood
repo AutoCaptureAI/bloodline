@@ -1,0 +1,160 @@
+namespace studio
+
+priv fn handle_state() -> Studio {
+    let s=Studio {project:initial(),headless:true,show_media:true,media:selects_fixture()}
+    s.media.cut.clips[1].source_frames=211
+    s.media.cut.source_ids=["one","two","bed"]
+    let _=selects_mark(mut s.media,true)
+    s.media.frame=126
+    let _=selects_mark(mut s.media,false)
+    s.media.selects.name="Camera B"
+    move s
+}
+
+test "manual and Offline expansion expose both source ends and restore exact rational marks" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=handle_state()
+        let local=s.clone()
+        local.media.selects.open=false
+        let original=std.json.encode(s.media.cut)
+        let .Some(row)=selects_current(s.media) else {assert false;return}
+        assert row.first==81 && row.frames==16 && row.rate==30000 && row.scale==1001
+        let key=mark_key(s.media)
+        let target=smart_token(s.media)
+        for expand in [true,false] {
+            selects_action(mut s,mut sh,"media-select-handles",0)
+            local_selection(mut local,if expand {"Expand select"} else {"Restore select"})
+            assert !local.media.director.review && !local.media.director.error
+            assert handles_full(s.media)==expand && handles_full(local.media)==expand
+            assert (key!=mark_key(s.media))==expand && (target!=smart_token(s.media))==expand
+            let .Some(a)=selects_current(s.media) else {assert false;return}
+            let .Some(b)=selects_current(local.media) else {assert false;return}
+            assert std.json.encode(a)==std.json.encode(b)
+            if expand {
+                assert a.first==0 && a.frames==211 && a.path==row.path && a.name==row.name
+                assert a.rate==30000 && a.scale==1001 && local.media.director.answer.contains("f0–210")
+                for prompt in ["Mark In","Mark Out","Go to In","Go to Out","Expand select"] {
+                    local_selection(mut local,prompt)
+                    assert local.media.director.error && handles_full(local.media)
+                }
+                let _=selects_mark(mut s.media,false)
+                assert handles_full(s.media)
+            } else {
+                assert std.json.encode(a)==std.json.encode(row)
+                assert s.media.selects.marks.start==.Some(111) && s.media.selects.marks.end==.Some(126)
+            }
+            assert std.json.encode(s.media.cut)==original && std.json.encode(local.media.cut)==original
+            assert s.media.frame==126 && local.media.frame==126 && s.media.seq==8 && local.media.seq==8
+            assert !s.media.busy && s.media.queued.is_none() && !local.media.busy && local.media.queued.is_none()
+            assert !std.sys.Fs.exists(".runtime/media-proof-selects.json")? && !std.sys.Fs.exists("selects/bin.json")?
+        }
+    }
+}
+
+test "located saved ranges expand in memory and explicit save appends a separate full-source select" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=handle_state()
+        let _=selects_save(mut s.media,true)
+        let file=".runtime/media-proof-selects.json"
+        let saved=std.sys.Fs.read_text(file)?
+        let row=s.media.selects.bin.ranges[0].clone()
+        selects_action(mut s,mut sh,"media-select-pick",0)
+        selects_action(mut s,mut sh,"media-select-handles",0)
+        assert handles_full(s.media) && std.sys.Fs.read_text(file)?==saved
+        selects_action(mut s,mut sh,"media-select-handles",0)
+        assert !handles_full(s.media) && std.sys.Fs.read_text(file)?==saved
+        s.media.selects.open=false
+        local_selection(mut s,"Locate select 1")
+        local_selection(mut s,"Expand select")
+        assert handles_full(s.media) && std.sys.Fs.read_text(file)?==saved
+        local_selection(mut s,"Save select")
+        assert s.media.director.review && s.media.director.description.contains("f0–210")
+        let _=change_handles(mut s.media,false)
+        direction_commit(mut s)
+        assert s.media.director.error && std.sys.Fs.read_text(file)?==saved
+        local_selection(mut s,"Expand select")
+        local_selection(mut s,"Save select")
+        direction_commit(mut s)
+        assert !s.media.director.error && !selects_active(s.media)
+        let .Some(bin)=selects_read(true) else {assert false;return}
+        assert bin.ranges.len()==2 && bin.ranges[0].frames==211 && bin.ranges[0].first==0
+        assert std.json.encode(bin.ranges[1])==std.json.encode(row)
+        for bad in [SelectRange {path:row.path.lower(),..row.clone()},SelectRange {scale:1000,..row.clone()}] {
+            let _=selects_seek(mut s.media,bad)
+            assert !selects_active(s.media) && handles_warning(s.media,true)!=""
+        }
+        let _=selects_seek(mut s.media,SelectRange {rate:60000,scale:2002,..row.clone()})
+        assert handles_warning(s.media,true)==""
+    }
+}
+
+test "source expansion rejects missing timebase, unsafe paths and any stale restore anchor" {
+    let base=handle_state()
+    for fault in 0..14u64 {
+        let s=base.clone()
+        let _=change_handles(mut s.media,true)
+        assert handles_full(s.media)
+        match fault {
+            0=>{s.media.id+=1}
+            1=>{s.media.cut.revision+=1}
+            2=>{s.media.cut.clips[1].id="other"}
+            3=>{s.media.cut.clips[1].path="/Volumes/Media/Rushes/camera b.mov"}
+            4=>{s.media.cut.clips[1].source_frames+=1}
+            5=>{s.media.cut.clips[1].offset+=1}
+            6=>{s.media.cut.clips[1].at+=1}
+            7=>{s.media.cut.source_ids[1]="new-key"}
+            8=>{s.media.cut.rate=24;s.media.cut.scale=1}
+            9=>{s.media.selects.marks.end=.Some(127)}
+            10=>{s.media.cut.clips[1].nested=true}
+            11=>{s.media.cut.clips[1].frames=30}
+            12=>{s.media.cut.clips[1].layer=5}
+            _=>{s.media.links_stale=true}
+        }
+        assert handles_warning(s.media,false)!="" && selects_current(s.media).is_none()
+    }
+    for fault in 0..9u64 {
+        let s=base.clone()
+        match fault {
+            0=>{s.media.cut.clips[1].source_frames=0}
+            1=>{s.media.cut.clips[1].source_frames=149}
+            2=>{s.media.cut.clips[1].source_frames=1_000_000_001}
+            3=>{s.media.cut.clips[1].path="/Volumes/Media/../B.mov"}
+            4=>{s.media.cut.clips[1].id=""}
+            5=>{s.media.cut.scale=0}
+            6=>{s.media.cut.rate=1_000_000_001}
+            7=>{s.media.selects.marks.end=.None}
+            _=>{s.media.cut.clips[1].video=false}
+        }
+        assert handles_warning(s.media,true)!=""
+        let _=change_handles(mut s.media,true)
+        assert !handles_full(s.media)
+    }
+}
+
+test "source expansion blocks all four timeline insert modes and clear discards the restore target" {
+    provide {std.sys.MemFs} {
+        let s=smart_session()
+        s.media.sync_layer=0
+        let _=change_handles(mut s.media,true)
+        assert handles_full(s.media)
+        for op in ["smart-insert","mark-insert","mark-overwrite","mark-above"] {
+            let p=CutProposal {op:op.clone(),frame:s.media.frame}
+            assert cut_apply(mut s,p).contains("Restore") && s.media.queued.is_none()
+        }
+        local_selection(mut s,"Clear marks")
+        assert !selects_active(s.media)
+        local_selection(mut s,"Restore select")
+        assert s.media.director.error && !selects_active(s.media)
+        s.remote=true
+        s.media.selects.marks=SelectMarks {session:7,revision:5,clip:1,start:.Some(15),end:.Some(15)}
+        local_selection(mut s,"Expand select")
+        assert s.media.director.error && !handles_full(s.media)
+        s.remote=false
+        local_selection(mut s,"Expand select")
+        local_selection(mut s,"Restore select")
+        let .Some(row)=selects_current(s.media) else {assert false;return}
+        assert row.frames==1 && row.first==17
+    }
+}

@@ -1,0 +1,154 @@
+namespace studio
+
+/// Every row is a UTF-8 byte range on grapheme boundaries. Source text is
+/// never truncated to match a viewport, including URLs and Unicode input.
+@derive(Copy)
+pub struct DirectorRow { first:u64, end:u64 }
+pub struct DirectorBlock { text:str="", rows:Vec<DirectorRow>=[] }
+pub struct DirectorView {
+    width:f32=0.0
+    blocks:Vec<DirectorBlock>=[]
+    draft:DirectorBlock=DirectorBlock {}
+    box:ui.Rect=ui.Rect.zero()
+    first:u64=0
+    max_first:u64=0
+    limit:u64=0
+}
+
+priv fn director_width(sh:ui.Window,text:str) -> f32 needs {ui.WindowHost} {
+    sh.measure_text(text,13.0,0,"")
+}
+
+priv fn director_wrap(sh:ui.Window,text:str,width:f32) -> Vec<DirectorRow> needs {ui.WindowHost} {
+    let rows:Vec<DirectorRow>=[]
+    let a:u64=0
+    let points:Vec<u64>=[]
+    while a<text.len() {
+        points.clear()
+        let b=a
+        while b<text.len() && text.byte(b)!='\n' && points.len()<140 {
+            b=std.text.next_grapheme(text,b)
+            points.push(b)
+        }
+        if !points.is_empty() && director_width(sh,text[a..b])>width {
+            let lo:u64=0
+            let hi=points.len()-1
+            while lo+1<hi {
+                let mid=(lo+hi)/2
+                if director_width(sh,text[a..points[mid]])<=width {lo=mid}
+                else {hi=mid}
+            }
+            b=points[lo]
+            for k in 0..lo+1 {
+                let p=points[lo-k]
+                if text.byte(p-1)==' ' {b=p;break}
+            }
+        }
+        rows.push(DirectorRow {first:a,end:b})
+        a=if b<text.len() && text.byte(b)=='\n' {b+1} else {b}
+    }
+    if text.is_empty() || text.ends_with("\n") {rows.push(DirectorRow {first:text.len(),end:text.len()})}
+    rows
+}
+
+priv fn director_row(rows:[DirectorRow],at:u64) -> u64 {
+    for k in 1..rows.len() {if rows[k].first>at {return k-1}}
+    rows.len().saturating_sub(1)
+}
+
+priv fn director_column(sh:ui.Window,text:str,row:DirectorRow,x:f32) -> u64 needs {ui.WindowHost} {
+    let prev:f32=0.0
+    let i=row.first
+    while i<row.end {
+        let j=std.text.next_grapheme(text,i)
+        let w=director_width(sh,text[row.first..j])
+        if x<=0.5*(prev+w) {return i}
+        i=j
+        prev=w
+    }
+    // A soft break shares its byte offset with the next row's start. A click
+    // in the right margin belongs to the last caret on this row.
+    if row.end<text.len() && text.byte(row.end)!='\n' && row.end>row.first {
+        std.text.prev_grapheme(text,row.end)
+    } else {row.end}
+}
+
+pub fn director_scroll(mut s:Studio,m:Mouse,up:bool) {
+    let d=m.director_view
+    if inside(d.box,m.x,m.y) && d.max_first>0 {
+        let old=if s.prompt_scroll==0 {d.first} else {s.prompt_scroll-1}
+        s.prompt_scroll=1+if up {old.saturating_sub(2)} else {std.num.min(d.max_first,old+2)}
+    } else {
+        let offset=std.num.min(s.chat_offset,d.limit)
+        s.chat_offset=if up {std.num.min(d.limit,offset+3)} else {offset.saturating_sub(3)}
+    }
+    s.dirty=true
+}
+
+pub fn director_key(mut s:Studio,sh:ui.Window,m:Mouse,ev:ui.engine.HostEvent) -> bool needs {ui.WindowHost} {
+    if !direction_editor(s.focus) || ev.kind!=ui.engine.EV_KEY {return false}
+    if s.focus=="prompt" {s.prompt_scroll=0} else {s.media.director.draft_scroll=0}
+    let shift=(ev.mods & 2)!=0
+    if ev.a==13 && shift && (ev.mods & 13)==0 {
+        insert_text(mut s,"\n",ev.t_ns,true,false)
+        return true
+    }
+    let edge=ev.a==63273 || ev.a==63275
+    if (!edge && ev.a!=63232 && ev.a!=63233) || (ev.mods&13)!=0 || m.director_view.width<=0.0 {return false}
+    prepare_editor(mut s)
+    if !s.cursor.editor.marked_line.is_empty() {return false}
+    let sel=s.cursor.editor.selection
+    let body=field_text(s)
+    let rows=director_wrap(sh,body,m.director_view.width)
+    let pos=director_row(rows.view_of(),sel.caret)
+    if edge {
+        let at=if ev.a==63273 {rows[pos].first} else {director_column(sh,body,rows[pos],100000.0)}
+        s.cursor.editor.select(if shift {sel.anchor} else {at},at)
+        s.dirty=true
+        return true
+    }
+    let next=if ev.a==63232 {pos.saturating_sub(1)} else {std.num.min(pos+1,rows.len()-1)}
+    let x=director_width(sh,body[rows[pos].first..sel.caret])
+    let at=if next!=pos {director_column(sh,body,rows[next],x)} else if pos==0 && ev.a==63232 {0} else {body.len()}
+    s.cursor.editor.select(if shift {sel.anchor} else {at},at)
+    s.dirty=true
+    true
+}
+
+// A click in the lower padding must stay on the last visible line.
+priv fn director_click_row(d:DirectorView,y:f32) -> u64 {
+    let index=(std.num.max(0.0,y-d.box.y-9.0)/18.0).to_u64()
+    let last=d.draft.rows.len().saturating_sub(d.max_first+1)
+    d.first+std.num.min(index,last)
+}
+
+pub fn director_action(mut s:Studio,mut sh:ui.Window,m:Mouse,action:str,arg:u64,box:ui.Rect) needs {ui.WindowHost} {
+    s.dirty=true
+    if action=="chat-bottom" {s.chat_offset=0;return}
+    if action=="prompt" {
+        s.focus="prompt"
+        s.replace=false
+        prepare_editor(mut s)
+        let d=m.director_view
+        if inside(box,m.x,m.y) && d.draft.text==s.prompt && !d.draft.rows.is_empty() {
+            let k=director_click_row(d,m.y)
+            let at=director_column(sh,s.prompt,d.draft.rows[k],m.x-box.x-12.0)
+            s.cursor.editor.select(at,at)
+        }
+        s.prompt_scroll=0
+        return
+    }
+    if arg>=s.chat.len() {return}
+    if action=="chat-copy" {
+        let ok=sh.clipboard_write(s.chat[arg].body)
+        notify(mut s,if ok {"Message copied"} else {"Clipboard unavailable"})
+    } else if action=="chat-reuse" && s.chat[arg].who=="You" {
+        s.focus="prompt"
+        s.replace=false
+        prepare_editor(mut s)
+        s.cursor.editor.select_all()
+        insert_text(mut s,s.chat[arg].body.clone(),0,true,false)
+        s.prompt_scroll=0
+        s.chat_offset=0
+    }
+}

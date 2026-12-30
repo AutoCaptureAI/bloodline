@@ -1,0 +1,573 @@
+namespace setup.native_jobs
+
+// Only run on the user's explicit command after reviewing this local source.
+// Native films are programs. These checks prevent stale jobs, not hostile code.
+priv const SOURCE_LIMIT: u64 = 2097152
+
+priv struct Rejected { detail: str }
+
+priv fn expect(ok: bool, detail: str) fails { Rejected } {
+    if !ok { fail Rejected { detail: detail.clone() } }
+}
+
+priv fn ticket(id: str) -> bool {
+    let number = std.num.parse_u64(id) ?? 0
+    number > 0 && "$number" == id
+}
+
+priv fn regular(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError {..} => return false }
+    info.kind == .File && info.len > 0
+}
+
+priv fn folder(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError {..} => return false }
+    info.kind == .Dir
+}
+
+priv fn unused(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch { std.sys.IoError {kind,..} => return kind is .NotFound }
+    false
+}
+
+priv fn text(path: str, limit: u64) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch { std.sys.IoError {..} => return "" }
+    data.to_str() ?? ""
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    if !folder(".runtime") { return }
+    let file = std.sys.Fs.lstat(path) catch { std.sys.IoError {..} => return }
+    if file.kind == .File { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn stamp(slug: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let info = std.sys.Fs.lstat("native/$slug/film")?
+    expect(info.kind == .File && info.len > 0, "A local compiled film is required.")?
+    "${info.len} ${info.modified.ns} ${info.inode}"
+}
+
+// reviewed_film validates the slug, spelling, ancestor directories, file kinds,
+// namespace and size before the slug is ever used to construct a job path.
+priv fn unchanged(slug: str, copy: str) needs { std.sys.Fs } fails { Rejected } {
+    expect(!copy.is_empty() && folder(".runtime") && setup.reviewed_film(slug) == copy,
+        "Film source changed or unreadable. Review the exact local film.blood before building.")?
+}
+
+priv fn approve(slug: str, copy: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    unchanged(slug, copy)?
+    let proof = ".runtime/native-$slug"
+    let key = stamp(slug)?
+    std.sys.Fs.write_atomic("$proof.built", copy)?
+    std.sys.Fs.write_atomic("$proof.stamp", key)?
+}
+
+priv fn check_build(slug: str, copy: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    unchanged(slug, copy)?
+    let proof = ".runtime/native-$slug"
+    expect(text("$proof.built", SOURCE_LIMIT) == copy &&
+        text("$proof.stamp", 128) == stamp(slug)?,
+        "Source or executable changed. Review the film and build it again.")?
+}
+
+priv fn environment(cwd: str, mode: str) -> Vec<str> needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let env: Vec<str> = ["PATH=$path", "NO_COLOR=1"]
+    for key in ["HOME","TMPDIR","LANG","SystemRoot","WINDIR","TEMP","TMP","USERPROFILE","LOCALAPPDATA","APPDATA",
+                "ProgramData","ProgramFiles","ProgramFiles(x86)","COMSPEC","PATHEXT",
+                "NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    if mode != "" {
+        // Pass only the plate directory to trusted films. Session tokens
+        // stay in the local record, out of command lines and provider jobs.
+        if std.sys.Env.var("BLOODSHOT_PLATE_RUNTIME_DIR") is .Some(path) {
+            if !path.is_empty() {env.push("BLOODSHOT_PLATE_RUNTIME_DIR=$path")}
+        }
+        env.push("BLOODSHOT_ROOT=$cwd")
+        env.push("BLOODSHOT_TRACE=$mode")
+        env.push("BLOODSHOT_GPU_INFO=1")
+    }
+    move env
+}
+
+priv fn run(cmd: std.sys.Command, stage: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Rejected } {
+    std.sys.Stdio.eprintln(stage)
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln(output.stdout)
+            std.sys.Stdio.eprintln(output.stderr)
+            let last = ""
+            for line in output.stderr.lines() {
+                if !line.trim().is_empty() { last = line.trim() }
+            }
+            if last.is_empty() { last = "See the native console log." }
+            fail Rejected {detail:"$stage failed. $last"}
+        }
+        _ => ?
+    }
+    if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
+    if !result.stdout.is_empty() { std.sys.Stdio.eprintln(result.stdout) }
+    result.stdout.trim()
+}
+
+priv fn clean(raw: str) -> u64 fails { std.json.Bad, Rejected } {
+    let doc = std.json.Cursor.new(raw)
+    let frames = doc.field("frames")?.as_u64()?
+    let defects = doc.field("findings")?.field("total")?.as_u64()?
+    if frames > 0 && defects == 0 && doc.field("clean")?.as_bool()? { return frames }
+    if (doc.opt_field("first_defect")?) is .Some(first) {
+        let frame = first.field("frame")?.as_u64()?
+        let rule = first.field("rule")?.as_str()?
+        let detail = first.str_or("detail","")?
+        fail Rejected {detail:"Frame $frame · $rule · $detail"}
+    }
+    fail Rejected {detail:"Verification did not pass. $frames frames, $defects findings."}
+}
+
+// Arguments following the trace mode are data only. Keep a single immutable
+// set of assignments for both the CLEAN check and its corresponding output.
+priv struct Selection {
+    span: Option<MovieSpan> = .None
+    sets: Vec<str> = []
+    frame: Option<u64> = .None
+    review: Vec<u64> = []
+    pixel: Option<PickPoint> = .None
+    delivery: Option<MovieFormat> = .None
+}
+
+@derive(Copy)
+priv struct MovieFormat {width:u64=1280, height:u64=720, fps:u64=24}
+
+@derive(Copy)
+priv struct MovieSpan {first:u64,last:u64}
+
+priv fn movie_span(text:str) -> MovieSpan fails {Rejected} {
+    let fields=text.split("-")
+    expect(fields.len()==2,"Use first-last for a silent range.")?
+    let first=std.num.parse_u64(fields[0]) ?? std.u64.MAX
+    let last=std.num.parse_u64(fields[1]) ?? std.u64.MAX
+    expect(text=="$first-$last" && last<90000 && first<=last && last-first<240,
+        "Choose 1 to 240 consecutive frames.")?
+    MovieSpan {first,last}
+}
+
+// Mirror the pinned Bloodshot EvenPx and Fps limits. This field is data
+// only, parsed independently of Director and never forwarded as raw CLI.
+priv fn movie_format(raw:str) -> MovieFormat fails {Rejected} {
+    let parts=raw.split("@")
+    expect(parts.len()==2,"Expected WIDTHxHEIGHT@FPS.")?
+    let size=parts[0].split("x")
+    expect(size.len()==2,"Expected WIDTHxHEIGHT@FPS.")?
+    let w=std.num.parse_u64(size[0]) ?? 0
+    let h=std.num.parse_u64(size[1]) ?? 0
+    let fps=std.num.parse_u64(parts[1]) ?? 0
+    expect(raw=="${w}x$h@$fps" && w>=16 && w<=7680 && w%2==0 && h>=16 && h<=7680 && h%2==0 &&
+        fps>=1 && fps<=240,"Use even dimensions from 16 to 7680 and an integer frame rate from 1 to 240.")?
+    MovieFormat {width:w,height:h,fps}
+}
+
+priv fn snapshot(op: str) -> bool {op == "still" || op == "negative"}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {return false}
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alpha(b) || b == '_' {continue}
+        if i == 0 || !(std.text.is_ascii_digit(b) || b == '-' || b == '.') {return false}
+    }
+    true
+}
+
+priv fn valid_value(value: str) -> bool {
+    if value.is_empty() || value.len() > 192 || value.trim() != value {return false}
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-' || b == '.' ||
+            b == ',' || b == ' ' || b == '#' || b == '[' || b == ']') {return false}
+    }
+    true
+}
+
+priv fn selection(op: str, edits: [str]) -> Selection fails { Rejected } {
+    let selected = Selection {}
+    let names: Vec<str> = []
+    for i in 0..edits.len() {
+        expect(op == "verify" || snapshot(op) || op == "pick" || op == "render" || op == "review", "This operation takes no settings.")?
+        let pair = edits[i]
+        let eq = pair.find("=") ?? pair.len()
+        expect(eq > 0 && eq < pair.len(), "Expected name=value after the trace mode.")?
+        let name = pair[0..eq]
+        let value = pair[(eq+1)..pair.len()]
+        if name == "@range" {
+            expect(op=="render" && selected.span.is_none(),"Use one frame range for MP4 only.")?
+            selected.span=.Some(movie_span(value)?)
+        } else if name == "@delivery" {
+            expect((op == "render" || op == "review") && selected.delivery.is_none(), "Use one delivery format for MP4 or review.")?
+            selected.delivery = .Some(movie_format(value)?)
+        } else if name == "@frames" {
+            expect(op == "review" && selected.review.is_empty(), "Choose one frame list for review only.")?
+            selected.review = review_frames(value)?
+        } else if name == "@frame" {
+            let frame = std.num.parse_u64(value) ?? std.u64.MAX
+            expect((snapshot(op) || op == "pick") && selected.frame.is_none() && frame <= 4294967295 && "$frame" == value,
+                "Use one zero-based @frame for a still or pixel inspection.")?
+            selected.frame = .Some(frame)
+        } else if name == "@pick" {
+            expect(op == "pick" && selected.pixel.is_none(), "Choose exactly one pixel for inspection.")?
+            selected.pixel = .Some(pick_point(value)?)
+        } else {
+            expect(valid_name(name) && valid_value(value), "Invalid film control name or value.")?
+            expect(names.len() < 64 && !names.contains(name), "Use at most 64 distinct film controls.")?
+            names.push(name.clone())
+            selected.sets.push(pair.clone())
+        }
+    }
+    expect(op != "pick" || selected.pixel.is_some(), "Choose a pixel on the native still.")?
+    if op == "review" {
+        let .Some(fmt) = selected.delivery else {fail Rejected {detail:"Choose a review delivery format."}}
+        expect(fmt.width * fmt.height <= 3840 * 2160, "Review images may contain up to 3840 × 2160 pixels.")?
+        expect(selected.review.len() == 4, "Choose four frames for review.")?
+    }
+    if selected.span.is_some() {
+        let fmt=selected.delivery ?? MovieFormat {}
+        expect(fmt.width==1920 && fmt.height==1080 && fmt.fps==60,"Frame ranges require 1080p60.")?
+    }
+    move selected
+}
+
+priv fn in_range(value: str, lo: f64, hi: f64) -> bool {
+    let n = std.num.parse_f64(value) catch {std.Malformed {..} => return false}
+    std.f64.is_finite(n) && n >= lo && n <= hi
+}
+
+// Never treat TextParam (which may name a file) as an editable scalar.
+priv fn accepts(p: std.json.Cursor, kind: str, value: str) -> bool fails { std.json.Bad } {
+    if kind == "bool" {return value == "true" || value == "false"}
+    if kind == "choice" {return p.field("choices")?.decode<Vec<str>>()?.contains(value)}
+    if kind == "color" {
+        if !(value.starts_with("#") && (value.len() == 7 || value.len() == 9)) {return false}
+        for i in 1..value.len() {if !std.text.is_ascii_hexdigit(value.byte(i)) {return false}}
+        return true
+    }
+    if kind == "time" {
+        if !value.ends_with("ms") || value.starts_with("+") || value.starts_with("-") {return false}
+        let parsed: Option<u64> = try std.num.parse_u64(value[0..(value.len()-2)])
+        let .Some(n) = parsed else {return false}
+        return n >= p.field("min")?.as_u64()? && n <= p.field("max")?.as_u64()?
+    }
+    if kind == "integer" {
+        let parsed: Option<i64> = try std.num.parse_i64(value)
+        let .Some(n) = parsed else {return false}
+        return n >= p.field("min")?.as_i64()? && n <= p.field("max")?.as_i64()?
+    }
+    if kind != "float" && kind != "vec3" {return false}
+    let lo = p.field("min")?.as_f64()?
+    let hi = p.field("max")?.as_f64()?
+    if kind == "float" {return in_range(value,lo,hi)}
+    let open = value.starts_with("[")
+    if open != value.ends_with("]") {return false}
+    let parts = if open {value[1..(value.len()-1)].clone().split(",")} else {value.split(",")}
+    if parts.len() != 3 {return false}
+    for part in parts {if !in_range(part.trim(),lo,hi) {return false}}
+    true
+}
+
+// Validate against fresh --params metadata from the reviewed executable,
+// never a previously cached inspector response or UI-provided bounds.
+priv fn controls(raw: str, selected: Selection) -> u64 fails { std.json.Bad, Rejected } {
+    expect(raw.len() <= 1048576, "Film controls exceed 1 MiB.")?
+    let doc = std.json.Cursor.new(raw)
+    let params = doc.field("params")?
+    doc.skip_value()?
+    expect(doc.at_end(), "Expected one film parameter document.")?
+    let names: Vec<str> = []
+    while params.next_elem()? is .Some(p) {
+        let name = p.field("name")?.as_str()?
+        let kind = p.field("type")?.as_str()?
+        expect(!name.is_empty() && names.len() < 1024 && !names.contains(name),
+            "Expected at most 1024 uniquely named film controls.")?
+        names.push(name.clone())
+        for pair in selected.sets {
+            if pair.starts_with("$name=") {
+                let value = pair[(name.len()+1)..pair.len()]
+                expect(accepts(p,kind,value)?, "Invalid $kind value for $name. Check the film's declared options and bounds.")?
+            }
+        }
+    }
+    for pair in selected.sets {
+        let name = pair[0..(pair.find("=") ?? pair.len())]
+        expect(names.contains(name), "Unknown film control $name. Refresh controls.")?
+    }
+    names.len()
+}
+
+priv fn film_args(op: str, output: str, selected: Selection) -> Vec<str> {
+    let fmt=selected.delivery ?? MovieFormat {}
+    let args: Vec<str> = ["--fps","${fmt.fps}","--size","${fmt.width}x${fmt.height}","--scale","1"]
+    if op == "params" || op == "verify" {
+        args.push(if op == "params" {"--params"} else {"--lint"})
+        args.push("--json")
+    } else if op == "pick" {
+        let .Some(point) = selected.pixel else {return []}
+        let frame = selected.frame ?? 0
+        args.push("--pick")
+        args.push("${point.x},${point.y}")
+        args.push("--at")
+        args.push("f$frame")
+        args.push("--json")
+    } else if op == "review" {
+        let at: Vec<str> = []
+        for f in selected.review {at.push("f$f")}
+        args.append_move(["--stills","../$output","--at",std.text.join(at,",")])
+    } else if snapshot(op) {
+        let frame = selected.frame ?? 0
+        args.push(if op == "negative" {"--stills"} else {"--still"})
+        args.push("../$output")
+        if op == "negative" {args.push("--negative")}
+        args.push("--at")
+        args.push("f$frame")
+    } else {
+        args.push("--render")
+        args.push("../$output")
+        args.push("--backend")
+        args.push("avfoundation")
+        if selected.span is .Some(span) {
+            args.append_move(["--no-audio","--from","f${span.first}","--to","f${span.last+1}"])
+        }
+    }
+    for pair in selected.sets {
+        args.push("--set")
+        args.push(pair.clone())
+    }
+    move args
+}
+
+priv fn film(slug: str, source: str, mode: str, cwd: str, op: str, output: str, selected: Selection) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, Rejected } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("native/$slug/film")?)
+    cmd.args = film_args(op,output,selected)
+    expect(!cmd.args.is_empty(), "Missing native film options.")?
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(environment(cwd,mode))
+    cmd.timeout_ns = if op == "render" {43_200_000_000_000} else {600_000_000_000}
+    check_build(slug, source)?
+    run(cmd, "Bloodshot $op")?
+}
+
+priv fn movie_fields(fmt:MovieFormat,frames:u64) -> str {
+    "${fmt.width},${fmt.height},${fmt.fps}/1,$frames"
+}
+
+priv fn probe(cwd: str, output: str, movie: bool, frames: u64, fmt:MovieFormat=MovieFormat {})
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, Rejected } {
+    expect(regular(output), "Bloodshot did not produce $output.")?
+    let bin = "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
+    expect(regular(bin), "Missing Homebrew ffprobe.")?
+    let cmd = std.sys.command(bin)
+    let plate = output.ends_with(".exr")
+    let fields = if movie {"stream=width,height,r_frame_rate,nb_frames"}
+        else if plate {"stream=codec_name,width,height,pix_fmt,color_transfer"} else {"stream=codec_name,width,height"}
+    cmd.args = ["-v","error","-select_streams","v:0","-show_entries",fields,"-of","csv=p=0","../$output"]
+    cmd.env = .Some(environment(cwd,""))
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = 60_000_000_000
+    let actual = run(cmd,"Inspect output")?
+    let expected = if movie {movie_fields(fmt,frames)}
+        else if plate {"exr,1280,720,gbrapf16le,linear"} else {"png,1280,720"}
+    expect(actual == expected, "Unexpected media. Expected $expected, found $actual.")?
+}
+
+priv fn publish_snapshot(stage:str,output:str,frame:u64,negative:bool)
+    needs {std.sys.Fs} fails {std.sys.IoError,Rejected} {
+    expect(folder(".runtime") && folder(stage) && folder("exports") && unused(output),
+        "The export folder changed. Refusing to replace existing files.")?
+    let entries=std.sys.Fs.list(stage)?
+    expect(entries.len()==(if negative {2} else {1}) && regular("$stage/f$frame.png") &&
+        (!negative || regular("$stage/f$frame.exr")), "Incomplete native still export.")?
+    std.sys.Fs.rename(stage,output)?
+}
+
+// Apply the local SFZ extension only to the temporary compiler tree.
+// A changed package requires a new adapter review, never a silent overwrite.
+priv fn stage_sampler(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Rejected} {
+    // A source checkout uses Bloodshot's stock sampler. If an optional
+    // adapter is present it must still pass every original pin check.
+    if unused("mac/runtime/sfz") {return}
+    expect(folder("mac") && folder("mac/runtime") && folder("mac/runtime/sfz") &&
+        folder("mac/runtime/sfz/pinned"),"Incomplete sampler adapter.")?
+    for file in ["sfz.blood","voice.blood"] {
+        let dst="$stage/pkg/audio/sample/$file"
+        let expected=text("mac/runtime/sfz/pinned/$file",131072)
+        let extended=text("mac/runtime/sfz/$file",131072)
+        expect(!expected.is_empty() && !extended.is_empty() && text(dst,131072)==expected,
+            "SFZ package changed or missing. Check the local Mac sampler adapter.")?
+        std.sys.Fs.write_atomic(dst,extended)?
+    }
+}
+
+priv fn stage_geometry(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Rejected} {
+    let dst="$stage/src/mac/shaders/pathtrace_ser.metal.inc"
+    let expected=text("mac/runtime/geometry/pinned.inc",32768)
+    let candidate=text("mac/runtime/geometry/candidate.inc",32768)
+    expect(!expected.is_empty() && !candidate.is_empty() && text(dst,32768)==expected,
+        "Missing MetalRT adapter or shader revision mismatch. Build with the test fix off.")?
+    std.sys.Fs.write_atomic(dst,candidate)?
+}
+
+priv fn job(id: str, slug: str, op: str, mode: str, edits: [str]) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, Rejected, std.json.Bad } {
+    expect(ticket(id) && (mode == "auto" || mode == "cpu" || (op == "build" && mode == "metal-ties")) &&
+        (op == "build" || op == "params" || op == "verify" || snapshot(op) || op == "pick" || op == "render" || op == "review"), "Invalid native film request.")?
+    let selected = selection(op,edits)?
+    let copy = text(".runtime/$id.source", SOURCE_LIMIT)
+    // Consume the review once, before a long build or render can be interrupted.
+    discard(".runtime/$id.source")
+    unchanged(slug,copy)?
+    for dir in [".native-engine",".native-engine/target"] {
+        expect(folder(dir), "Missing Bloodshot directory or unsupported link at $dir.")?
+    }
+    let cwd = std.sys.Fs.resolve(".native-engine")?
+    if op == "build" {
+
+        let key = ".runtime/native-$slug.stamp"
+        if !unused(key) {
+            expect(std.sys.Fs.lstat(key)?.kind == .File, "Unexpected native build receipt.")?
+            std.sys.Fs.remove(key)?
+        }
+        // Build just the reviewed source in a private clone, never the installed engine.
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".runtime")?,"film")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let stage = std.sys.Fs.resolve(temp.path())?
+        let clone = std.sys.command("/bin/cp")
+        clone.args = ["-cR",".native-engine/pkg",".native-engine/src",".native-engine/tools",".native-engine/workspace.blood",stage.clone()]
+        let _ = run(clone,"Stage pinned Bloodshot")?
+        stage_sampler(stage)?
+        if mode=="metal-ties" {stage_geometry(stage)?}
+        let file = "$stage/src/examples/flagship/custom_film.blood"
+        expect(unused(file),"Unexpected custom film in engine.")?
+        std.sys.write_text(file,copy)?
+        let cmd = std.sys.command(std.sys.Fs.resolve(".tools/blood/bin/blood")?)
+        cmd.cwd = stage.clone()
+        cmd.args = ["build","bloodshot.custom_film.main","-o","$stage/film"]
+        cmd.env = .Some(environment(cwd,""))
+        cmd.timeout_ns = 1_800_000_000_000
+        let _ = run(cmd,"Build $slug")?
+        unchanged(slug,copy)?
+        std.sys.Fs.rename("$stage/film","native/$slug/film")?
+        approve(slug,copy)?
+        if mode=="metal-ties" {return "Built native/$slug/film with experimental MetalRT tie handling. Film has not run."}
+        return "Built native/$slug/film without running the film."
+    }
+    if op == "pick" {expect(unused(".runtime/$id.pick"), "This pixel inspection already exists.")?}
+    if op == "review" {
+        let target = ReviewTarget {id:id.clone(),slug:slug.clone(),mode:mode.clone(),cwd:move cwd}
+        return review_take(target,copy,selected)?
+    }
+    if op == "params" || !selected.sets.is_empty() {
+        let path = ".runtime/$id.params"
+        if op == "params" {expect(unused(path), "A parameter response already exists for this job.")?}
+        let raw = film(slug,copy,mode,cwd,"params","",Selection {delivery:selected.delivery})?
+        let count = controls(raw,selected) catch {
+            std.json.Bad {..} => fail Rejected {detail:"Invalid Bloodshot control JSON. See the native console log."}
+            _ => ?
+        }
+        if op == "params" {
+            check_build(slug,copy)?
+            std.sys.Fs.write_atomic(path,raw)?
+            return "$count controls · $path"
+        }
+    }
+    let frames = clean(film(slug,copy,mode,cwd,"verify","",selected)?)?
+    if op == "verify" {
+        check_build(slug,copy)?
+        return "CLEAN · $frames frames"
+    }
+    if selected.frame is .Some(frame) {
+        expect(frame < frames, "Still frame $frame is outside this $frames-frame film.")?
+    }
+    if op == "pick" {
+        let .Some(point) = selected.pixel else {fail Rejected {detail:"Missing pixel coordinates."}}
+        let raw = film(slug,copy,mode,cwd,"pick","",selected)?
+        return publish_pick(id,slug,copy,frames,point,raw)?
+    }
+    if unused("exports") { std.sys.Fs.make_dir_all("exports")? }
+    expect(folder("exports"), "Use a local exports directory.")?
+    if snapshot(op) {
+        let frame = selected.frame ?? 0
+        let output = "exports/$id-native"
+        let stage = ".runtime/$id-native-still"
+        let negative = op == "negative"
+        expect(unused(output) && unused(stage), "A still with this job number already exists.")?
+        std.sys.Fs.create_dir(stage)?
+        let dest = if negative {stage.clone()} else {"$stage/f$frame.png"}
+        let _ = film(slug,copy,mode,cwd,op,dest,selected)?
+        check_build(slug,copy)?
+        expect(folder(stage), "The still staging directory changed.")?
+        probe(cwd,"$stage/f$frame.png",false,frames)?
+        if negative {probe(cwd,"$stage/f$frame.exr",false,frames)?}
+        // Publish a verified pair together, never a PNG that looks like
+        // a successful negative export after a failed or flat exposure.
+        publish_snapshot(stage,output,frame,negative)?
+        let extra = if negative {" + f$frame.exr"} else {""}
+        return "CLEAN · $frames frames · $output/f$frame.png$extra"
+    }
+    let output = "exports/$id-native.mp4"
+    let stage = ".runtime/$id-native.mp4"
+    expect(unused(output) && unused(stage), "Refusing to overwrite existing media for job $id.")?
+    let fmt=selected.delivery ?? MovieFormat {}
+    let expected=frames
+    let label=""
+    if selected.span is .Some(span) {
+        expect(span.last<frames,"The 60 fps film ends at frame ${frames-1}.")?
+        expected=span.last-span.first+1
+        label=" · silent range ${span.first}–${span.last}"
+    }
+    let _ = film(slug,copy,mode,cwd,op,stage,selected)?
+    check_build(slug,copy)?
+    probe(cwd,stage,true,expected,fmt)?
+    check_build(slug,copy)?
+    expect(folder(".runtime") && regular(stage) && folder("exports") && unused(output),
+        "The export folder changed. Refusing to replace existing files.")?
+    std.sys.Fs.rename(stage,output)?
+    "CLEAN · $expected frames$label · ${fmt.width}x${fmt.height} at ${fmt.fps} fps · $output"
+}
+
+priv fn summary(line: str) -> str {
+    let single = line.replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    if single.len() <= 320 { return single }
+    let end = single.floor_char_boundary(317)
+    "${single[0..end]}..."
+}
+
+priv fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    if args.is_empty() || !ticket(args[0]) || !folder(".runtime") { return 2 }
+    let id = args[0].clone()
+    let base = ".runtime/$id"
+    let message = if args.len() < 4 || args.len() > 70 {"ERROR Invalid native film arguments."} else {
+        try {
+            let note = job(id,args[1],args[2],args[3],args[4..args.len()])?
+            "OK $note"
+        } catch {
+            Rejected {detail} => "ERROR $detail"
+            std.sys.IoError {path,kind} => "ERROR I/O failure at $path ($kind)."
+            std.json.Bad {..} => "ERROR Invalid Bloodshot verification JSON. See the native console log."
+        }
+    }
+    discard("$base.source")
+    std.sys.Stdio.eprintln(message)
+    if !folder(".runtime") {return 1}
+    std.sys.Fs.write_atomic("$base.reply",summary(message)) catch { std.sys.IoError {..} => return 1 }
+    if message.starts_with("OK ") {0} else {1}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { dispatch(std.os.args()) }
+}

@@ -1,0 +1,28 @@
+namespace setup
+
+// Stage only the two request exchanges. The pinned manifest builders, crop
+// checks, acknowledgements, raw-size checks and project scopes stay in charge.
+priv fn windows_project_preview(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let dir="$stage/src/project/render"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(dir)?,std.sys.Fs.resolve(".engine/src/project/render")?),
+        "Use a private staging tree for Windows project preview")?
+    let file="$dir/preview.blood"
+    let body=read(file)?.replace("\r\n","\n")
+    let helper=read("compatibility/windows/bloodline_preview.blood")?
+    let old=host_section(body,"priv fn proj_pv_start_child(","priv fn proj_pv_open(")?
+    require(old.contains("proj_os_proc_spawn") && old.contains("proj_os_fd_readline"),
+        "Unexpected project preview host")?
+    host_change(mut body,old,"")?
+    for linear in [false,true] {
+        let args=if linear {"false"} else {"take_srcs.len() > 0u64"}
+        let spawn="            let pid = proj_pv_start_child(mut player, want_plate, $args)\n            if pid <= 0i64 {"
+        host_change(mut body,spawn,"            if want_plate || $args {")?
+        let finish=if linear {"        if line.len() == 0u64"} else {"        player.busy = false"}
+        let io=host_section(body,"        if proj_pv_send(player.stdin_fd, request)",finish)?
+        require(io.contains("proj_pv_wait_reply"),"Unexpected project preview reply")?
+        host_change(mut body,io,"        let line = bloodline_project_reply(player,request)?\n")?
+    }
+    body=body.replace("cannot start preview renderer","Windows preview requires frozen local inputs instead of inherited plate or take descriptors")
+    std.sys.write_text("$dir/bloodline_preview.blood",helper)?
+    std.sys.write_text(file,body)?
+}

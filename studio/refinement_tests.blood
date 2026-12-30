@@ -1,0 +1,49 @@
+namespace studio
+
+test "cached frames refine only for a settled visible 3D shot" {
+    let s=Studio {project:initial(),preview_id:17,shown_rev:1,shown_frame:48,need_frame:false,refine_at:200}
+    let m=Mouse {}
+    assert !ready_for_fine(s,m,201)
+    s.project.shots[0].scene="relic"
+    assert !ready_for_fine(s,m,199) && ready_for_fine(s,m,201)
+    s.playing=true
+    assert !ready_for_fine(s,m,201)
+    s.playing=false
+    m.drag="scrub"
+    assert !ready_for_fine(s,m,201)
+    m.drag=""
+    s.fine_cache.insert(48,"private.png")
+    assert !ready_for_fine(s,m,201)
+    let old=snapshot(s)
+    shot_action(mut s,"scene",5)
+    assert s.project.shots[0].scene=="stage" && traced_frame(s)
+    assert s.project.shots[0].stage.parts.len()>1 && valid_project(s.project)
+    assert (s.fine_cache.get(48) ?? "")=="" && s.preview_id==0 && s.need_frame
+    assert ticket(s,"refine",1920)=="still\n48\n1280\ntransient\nfine\n"
+    assert ticket(s,"still",960)=="still\n48\n960\ntransient\n"
+    let saved=std.json.encode(s.project.shots[0].stage)
+    shot_action(mut s,"reset",0)
+    assert saved==std.json.encode(s.project.shots[0].stage) && valid_project(s.project)
+    shot_action(mut s,"scene",1)
+    shot_action(mut s,"scene",5)
+    assert saved==std.json.encode(s.project.shots[0].stage)
+    assert old.project.shots[0].scene=="relic"
+}
+
+test "an in-flight fine frame retires on a seek, drag, playback or revision change" {
+    let s=Studio {project:initial()}
+    s.still=next_task(mut s,"refine")
+    let m=Mouse {}
+    assert !stale_refinement(s,m)
+    s.playing=true
+    assert stale_refinement(s,m)
+    s.playing=false
+    m.drag="slider"
+    assert stale_refinement(s,m)
+    m.drag=""
+    seek(mut s,49)
+    assert stale_refinement(s,m)
+    seek(mut s,48)
+    modified(mut s)
+    assert stale_refinement(s,m)
+}

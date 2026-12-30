@@ -1,0 +1,97 @@
+namespace mediakit
+
+priv fn switch_fixture() -> (Version,Job,str) {
+    let (v,j,raw)=multicam_fixture()
+    let body=r#"[{"frame":20,"path":"/Volumes/Media/B.mov","value":10},{"frame":30,"path":"/Volumes/Media/C.mp4","value":32},{"frame":40,"path":"/Volumes/Media/B.mov","value":30}]"#
+    (v,Job {op:"switches",path:body,frame:45,layer:0,rate:30,scale:1,revision:v.rev,seq:j.seq},raw)
+}
+
+test "live cameras share references and short takes need coverage only until the next decision" {
+    let (v,j,raw)=switch_fixture()
+    let pass=switch_request(v,j)?
+    assert pass.sources.len()==2 && pass.slots[2]==0 && pass.end==60
+    assert pass.sources[0].delta== -10 && pass.sources[1].delta==2
+    pass.sources[0].available=50
+    pass.sources[1].available=42
+    for i in 0..2 {pass.sources[i].rect="[0,0,1920,1080]"}
+    let json=switch_operations(v,mut pass,raw)?
+    let ops=std.json.Cursor.new(json)
+    let bed=ops.index(4)?.field("clip")?
+    assert bed.field("id")?.as_str()?=="mastercam_live5_0" && bed.field("gain_db")?.as_f64()?== -6.0206
+    assert bed.field("duration")?.as_u64()?==60 && bed.field("in")?.as_u64()?==3
+    let lead=ops.index(5)?.field("clip")?
+    assert lead.field("duration")?.as_u64()?==20 && lead.field("rect")?.index(0)?.as_u64()?==12
+    let first=ops.index(6)?.field("clip")?
+    let last=ops.index(8)?.field("clip")?
+    assert first.field("src")?.as_str()?==last.field("src")?.as_str()?
+    assert first.field("duration")?.as_u64()?==10 && last.field("duration")?.as_u64()?==20
+    pass.sources[1].available=41
+    let rejected:Option<str>=try switch_operations(v,mut pass,raw)
+    assert rejected.is_none()
+}
+
+test "an older silent edit cannot roll a camera back to a previous alignment" {
+    let (v,j,raw)=switch_fixture()
+    v.info.cameras=["/Volumes/Media/A.mp4"]
+    v.info.camera_offsets=[11]
+    v.info.clips[0].audio=false
+    let pass=switch_request(v,j)?
+    for i in 0..2 {
+        pass.sources[i].available=80
+        pass.sources[i].rect="[0,0,1920,1080]"
+    }
+    let body=switch_operations(v,mut pass,raw)?
+    assert body.contains("camref_3_11") && !body.contains("mastercam_")
+}
+
+test "live camera pass rejects stale edits, wrong rates, altered sync and unordered decisions" {
+    let (v,j,_)=switch_fixture()
+    for bad in [
+        Job {revision:0,..j.clone()}, Job {revision:7,..j.clone()}, Job {rate:24,..j.clone()},
+        Job {layer:1,..j.clone()}, Job {frame:39,..j.clone()}, Job {frame:90,..j.clone()},
+        Job {path:"[]",..j.clone()}, Job {path:j.path.replace("/Volumes/Media/C.mp4","/Volumes/Media/B.mov"),..j.clone()},
+        Job {path:j.path.replace("30,","20,"),..j.clone()}, Job {path:j.path.replace("30,","19,"),..j.clone()},
+        Job {path:j.path.replace("/Volumes/Media/B.mov","https://example.invalid/A.mp4"),..j.clone()},
+        Job {path:j.path.replace("32}","32,\"extra\":1}"),..j.clone()}
+    ] {assert (try switch_request(v,bad)).is_err()}
+    let full:Vec<CameraDecision>=[]
+    for i in 0..129 {full.push(CameraDecision {frame:i,value:i,path:"/Volumes/Media/B.mov"})}
+    let long=v.clone()
+    long.info.frames=160
+    long.info.clips[0].frames=160
+    let over=Job {path:std.json.encode(full),frame:129,..j.clone()}
+    assert (try switch_request(long,over)).is_err()
+    let _=full.pop() ?? CameraDecision {frame:0,value:0,path:""}
+    let valid=Job {path:std.json.encode(full),frame:129,..j.clone()}
+    assert switch_request(long,valid)?.points.len()==128
+}
+
+test "live cameras cross earlier picture edits without replacing independent tracks or duplicating audio" {
+    let (v,j,_)=switch_fixture()
+    let live=Job {path:j.path.replace("40,","60,").replace("30}","50}"),frame:75,..j}
+    let pass=switch_request(v,live)?
+    assert pass.end==90 && switch_duration(pass,1)==30
+    let next=v.info.clone()
+    next.cameras=["/Volumes/Media/A.mp4","/Volumes/Media/B.mov","/Volumes/Media/C.mp4"]
+    next.camera_offsets=[3,-10,2]
+    next.clips[0]=MediaClip {id:"anglepic_live5_lead",frames:20,offset:3,path:"/Volumes/Media/A.mp4"}
+    next.clips[1]=MediaClip {id:"anglepic_live5_0",frames:10,at:20,offset:10,path:"/Volumes/Media/B.mov"}
+    next.clips.push(MediaClip {id:"anglepic_live5_1",frames:30,at:30,offset:32,path:"/Volumes/Media/C.mp4"})
+    next.clips.push(MediaClip {id:"anglepic_live5_2",frames:30,at:60,offset:50,path:"/Volumes/Media/B.mov"})
+    next.clips.push(MediaClip {id:"mastercam_live5_0",layer:3,frames:60,offset:3,path:"/Volumes/Media/A.mp4",audio:true,video:false,gain:50})
+    verify_switches(v,next,live)?
+    next.camera_offsets[1]=0
+    assert (try verify_switches(v,next,live)).is_err()
+    next.camera_offsets[1]= -10
+    next.clips[3].offset=31
+    assert (try verify_switches(v,next,live)).is_err()
+    next.clips[3].offset=32
+    next.clips[2].frames=76
+    assert (try verify_switches(v,next,live)).is_err()
+    next.clips[2].frames=90
+    next.clips[5].gain=20
+    assert (try verify_switches(v,next,live)).is_err()
+    next.clips[5].gain=50
+    next.clips.push(MediaClip {id:"extra",audio:true,video:false,layer:4})
+    assert (try verify_switches(v,next,live)).is_err()
+}

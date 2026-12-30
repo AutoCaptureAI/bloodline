@@ -1,0 +1,127 @@
+namespace studio
+
+priv fn alignment_fixture(offset:u64) -> Studio {
+    let s=precision_session()
+    s.media.cut.clips[3].offset=offset
+    s.media.cut.clips[3].gain=67
+    move s
+}
+
+test "moving separated audio and slipping it correct opposite signs without moving picture" {
+    provide {std.sys.MemFs} {
+        for offset in [9u64,15] {
+            let manual=alignment_fixture(offset)
+            let directed=alignment_fixture(offset)
+            let slipped=alignment_fixture(offset)
+            slipped.media.layer=3
+            let before=std.json.encode(manual.media.cut.clips)
+            precision_action(mut manual,"media-precision-align",0)
+            precision_action(mut slipped,"media-precision-sync",0)
+            let .Some(p)=cut_local("Move audio to sync at frame 15 on layer 3",directed.media) else {assert false;return}
+            assert p.op=="align-audio" && p.value==0 && p.layer==3 && p.frame==15
+            assert cut_description(directed.media,p).contains("Keep picture fixed")
+            assert cut_apply(mut directed,p)==""
+            let .Some(a)=manual.media.queued else {assert false;return}
+            let .Some(b)=directed.media.queued else {assert false;return}
+            let .Some(c)=slipped.media.queued else {assert false;return}
+            assert std.json.encode(a)==std.json.encode(b)
+            assert a.layer==3 && a.clip_id=="A" && a.op=="move" && a.frame==15 && a.revision==5
+            assert a.value==offset-2 && a.delta==0 && a.path==""
+            assert c.op=="slip" && c.delta==10-a.value.to_i64()
+            assert manual.media.layer==0 && manual.media.frame==15
+            assert std.json.encode(manual.media.cut.clips)==before
+            // A successful worker move changes only the audio start. Every
+            // frame still shared with the selected picture must now match.
+            let change_to=a.value
+            manual.media.cut.clips[3].at=change_to
+            for frame in std.num.max(change_to,10)..std.num.min(change_to+10,20) {
+                assert audio_correction(manual.media,frame,3)==.Some(0)
+            }
+        }
+    }
+}
+
+test "ambiguous matching sound requires a selected or linked lane and never falls through to another" {
+    provide {std.sys.MemFs} {
+        let s=alignment_fixture(14)
+        s.media.cut.clips.push(MediaClip {id:"B",path:"/x.mov",layer:4,at:10,frames:10,offset:11,source_frames:50,audio:true})
+        media_ready(mut s.media)
+        let .Some(p)=cut_local("align audio",s.media) else {assert false;return}
+        assert p.layer==0 && cut_apply(mut s,p).contains("Choose one")
+        s.media.sync_layer=6
+        assert cut_apply(mut s,p)!="" && s.media.queued.is_none()
+        s.media.sync_layer=4
+        assert cut_apply(mut s,p)==""
+        let .Some(q)=s.media.queued else {assert false;return}
+        assert q.layer==4 && q.value==9 && q.clip_id=="B"
+        s.media.queued=.None
+        s.media.layer=3
+        precision_action(mut s,"media-precision-align",0)
+        let .Some(second)=s.media.queued else {assert false;return}
+        assert second.layer==3 && second.value==12 && second.clip_id=="A"
+    }
+}
+
+test "moving to sync rejects collisions and both timeline limits but permits touching a boundary" {
+    provide {std.sys.MemFs} {
+        let s=alignment_fixture(15)
+        let .Some(p)=cut_local("move audio to picture",s.media) else {assert false;return}
+        s.media.cut.clips.push(MediaClip {id:"neighbor",layer:3,at:22,frames:4,audio:true})
+        assert cut_apply(mut s,p).contains("free interval") && s.media.queued.is_none()
+        s.media.cut.clips[4].at=23
+        assert cut_warning(s.media,p)==""
+        let leading=alignment_fixture(0)
+        leading.media.cut.clips[3].at=1
+        leading.media.cut.clips[3].frames=5
+        let start=CutProposal {op:"align-audio",frame:2,layer:3}
+        assert cut_apply(mut leading,start).contains("start") && leading.media.queued.is_none()
+        leading.media.cut.clips[3].offset=2
+        assert cut_apply(mut leading,start)==""
+        let .Some(head)=leading.media.queued else {assert false;return}
+        assert head.value==0
+        let trailing=alignment_fixture(26)
+        trailing.media.cut.clips[3].at=20
+        let tail=CutProposal {op:"align-audio",frame:23,layer:3}
+        assert cut_apply(mut trailing,tail).contains("end") && trailing.media.queued.is_none()
+        trailing.media.cut.clips[3].frames=8
+        assert cut_apply(mut trailing,tail)==""
+        let .Some(last)=trailing.media.queued else {assert false;return}
+        assert last.value==22
+    }
+}
+
+test "alignment refuses mismatched sources gaps stale links invalid handles and command tails" {
+    provide {std.sys.MemFs} {
+        for fault in 0..12u64 {
+            let s=alignment_fixture(15)
+            let p=CutProposal {op:"align-audio",frame:15,layer:3}
+            match fault {
+                0=>s.media.cut.clips[3].offset=12
+                1=>s.media.cut.clips[3].path="/recorder.wav"
+                2=>s.media.cut.clips[3].video=true
+                3=>s.media.cut.clips[1].audio=true
+                4=>s.media.cut.clips[1].at=16
+                5=>s.media.cut.clips[3].at=16
+                6=>s.media.cut.clips[3].offset=22
+                7=>s.media.cut.clips[1].source_frames=0
+                8=>s.media.cut.clips[3].offset=45
+                9=>s.media.links_stale=true
+                10=>p.value=2
+                _=>s.media.cut.clips[3].id=""
+            }
+            assert cut_apply(mut s,p)!="" && s.media.queued.is_none()
+        }
+        let s=alignment_fixture(15)
+        for bad in ["align audio and save","move audio to sync /tmp/clip","move audio to sync on layer -1"] {
+            assert cut_local(bad,s.media).is_none()
+        }
+        s.media.director.open=true
+        let .Some(p)=cut_local("move to sync",s.media) else {assert false;return}
+        s.media_job=direction_snapshot(s)
+        direction_intent(mut s,p)
+        assert s.media.director.review && s.media.queued.is_none()
+        s.media.cut.revision+=1
+        direction_commit(mut s)
+        assert s.media.director.error && !s.media.director.review && s.media.queued.is_none()
+    }
+}

@@ -1,0 +1,220 @@
+namespace studio
+
+priv fn recovery_file(s:Studio) -> str {
+    if s.headless {".runtime/media-proof-last.json"} else {".runtime/media-last.json"}
+}
+
+// The timeline may contain external audio and multiple picture sources.
+// Check local references before offering recovery. The worker still runs
+// the full Bloodshot project preflight when the user reopens the edit.
+priv fn recovery_drive_path(path:str) -> bool {
+    if !path.starts_with("/") || path.contains(":") || path.contains("\\") {return false}
+    for part in path[1..path.len()].clone().split("/") {if part.is_empty() || part=="." || part==".." {return false}}
+    true
+}
+
+priv fn recovery_file_ok(path:str,audio:bool) -> bool {
+    if !recovery_drive_path(path) {return false}
+    let file=path.lower()
+    if audio {
+        for ext in bed_formats() {if file.ends_with(".$ext") {return true}}
+    }
+    file.ends_with(".mp4") || file.ends_with(".mov") || file.ends_with(".m4v") || file.ends_with(".mkv")
+}
+
+// Bloodshot stores a link as a typed composition source. Never accept
+// JSON in a normal movie slot or follow a child file during discovery.
+priv fn recovery_comp(item:std.json.Cursor) -> bool fails {std.json.Bad} {
+    let fields=item
+    let kind=false
+    let path=""
+    while fields.next_field()? is .Some(field) {
+        let key=field.key_str()?
+        if key=="type" && !kind {kind=field.value.as_str()?=="comp";if !kind {return false}}
+        else if key=="path" && path=="" {path=field.value.as_str()?;if path=="" {return false}}
+        else {return false}
+    }
+    if !kind || !recovery_drive_path(path) || !path.lower().ends_with(".json") {return false}
+    for ch in path.chars() {
+        if ch<32 || ch=='"' || ch=='<' || ch=='>' || ch=='?' || ch=='*' || ch=='|' {return false}
+    }
+    for part in path[1..path.len()].clone().replace("\\","/").split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || part.lower()==".runtime" {return false}
+        let stem=part.split(".")[0].trim().lower()
+        if stem=="nul" || stem=="prn" || stem=="aux" || stem=="con" ||
+            (stem.len()==4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+                stem.byte(3)>='0' && stem.byte(3)<='9') {return false}
+    }
+    true
+}
+
+priv fn recovery_movie(bytes:[u8]) -> str fails {std.json.Bad} {
+    let doc=std.json.Cursor.new(bytes)
+    let text=std.text.from_utf8_slice(bytes) ?? ""
+    if text.is_empty() || doc.raw()?.len()!=text.trim().len() {return ""}
+    let top=doc
+    let keys:Set<str>=Set.new()
+    while top.next_field()? is .Some(field) {if !keys.insert(field.key_str()?) {return ""}}
+    let ids:Set<str>=Set.new()
+    if doc.field("version")?.as_u64()?!=1 {return ""}
+    let size=doc.field("size")?
+    for i in 0..2 {
+        let .Some(n)=size.next_elem()? else {return ""}
+        let dim=n.as_u64()?
+        if dim<2 || dim>7680 || dim%2!=0 {return ""}
+    }
+    if size.next_elem()? is .Some {return ""}
+    let rate=doc.field("rate")?.as_str()?.split("/")
+    if rate.is_empty() || rate.len()>2 {return ""}
+    for part in rate {
+        let n=std.num.parse_u64(part) ?? 0
+        if n==0 || n>1_000_000_000 {return ""}
+    }
+    let media=doc.field("media")?
+    let paths:Map<str,str>=Map.new()
+    while media.next_field()? is .Some(ref) {
+        let name=ref.key_str()?
+        if name.is_empty() || paths.contains(name) {return ""}
+        if ref.value.kind()? is .Str {
+            let location=ref.value.as_str()?
+            if !recovery_file_ok(location,true) {return ""}
+            paths.insert(move name,move location)
+        } else {
+            if name=="src1" || !recovery_comp(ref.value)? {return ""}
+            paths.insert(move name,"")
+        }
+    }
+    let clips=doc.field("clips")?
+    let base:Map<u64,u64>=Map.new()
+    let count:u64=0
+    let last:u64=0
+    let first=""
+    while clips.next_elem()? is .Some(row) {
+        let n=row.field("duration")?.as_u64()?
+        let at=row.field("at")?.as_u64()?
+        let track=row.field("track")?.as_u64()?
+        if track>1_000_000_000 || (track==0 && !row.bool_or("video",true)?) {return ""}
+        let id=row.field("src")?.as_str()?
+        if row.field("id")?.as_str()?.is_empty() || !ids.insert(row.field("id")?.as_str()?) || id.is_empty() || at>1_000_000_000 ||
+            row.field("in")?.as_u64()?>1_000_000_000 || n==0 || n>1_000_000_000-at {return ""}
+        let .Some(file)=paths.lookup(id) else {return ""}
+        if file.is_empty() {
+            if track==0 || !row.bool_or("video",true)? || row.bool_or("audio",false)? {return ""}
+        } else if track==0 && !recovery_file_ok(file,false) {return ""}
+        last=std.num.max(last,at+n)
+        if track==0 {
+            if at==0 {first=file.clone()}
+            if (try base.get(at)) is .Ok(_) {return ""}
+            base.insert(at,n)
+            count+=1
+        }
+    }
+    // Appending and splitting clips need not preserve their JSON order.
+    let cursor:u64=0
+    for i in 0..count {
+        let .Ok(n)=try base.get(cursor) else {return ""}
+        cursor+=n
+    }
+    if first.is_empty() || cursor!=last {return ""}
+    move first
+}
+
+priv fn previous_file(s:Studio) -> str {
+    if s.headless {".runtime/media-proof-prior.json"} else {".runtime/media-prior.json"}
+}
+
+priv fn recoverable_movie(s:Studio) -> str needs {std.sys.Fs} {
+    let j=read_journal(s)
+    j.latest.source.clone()
+}
+priv fn find_media_recovery(mut s:Studio) needs {std.sys.Fs} {
+    // Returning from Monitor can trigger a rescan mid-open. Keep the
+    // original stamp until the worker has passed or rejected preflight.
+    if s.media.restoring {return}
+    let j=read_journal(s)
+    s.media.checked=true
+    s.media.prior_available=j.prior.digest!=""
+    s.media.recovery=j.latest.source.clone()
+    s.media.journal=move j
+    s.dirty=true
+}
+
+// Before replacing a live autosaved cut, require a durable exact recovery
+// point for it. A current explicit Save cut also protects the live revision.
+priv fn protected_cut(v:Media) -> bool needs {std.sys.Fs} {
+    if !v.autosaved || v.id==0 {return true}
+    if !project_directory(".runtime") || !project_directory(media_dir(v.id)) {return false}
+    let active=cut_digest("${media_dir(v.id)}/cut-${v.cut.revision}.json")
+    if active.is_empty() {return false}
+    if drop_can_replace(v) {return true}
+    if active==v.journal.latest.digest && read_checkpoint(v.journal.latest) is .Some {return true}
+    if active==v.journal.prior.digest && read_checkpoint(v.journal.prior) is .Some {return true}
+    for old in v.journal.versions {
+        if active==old.digest && read_checkpoint(old) is .Some {return true}
+    }
+    false
+}
+
+priv fn restore_checkpoint(mut s:Studio,row:CutStamp) needs {std.sys.Fs,std.sys.Process} {
+    if s.media.busy || s.media.pending!=0 || s.media.queued.is_some() || s.media.trim.active ||
+        s.media.shuttle.active || s.media.director.pending || s.media.director.review {
+        notify(mut s,"Finish the current edit before reopening a cut")
+        return
+    }
+    if !protected_cut(s.media) {
+        notify(mut s,"Save the current cut before reopening an autosave")
+        return
+    }
+    let .Some(body)=read_checkpoint(row) else {
+        find_media_recovery(mut s)
+        notify(mut s,"The autosave changed or its movie is missing. Check the available cuts again.")
+        return
+    }
+    media_import(mut s,row.source,"",body)
+    if s.media.pending>0 {
+        s.media.restoring=true
+        s.media.journal.pending=row.clone()
+    }
+}
+priv fn resume_media(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if !s.media.checked {find_media_recovery(mut s)}
+    let target=s.media.journal.latest.clone()
+    if target.digest=="" {notify(mut s,"No intact autosave with available media");return}
+    restore_checkpoint(mut s,target)
+}
+priv fn open_previous_cut(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if !s.media.checked {find_media_recovery(mut s)}
+    let target=s.media.journal.prior.clone()
+    if target.digest=="" {notify(mut s,"No previous cut is available");return}
+    restore_checkpoint(mut s,target)
+}
+
+// The old worker is kept alive until the fresh worker has preflighted
+// exactly what was selected. Portable worker copies are already absolute.
+priv fn restored_exact(v:Media,dir:str,rev:u64) -> bool needs {std.sys.Fs} {
+    if !v.restoring {return true}
+    if v.pending==0 || dir!=media_dir(v.pending) || !project_directory(".runtime") ||
+        !project_directory(dir) || rev==0 || !protected_cut(v) {return false}
+    let expected=v.journal.pending
+    if expected.digest=="" || read_checkpoint(expected) is .None {return false}
+    cut_digest("$dir/recovered.json")==expected.digest && cut_digest("$dir/cut-$rev.json")==expected.digest
+}
+priv fn choose_version(mut s:Studio,arg:u64) needs {std.sys.Fs,std.sys.Process} {
+    if !s.media.journal.open || !s.media.deliver_open || arg==0 || s.media.busy || s.media.pending>0 {return}
+    for v in s.media.journal.versions {
+        if v.generation==arg {
+            if s.media.journal.selected!=arg {
+                s.media.journal.selected=arg
+                notify(mut s,"Select Restore to open this version in a fresh session")
+                return
+            }
+            let selected=v.clone()
+            restore_checkpoint(mut s,selected)
+            return
+        }
+    }
+}
+
+priv fn backup_offered(s:Studio) -> bool {
+    s.media.journal.latest.digest!="" && s.media.journal.latest.path!=recovery_file(s)
+}

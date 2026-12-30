@@ -1,0 +1,223 @@
+namespace studio
+
+// This file is compiled only in a private clone of the Studio package.
+// Sample one submitted Program image per dirty draw, never the tile grid.
+priv struct JoinDraw {
+    f:u64
+    us:u64
+    shown:u64
+    state:str
+    route:bool
+}
+
+priv fn natural_draw(v:Media,sh:ui.Window,us:u64) -> JoinDraw {
+    let f=v.frame
+    let record=f>=24
+    let slot=if record {2u64} else {1u64}
+    let camera=v.multicam.angles[slot]
+    let shown=if record {v.seen} else {camera.shown}
+    let expected=if record {v.monitor.id.raw} else {camera.plate.id.raw}
+    let id=0u32
+    let count=0u64
+    for item in sh.core.fb.images {
+        let r=std.simd.f32x4.to_array(item.rect)
+        if r[0]>950.0 && r[2]>400.0 && r[3]>200.0 {id=item.image;count+=1}
+    }
+    let route=camera_recording(v) && live_camera(v)==slot && live_picture(v)!=record
+    let state="wrong"
+    if count==0 {
+        let labels=std.text.from_utf8_slice(sh.core.fb.text.view_of()) ?? ""
+        state=if labels.contains("Updating Record") {"updating"} else {"blank"}
+    } else if count==1 && id!=0 && id==expected && shown<=f {
+        let good=if record {grid_pixels(v.monitor,if shown>=24 {2u64} else {0u64},shown)}
+            else {grid_pixels(camera.plate,slot,shown)}
+        if good {state=if shown==f {"current"} else {"stale"}}
+    }
+    JoinDraw {f,us,shown,state:move state,route}
+}
+
+priv fn natural_report(draws:Vec<JoinDraw>,ticks:Vec<u64>,first:u64,end:u64,stop:u64) -> bool
+    needs {std.sys.Stdio} {
+    let current:Vec<u64>=[]
+    let stale:Vec<u64>=[]
+    let blank:Vec<u64>=[]
+    let bad:Vec<u64>=[]
+    let absent:Vec<u64>=[]
+    let skipped:Vec<u64>=[]
+    let unseen:Vec<u64>=[]
+    let current_count=0u64
+    let blank_count=0u64
+    let stale_count=0u64
+    let blank_us=0u64
+    let stale_us=0u64
+    let block=0u64
+    let longest=0u64
+    for i in 0..draws.len() {
+        let row=draws[i]
+        let f=row.f
+        if f<first || f>=end {continue}
+        let next=if i+1<draws.len() {draws[i+1].us} else {stop}
+        let duration=next-row.us
+        let missing=row.state=="updating" || row.state=="blank"
+        if !row.route || row.state=="wrong" || row.state=="blank" {
+            if !bad.contains(f) {bad.push(f)}
+        }
+        if missing {
+            if !blank.contains(f) {blank.push(f)}
+            block+=duration
+            longest=std.num.max(longest,block)
+            blank_us+=duration
+            blank_count+=1
+        } else {block=0}
+        if row.state=="stale" {
+            if !stale.contains(f) {stale.push(f)}
+            stale_us+=duration
+            stale_count+=1
+        }
+        if row.state=="current" && row.route {
+            if !current.contains(f) {current.push(f)}
+            current_count+=1
+        }
+        let observed=if missing {"no image · buffer f${row.shown}"} else {"buffer f${row.shown}"}
+        std.sys.Stdio.eprintln("t=${row.us}us f$f ${row.state} · $observed · route ${row.route} · ${duration}us")
+    }
+    for f in first..end {
+        if !ticks.contains(f) {skipped.push(f)}
+        if !current.contains(f) {absent.push(f)}
+        if !current.contains(f) && !blank.contains(f) && !stale.contains(f) && !bad.contains(f) {unseen.push(f)}
+    }
+    let name=if first==12 {"Camera 2 live"} else {"Camera 3 Record"}
+    let histogram:Vec<u64>=[]
+    let no_image:Vec<u64>=[]
+    for f in first..end {
+        let total=0u64
+        let missing=0u64
+        for row in draws {
+            if row.f!=f {continue}
+            total+=1
+            if row.state=="updating" || row.state=="blank" {missing+=1}
+        }
+        histogram.push(total)
+        no_image.push(missing)
+    }
+    std.sys.Stdio.eprintln("Draws by frame f$first–${end-1} · ${std.json.encode(histogram)}")
+    std.sys.Stdio.eprintln("No image by frame f$first–${end-1} · ${std.json.encode(no_image)}")
+    std.sys.Stdio.eprintln("$name f$first–${end-1} · current ${current.len()}/${end-first} unique · $current_count draws · ${std.json.encode(current)}")
+    std.sys.Stdio.eprintln("No current image ${std.json.encode(absent)} · no draw ${std.json.encode(unseen)} · transport skipped ${std.json.encode(skipped)}")
+    std.sys.Stdio.eprintln("Blank/Updating Record · $blank_count draws · ${blank_us}us total · longest run ${longest}us · ${std.json.encode(blank)}")
+    std.sys.Stdio.eprintln("Stale image · $stale_count draws · ${stale_us}us total · ${std.json.encode(stale)}")
+    let continuous=absent.is_empty() && stale.is_empty() && blank.is_empty() && bad.is_empty()
+    std.sys.Stdio.eprintln("Wrong image, route or unexplained blank ${std.json.encode(bad)} · uninterrupted current images $continuous")
+    !current.is_empty() && bad.is_empty() && (first==12 || stale.is_empty())
+}
+
+priv fn natural_pass(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,saved:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    // Relocation intentionally omits the source installation's history.
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if s.input=="" || !proof_step(mut s,mut sh,"media-open") || !s.media.cut.banked ||
+        s.media.cut.cameras!=paths || s.media.cut.clips.len()!=3 || s.media.cut.starts!=[0u64,24] ||
+        s.media.cut.rate!=24 || s.media.cut.scale!=1 || s.media.frames!=72 ||
+        !join_record(mut s,mut sh,0) || !bank_wait(mut s,mut sh,"media-cam-open") ||
+        !bank_wait(mut s,mut sh,"media-scrub",12) {return 10}
+    let bed=std.json.encode(s.media.cut.clips[2])
+    let revision=s.media.cut.revision
+    let ticks:Vec<u64>=[]
+    let draws:Vec<JoinDraw>=[]
+    let m=Mouse {}
+    let start=std.perf.now_ns()
+    media_action(mut s,mut sh,"media-play",0)
+    join_key(mut s,mut sh,50)
+    if !s.media.playing || !camera_recording(s.media) || s.media.frame!=12 || live_camera(s.media)!=1 {return 11}
+    let intact=true
+    while s.media.playing {
+        if std.perf.now_ns()-start>10_000_000_000 || s.media.err!="" || s.media.multicam.fault!="" ||
+            !s.media.sound.muted || s.media.multicam.angles.len()!=5 || s.media.cut.revision!=revision ||
+            s.media.frame<12 || s.media.frame>=72 || !camera_recording(s.media) {
+            intact=false
+            break
+        }
+        let f=s.media.frame
+        if !ticks.contains(f) {ticks.push(f)}
+        if s.dirty {
+            draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+            let us=(std.perf.now_ns()-start)/1000
+            draws.push(natural_draw(s.media,sh,us))
+        }
+        let delay=monitor_wait(s,m,now_ms())
+        std.sys.Clock.sleep(std.time.Duration {ns:delay.to_i64()*1_000_000})
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+    }
+    let stop=(std.perf.now_ns()-start)/1000
+    let ended=intact && !s.media.playing && s.media.frame==71 && !camera_recording(s.media)
+    let ready=ended && bank_wait(mut s,mut sh)
+    let settled=(std.perf.now_ns()-start)/1000
+    std.sys.Stdio.eprintln("Natural playback · ${stop}us · ${ticks.len()}/60 transport positions · ${draws.len()} draws · ended $ended · ready $ready in ${settled-stop}us after playback")
+    let live=natural_report(draws,ticks,12,24,stop)
+    let retained=natural_report(draws,ticks,24,72,stop)
+    if !ready || s.media.cut.revision<=revision || !join_shape(s.media,paths,1) ||
+        std.json.encode(s.media.cut.clips[3])!=bed || !bank_wait(mut s,mut sh,"media-cam-close") {return 12}
+    for f in 24..72u64 {
+        media_action(mut s,mut sh,"media-scrub",f)
+        if !bank_wait(mut s,mut sh) || s.media.frame!=f || !grid_pixels(s.media.monitor,2,f) {
+            std.sys.Stdio.eprintln("Incorrect committed camera 3 at f$f")
+            return 13
+        }
+    }
+    std.sys.Stdio.eprintln("PASS · committed Record f24–71 · camera 3 colors and ticks 48/48 · camera 1 bed unchanged")
+    if !join_save(mut s,mut sh,"join-natural-cut") {return 14}
+    let output=s.media.saved.clone()
+    if output==saved || !join_open(mut s,mut sh,output,paths,1) ||
+        std.json.encode(s.media.cut.clips[3])!=bed {return 15}
+    std.sys.Stdio.eprintln("PASS · saved and reopened [0,12,24] · retained f24 through f71")
+    if !live || !retained {return 16}
+    0
+}
+
+pub fn join_natural_run() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let root=std.sys.Fs.resolve(".") ?? ""
+    let dir=std.sys.Env.var("BL_PRIVATE") ?? ""
+    if root=="" || dir=="" || (std.path.parent(root) ?? "")!=std.path.join(dir,"tmp") ||
+        !(std.path.file_name(root) ?? "").starts_with("join-playback.") ||
+        read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let saved=read_local(".runtime/join-original").trim()
+    if !saved.starts_with("exports/media-") || saved.contains("..") || !saved.ends_with(".json") ||
+        read_local(".runtime/join-natural-cut")!="" {return 3}
+    let prior=read_local(saved)
+    if prior=="" {return 4}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 5}
+        let hash=std.enc.hex_32(std.crypto.sha256(bytes))
+        if hashes.contains(hash) {return 5}
+        hashes.push(move hash)
+        paths.push(move path)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Natural camera pass",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 6}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 7}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=natural_pass(mut s,mut sh,paths,saved)
+    if code!=0 {
+        std.sys.Stdio.eprintln("Playback check failed at step $code f${s.media.frame} · ${s.media.err} ${s.media.multicam.message}")
+        return code
+    }
+    if read_local(saved)!=prior {return 8}
+    for i in 0..paths.len() {
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 9}
+        if std.enc.hex_32(std.crypto.sha256(bytes))!=hashes[i] {return 9}
+    }
+    std.sys.Stdio.eprintln("PASS · natural-end edit and source integrity · see separate uninterrupted visibility verdicts")
+    0
+}

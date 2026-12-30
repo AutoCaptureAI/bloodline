@@ -1,0 +1,50 @@
+namespace setup
+
+// Both Windows and Linux already link Bloodshot's linear filter, cube lookup,
+// surface-grid rasterizer and table storage. Share the canvas-side binding
+// code. The Windows bridge owns its own one-shot draw arm (win.armed).
+// Canvas tables persist until replaced or cleared with an empty slice.
+// Up to four cubes (edges 2..65) and XY grids (2..17 columns and rows)
+// use the existing project packet formats. For project and native films, windows_warps
+// adds baked cloth, depth grids and print finishes at the same bindings.
+priv fn table_hooks(mut host:str,canvas:str,filters:str,color:str) fails {Problem} {
+    let fields=host_section(canvas,"  Cubes cubes;","  float fx[EffectWords];")?
+    host_change(mut host,"  float fx[EffectWords];","${fields}  float fx[EffectWords];")?
+    let api=host_section(filters,"uint64_t bloodshot_canvas_luts(","static bool set_effects(")?
+    require(api.split("frame.armed").len()==3,"Unexpected Bloodshot table guards")?
+    api=api.replace("frame.armed","win.armed")
+    host_change(mut host,"#include \"../linux/filter_upload.h\"","#include \"../linux/filter_upload.h\"\n$api")?
+
+    // Validate references before mutating the layer. An invalid stack must
+    // leave the previous drawable frame available for retry.
+    let lut=host_section(color,"  if (p[1]<0 || p[1]>=4","  if (!p[2]) return true;")?
+    host_change(mut lut,"!inputs || !inputs->cubes || !inputs->cubes->slot[index].side","!frame.cubes.slot[index].side")?
+    lut=lut.replace("return reject(","return fail(")
+    let checks=host_section(filters,"  for (unsigned i=0;i<frame.plan.count;++i)","  if (pose) memcpy(frame.inputs.forward")?
+    host_change(mut checks,"frame.plan.count","plan.count")?
+    host_change(mut checks,"    if (words[16*i]!=18) continue;","    const float *p=effects_ptr+16*i;\n    if (p[0]==15) {\n$lut      continue;\n    }\n    if (p[0]!=18) continue;")?
+    host_change(mut checks,"e=bs_bind_patch(&frame.grids,words+16*i,NULL);","const char *e=bs_bind_patch(&frame.grids,p,NULL);")?
+    let gate="  if (plan.backdrop) return fail(\"light wrap requires a readable backdrop\");"
+    host_change(mut host,gate,"$gate\n$checks")?
+
+    let bind=host_section(filters,"    inputs.cubes = &frame.cubes;","    if (!upload_filtered(")?
+    let upload="    if (!upload_filtered(win.queue, win.linear, ink, sigma, NULL)) return false;"
+    host_change(mut host,upload,"    FxInputs inputs = {0};\n$bind${upload.replace("sigma, NULL","sigma, &inputs")}")?
+}
+
+priv fn windows_tables(mut host:str,src:str,dest:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let output=std.sys.Fs.resolve("$dest/linux")?
+    let original=std.sys.Fs.resolve(".engine/src/linux")?
+    require(!std.text.eq_fold(output,original),"Use a staging workspace for Windows tables")?
+    let canvas=read("$src/linux/canvas.c")?.replace("\r\n","\n")
+    let filters=read("$src/linux/prefilter.h")?.replace("\r\n","\n")
+    let color=read("$src/linux/fx_color.h")?.replace("\r\n","\n")
+    table_hooks(mut host,canvas,filters,color)?
+    let path="$output/unsupported.c"
+    let fallback=read(if file(path) {path.clone()} else {"$src/linux/unsupported.c"})?.replace("\r\n","\n")
+    for name in ["luts","surfaces"] {
+        let stub="uint64_t bloodshot_canvas_$name(const float *, uint64_t len) { return len == 0; }\n"
+        host_change(mut fallback,stub,"")?
+    }
+    std.sys.write_text(path,fallback)?
+}

@@ -1,0 +1,273 @@
+namespace studio
+
+// A one-use connection belongs to the running editor. No preference, argument,
+// environment variable or peer message can supply an executable or authority.
+// A timed integration build pins both of these values at local review time.
+priv const HELIOS_IMAGE:str=""
+priv const HELIOS_START:u64=0
+priv const HELIOS_DIR:str=""
+priv const HELIOS_DEMO:str="1e3422929f216ae2712e201d4e1c0975ee1c5c42c7a1097a03c76e538ee5923f"
+
+priv const HELIOS_READY:str="Helios connected · ready"
+priv const HELIOS_HELD:str="Closed · held for review"
+
+priv struct HeliosLink {
+    requested:bool=false,issued:bool=false,ended:bool=false,owner:u64=0
+    pending:bool=false,submitted:bool=false
+    queued:u64=0,offered:u64=0,offered_at:u64=0
+    message:str="No Windows connection"
+}
+
+priv fn helios_window(start:u64,t:u64,arming:bool) -> bool {
+    start!=0 && t>=start && t-start<(if arming {150u64} else {600u64})
+}
+priv fn helios_build() -> bool {
+    !HELIOS_DIR.is_empty() && helios_digest(HELIOS_IMAGE) && HELIOS_IMAGE!=HELIOS_DEMO && HELIOS_START!=0
+}
+priv fn helios_eligible(lane:PreviewLane) -> bool {
+    lane.enabled && lane.session!=0 && !lane.paused && !lane.revoked && !lane.unavailable &&
+    !lane.simulation && !lane.suspended && (lane.mode=="Auto" || lane.mode=="Both")
+}
+// The only opt-in is the reviewed timed copy. Enabling ordinary shared
+// previews cannot arm a connection, even on a previously used timed copy.
+priv fn helios_open(mut s:Studio,available:bool,start:u64,t:u64) {
+    if !available || !helios_window(start,t,true) || s.shared.enabled || s.shared.revoked ||
+        s.shared.helios.issued || s.shared.helios.ended {return}
+    shared_control(mut s,"shared-enable",0)
+    s.shared.helios.requested=true
+    s.shared.helios.message="Starting helper"
+}
+
+priv fn helios_owns(lane:PreviewLane) -> bool {
+    let a=lane.helios
+    helios_eligible(lane) && a.issued && !a.ended && a.requested && a.owner==lane.session
+}
+
+priv fn helios_requestable(lane:PreviewLane) -> bool {
+    let a=lane.helios
+    helios_owns(lane) && !a.pending && !a.submitted && a.message==HELIOS_READY
+}
+
+priv fn helios_wall_ms() -> u64 needs {std.sys.Clock} {std.time.wall_ns().to_u64()/1000000}
+
+priv fn helios_budget(start:u64,wall:u64) -> u64 {
+    if !helios_window(start,wall/1000,true) {return 0}
+    (600-(wall/1000-start))*1000-wall%1000
+}
+priv fn helios_stop(mut lane:PreviewLane) {
+    lane.helios.requested=false
+    lane.helios.pending=false
+    if lane.helios.issued && !lane.helios.ended {
+        lane.helios.message="Disconnecting"
+    }
+}
+
+// The only executable that can run without a timed grant is compiled with
+// both TLS gates closed. Rehearsal is available only to the headless proof.
+priv fn helios_process(demo:bool,owner:u64,commands:std.sync.Channel<u64>,events:std.sync.Channel<str>)
+    -> bool needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if owner==0 || commands.is_closed() || events.is_closed() {return false}
+    if demo {
+        if HELIOS_START!=0 || !HELIOS_IMAGE.is_empty() {return false}
+    } else if !helios_build() || !helios_window(HELIOS_START,helios_wall_ms()/1000,true) {return false}
+    let path=if demo {"dist/helios-rehearsal"} else {"$HELIOS_DIR/target/Bloodline Mac Trial"}
+    let log=if demo {".runtime/helios-$owner-${now_ms()}.log"} else {"$HELIOS_DIR/mac.log"}
+    let pin=if demo {HELIOS_DEMO} else {HELIOS_IMAGE}
+    let .Ok(root)=try std.sys.Fs.resolve(".") else {return false}
+    let .Ok(actual)=try std.sys.Fs.resolve(path) else {return false}
+    let expected=if demo {"$root/$path"} else {path.clone()}
+    if actual!=expected || !project_directory(".runtime") || !helios_missing(log) ||
+        (!demo && !helios_missing("$HELIOS_DIR/review")) {return false}
+    let .Some(image)=pilot_stamp(actual,1) else {return false}
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(actual,4194304) else {return false}
+    if dispatch.digest(bytes.view_of())!=pin || commands.is_closed() || commands.len()!=0 {return false}
+    let cmd=std.sys.command(actual)
+    cmd.cwd=root.clone()
+    if demo {cmd.args=["--c10-example"]}
+    // The signed live adapter uses the existing login Keychain. Only its
+    // process gets the real login home. The rehearsal keeps the isolated one.
+    let home="$root/../.state/home"
+    cmd.env=.Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin","HOME=$home","TMPDIR=$root/../.state/tmp/"])
+    let .Some(stamp)=helios_reserve(log) else {return false}
+    if !pilot_same(image,actual,1) || !helios_same_log(log,stamp) || commands.is_closed() ||
+        commands.len()!=0 || events.is_closed() || (!demo && !helios_missing("$HELIOS_DIR/review")) {return false}
+    let start=now_ms()
+    let wall=helios_wall_ms()
+    let budget=if demo {12000u64} else {helios_budget(HELIOS_START,wall)}
+    if budget==0 {return false}
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Null,stdout:.Null,stderr:.File {path:log.clone(),append:true},own_group:true,reset_sigpipe:true
+    }) catch {std.sys.IoError {..}=>return false}
+    let last=""
+    let ready=0u64
+    let offered=0u64
+    let requested=0u64
+    let sent=false
+    let ok=loop {
+        let t=now_ms()
+        let current=helios_wall_ms()
+        if events.is_closed() || commands.is_closed() || t<start || t-start>=budget ||
+            (!demo && (current<wall || !helios_window(HELIOS_START,current/1000,false))) ||
+            (!sent && ready!=0 && t.saturating_sub(ready)>=90000) {break false}
+        wall=current
+        let .Ok(status)=try child.try_wait() else {break false}
+        if status is .Some(done) {break done==std.sys.Exit.Code {code:0u8}}
+        if !demo {
+            if !helios_same_log(log,stamp) || (!sent && !helios_missing("$HELIOS_DIR/review")) {break false}
+            // The helper appends to the log. A partial line never grants a request.
+            if (try std.sys.Fs.read_regular_bounded_nofollow(log,65536)) is .Ok(data) {
+                let .Ok(raw)=try data.to_str() else {break false}
+                if raw.ends_with("\n") {
+                    let .Some(p)=helios_log(raw) else {break false}
+                    if (ready!=0 && !p.authenticated) || (!sent && (p.rendering!=0 || p.closed)) {break false}
+                    if p.waiting<offered || p.waiting>requested+1 || p.rendering+p.checking>requested {break false}
+                    if p.waiting>offered {
+                        offered=p.waiting
+                        ready=t
+                        if offered>1 && events.try_send("C10 demand $offered") is .Err {break false}
+                    }
+                    if offered!=requested && t.saturating_sub(ready)>=80000 {break false}
+                    if commands.try_recv() is .Ok(review) {
+                        let now=helios_wall_ms()
+                        if review!=requested || offered!=requested+1 || !p.authenticated || p.closed || commands.is_closed() ||
+                            events.is_closed() || now<wall || !helios_window(HELIOS_START,now/1000,false) ||
+                            now_ms().saturating_sub(start)>=budget || !helios_same_log(log,stamp) ||
+                            !helios_marker(HELIOS_DIR,offered) {break false}
+                        requested=offered
+                        sent=true
+                    }
+                    let state=helios_progress(p,sent)
+                    if state!=last {
+                        last=state.clone()
+                        if events.try_send(move state) is .Err {break false}
+                    }
+                }
+            }
+        } else if commands.len()!=0 {break false}
+        std.sys.Clock.sleep(std.time.Duration {ns:20000000})
+    }
+    if !ok {std.sys.IoChild.abort(move child);return false}
+    let .Ok(exit)=try std.sys.IoChild.close_exit(move child) else {return false}
+    if exit!=(std.sys.Exit.Code {code:0u8}) || commands.is_closed() || commands.len()!=0 ||
+        events.is_closed() || !helios_same_log(log,stamp) {return false}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(log,65536) else {return false}
+    let .Ok(raw)=try data.to_str() else {return false}
+    if demo {return raw=="C10 offline supervisor verified 3 renders and 2 cache hits, network disabled\n"}
+    // This is only local completion. Nothing becomes eligible for the
+    // monitor until the independent terminal review has also succeeded.
+    let current=helios_wall_ms()
+    current>=wall && helios_window(HELIOS_START,current/1000,false) &&
+        now_ms().saturating_sub(start)<budget && requested==5 && helios_complete(raw,sent)
+}
+
+priv fn helios_worker(demo:bool,caller:u64,commands:std.sync.Channel<u64>,events:std.sync.Channel<str>)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    defer events.close()
+    if std.perf.thread_id()==caller || (!demo && !helios_build()) {return}
+    let .Ok(owner)=try commands.recv() else {return}
+    let ok=helios_process(demo,owner,commands,events)
+    let _=events.try_send(if !ok {"Offline · helper stopped"} else if demo {"Offline check complete"} else {HELIOS_HELD.clone()})
+}
+
+// No disk or network I/O on the transport, drawing or audio paths.
+priv fn helios_tick(mut s:Studio,commands:std.sync.Channel<u64>,events:std.sync.Channel<str>) {
+    let a=s.shared.helios
+    if a.ended {return}
+    if a.issued && (commands.is_closed() || !helios_owns(s.shared)) {
+        commands.close()
+        s.shared.helios.requested=false
+        s.shared.helios.pending=false
+        // The worker closes events after collecting the process. Ignore
+        // late progress or success when cancellation won the race.
+        let done=events.is_closed()
+        if done || s.shared.helios.message!="Disconnecting" {
+            s.shared.helios.ended=done
+            s.shared.helios.message=if done {"Disconnected"} else {"Disconnecting"}
+            s.dirty=true
+        }
+        return
+    }
+    if commands.is_closed() {return}
+    if !a.issued && a.requested && helios_eligible(s.shared) {
+        if events.is_closed() || commands.try_send(s.shared.session) is .Err {
+            s.shared.helios.ended=true
+            s.shared.helios.requested=false
+            s.shared.helios.message="Offline · no approval"
+        } else {
+            s.shared.helios.issued=true
+            s.shared.helios.owner=s.shared.session
+            s.shared.helios.message="Starting helper"
+        }
+        s.dirty=true
+    }
+    // After ownership each item authorizes just one ordered reviewed job.
+    // No project, path or option is sent.
+    if s.shared.helios.pending && !events.is_closed() {
+        s.shared.helios.pending=false
+        if !helios_requestable(s.shared) || commands.try_send(0u64) is .Err {
+            helios_stop(mut s.shared)
+            commands.close()
+            s.dirty=true
+            return
+        }
+        s.shared.helios.submitted=true
+        s.shared.helios.queued=1
+        s.shared.helios.message="Requesting Clarity reviews"
+        s.dirty=true
+    }
+    let next=s.shared.helios.offered
+    if next!=0 && helios_due(s.shared,now_ms()) {
+        if commands.try_send(next-1) is .Err {
+            helios_stop(mut s.shared)
+            commands.close()
+            return
+        }
+        s.shared.helios.queued=next
+        s.shared.helios.offered=0
+    }
+    for _ in 0..16u64 {
+        let .Ok(message)=events.try_recv() else {break}
+        if message.starts_with("C10 demand ") {
+            let job=s.shared.helios.queued+1
+            if !helios_owns(s.shared) || !s.shared.helios.submitted || job<2 || job>5 ||
+                s.shared.helios.offered!=0 || message!="C10 demand $job" {
+                helios_stop(mut s.shared)
+                commands.close()
+                return
+            }
+            s.shared.helios.offered=job
+            s.shared.helios.offered_at=now_ms()
+            continue
+        }
+        s.shared.helios.message=move message
+        // Only this authenticated timed build can start the fixed approved
+        // group. A second tick rechecks cancellation and session ownership.
+        if helios_build() && helios_requestable(s.shared) {
+            shared_control(mut s,"shared-c10",0)
+            if !s.headless {notify(mut s,"Helios connected · checking the approved Clarity copy")}
+        }
+        s.dirty=true
+    }
+    if events.is_closed() && events.len()==0 && s.shared.helios.issued {
+        s.shared.helios.ended=true
+        s.shared.helios.requested=false
+        s.shared.helios.pending=false
+        if s.shared.helios.message==HELIOS_HELD && s.shared.helios.submitted {
+            if !s.headless {notify(mut s,"Helios closed · Clarity candidates held for review")}
+        } else if s.shared.helios.message!="Offline check complete" {
+            s.shared.helios.message="Offline · helper stopped"
+            if !s.headless {notify(mut s,"Helios disconnected · editing continues on this Mac")}
+        }
+        commands.close()
+        s.dirty=true
+    }
+}
+
+// The isolated auto run allows real foreground work between requests.
+// Editing never waits on an offer. The peer times out independently.
+priv fn helios_due(lane:PreviewLane,now:u64) -> bool {
+    let a=lane.helios
+    let age=now.saturating_sub(a.offered_at)
+    helios_owns(lane) && a.submitted && a.offered==a.queued+1 && a.offered>=2 &&
+        a.offered<=5 && age<75000 && age>=(if a.offered==5 {12000u64} else {2600u64})
+}

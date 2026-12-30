@@ -1,0 +1,133 @@
+namespace mediakit
+
+// A camera gesture addresses a registered join, never an arbitrary roll
+// or a media path. Resolve the edge before looking at the proposed IDs.
+priv fn switch_roll_job(v:Version,j:Job) -> Job fails {std.sys.IoError} {
+    let c=v.info
+    validate_camera_payload(j)?
+    if (j.op!="camera-roll" && j.op!="camera-roll-preview") || v.rev==0 || c.revision!=v.rev ||
+        v.hash=="" || j.revision!=v.rev || j.seq<=v.rev || j.seq>=2_000_000_000 || j.frame>=c.frames ||
+        !c.banked || c.primary=="" || c.cameras.len()<2 || !v.links.is_empty() ||
+        c.rate==0 || c.scale==0 || j.rate!=c.rate || j.scale!=c.scale ||
+        j.delta==0 || j.delta< -10000 || j.delta>10000 {
+        fail std.sys.io(.Invalid,"Choose a current registered camera switch and a nonzero step up to 10000 frames")
+    }
+    if c.position_locks.contains(0) || c.full_locks.contains(0) {
+        fail std.sys.io(.Invalid,"Unlock the base picture before trimming this switch")
+    }
+    let bank=std.json.decode<Vec<BankCamera>>(j.bank) ?? []
+    check_bank(bank,c.primary)?
+    verify_bank_order(c,bank)?
+    for clip in c.clips {
+        if clip.nested || linked_path(clip.path) || (clip.layer!=0 && clip.video) {
+            fail std.sys.io(.Invalid,"Use direct camera pictures without overlays or nested clips")
+        }
+    }
+    let k=precision_index(c,0,j.frame)?
+    let current=c.clips[k]
+    // At a one-frame picture, prefer its incoming cut if there is one.
+    let i=if k>0 && j.frame==current.at {k-1} else {k}
+    if i+1>=c.clips.len() {fail std.sys.io(.Invalid,"Choose a camera switch")}
+    let a=c.clips[i]
+    let b=c.clips[i+1]
+    if b.at==0 || b.at!=a.at+a.frames || (j.frame!=b.at && j.frame!=b.at-1) ||
+        a.id==b.id || !media_key(a.id) || !media_key(b.id) || std.text.eq_fold(a.path,b.path) {
+        fail std.sys.io(.Invalid,"Pause on either side of a switch between different cameras")
+    }
+    let clean=Job {op:j.op.clone(),seq:j.seq,revision:v.rev,frame:j.frame,clip_id:a.id.clone(),
+        path:b.id.clone(),rate:c.rate,scale:c.scale,delta:j.delta,bank:j.bank.clone()}
+    if std.json.encode(clean)!=std.json.encode(j) {
+        fail std.sys.io(.Invalid,"The camera clips or trim options changed. Select the switch again.")
+    }
+    for n in i..i+2 {
+        let clip=c.clips[n]
+        if clip.layer!=0 || !clip.video || clip.audio || clip.gain!=0 || !clip.canvas_fill ||
+            !c.cameras.contains(clip.path) {
+            fail std.sys.io(.Invalid,"Choose two full-frame registered pictures with their sound separated")
+        }
+        checked_source(clip)?
+    }
+    // Keep actual source clocks, including any earlier slip. The saved bank
+    // identifies the two movies and must never reset their edited In frames.
+    Job {op:if j.op=="camera-roll" {"roll"} else {"roll-preview"},seq:j.seq,revision:v.rev,
+        frame:b.at-1,clip_id:a.id.clone(),rate:c.rate,scale:c.scale,delta:j.delta}
+}
+
+// Reconstruct the untrimmed host document from the candidate by restoring
+// only four timing values. The host's canonical project fingerprint detects
+// any other change, including fractional gains and unknown log extensions.
+priv fn switch_roll_restore(raw:str,a:MediaClip,b:MediaClip) -> str fails {std.sys.IoError,std.json.Bad} {
+    let list=log_member(std.json.Cursor.new(raw),"clips","")?
+    let rows=std.json.Cursor.new(list)
+    let kept=0u64
+    let touched=0u64
+    let changed=""
+    while rows.next_elem()? is .Some(row) {
+        let id=row.field("id")?.as_str()?
+        if id!=a.id && id!=b.id {continue}
+        if row.bool_or("audio",true)? {fail std.sys.io(.Invalid,"Separate sound before trimming this switch")}
+        let size=row.raw()?.len()
+        let end=rows.offset()
+        let start=end-size
+        changed.push(list[kept..start])
+        let text=list[start..end].clone()
+        if id==b.id {
+            text=log_set(text,"at",std.json.encode(b.at))?
+            text=log_set(text,"in",std.json.encode(b.offset))?
+        }
+        changed.push(log_set(text,"duration",std.json.encode(if id==a.id {a.frames} else {b.frames}))?)
+        kept=end
+        touched+=1
+    }
+    if touched!=2 {fail std.sys.io(.Invalid,"Missing camera switch after trimming")}
+    changed.push(list[kept..list.len()])
+    log_set(raw,"clips",changed)?
+}
+
+// Called only after verify_precision matched every expected timing value.
+priv fn verify_switch_roll(rt:Runtime,v:Version,next:Version,edit:Job,raw:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let c=v.info
+    let post=next.info
+    if !post.banked || c.primary!=post.primary || post.cameras!=c.cameras || post.camera_offsets!=c.camera_offsets ||
+        v.names!=next.names || v.used!=next.used || c.source_ids!=post.source_ids ||
+        std.json.encode(c.logs)!=std.json.encode(post.logs) || next.hash==v.hash {
+        fail std.sys.io(.Invalid,"The camera bank, sources or metadata changed while trimming")
+    }
+    let i=precision_index(c,0,edit.frame)?
+    let restored=switch_roll_restore(raw,c.clips[i],c.clips[i+1])?
+    let temp=std.r#test.TempDir.new_in(rt.dir,"switch-check")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file=temp.join("restored.json")?
+    std.sys.Fs.write_atomic(file,restored)?
+    let fingerprint=invoke(rt,["fingerprint",file])?
+    if std.json.Cursor.new(fingerprint).field("revision")?.as_str()?!=v.hash {
+        fail std.sys.io(.Invalid,"Unexpected changes outside the camera switch")
+    }
+}
+
+// A project revision covers the edit document. A movie can also be
+// replaced at its existing path while the two pictures are on screen.
+// This short-lived approval belongs only to the current worker session.
+priv struct SwitchApproval {
+    commit:str=""
+    stamps:Vec<str>=[]
+}
+
+priv fn switch_stamps(paths:Vec<str>) -> Vec<str> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let stamps:Vec<str>=[]
+    for path in paths {
+        let s=std.sys.Fs.lstat(path)?
+        if s.kind!=.File || s.len==0 {fail std.sys.io(.Invalid,"Restore the camera files and review this switch again")}
+        stamps.push("${s.dev}/${s.inode_hi}/${s.inode}/${s.len}/${s.modified.ns}")
+    }
+    move stamps
+}
+
+priv fn check_switch_approval(approval:SwitchApproval,v:Version,j:Job)
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    if approval.commit=="" || approval.commit!=std.json.encode(j) ||
+        approval.stamps!=switch_stamps(v.info.cameras)? {
+        fail std.sys.io(.Invalid,"Camera files or switch review changed. Preview both pictures again.")
+    }
+}

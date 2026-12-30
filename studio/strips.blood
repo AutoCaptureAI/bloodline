@@ -1,0 +1,148 @@
+namespace studio
+
+/// Downsample directly from the worker bytes. Each output pixel averages
+/// a full 4x4 or 8x8 footprint. Splitting the channels of two pixels into
+/// 16-bit lanes keeps the largest channel sum below 64 * 255.
+priv fn strip_image(data:[u8],width:u64,bgra:bool) -> image.Image {
+    let step=width/160
+    let shift=if step==8 {6u64} else {4u64}
+    let rounding=(step*step/2)*65537
+    let mask=0x00FF00FF00FF00FFu64
+    let red=if bgra {2u64} else {0u64}
+    let pixels=Vec.filled<u8>(160*90*4,0)
+    let dst=pixels.view_of_mut()
+    for y in 0..90u64 {
+        for x in 0..160u64 {
+            let a=0u64
+            let b=0u64
+            for dy in 0..step {
+                let row=((y*step+dy)*width+x*step)*4
+                for dx in 0..step/2 {
+                    let pair=std.bytes.load_u64_le(data,row+dx*8)
+                    a+=pair & mask
+                    b+=(pair>>8) & mask
+                }
+            }
+            let rb=((a & 0xFFFFFFFF)+(a>>32)+rounding)>>shift
+            let ga=((b & 0xFFFFFFFF)+(b>>32)+rounding)>>shift
+            let at=(y*160+x)*4
+            dst[at+red]=(rb & 255).to_u8()
+            dst[at+1]=(ga & 255).to_u8()
+            dst[at+2-red]=((rb>>16) & 255).to_u8()
+            dst[at+3]=((ga>>16) & 255).to_u8()
+        }
+    }
+    image.Image { w:160, h:90, pixels:move pixels }
+}
+
+/// Maintain up to six evenly spaced preview frames per shot. Images carry the
+/// preview ID, so an old take can never appear under a new shot name.
+pub fn update_strip(mut s:Studio,mut sh:ui.Window,expected_width:u64=0) needs {ui.WindowHost,std.sys.Fs} {
+    if s.strip_preview!=s.preview_id {s.strip_preview=s.preview_id;s.strip_slot=0}
+    let k=s.strip_slot
+    if k>=s.project.shots.len()*6 {return}
+    let ix=k/6
+    let f=start_frame(s.project,ix)+((k%6)*2+1)*s.project.shots[ix].frames/12
+    let slot=12+k
+    if s.strips.len()<=slot {
+        s.strips.reserve(12+s.project.shots.len()*6-s.strips.len())
+        while s.strips.len()<=slot {s.strips.push(Display {})}
+    }
+    let frame=if s.preview_count>0 {std.num.clamp(f,s.preview_first,playable_end(s)-1)} else {f}
+    let (picture,local)=plate_address(s,frame)
+    if (s.preview_count>0 && (start_frame(s.project,ix)>=playable_end(s) ||
+        start_frame(s.project,ix+1)<=s.preview_first)) ||
+        !playback_plate(mut s.strips[slot],mut sh,".runtime/$picture/$local.bgra",expected_width,true) {
+        // The slot may still hold pixels from a different take or device.
+        s.strips[slot].close(mut sh)
+    }
+    s.dirty=true
+    s.strip_slot+=1
+}
+priv fn strip_at(s:Studio,i:u64) -> (u64,u64) {
+    if s.preview_id>0 && s.strip_preview==s.preview_id && s.strip_slot>=(i+1)*6 {
+        if s.preview_count==0 || (start_frame(s.project,i)<playable_end(s) && start_frame(s.project,i+1)>s.preview_first) {return (12+i*6,6)}
+    }
+    let shot=s.project.shots[i]
+    for j in 0..s.strip_sources.len() {
+        let src=s.strip_sources[j]
+        if shot.scene==src.scene && std.json.encode(shot)==std.json.encode(src) {
+            return (if j==0 {0} else if j==1 {6} else {10},6-2*j)
+        }
+    }
+    (0,0)
+}
+/// Cover a cell without stretching its content. ImageInst clips in canvas space.
+pub fn cover(mut sh:ui.Window,img:Display,r:ui.Rect) {
+    if img.id.is_none() || img.w==0 || img.h==0 || r.w<=0.0 || r.h<=0.0 {return}
+    let k=std.num.max(r.w/img.w.to_f32(),r.h/img.h.to_f32())
+    let w=img.w.to_f32()*k
+    let h=img.h.to_f32()*k
+    let a=rr(r.x+(r.w-w)*0.5,r.y+(r.h-h)*0.5,w,h)
+    sh.core.fb.images.push(ui.engine.image_inst(a,r,img.id,0,1.0))
+}
+pub fn filmstrip(s:Studio,mut sh:ui.Window,r:ui.Rect,i:u64,selected:bool,first:u64,last:u64,start:u64) {
+    let shot=s.project.shots[i]
+    let edge:u32=if selected {ACCENT} else {0x394456}
+    let base:u32=if selected {0x582D35} else {0x242E40}
+    fill(mut sh,r,if shot.hidden {0x24252C} else {base},5.0,edge)
+    if r.w<14.0 {return}
+    let tall=r.h>=56.0
+    let top:f32=if tall {22.0} else {19.0}
+    let title=if shot.hidden {"Hidden"} else {shot.name.clone()}
+    let n:f32=if r.w>141.0 {36.0} else {8.0}
+    if n>8.0 {
+        txt(mut sh,pair(i+1),r.x+9.0,r.y+top*0.5,21.0,10.8,if selected {0xFFB5A5} else {0xA4BADC},4)
+        bar(mut sh,r.x+27.0,r.y+6.0,1.0,top-12.0,if selected {0x895253} else {0x455069})
+    }
+    let detail=r.w>212.0
+    let length:f32=if detail {73.0} else {7.0}
+    txt(mut sh,title,r.x+n,r.y+top*0.5,r.w-n-length,11.6,INK,2)
+    if detail {txt(mut sh,tc(shot.frames),r.x+r.w-73.0,r.y+top*0.5,64.0,10.3,if selected {0xFFC6BA} else {0xBFCEE6},4,2)}
+    if shot.hidden || r.h<32.0 {return}
+    let (offset,count)=strip_at(s,i)
+    let shared=count==0 && have_range_strip(s,i)
+    if shared {offset=i*6;count=6}
+    let h=r.h-top-2.0
+    let w=r.w-4.0
+    if count==0 || (!shared && offset+count>s.strips.len()) {
+        // For an unbaked shot use its scene icon, with a live frame if available.
+        let image=rr(r.x+2.0,r.y+top,std.num.min(w,h*1.9),h)
+        if i==index_of(s) && s.shown_rev==s.revision && s.shown_frame==s.frame {cover(mut sh,s.poster,image)}
+        else if tl_thumb(shot.scene)<s.thumbs.len() {cover(mut sh,s.thumbs[tl_thumb(shot.scene)],image)}
+        if w>image.w+70.0 {txt(mut sh,scene_label(shot.scene),image.x+image.w+10.0,image.y+h/2.0,w-image.w-15.0,11.0,SOFT,2)}
+        return
+    }
+    let tiles=std.num.clamp((w/(h*1.82)+0.5).to_u64(),1,count)
+    let span=w/tiles.to_f32()
+    for j in 0..tiles {
+        let frame=first-start+(2*j+1)*(last-first)/(2*tiles)
+        let idx=offset+std.num.min(count-1,frame*count/shot.frames)
+        let x=r.x+2.0+j.to_f32()*span
+        let box=rr(x,r.y+top,span-if j+1==tiles {0.0}else{1.0},h)
+        if shared {cover(mut sh,s.range_strips[idx],box)}
+        else {cover(mut sh,s.strips[idx],box)}
+    }
+    if selected && r.w>4.0 {bar(mut sh,r.x+2.0,r.y+r.h-2.0,w,2.0,ACCENT)}
+}
+pub fn poll_wave(mut s:Studio) needs {std.sys.Fs} {
+    if s.wave_job.id>0 {
+        let base=".runtime/${s.wave_job.id}"
+        let result=read_local("$base.done")
+        if result.is_empty() && s.wave_job.rev==s.revision && awaiting(mut s.wave_job,310000) {return}
+        if s.wave_job.rev==s.revision && s.preview_id==0 && result.starts_with("OK ") {
+            if s.shared.enabled && shared_peaks(s.wave_job.id,total(s.project),result) is .Some(peaks) {
+                s.peaks=move peaks
+                s.shared.wave_hits+=1
+            } else {s.peaks=waveform("$base.wav")}
+            s.shared.audio_id=s.wave_job.id
+            s.shared.audio_rev=s.revision
+            s.dirty=true
+        }
+        s.wave_job=TaskInfo {}
+    }
+    if s.checked!=s.revision || s.wave_rev==s.revision || s.batch.id>0 || s.preview_id>0 || !s.peaks.is_empty() || total(s.project)>1800 {return}
+    s.wave_rev=s.revision
+    let task=submit(mut s,"wave",640)
+    s.wave_job=move task
+}

@@ -1,0 +1,56 @@
+namespace mocap
+
+@derive(Copy)
+@repr(transparent)
+priv struct Object {priv raw:u64}
+
+priv enum Selection {Selected(str),Cancelled,Failed}
+
+priv extern service Picker {
+    priv fn pool() -> u64 = "objc_autoreleasePoolPush"
+    priv fn drain(token:u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSApplication") priv fn applications() -> Object
+    @objc("sharedApplication") priv fn app(cls:Object) -> Object
+    @objc("activateIgnoringOtherApps:") priv fn activate(app:Object,activate:bool)
+    @objc_class("NSOpenPanel") priv fn panels() -> Object
+    @objc("openPanel") priv fn panel(cls:Object) -> Option<Object>
+    @objc_class("NSString") priv fn strings() -> Object
+    @objc("stringWithUTF8String:") priv fn text(cls:Object,s:std.ffi.CStr) -> Object
+    @objc_class("NSMutableArray") priv fn arrays() -> Object
+    @objc("array") priv fn list(cls:Object) -> Object
+    @objc("addObject:") priv fn add(list:Object,item:Object)
+    @objc("setAllowedFileTypes:") priv fn types(panel:Object,extensions:Object)
+    @objc("setAllowsMultipleSelection:") priv fn multi(panel:Object,multi:bool)
+    @objc("setCanChooseDirectories:") priv fn directories(panel:Object,allow:bool)
+    @objc("setMessage:") priv fn message(panel:Object,s:Object)
+    @objc("runModal") priv fn run(panel:Object) -> i64
+    @objc("URL") priv fn url(panel:Object) -> Option<Object>
+    @objc("isFileURL") priv fn file(url:Object) -> bool
+    @objc("path") priv fn path(url:Object) -> Option<Object>
+    @objc("UTF8String") priv fn utf8(s:Object) -> Option<std.ffi.CStr>
+}
+
+priv fn choose_movie() -> Selection needs {Picker} {
+    let pool=Picker.pool()
+    defer Picker.drain(pool)
+    let app=Picker.app(Picker.applications())
+    let .Some(panel)=Picker.panel(Picker.panels()) else {return .Failed}
+    let filters=Picker.list(Picker.arrays())
+    for ext in [c"mp4",c"mov",c"m4v",c"mkv",c"avi"] {
+        Picker.add(filters,Picker.text(Picker.strings(),ext))
+    }
+    Picker.types(panel,filters)
+    Picker.directories(panel,false)
+    Picker.multi(panel,false)
+    Picker.message(panel,Picker.text(Picker.strings(),c"Choose a short full-body video · One performer · 24 fps · 85 seconds max"))
+    Picker.activate(app,true)
+    let result=Picker.run(panel)
+    if result==0 {return .Cancelled}
+    if result!=1 {return .Failed}
+    let .Some(url)=Picker.url(panel) else {return .Failed}
+    if !Picker.file(url) {return .Failed}
+    let .Some(path)=Picker.path(url) else {return .Failed}
+    let .Some(utf8)=Picker.utf8(path) else {return .Failed}
+    let s=utf8.to_str() ?? ""
+    if s.is_empty() {.Failed} else {.Selected(s.clone())}
+}

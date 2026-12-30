@@ -1,0 +1,52 @@
+namespace studio
+
+// Exercise real button handlers through the same background queue, then
+// compare all Record monitor texels with the uncached manual seek series.
+priv fn scene_walk(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,rows:ClarityRows)
+    -> bool needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    if s.shared.enabled || ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",53)==0 {return false}
+    shared_control(mut s,"shared-enable",0)
+    shared_control(mut s,"shared-preset",2)
+    let warm=ClarityRows {}
+    let start=now_ms()
+    if !clarity_wait(mut s,mut sh,m,jobs,returns,mut warm) ||
+        ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scene-grid",0)==0 || !s.scenes.open {return false}
+    while scene_count(s.shared.footage)<33 {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        if !scene_ready(s) || now_ms()-start>18000 {
+            std.sys.Stdio.eprintln("Scene prep interrupted at ${scene_count(s.shared.footage)} next=${s.shared.forecast.more_at} batch=${s.shared.forecast.token}")
+            return false
+        }
+        ahead_sleep(s,m)
+    }
+    let elapsed=now_ms()-start
+    let bytes=s.shared.footage.bytes
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/clarity-ready.png") {return false}
+    let seq=s.media.seq
+    let initial=s.shared.footage.hits
+    let samples="shot,frame,grid_ns,manual_ns,click_ns,sha256\n"
+    let times:Vec<u64>=[]
+    let manual:Vec<u64>=[]
+    for n in 0..33u64 {
+        let i=(n*13+7)%33
+        let at=s.media.cut.clips[i].at
+        let open=if n==0 {0u64} else {ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scene-grid",0)}
+        if !s.scenes.open || (n>0 && open==0) {return false}
+        let dt=ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scene-jump",i)
+        if dt==0 || s.media.seq!=seq || s.media.seen!=at || s.scenes.open ||
+            s.shared.footage.hits!=initial+n+1 || s.media.monitor.pixels.len()!=2073600 {return false}
+        let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+        if hash!=rows.refs[n*2] {return false}
+        samples.push("$i,$at,$open,${rows.off[n*2]},$dt,$hash\n")
+        times.push(dt)
+        manual.push(rows.off[n*2])
+    }
+    shared_control(mut s,"shared-purge",0)
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !s.scenes.tiles.is_empty() || scene_ready(s) || !s.shared.footage.scenes.images.is_empty() {return false}
+    shared_control(mut s,"shared-enable",0)
+    std.sys.Stdio.eprintln("Scene walk 33/33 exact prep_ms=$elapsed bytes=$bytes manual=${ahead_metrics(manual)} click=${ahead_metrics(times)}")
+    put_local("$PROOF_DIR/clarity-scenes.csv",samples)
+}

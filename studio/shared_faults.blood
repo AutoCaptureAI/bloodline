@@ -1,0 +1,210 @@
+namespace studio
+
+// Explicit offline CLI only. Run under the isolated editor lock and its
+// normal range worker. All edits stay in RAM. Never persist the project.
+@derive(std.Json)
+priv struct FaultTrial {
+    scenario:str, fault:str, session:u64, job:u64=0, revision:u64=0
+    outcome:str="", committed:u64=0, rejected:u64=0, attempt:u64=0
+    offline_peer:bool=false, elapsed_ms:u64=0, viewer_bgra_sha256:str="", passed:bool=false
+}
+
+priv fn fault_start(mut s:Studio,scenario:str) {
+    if s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+    shared_control(mut s,"shared-enable",0)
+    shared_control(mut s,"shared-preset",0)
+    shared_control(mut s,"shared-mode",if scenario=="strict" || scenario=="revoke" {1} else {2})
+    shared_control(mut s,"shared-test",0)
+    let code=match scenario {
+        "reject" | "strict" => 2u64
+        "disconnect" => 3
+        "duplicate" => 4
+        "corrupt" => 5
+        "late-undo-redo" => 6
+        _ => 1
+    }
+    shared_control(mut s,"shared-fault",code)
+    // Last frame of the actual 24-frame trimmed Convergence. No other
+    // pending or speculative work can be required to complete this unit.
+    seek(mut s,1523)
+}
+
+priv fn fault_submit(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>)
+    -> bool needs {FolderHost,std.sys.Clock} {
+    let stop=now_ms()+12000
+    while s.shared.active.id==0 {
+        if now_ms()>=stop || returns.is_closed() || s.shared.failed {return false}
+        pump_ranges(mut s,Mouse {},jobs,returns)
+        if s.shared.active.id==0 {std.sys.Clock.sleep(std.time.Duration {ns:5000000})}
+    }
+    s.shared.active.first==1523 && s.shared.active.count==1
+}
+
+priv fn fault_next(returns:std.sync.Channel<RangePacket>) -> Option<RangePacket> needs {std.sys.Clock} {
+    let stop=now_ms()+40000
+    while now_ms()<stop && !returns.is_closed() {
+        if returns.try_recv() is .Ok(p) {return .Some(move p)}
+        std.sys.Clock.sleep(std.time.Duration {ns:3000000})
+    }
+    .None
+}
+
+priv fn fault_empty(s:Studio) -> bool {
+    s.shared.completed==0 && s.shared.rejected==1 && s.shared.active.id==0 &&
+        s.shared.cache.is_empty() && s.shared.bytes==0 && !range_cached(s,1523)
+}
+
+priv fn fault_stop(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+                   mut trial:FaultTrial) -> bool needs {std.sys.Clock,std.sys.Fs} {
+    // Cancel a request already taken by the worker, using the real UI
+    // command or a distant seek. The worker polls its channel during delay.
+    let stop=now_ms()+5000
+    while (jobs.len()>0 || !(std.sys.Fs.exists("$SCRATCH/device.txt") ?? false)) && now_ms()<stop {std.sys.Clock.sleep(std.time.Duration {ns:1000000})}
+    if now_ms()>=stop || jobs.len()!=0 || returns.len()!=0 {return false}
+    let kind=trial.scenario
+    if kind=="seek" {seek(mut s,0)}
+    else {shared_control(mut s,"shared-$kind",0)}
+    while s.shared.rejected==0 && now_ms()<stop {
+        range_maintenance(mut s,jobs,returns)
+        std.sys.Clock.sleep(std.time.Duration {ns:3000000})
+    }
+    trial.outcome=s.shared.reason.clone()
+    if !fault_empty(s) {return false}
+    if kind=="pause" {
+        if !s.shared.paused {return false}
+        shared_control(mut s,"shared-pause",0)
+        return !s.shared.paused
+    }
+    if kind=="revoke" {
+        shared_control(mut s,"shared-test",0)
+        return s.shared.revoked && !s.shared.simulation && s.shared.session!=trial.session
+    }
+    if kind=="seek" {
+        trial.outcome="Seek superseded active range"
+        return s.frame==0 && s.shared.head==0
+    }
+    s.shared.suspended
+}
+
+priv fn fault_late(mut s:Studio,returns:std.sync.Channel<RangePacket>,mut trial:FaultTrial)
+    -> bool needs {std.sys.Clock} {
+    // Let the old render finish despite an intervening undo/redo. Identical
+    // serialized bytes after redo must not authorize a prior revision.
+    let old=std.json.encode(s.project)
+    history(mut s,false)
+    if total(s.project)!=1776 || s.revision<=trial.revision {return false}
+    history(mut s,true)
+    if std.json.encode(s.project)!=old || s.revision!=trial.revision+2 {return false}
+    let .Some(packet)=fault_next(returns) else {return false}
+    if packet.id!=trial.job || packet.rev!=trial.revision || !packet.problem.is_empty() ||
+        packet.frames.len()!=1 || packet.receipt.is_empty() || now_ms()-s.shared.active.queued<600 {return false}
+    finish_range(mut s,move packet)
+    if s.shared.rejected!=1 || !s.shared.cache.is_empty() || range_cached(s,1523) {return false}
+    trial.outcome="Complete previous revision rejected after undo and redo"
+    true
+}
+
+priv fn fault_render(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+                     mut trial:FaultTrial) -> bool needs {FolderHost,std.sys.Clock,std.sys.Fs} {
+    let kind=trial.scenario
+    if !fault_submit(mut s,jobs,returns) || !s.shared.active.simulated {return false}
+    trial.job=s.shared.active.id
+    trial.revision=s.shared.active.rev
+    if kind=="pause" || kind=="cancel" || kind=="seek" || kind=="revoke" {
+        return fault_stop(mut s,jobs,returns,mut trial)
+    }
+    if kind=="late-undo-redo" {return fault_late(mut s,returns,mut trial)}
+    let .Some(first)=fault_next(returns) else {return false}
+    if first.id!=trial.job || first.attempt!=1 || !first.simulated {return false}
+    let detail=first.problem.clone()
+    finish_range(mut s,move first)
+    trial.outcome=s.shared.reason.clone()
+    if kind=="delay" {
+        if s.shared.last_ms<400 || s.shared.rejected!=0 {return false}
+        trial.outcome="Completed after injected delay"
+    } else if kind=="duplicate" {
+        let .Some(second)=fault_next(returns) else {return false}
+        if second.id!=trial.job || second.session!=trial.session {return false}
+        finish_range(mut s,move second)
+        if s.shared.rejected!=1 {return false}
+        trial.outcome="Duplicate completion rejected"
+    } else {
+        if !fault_empty(s) || s.shared.simulation {return false}
+        let expected=match kind {
+            "reject" | "strict" => "Peer rejected request"
+            "disconnect" => "Peer disconnected"
+            "corrupt" => "Receipt or asset mismatch"
+            _ => ""
+        }
+        if expected.is_empty() || detail!=expected {return false}
+        if kind=="strict" {
+            if !s.shared.failed || !s.shared.reason.contains("Mac Only") {return false}
+            // An ordinary tick cannot opt in to a fallback.
+            pump_ranges(mut s,Mouse {},jobs,returns)
+            if !fault_empty(s) || jobs.len()!=0 {return false}
+            shared_control(mut s,"shared-mode",0)
+        } else if s.shared.failed || s.shared.attempt!=2 || !s.shared.reason.contains("recovering") {
+            return false
+        }
+        if !fault_submit(mut s,jobs,returns) || s.shared.active.simulated ||
+            s.shared.active.id==trial.job || s.shared.active.attempt!=if kind=="strict" {1} else {2} {return false}
+        let .Some(recovered)=fault_next(returns) else {return false}
+        finish_range(mut s,move recovered)
+        if s.shared.rejected!=1 {return false}
+    }
+    if s.shared.completed!=1 || s.shared.cache.len()!=1 || s.shared.frames!=1 ||
+        s.shared.bytes!=921600 || !range_cached(s,1523) || s.shared.active.id!=0 {return false}
+    trial.offline_peer=s.shared.cache[0].simulated
+    trial.attempt=s.shared.cache[0].attempt
+    trial.offline_peer==(kind=="delay" || kind=="duplicate")
+}
+
+priv fn fault_frame(mut s:Studio,mut sh:ui.Window,mut trial:FaultTrial) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Fs} {
+    if s.shared.completed==0 {return s.shared.cache.is_empty()}
+    let mouse=Mouse {drag:"scrub"}
+    poll_picture(mut s,mut sh,mouse)
+    draw_studio(mut s,mut sh,mut mouse,1360.0,846.0)
+    if s.shown_rev!=s.revision || s.shown_frame!=1523 || s.shared.hits!=1 ||
+        !s.poster.path.starts_with("verified/") {return false}
+    let pixels=s.poster.pixels.clone()
+    display_swizzle(mut pixels.view_of_mut())
+    trial.viewer_bgra_sha256=dispatch.digest(pixels.view_of())
+    // Independent playback batch, f1523 at Draft quality. This also equals
+    // the untrimmed frame 1529 and never came from a peer or cache receipt.
+    trial.viewer_bgra_sha256=="4744e06245297ff82ec0bc3024c762c69e34cd797b7f22a959ca99388ed6b641"
+}
+
+priv fn fault_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"Shared fault QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    let .Some(project)=load_project("Bloodline Premiere") else {return 3}
+    s.project=move project
+    s.trace_mode="auto"
+    s.preview_width=640
+    seek(mut s,1506)
+    shot_action(mut s,"trim_in",0)
+    if dispatch.digest(std.json.encode(s.project))!="708408442be4ff95ebf793d1d355073aa12f904b268e597b34c27af23b901c9f" {return 4}
+    for scenario in ["delay","duplicate","reject","disconnect","corrupt","strict",
+                     "pause","cancel","seek","late-undo-redo","revoke"] {
+        fault_start(mut s,scenario)
+        let trial=FaultTrial {scenario:scenario.clone(),fault:s.shared.fault.clone(),session:s.shared.session}
+        let start=now_ms()
+        trial.passed=fault_render(mut s,jobs,returns,mut trial) && fault_frame(mut s,mut sh,mut trial)
+        trial.elapsed_ms=now_ms()-start
+        trial.committed=s.shared.completed
+        trial.rejected=s.shared.rejected
+        std.sys.Stdio.write_out("${std.json.encode(trial)}\n") catch {std.sys.IoError {..}=>return 5}
+        if !trial.passed {
+            std.sys.Stdio.eprintln("Fault exercise failed · $scenario · ${s.shared.reason}")
+            return 6
+        }
+    }
+    shared_control(mut s,"shared-enable",0)
+    if s.shared.enabled || !s.shared.cache.is_empty() {return 7}
+    0
+}

@@ -1,0 +1,63 @@
+namespace mediakit
+
+test "camera timing logs first and cold replies and only warm replies above 41 ms" {
+    let timing=CameraTiming {count:2,total_ns:41_000_000,startup_ns:44_236_789,retire_ns:4900,reply_ns:12000}
+    timing.slots[0]=CameraSlotTime {frame:31,open_ns:8000,send_ns:12345,wait_ns:40000000,plate_ns:185000}
+    timing.slots[1].frame=33
+    let line=camera_timing(1,timing,0)
+    assert line=="Camera us seq=1 total=41000 retire=4 reply=12 startup=44236 | slot=0 f=31 warm open=8 send=12 wait=40000 plate=185 | slot=1 f=33 warm open=0 send=0 wait=0 plate=0"
+    assert camera_timing(2,timing,1)==""
+    timing.total_ns+=1
+    assert camera_timing(2,timing,1).contains("total=41000")
+    timing.total_ns=10000000
+    timing.slots[1]=CameraSlotTime {frame:34,cold:true,open_ns:8000000,init_ns:3800000,manifest_ns:4020000,spawn_ns:77000}
+    timing.slots[0].stamp_ns=3123456789
+    timing.slots[1].stamp_ns=3023456789
+    let next=camera_timing(9,timing,63)
+    assert next.contains("plate=185 skew=100000") && next.ends_with("skew=0")
+    assert next.contains("slot=1 f=34 cold open=8000 init=3800 manifest=4020 spawn=77")
+    assert !next.contains("startup=") && camera_timing(10,timing,64)==""
+    timing.count=5
+    assert camera_timing(11,timing,0)==""
+}
+
+test "camera timing contains numbers and slot status but no paths or decoder errors" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Stdio.Capture} {
+        let rt=Runtime {root:"",dir:"",target:"",env:[],id:1}
+        let pool:Vec<CameraDecoder>=[]
+        defer camera_finish(move pool)
+        let q=CameraRequest {seq:22,rate:24,scale:1,
+            paths:["/unavailable/private.mov","C:\\secret.mov"],frames:[12,42]}
+        let timing=CameraTiming {}
+        let reply=camera_timed_seek(rt,"sensitive",mut pool,q,mut timing)
+        let line=camera_timing(q.seq,timing,0)
+        assert line.contains("slot=0 f=12") && line.contains("slot=1 f=42") && line.contains("failed")
+        assert !line.contains("secret") && !line.contains("private") && !line.contains("sensitive")
+        for issue in reply.errors {assert issue!="" && !line.contains(issue)}
+        assert timing.count==2 && timing.slots[0].failed && timing.slots[1].failed
+        let plain=camera_seek(rt,"sensitive",mut pool,q)
+        assert std.json.encode(reply)==std.json.encode(plain)
+    }
+}
+
+test "camera monitor publishes the first reply once and logs no paths while polling it" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Test,std.sys.Stdio.Capture} {
+        std.sys.Clock.Test.reset()
+        let rt=Runtime {root:"",dir:"session",target:"",env:[],id:1}
+        std.sys.Fs.make_dir_all(rt.dir)?
+        let q=CameraRequest {seq:12,rate:24,scale:1,paths:["/private/path/missing.mov"],frames:[31]}
+        std.sys.Fs.write_atomic("session/angle-9.json",std.json.encode(q))?
+        // A stop marker is read at the first heartbeat, after several polls.
+        std.sys.Fs.write_atomic("session/angle-9.stop","stop")?
+        let seq=0u64
+        camera_run(rt,"session/angle-9",mut seq,std.perf.now_ns())?
+        let raw=std.sys.Fs.read_text("session/angle-9.reply")?
+        let reply=std.json.decode<CameraReply>(raw)?
+        assert seq==12 && reply.seq==12 && reply.errors.len()==1 && !reply.errors[0].is_empty()
+        assert !raw.contains("timing") && !raw.contains("startup") && !raw.contains("wait")
+        let log=std.sys.Stdio.Capture.stderr_text()?.trim()
+        assert log.starts_with("Camera us seq=12 ") && log.contains("startup=")
+        assert log.contains("slot=0 f=31") && log.ends_with("failed")
+        assert !log.contains("/") && !log.contains("missing.mov") && !log.contains("\n")
+    }
+}

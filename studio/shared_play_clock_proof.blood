@@ -1,0 +1,273 @@
+namespace studio
+
+// The monitor is muted. Measure completed headless draws, not scan-out.
+
+priv const CLOCK_FIRST:u64=1620
+priv const CLOCK_COUNT:u64=192
+
+priv struct ClockFrame {
+    n:u64,elapsed:u64,target:u64,frame:Vec<u8>
+}
+
+priv struct ClockTable {
+    count:u64=CLOCK_COUNT
+    first:u64=CLOCK_FIRST
+    summary:str="pass,expected,drawn,omitted,late,worker_seeks,ram_hits,shorter_waits,events,matched,p50_lag_ns,p95_lag_ns,max_lag_ns,max_gap_ns\n"
+    details:str="pass,frame,target,deadline_ns,drawn_ns,lag_ns,gap_ns,late,rgba_sha256\n"
+    manual:Vec<str>=[]
+}
+
+priv fn clock_deadline(base:u64,n:u64) -> u64 {((n-base)*1000+23)/24*1000000}
+
+priv fn clock_audit(mut table:ClockTable,mode:str,frames:Vec<ClockFrame>,
+                    reads:u64,hits:u64,short:u64,ticks:u64) -> bool {
+    let base=table.first
+    if frames.is_empty() || frames.len()>table.count || table.manual.len()!=table.count {return false}
+    let late=0u64
+    let gaps=0u64
+    let last=0u64
+    let seen=base
+    let times:Vec<u64>=[]
+    for observation in frames {
+        let n=observation.n
+        if n<=seen || n>base+table.count || observation.frame.len()!=2073600 ||
+            observation.target<n || observation.elapsed<last || observation.elapsed<clock_deadline(base,n) {return false}
+        let digest=dispatch.digest(observation.frame.view_of())
+        if digest!=table.manual[n-base-1] {return false}
+        let lag=observation.elapsed-clock_deadline(base,n)
+        let gap=observation.elapsed-last
+        let missed=observation.elapsed>=clock_deadline(base,n+1)
+        if missed {late+=1}
+        table.details.push("$mode,$n,${observation.target},${clock_deadline(base,n)},${observation.elapsed},$lag,$gap,$missed,$digest\n")
+        times.push(lag)
+        gaps=std.num.max(gaps,gap)
+        seen=n
+        last=observation.elapsed
+    }
+    let omitted=table.count-frames.len()
+    table.summary.push("$mode,${table.count},${frames.len()},$omitted,$late,$reads,$hits,$short,$ticks,${ahead_metrics(times)},$gaps\n")
+    true
+}
+
+priv fn clock_record_round(mut s:Studio,mut sh:ui.Window,mut m:Mouse,jobs:std.sync.Channel<RangeTask>,
+                    returns:std.sync.Channel<RangePacket>,mode:str,mut table:ClockTable) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let base=table.first
+    let prepared=mode=="prepared"
+    if s.shared.enabled || s.shared.footage.bytes!=0 || !s.media.sound.muted {return false}
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",base)==0 ||
+        s.media.seen!=base || s.media.busy || s.media.need || s.media.sound.active {return false}
+    if prepared || mode=="maximum" || mode=="replay" {
+        shared_control(mut s,"shared-enable",0)
+        shared_control(mut s,"shared-preset",2)
+    }
+    // Explicit visits use the actual user scrub path, never a pressure
+    // override or direct insertion. Keep their cost out of playback time
+    // and report it separately. The speculative test remains independent.
+    if mode=="replay" {
+        let warm=now_ms()
+        for i in 1..table.count+1 {
+            if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",base+i)==0 ||
+                s.media.seen!=base+i || dispatch.digest(s.media.monitor.pixels.view_of())!=table.manual[i-1] {return false}
+        }
+        if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",base)==0 || s.media.seen!=base {return false}
+        std.sys.Stdio.eprintln("Foreground scrub and hash check took ${now_ms()-warm}ms · ${s.shared.footage.items.len()} resident · ${std.json.encode(s.shared.load)}")
+    }
+    if prepared && !clock_prepare(mut s,mut sh,mut m,jobs,returns,base) {return false}
+    if prepared {
+        if !footage_matches(s.shared.footage,s.media) {return false}
+        for i in 1..96u64+1 {
+            if !forecast_contains(s.shared.footage,base+i) {return false}
+        }
+    }
+    let revision=s.media.cut.revision
+    let serial=s.media.seq
+    let hits=s.shared.footage.hits
+    // QA-only snapshots are bounded to one pass (379.69 MiB) and dropped
+    // before starting the next. Hashing and output stay outside playback.
+    let snaps=Vec.with_capacity<ClockFrame>(table.count)
+    let previous=base
+    let shorter=0u64
+    let ticks=0u64
+    let tick_ns=0u64
+    let peak_tick=0u64
+    let peak_draw=0u64
+    let peak_wait=0u64
+    media_action(mut s,mut sh,"media-play",0)
+    let start=s.media.started
+    if !s.media.playing || s.media.base!=base || s.media.prime_record {return false}
+    let end=base+table.count
+    let stop=start*1000000+clock_deadline(base,end+1)
+    while std.perf.now_ns()<stop {
+        let before=std.perf.now_ns()
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        let pumped=std.perf.now_ns()
+        tick_ns+=pumped-before
+        peak_tick=std.num.max(peak_tick,pumped-before)
+        ticks+=1
+        if !s.media.err.is_empty() || !s.media.playing || s.media.started!=start ||
+            s.media.base!=base || s.media.cut.revision!=revision || (s.shared.forecast.token!=0 && s.shared.forecast.rolling_start==0) ||
+            !s.media.sound.muted || s.media.sound.active || s.shared.peer.is_some() {return false}
+        let changed=s.media.seen!=previous
+        if changed && !s.dirty {return false}
+        if s.dirty {draw_studio(mut s,mut sh,mut m,1360.0,846.0)}
+        let at=std.perf.now_ns()
+        peak_draw=std.num.max(peak_draw,at-pumped)
+        if changed && s.media.seen<=end {
+            let n=s.media.seen
+            if n<=previous || s.media.monitor.id.is_none() || snaps.len()>=table.count {return false}
+            // Freeze the actual presented bytes after recording completion.
+            // All hashing, sorting and writing runs after stopping playback.
+            snaps.push(ClockFrame {n,elapsed:at-start*1000000,target:s.media.frame,
+                frame:s.media.monitor.pixels.clone()})
+            previous=n
+            if n==end {break}
+        }
+        let t=now_ms()
+        let stock=stock_wait(s,m,t)
+        let delay=monitor_wait(s,m,t)
+        if delay<stock {shorter+=1}
+        if delay>stock {return false}
+        let wait=std.perf.now_ns()
+        if delay!=0 {std.sys.Clock.sleep(std.time.Duration {ns:(delay*1000000).to_i64()})}
+        peak_wait=std.num.max(peak_wait,std.perf.now_ns()-wait)
+    }
+    media_action(mut s,mut sh,"media-play",0)
+    std.sys.Stdio.eprintln("$mode pump_ns=$tick_ns max_pump_ns=$peak_tick max_draw_ns=$peak_draw max_wait_ns=$peak_wait")
+    if s.media.playing || s.media.sound.active {return false}
+    let asks=s.media.seq-serial
+    let found=s.shared.footage.hits-hits
+    if prepared {std.sys.Stdio.eprintln("warm playback · $asks seeks · $found hits · ${s.shared.forecast.loaded} loaded · ${s.shared.footage.bytes} bytes")}
+    if prepared && (asks!=0 || found!=snaps.len() || !footage_matches(s.shared.footage,s.media)) {return false}
+    if mode=="disabled" && (s.shared.enabled || found!=0) {return false}
+    clock_audit(mut table,mode,snaps,asks,found,shorter,ticks)
+}
+
+priv fn clock_prepare(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,base:u64) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let start=std.perf.now_ns()
+    let serial=s.media.seq
+    let rev=s.media.cut.revision
+    let session=s.shared.session
+    let log="ms,loaded,contiguous,bytes,items,ac,cpu_percent,ram_mib,thermal\n"
+    let prefix_name="clarity-clock"
+    let prior=s.shared.footage.items.len()
+    let hits=s.shared.footage.hits
+    let admission="elapsed_ms,token,capacity,cpu_percent,ram_mib,thermal,gpu_percent\n"
+    let sampled=0u64
+    let dispatched=0u64
+    if s.media.playing {return false}
+    if s.shared.footage.bytes!=0 || s.shared.footage.verified {return false}
+    while std.perf.now_ns()-start<25000000000 {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        if s.dirty {draw_studio(mut s,mut sh,mut m,1360.0,846.0)}
+        let f=s.shared.forecast
+        let c=s.shared.footage
+        let load=s.shared.load
+        if s.media.frame!=base || s.media.seen!=base || s.media.seq!=serial ||
+            s.media.cut.revision!=rev || s.shared.session!=session || s.media.busy || s.media.need ||
+            s.media.playing || s.media.sound.active || s.shared.peer.is_some() || s.scenes.open ||
+            s.shared.simulation || s.shared.active.id!=0 || !s.media.err.is_empty() {return false}
+        if load.sampled_ms!=sampled || f.token!=dispatched {
+            admission.push("${(std.perf.now_ns()-start)/1000000},${f.token},${play_capacity(s.shared,now_ms())},${load.cpu_percent},${load.ram_mib},${load.thermal},${load.gpu_percent}\n")
+            sampled=load.sampled_ms
+            dispatched=f.token
+        }
+        if c.items.len()!=prior {
+            if c.items.len()<prior || c.items.len()-prior>PLAY_BATCH || (prior==0 && c.items.len()!=4) || c.bytes!=2073600*c.items.len() ||
+                c.hits!=hits || c.request!=0 || !load.power_known || load.battery ||
+                !f.received || f.token!=0 || !f.pictures.is_empty() || !forecast_current(f.plan) ||
+                !footage_matches(c,s.media) ||
+                !(if clarity_saved(s.media) {c.verified && scene_ready(s)} else {import_current(c,s.media)}) {return false}
+            prior=c.items.len()
+            let prefix=0u64
+            for i in 1..96u64+1 {
+                if !forecast_contains(c,base+i) {break}
+                prefix+=1
+            }
+            let elapsed=(std.perf.now_ns()-start)/1000000
+            log.push("$elapsed,${f.loaded},$prefix,${c.bytes},$prior,true,${load.cpu_percent},${load.ram_mib},${load.thermal}\n")
+            if prefix==96u64 {
+                if prior!=96u64 || buffer_depth(c,base)!=96u64 {return false}
+                std.sys.Stdio.eprintln("Prepared $prefix from f$base after ${elapsed}ms, ${c.bytes} bytes")
+                return put_local("$PROOF_DIR/${prefix_name}-cold.csv",log) && put_local("$PROOF_DIR/${prefix_name}-load.csv",admission)
+            }
+        }
+        if f.asked && f.token==0 && (f.more_at==0 || f.buffered) {break}
+        ahead_sleep(s,m)
+    }
+    std.sys.Stdio.eprintln("Incomplete $prior ready verified=${s.shared.footage.verified} active=${s.shared.forecast.token} mix=${s.media.sound.mix}")
+    let _=put_local("$PROOF_DIR/${prefix_name}-load.csv",admission)
+    let _=put_local("$PROOF_DIR/${prefix_name}-cold.csv",log)
+    false
+}
+
+// Obtain independent local reference pictures with ordinary worker seeks.
+// Current sequence, revision and frame must agree for every reference.
+priv fn clarity_clock(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,replay:bool=false) -> bool
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let original=s.media.path.ends_with("/fixtures/edit.json") && s.media.cut.clips.len()==34 &&
+        s.media.frames==2256 && s.media.cut.rate==24 && s.media.cut.scale==1
+    if !s.headless || (!original && !clarity_saved(s.media)) || s.shared.enabled || s.media.playing ||
+        s.shared.footage.bytes!=0 || s.media.sound.active || !s.media.cut.audio {return false}
+    let restore= !s.media.sound.muted
+    if restore {media_action(mut s,mut sh,"media-mute",0)}
+    // The original edit changes video files at f1836. Put that splice inside
+    // the first 96 predictions, then continue for another 96 during playback.
+    let table=ClockTable {first:if original {1776u64} else {CLOCK_FIRST},count:if replay {96u64} else {CLOCK_COUNT}}
+    let prefix=if replay {"replay"} else {"clarity-clock"}
+    let refs="frame,rgba_sha256\n"
+    let revision=s.media.cut.revision
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",table.first)==0 {return false}
+    for i in 1..table.count+1 {
+        let n=table.first+i
+        let seq=s.media.seq
+        if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",n)==0 ||
+            s.media.seen!=n || s.media.seq!=seq+1 || s.media.monitor.pixels.len()!=PLAY_BYTES ||
+            s.shared.enabled || s.media.sound.active || !s.media.sound.muted ||
+            s.media.cut.revision!=revision {return false}
+        let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+        refs.push("$n,$hash\n")
+        table.manual.push(move hash)
+    }
+    if !put_local("$PROOF_DIR/${prefix}-ref.csv",refs) {return false}
+    for mode in ["disabled",if replay {"replay"} else {"prepared"}] {
+        if !clock_record_round(mut s,mut sh,mut m,jobs,returns,mode,mut table) ||
+            s.media.cut.revision!=revision {
+            std.sys.Stdio.eprintln("Playback measurement failed $mode f${s.media.frame} seen=${s.media.seen} load=${std.json.encode(s.shared.load)}")
+            return false
+        }
+        if !put_local("$PROOF_DIR/${prefix}-frames.csv",table.details) ||
+            !put_local("$PROOF_DIR/${prefix}-summary.csv",table.summary) {return false}
+    }
+    shared_control(mut s,"shared-enable",0)
+    if restore {media_action(mut s,mut sh,"media-mute",0)}
+    std.sys.Stdio.eprintln("Clarity muted Record f${table.first+1}–${table.first+table.count} at 24 fps\n${table.summary}")
+    !s.shared.enabled && s.shared.footage.bytes==0 && !s.media.playing &&
+        !s.media.sound.active && s.media.sound.muted!=restore
+}
+
+priv fn compute_clock(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,original:bool=false,replay:bool=false) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"Compute playback",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    s.show_media=true
+    if original {
+        let path=std.sys.Fs.resolve("../fixtures/edit.json") ?? return 4
+        media_import(mut s,path)
+        if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-open-proof",0)==0 {return 4}
+        if !put_local("$PROOF_DIR/cut.json",std.json.encode(s.media.cut)) ||
+            !put_local("$PROOF_DIR/plan.json",preview_text(record_plan_path(s.media.id,s.media.cut.revision),1048576) ?? "") {return 5}
+        std.sys.Stdio.eprintln("Original timeline · ${s.media.cut.clips.len()} clips · ${s.media.frames} frames · shape=${timeline_shape(s.media)}")
+    } else if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-clarity-max",0)==0 {return 4}
+    if s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+    if !clarity_clock(mut s,mut sh,mut m,jobs,returns,replay) {return 39}
+    0
+}

@@ -1,0 +1,255 @@
+namespace studio
+
+// This conversation belongs to the current Media session. It never shares
+// a draft, history, attached frame or editable field with the studio project.
+pub struct MediaPrompt {
+    open:bool=false
+    prompt:str=""
+    sent:str=""
+    answer:str=""
+    provider:str=""
+    description:str=""
+    output:bool=false
+    pending:bool=false
+    error:bool=false
+    review:bool=false
+    attach:bool=false
+    details:bool=false
+    sample_group:u64=0
+    search:CommandSearch=CommandSearch {}
+    examples:bool=false
+    scroll:u64=0
+    draft_scroll:u64=0
+}
+
+priv fn media_prompt_width(w:f32) -> f32 {std.num.clamp(w*0.28,316.0,404.0)}
+
+priv fn media_prompt_disclosure(s:Studio) -> str {
+    if !s.remote {
+        return "Local commands run on this computer. Nothing is sent to a provider.\n\nTry “Roll +2”, “Slip 3 frames earlier”, “Slide -1”, “Ripple in here” or “Undo”. Review edits before applying."
+    }
+    let who=provider_name(s.provider)
+    let frame=if s.media.director.attach {" It also includes one still of frame ${s.media.frame} for this request."}
+        else {" No image is attached."}
+    let text="Send shares your prompt and cut metadata with $who.$frame"
+    text.push("\n\nBloodline excludes media paths, chat history, audio and video. Anything you type in the prompt is included.")
+    text.push("\n\nOpenCode also includes platform, model, date and a temporary folder path that may reveal your Mac account name. Provider charges may apply.")
+    move text
+}
+
+priv fn media_prompt_blur(mut s:Studio) {
+    s.focus=""
+    s.cursor=TextCursor {}
+    s.replace=false
+    s.dirty=true
+}
+
+priv fn media_prompt_focus(mut s:Studio) needs {SoundHost} {
+    s.media.playing=false
+    media_stop(mut s.media.sound)
+    s.focus="media-prompt"
+    s.replace=false
+    s.media.director.draft_scroll=0
+    prepare_editor(mut s)
+    s.dirty=true
+}
+
+pub fn media_prompt_click(mut s:Studio,mut sh:ui.Window,m:Mouse,box:ui.Rect) needs {ui.WindowHost,SoundHost} {
+    if !s.show_media || !s.media.director.open || s.media.director.pending || s.media.director.review {return}
+    media_prompt_focus(mut s)
+    let v=m.director_view
+    if inside(box,m.x,m.y) && v.draft.text==s.media.director.prompt && !v.draft.rows.is_empty() {
+        let k=director_click_row(v,m.y)
+        let at=director_column(sh,v.draft.text,v.draft.rows[k],m.x-box.x-12.0)
+        s.cursor.editor.select(at,at)
+    }
+}
+
+priv fn media_prompt_page(mut s:Studio,up:bool,limit:u64,lines:u64) {
+    let old=std.num.min(s.media.director.scroll,limit)
+    s.media.director.scroll=if up {old.saturating_sub(lines)} else {std.num.min(limit,old+lines)}
+    s.dirty=true
+}
+
+pub fn media_prompt_scroll(mut s:Studio,m:Mouse,w:f32,h:f32,delta:i32) -> bool {
+    if !s.media.director.open || m.drag!="" || m.x<w-media_prompt_width(w) ||
+        m.y<105.0 || m.y>=h-188.0-media_visible(s.media).to_f32()*30.0 {return false}
+    let d=m.director_view
+    if inside(d.box,m.x,m.y) && d.max_first>0 {
+        let old=if s.media.director.draft_scroll==0 {d.first} else {s.media.director.draft_scroll-1}
+        s.media.director.draft_scroll=1+if delta>0 {old.saturating_sub(2)} else {std.num.min(old+2,d.max_first)}
+        s.dirty=true
+    } else if searching_commands(s.media.director) {step_commands(mut s,delta>0,2)}
+    else {media_prompt_page(mut s,delta>0,d.limit,3)}
+    true
+}
+
+pub fn media_prompt_key(mut s:Studio,mut sh:ui.Window,m:Mouse,ev:ui.engine.HostEvent) -> bool
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Process,SoundHost} {
+    if !s.media.director.open {return false}
+    let editing=s.focus=="media-prompt"
+    if !editing && s.focus!="" {return false}
+    if !editing && !s.media.director.pending && !s.media.director.review && ev.kind==ui.engine.EV_TEXT &&
+        ev.b==47 && ev.mods==0 {
+        media_prompt_focus(mut s)
+        return true
+    }
+    if ev.kind!=ui.engine.EV_KEY {return false}
+    if editing && searching_commands(s.media.director) && s.cursor.editor.marked_line.is_empty() && (ev.mods&15)==0 {
+        if ev.a==63232 || ev.a==63233 || ev.a==63276 || ev.a==63277 {
+            step_commands(mut s,ev.a==63232 || ev.a==63276,if ev.a>=63276 {6} else {1})
+            return true
+        }
+        if ev.a==27 {command_draft(mut s,"");return true}
+        if ev.a==13 || ev.a==9 {pick_command(mut s,.None);return true}
+    }
+    if ev.a==63276 || ev.a==63277 {
+        media_prompt_page(mut s,ev.a==63276,m.director_view.limit,5)
+        return true
+    }
+    if !editing {
+        if ev.a!=27 {return false}
+        s.media.director.open=false
+        s.media.director.attach=false
+        s.dirty=true
+        return true
+    }
+    if ev.a==27 || ev.a==9 {media_prompt_blur(mut s);return true}
+    if director_key(mut s,sh,m,ev) {return true}
+    if ev.a==13 {
+        if (ev.mods&15)==0 && s.cursor.editor.marked_line.is_empty() {
+            media_prompt_action(mut s,mut sh,"media-director-send",0)
+        }
+        return true
+    }
+    // Avoid opening another source or a new project while writing a direction.
+    (ev.mods&1)!=0 && (ev.a==111 || ev.a==110)
+}
+
+priv fn media_prompt_sample(index:u64) -> str {
+    match index {
+        0=>"Summarize cut",1=>"Split here",2=>"Gain 80%",3=>"Go to frame 0"
+        4=>"Roll +2",5=>"Slip -1",6=>"Slide +1",7=>"Ripple in here"
+        8=>"Show waveform",9=>"Show RGB parade",10=>"Show duplicates",11=>"Show timecode"
+        12=>"Separate base audio",13=>"Move audio to sync",14=>"Sync to picture",15=>"Show samples"
+        16=>"Export ProRes",17=>"Export metadata",18=>"Export WAV",19=>"Export MP4"
+        _=>"Go to frame 0"
+    }
+}
+
+priv fn media_sample_group(n:u64) -> str {
+    match n {1=>"Trim",2=>"Review",3=>"Sound",4=>"Deliver",_=>"Edit"}
+}
+
+priv fn media_sample_id(group:u64,slot:u64,frame:u64) -> u64 {
+    if group==0 && frame==0 {
+        if slot==1 {return 3}
+        if slot==3 {return 1}
+    }
+    group*4+slot
+}
+
+priv fn media_sample_browse(mut d:MediaPrompt,action:str) {
+    if !d.open || d.pending || d.review || d.details {return}
+    if action=="media-director-category" {d.sample_group=(d.sample_group+1)%5}
+    if action=="media-director-examples" && d.answer!="" {d.examples= !d.examples}
+}
+
+// This path edits the local text field only. Sending, provider access and
+// approval remain separate actions. Text undo restores any previous draft.
+priv fn media_sample_draft(mut s:Studio,index:u64) {
+    if s.focus!="media-prompt" || !s.media.director.open || s.media.director.pending ||
+        s.media.director.review || s.media.director.details || index>=20 {return}
+    prepare_editor(mut s)
+    s.cursor.editor.select_all()
+    insert_text(mut s,media_prompt_sample(index),0,true,false)
+}
+
+priv fn media_prompt_action(mut s:Studio,mut sh:ui.Window,action:str,arg:u64)
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Process,SoundHost} {
+    if s.media.frames==0 {return}
+    if action=="media-director" {
+        if s.media.multicam.open {multicam_action(mut s,mut sh,"media-cam-close",0)}
+        s.media.selects.open=false
+        s.media.director.open= !s.media.director.open
+        s.media.director.attach=false
+        media_prompt_blur(mut s)
+        if s.media.director.open && !s.media.director.pending && !s.media.director.review {media_prompt_focus(mut s)}
+        return
+    }
+    if !s.media.director.open {return}
+    if action=="media-director-search" {
+        if s.media.director.prompt.trim().is_empty() {command_draft(mut s,"/")}
+        return
+    }
+    if action=="media-director-pick" {pick_command(mut s,.Some(arg));return}
+    if searching_commands(s.media.director) && action=="media-director-info" {return}
+    if action=="media-director-info" && !s.media.director.review && !s.media.director.pending {
+        s.media.director.details= !s.media.director.details
+        s.media.director.scroll=0
+        return
+    }
+    if action=="media-director-up" || action=="media-director-down" {
+        media_prompt_page(mut s,action=="media-director-up",arg,4)
+        return
+    }
+    if action=="media-director-copy" {
+        let ok=sh.clipboard_write(s.media.director.answer)
+        notify(mut s,if ok {"Director response copied"} else {"Clipboard unavailable"})
+        return
+    }
+    if action=="media-director-cancel" {
+        if !s.media_job.submitting && (s.media.director.pending || s.media.director.review) {
+            media_prompt_blur(mut s)
+            media_director_cancel(mut s)
+        }
+        return
+    }
+    if s.media.director.pending {return}
+    if s.media.director.review {
+        if action=="media-director-apply" {
+            s.media.playing=false
+            media_stop(mut s.media.sound)
+            media_prompt_blur(mut s)
+            media_director_apply(mut s,mut sh)
+        }
+        return
+    }
+    if action=="media-director-category" || action=="media-director-examples" {
+        media_sample_browse(mut s.media.director,action)
+        s.dirty=true
+        return
+    }
+    if action=="media-director-attach" && s.remote {
+        if !s.media.director.attach && !direction_attachable(s.media) {
+            notify(mut s,"Pause on a decoded frame first.")
+            return
+        }
+        s.media.director.attach= !s.media.director.attach
+        return
+    }
+    if action=="media-director-send" {
+        if searching_commands(s.media.director) {pick_command(mut s,.None);return}
+        if s.media.director.prompt.trim().is_empty() {media_prompt_focus(mut s);return}
+        if !media_can_edit(s.media) || s.media.links_stale {
+            notify(mut s,if s.media.links_stale {"Refresh linked pictures first."} else {"Wait for the current Media edit."})
+            return
+        }
+        s.media.playing=false
+        media_stop(mut s.media.sound)
+        s.media.director.details=false
+        s.media.director.examples=false
+        media_prompt_blur(mut s)
+        media_director_send(mut s,mut sh)
+        return
+    }
+    if action=="media-director-sample" || action=="media-director-reuse" || action=="media-prompt" {
+        media_prompt_focus(mut s)
+        if action=="media-director-sample" {media_sample_draft(mut s,arg)}
+        if action=="media-director-reuse" {
+            let body=s.media.director.sent.clone()
+            s.cursor.editor.select_all()
+            insert_text(mut s,body,0,true,false)
+        }
+    }
+}

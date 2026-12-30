@@ -1,0 +1,55 @@
+namespace studio
+
+test "Director passes canonical movie dimensions to the native helper" {
+    for spec in ["1920x1080 60","1920X1080  60","1920×1080\t60"] {
+        let .Some(fmt)=delivery_format(spec) else {assert false;return}
+        assert delivery_argument(fmt)=="@delivery=1920x1080@60"
+    }
+    for spec in ["16x16 1","7680x4320 240","1080x1920 30","3840x2160 24"] {
+        assert delivery_format(spec).is_some()
+    }
+    for invalid in ["","1920x1080","1920x1080 60fps","1920x1080 0","1920x1080 241","1920x1080 060",
+        "1920x1080 24.0","1919x1080 24","1920x15 24","8192x4320 30","1920x1080 60 --force",
+        "16x16 1\n--render","16x16 1 2","16xx16 1","--size 1920x1080","016x16 24","18446744073709551616x2 1"] {
+        assert delivery_format(invalid).is_none()
+    }
+}
+
+test "custom delivery preserves default commands and refuses busy, untrusted, unverified and stale films" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let src="namespace bloodshot.custom_film\n"
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.make_dir_all("native/Shot")?
+        std.sys.write_text("native/Shot/film.blood",src)?
+        std.sys.write_text("native/Shot/film","test binary")?
+        let s=Studio {project:initial(),attach_frame:true}
+        assert !delivery_direct(mut s,"/bs render")
+        assert !delivery_direct(mut s,"/bs still")
+        assert !delivery_direct(mut s,"Please render 1920x1080 60")
+        assert delivery_direct(mut s,"/bs render --force")
+        assert !s.show_native && s.status.contains("1920x1080")
+        let cmd="/bs render 1920x1080 60"
+        s.native.job.id=17
+        assert delivery_direct(mut s,cmd) && s.native.job.id==17 && !s.show_native
+        s.native.job.id=0
+        assert delivery_direct(mut s,"/bloodshot render 1920x1080 60")
+        assert s.show_native && !s.attach_frame && !s.native.built && s.native.job.id==0
+        s.native.built=true
+        s.native.trusted_source=src.clone()
+        s.native.trusted_binary=.Some(std.sys.Fs.lstat("native/Shot/film")?)
+        assert trusted_film(s.native)
+        assert delivery_direct(mut s,cmd) && !s.native.clean && s.native.job.id==0
+        assert s.status.contains("Verify")
+        s.native.clean=true
+        s.native.clean_source=src.clone()
+        s.native.clean_values="stale"
+        assert delivery_direct(mut s,cmd) && !s.native.clean && s.native.job.id==0
+        assert s.status.contains("Verify")
+        s.native.clean=true
+        s.native.clean_source=src.clone()
+        s.native.clean_values="[]"
+        std.sys.write_text("native/Shot/film.blood","$src// edit\n")?
+        assert delivery_direct(mut s,cmd) && !s.native.built && s.native.job.id==0
+        assert std.sys.Fs.list(".runtime")?.is_empty()
+    }
+}

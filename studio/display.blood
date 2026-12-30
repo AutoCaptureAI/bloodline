@@ -1,0 +1,152 @@
+namespace studio
+
+/// One owner per window. Keep the last good image through incomplete worker writes.
+/// Source bytes allow the picker to report unscaled sRGB, independent of DPI.
+pub struct Display {
+    pub id: ui.ImageId = ui.ImageId { raw: 0 }
+    pub path: str = ""
+    pub generation:u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub pixels: Vec<u8> = []
+    pub stamp: Option<std.sys.Stat> = .None
+}
+
+priv fn raw_width(len: u64) -> u64 {
+    match len { 921600 => 640, 3686400 => 1280, _ => 0 }
+}
+
+/// Both supported raw widths are multiples of 16 pixels. Swap four RGBA
+/// pixels per vector in place, preserving the original alpha and green.
+priv fn display_swizzle(mut data: [u8]) {
+    let order = std.simd.u8x16.from_array([2,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15])
+    let at = 0u64
+    while at < data.len() {
+        let v = std.simd.u8x16.load(data, at)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, order), mut data, at)
+        at += 16
+    }
+}
+
+priv fn read_plate(path: str, move bytes: Vec<u8>, compact: bool = false) -> Option<image.Image> {
+    if path.ends_with(".bgra") || path.ends_with(".rgba") {
+        let w = raw_width(bytes.len())
+        if w == 0 { return .None }
+        let bgra = path.ends_with(".bgra")
+        if compact { return .Some(strip_image(bytes.view_of(), w, bgra)) }
+        if bgra { display_swizzle(mut bytes.view_of_mut()) }
+        return .Some(image.Image { w: w.to_u32(), h: (w*9/16).to_u32(), pixels: move bytes })
+    }
+    if path.ends_with(".jpg") {
+        let scaled=if compact {1u32} else {8u32}
+        let .Ok(thumb)=try image.jpeg_decode(bytes.view_of(),image.Caps {max_pixels:921600},scaled) else {return .None}
+        if thumb.w!=160*scaled || thumb.h!=90*scaled {return .None}
+        return .Some(move thumb)
+    }
+    if compact { return .None }
+    let caps = image.Caps { max_pixels: 16777216 }
+    (try image.png_decode(bytes.view_of(), caps, .Libpng)).ok()
+}
+
+/// Replace the GPU texture only after successful decoding. A producer writing
+/// the same name in place is detected through its modification metadata.
+priv fn display_load(mut d: Display, mut sh: ui.Window, path: str, expected_width: u64, compact: bool) -> bool
+    needs { ui.WindowHost, std.sys.Fs } {
+    if path.is_empty() { return false }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    if !(stat.kind is .File) || stat.len == 0 || stat.len > 67108864 { return false }
+    if path.ends_with(".bgra") || path.ends_with(".rgba") {
+        let w = raw_width(stat.len)
+        if w == 0 || (expected_width != 0 && w != expected_width) { return false }
+    }
+    if path.ends_with(".jpg") && (stat.len>4194304 || expected_width!=1280) {return false}
+    if d.path == path && !d.id.is_none() && d.stamp == .Some(stat) && d.pixels.is_empty() == compact { return true }
+    let bytes = std.sys.Fs.read_regular_bounded(path, stat.len) catch { std.sys.IoError { .. } => return false }
+    if bytes.len() != stat.len || (try std.sys.Fs.stat(path)).ok() != .Some(stat) { return false }
+    let .Some(frame) = read_plate(path, std.bytes.Bytes.into_vec(move bytes), compact) else { return false }
+    display_frame(mut d, mut sh, path, move frame, .Some(stat), compact)
+}
+
+priv fn display_frame(mut d: Display, mut sh: ui.Window, path: str, move frame: image.Image,
+    stamp: Option<std.sys.Stat>, compact: bool) -> bool needs { ui.WindowHost } {
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    if w == 0 || h == 0 || frame.pixels.len() != w * h * 4 { return false }
+    let texture = sh.replace_image(d.id, frame.pixels.view_of(), w, h)
+    if texture.is_none() { return false }
+    d.id = texture
+    d.generation+=1
+    d.path = path.clone()
+    d.w = w
+    d.h = h
+    if compact { d.pixels = [] } else { d.pixels = move frame.pixels }
+    d.stamp = stamp
+    true
+}
+
+/// A raw preview can specify a required width to reject a truncated HD
+/// frame with the exact length of a valid lower-resolution scrub image.
+pub fn Display.load(mut d: Display, mut sh: ui.Window, path: str, expected_width: u64 = 0) -> bool
+    needs { ui.WindowHost, std.sys.Fs } {
+    display_load(mut d, mut sh, path, expected_width, false)
+}
+
+/// Save exactly the monitor's source texels, independent of view fit or DPI.
+pub fn Display.share_png(d: Display, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || d.w == 0 || d.h == 0 || d.w > 16777216 || d.h > 16777216 ||
+        d.w*d.h > 16777216 || d.pixels.len() != d.w*d.h*4 { return false }
+    let source = image.Image { w: d.w.to_u32(), h: d.h.to_u32(), pixels: d.pixels.clone() }
+    let .Ok(bytes) = try image.png_encode(source) else { return false }
+    (try std.sys.Fs.write_atomic(path, bytes)).is_ok()
+}
+
+pub fn load_preview(mut display: Display, mut sh: ui.Window, path: str) -> bool
+    needs { ui.WindowHost, std.sys.Fs } {
+    display.load(mut sh, path)
+}
+
+pub fn Display.fit(d: Display, bounds: ui.Rect) -> ui.Rect {
+    if d.w == 0 || d.h == 0 || !(bounds.w > 0.0 && bounds.h > 0.0) {
+        return ui.Rect.zero()
+    }
+    let s = std.num.min(bounds.w / d.w.to_f32(), bounds.h / d.h.to_f32())
+    let w = d.w.to_f32() * s
+    let h = d.h.to_f32() * s
+    ui.Rect.new(bounds.x + (bounds.w - w) * 0.5, bounds.y + (bounds.h - h) * 0.5, w, h)
+}
+
+/// Place into the existing frame before the caller's plan_frame().
+pub fn Display.draw(d: Display, mut sh: ui.Window, bounds: ui.Rect) -> ui.Rect {
+    let area = d.fit(bounds)
+    if !d.id.is_none() && area.w > 0.0 && area.h > 0.0 {
+        sh.core.fb.images.push(ui.engine.image_inst(area, bounds, d.id, 0, 1.0))
+    }
+    area
+}
+
+pub fn Display.coords(d: Display, bounds: ui.Rect, x: f32, y: f32) -> Option<(u64, u64)> {
+    let area = d.fit(bounds)
+    if !area.contains(x, y) { return .None }
+    let u = ((x - area.x) * d.w.to_f32() / area.w).to_u64()
+    let v = ((y - area.y) * d.h.to_f32() / area.h).to_u64()
+    .Some((std.num.min(u, d.w - 1), std.num.min(v, d.h - 1)))
+}
+
+pub fn Display.sample(d: Display, bounds: ui.Rect, x: f32, y: f32) -> str {
+    let .Some(pixel) = d.coords(bounds, x, y) else { return "" }
+    let at = (pixel.1 * d.w + pixel.0) * 4
+    if at + 3 >= d.pixels.len() { return "" }
+    let result = "#"
+    let digits = "0123456789ABCDEF"
+    for i in 0..3 {
+        let c = d.pixels[at + i].to_u64()
+        result.push_byte(digits.byte(c / 16) & 127)
+        result.push_byte(digits.byte(c % 16) & 127)
+    }
+    result
+}
+
+pub fn Display.close(mut d: Display, mut sh: ui.Window) needs { ui.WindowHost } {
+    sh.release_image(d.id)
+    d = Display {}
+}

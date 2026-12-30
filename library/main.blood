@@ -1,0 +1,93 @@
+namespace library
+
+priv fn tsv(rows: [Entry]) -> str {
+    let out = ""
+    for entry in rows {
+        for field in [entry.category, entry.label, entry.kind, entry.signature, entry.summary, entry.path] {
+            out.push(compact(field))
+            out.push("\t")
+        }
+        out.push("${entry.line}\n")
+    }
+    move out
+}
+
+priv fn matches(row: str, terms: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(row)
+    for term in terms {
+        if !lower.contains(term) { return false }
+    }
+    true
+}
+
+priv fn print_matches(index: str, query: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let terms = std.text.ascii_lower_str(query).split_whitespace()
+    for row in index.lines() {
+        if row.is_empty() || !matches(row, terms) { continue }
+        let fields = row.split("\t")
+        if fields.len() != 7 { continue }
+        std.sys.Stdio.write_out("${fields[1]} [${fields[0]}]\n  ${fields[3]}\n  ${fields[4]}\n  ${fields[5]}:${fields[6]}\n\n")?
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let op = if args.len() == 0 { "--help" } else { args[0].clone() }
+    let root = if std.sys.Fs.exists("library/package.blood")? { "." } else { ".." }
+    let path = "$root/assets/library.tsv"
+    if op == "--search" && args.len() >= 2 {
+        let query = ""
+        for i in 1..args.len() {
+            query.push(args[i])
+            query.push(" ")
+        }
+        print_matches(std.sys.Fs.read_text(path)?, query)?
+        return 0
+    }
+    if op == "--help" || op == "-h" {
+        std.sys.Stdio.write_out("library --index | --check | --search <words>\nRun from the Bloodline root or its library folder.\n")?
+        return 0
+    }
+    if op != "--index" && op != "--check" {
+        std.sys.Stdio.eprintln("Unknown operation. Try library --help.")
+        return 2
+    }
+    if !std.sys.Fs.exists("$root/.native-engine/src/package.blood")? || !std.sys.Fs.exists("$root/library/package.blood")? {
+        std.sys.Stdio.eprintln("Expected the Bloodline checkout with a pinned Bloodshot source tree under .engine.")
+        return 2
+    }
+    let rows = catalog(root)?
+    let index = tsv(rows)
+    let count = rows.len()
+    let matrix=coverage(rows)
+    let report="$root/docs/BLOODSHOT_FEATURES.tsv"
+    if op == "--check" {
+        if std.sys.Fs.read_text(path)? != index || std.sys.Fs.read_text(report)? != matrix {
+            std.sys.Stdio.eprintln("Catalog differs from the engine checkout. Regenerate it with library --index.")
+            return 1
+        }
+        std.sys.Stdio.write_out("Verified $count library entries.\n")?
+    } else {
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.write_atomic(path, index)?
+        std.sys.Fs.write_atomic(report,matrix)?
+        std.sys.Stdio.write_out("Wrote $count entries to assets/library.tsv.\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run(std.os.args())? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("Library could not access $path ($kind).")
+            1
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("Invalid UTF-8 at byte $at.")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("Bloodshot project schema is unreadable. Check the source revision.")
+            1
+        }
+    }
+}

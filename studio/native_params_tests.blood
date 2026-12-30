@@ -1,0 +1,65 @@
+namespace studio
+
+// Captured from the reviewed FirstLight film with --params --json.
+priv const FIRST_LIGHT_PARAMS:str = r#"{"params":[{"name":"sweep","domain":"camera","type":"float","unit":"","default":39.0,"value":39.0,"min":-75.0,"max":75.0,"help":"Camera arc in degrees"},{"name":"glow","domain":"look","type":"float","unit":"","default":1.45,"value":1.45,"min":0.0,"max":4.0,"help":"Peak radiance of the rising sun"}]}"#
+
+test "native controls bind the FirstLight values to a specific clean take" {
+    let page=native_parameters(FIRST_LIGHT_PARAMS) ?? NativeSettings {}
+    assert page.loaded && page.items.len()==2
+    assert page.items[0].name=="sweep" && page.items[1].value=="1.45"
+    assert native_values(page).is_empty()
+    let n=NativeView {params:page.clone(),built:true,clean:true,clean_values:"[]",movie:"old.mp4",still:"old.png"}
+    assert !native_set(mut n,0,"-76") && !native_set(mut n,1,"nan")
+    assert n.clean && n.still=="old.png"
+    assert native_set(mut n,0,"-65") && native_set(mut n,1,"3.2")
+    assert !n.clean && n.clean_values=="" && n.movie=="" && n.still==""
+    let values=native_values(n.params)
+    assert values.len()==2 && values[0]=="sweep=-65" && values[1]=="glow=3.2"
+    assert native_set(mut n,0,page.original[0]) && native_set(mut n,1,page.original[1])
+    assert native_values(n.params).is_empty() && !n.clean
+    n.job=TaskInfo {id:5}
+    assert !native_set(mut n,0,"5")
+    native_forget(mut n)
+    assert !n.params.loaded && n.params.items.is_empty() && !n.built
+}
+
+test "native controls coerce typed literals into validated worker arguments" {
+    let raw=r##"{"params":[
+        {"name":"cue","type":"time","default":0,"value":0,"min":0,"max":1000,"unit":"ms"},
+        {"name":"seed","type":"integer","default":-1,"value":-1,"min":-10,"max":10},
+        {"name":"active","type":"bool","default":false,"value":false},
+        {"name":"surface","type":"choice","choices":["moss","sand"],"default":"moss","value":"moss"},
+        {"name":"tint","type":"color","default":"#002255","value":"#002255"},
+        {"name":"point","type":"vec3","default":[0,0,1],"value":[0,0,1],"min":-1,"max":1},
+        {"name":"file","type":"text","default":"source","value":"source","min":0,"max":40}
+    ],"source":{"size":[1280,720],"frames":96,"fps":24}}"##
+    let page=native_parameters(raw) ?? NativeSettings {}
+    assert page.loaded && page.items.len()==7
+    let n=NativeView {params:page.clone(),built:true}
+    let valid=["250","-6","true","sand","#12345678","[1, 0, -1]"]
+    let invalid=["-3","5.4","1","dirt","#0g0011","2,0,0","another"]
+    for k in 0..valid.len() {assert native_set(mut n,k,valid[k])}
+    for k in 0..invalid.len() {assert !native_set(mut n,k,invalid[k])}
+    let args=native_values(n.params)
+    assert args.len()==6 && args[0]=="cue=250ms" && args[2]=="active=true"
+    assert args[5]=="point=[1, 0, -1]"
+    assert native_choice(page.items[3],false)=="sand"
+    assert native_choice(page.items[2],true)=="true"
+    assert !native_argument("x\n--render") && !native_argument("a=b")
+    assert native_parameters(r#"{"params":[{"type":"bool","default":true}]}"#).is_none()
+}
+
+test "native controls drag independently of the studio timeline and preserve checks on frame selection" {
+    let page=native_parameters(FIRST_LIGHT_PARAMS) ?? NativeSettings {}
+    let s=Studio {project:initial(),show_native:true,native:NativeView {params:move page,tab:"params",built:true,clean:true}}
+    let m=Mouse {arg:NATIVE_FRAME,x:75.0,area:rr(0.0,0.0,100.0,20.0)}
+    let result="OK CLEAN · 96 frames · .runtime/201.native.png"
+    s.native.params.frames=native_clean_frames(result)
+    assert s.native.params.frames==96 && native_clean_frames("OK missing details")==0
+    native_drag(mut s,m)
+    assert s.native.params.frame==71 && s.native.clean
+    m.arg=1
+    native_drag(mut s,m)
+    assert !s.native.clean && s.native.params.frame==0
+    assert native_values(s.native.params)[0]=="glow=3"
+}

@@ -1,0 +1,64 @@
+namespace mediakit
+
+test "Native CSV export is byte exact before and after save, refuses stale edits and never overwrites a file" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_METADATA_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("metadata-media.")
+        assert (std.path.parent(root) ?? "")==std.path.join(std.sys.Env.var("BL_PRIVATE") ?? "","tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        for path in ["Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(path)?.kind==.File}
+        for path in [".runtime","exports","fixture"] {assert !std.sys.Fs.exists(path)?}
+        for path in [".runtime",".runtime/media-831","exports","fixture"] {std.sys.Fs.create_dir(path)?}
+        let _=std.sys.Fs.copy_file("Reference.mov","fixture/=Take,01.mov")?
+        let _=std.sys.Fs.copy_file("Cues.wav","fixture/+Room,02.wav")?
+        let body=r#"{"version":1,"size":[256,144],"rate":"24000/1001","media":{"src1":"=Take,01.mov","room":"+Room,02.wav"},"clips":[
+            {"id":"bed","src":"room","track":3,"at":10,"in":4,"duration":16,"video":false,"audio":true,"gain_db":-6.0205999},
+            {"id":"second","src":"src1","track":0,"at":18,"in":27,"duration":18,"audio":false},
+            {"id":"first","src":"src1","track":0,"at":0,"in":3,"duration":18,"audio":true}
+        ]}"#
+        let rt=runtime(831)?
+        std.sys.Fs.write_atomic("fixture/cut.json",body)?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("fixture/cut.json")?)?
+        let cut=Cut{}
+        change(rt,mut cut,Job{seq:1,op:"open"},false)?
+        let job=Job{seq:2,op:"metadata",revision:1}
+        let csv=export_cut(rt,cut,job,false)?
+        assert csv=="exports/media-831-2.csv"
+        let expected="clip_id,source_id,source_name,track,record_in,record_out,source_in,source_out,duration_frames,"
+        expected.push("source_duration_frames,fps_num,fps_den,video,has_audio,gain_percent,nested\r\n")
+        expected.push("\"first\",\"src1\",\"'=Take,01.mov\",0,0,18,3,21,18,71,24000,1001,true,true,100,false\r\n")
+        expected.push("\"second\",\"src1\",\"'=Take,01.mov\",0,18,36,27,45,18,71,24000,1001,true,true,0,false\r\n")
+        expected.push("\"bed\",\"room\",\"'+Room,02.wav\",3,10,26,4,20,16,71,24000,1001,false,true,50,false\r\n")
+        let content=portable_read(csv)?
+        assert content==expected && !content.contains(root)
+        let duplicate:Option<str>=try export_cut(rt,cut,job,false)
+        assert duplicate.is_none() && portable_read(csv)?==expected
+        let existing:Option<()>=try write_metadata(cut.current,csv)
+        assert existing.is_none() && portable_read(csv)?==expected
+        std.sys.Fs.symlink("absent.csv","exports/dangling.csv")?
+        let blocked:Option<()>=try write_metadata(cut.current,"exports/dangling.csv")
+        assert blocked.is_none() && !std.sys.Fs.exists("exports/absent.csv")?
+        std.sys.Fs.remove("exports/dangling.csv")?
+        let saved=export_cut(rt,cut,Job{seq:3,op:"save",revision:1},false)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+        let reopened=Cut{}
+        change(rt,mut reopened,Job{seq:4,op:"open"},false)?
+        let again=export_cut(rt,reopened,Job{seq:5,op:"metadata",revision:4},false)?
+        assert portable_read(again)?==expected && reopened.current.hash==cut.current.hash
+        let path=project(rt,4)
+        let raw=portable_read(path)?
+        let stale=raw.replace("\"first\"","\"renamed\"")
+        assert raw!=stale
+        std.sys.Fs.write_atomic(path,stale)?
+        let rejected:Option<str>=try export_cut(rt,reopened,Job{seq:6,op:"metadata",revision:4},false)
+        assert rejected.is_none() && !std.sys.Fs.exists("exports/media-831-6.csv")?
+        std.sys.Fs.write_atomic(path,raw)?
+        assert portable_read(csv)?==expected && portable_read("fixture/cut.json")?==body
+        assert cut.current.rev==1 && cut.past.is_empty() && cut.future.is_empty()
+    }
+}

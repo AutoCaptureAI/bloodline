@@ -1,0 +1,187 @@
+namespace studio
+
+priv fn switch_director_fixture(f:u64) -> Studio {
+    let s=swap_review_session()
+    s.media.multicam=Multicam {}
+    s.media.frame=f
+    s.media.seen=f
+    for c in mut s.media.cut.clips {
+        if c.layer==0 {c.canvas_fill=true;c.gain=0;c.audio=false}
+    }
+    s.media.cut.clips[2].path="/E.mov"
+    s.media.cut.clips[2].offset=15
+    move s
+}
+
+test "switch commands require a signed frame count and never default to an ordinary roll" {
+    let s=switch_director_fixture(19)
+    for text in ["Trim switch +4","Please trim switch -4.","Roll camera cut -10000","Trim switch +10000"] {
+        let .Some(p)=cut_local(text,s.media) else {assert false;return}
+        assert p.op=="camera-roll" && p.layer==0 && p.frame==19 && cut_contract(p)
+    }
+    for bad in ["Trim switch 4","Trim switch 0","Trim switch -0","Trim switch +01","Trim switch",
+        "Trim switch -1 and save","Trim switch +4 on layer 0","Roll camera cut +10001",
+        "Roll camera cut -10001","Roll camera cut +","Trim switch +-3","Trim switch +3.5"] {
+        assert cut_local(bad,s.media).is_none()
+    }
+    let rows=media_catalog(s.media,"trim switch")
+    assert rows.len()==2 && rows[0].reason=="" && rows[1].reason==""
+    s.media.frame=18
+    s.media.seen=18
+    assert media_catalog(s.media,"trim switch")[0].reason!=""
+    assert std.json.decode<CutContext>(cut_context(s.media))?.switch_at==0
+}
+
+test "manual, Local and structured switch trims require the very same two pictures before submission" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let request=".runtime/media-7/request"
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for f in [19u64,20u64] {
+            for d in [-4i64,4i64] {
+                let wire=""
+                for mode in 0..3u64 {
+                    let s=switch_director_fixture(f)
+                    let before=std.json.encode(s.media.cut)
+                    let raw=cut_context(s.media)
+                    let c=std.json.decode<CutContext>(raw)?
+                    assert !raw.contains(".mov") && !raw.contains("three")
+                    assert c.switch_from==1 && c.switch_to==5 && c.switch_at==20
+                    assert c.switch_earlier==9 && c.switch_later==9
+                    let p=CutProposal {op:"camera-roll",value:d,frame:f,message:"Delete the sound."}
+                    assert cut_apply(mut s,p)!=""
+                    if mode==0 {
+                        s.media.director.open=false
+                        s.media.director.prompt="Draft for later"
+                        s.remote=true
+                        assert review_switch(mut s,d)=="" && s.media.director.prompt=="Draft for later"
+                    } else if mode==1 {
+                        s.remote=false
+                        s.media.director.prompt=if d>0 {"Trim switch +4"} else {"Trim switch -4"}
+                        direction_request(mut s)
+                    } else {
+                        s.remote=true
+                        s.media_job=direction_snapshot(s)
+                        s.media.director.pending=true
+                        direction_receive(mut s,"OK ${std.json.encode(p)}")
+                    }
+                    assert s.media.director.review && !s.media.director.output && !s.media.busy
+                    assert s.media.director.description==switch_caption(s.media,p) && s.media.director.answer==switch_note(s.media,p)
+                    assert !s.media.director.answer.contains("Delete") && review_switch(mut s,d)!=""
+                    direction_commit(mut s)
+                    assert s.media.director.review && !s.media_job.submitting && !std.sys.Fs.exists(request)?
+                    let .Some(preview)=switch_job(s.media,p,true) else {assert false;return}
+                    switch_preview(mut s,p)
+                    assert s.media.busy && s.media.op=="camera-roll-preview"
+                    let sent=read_local(request)
+                    assert sent==std.json.encode(preview) && preview.clip_id=="two" && preview.path=="three"
+                    if mode==0 {wire=sent.clone()} else {assert wire==sent}
+                    direction_commit(mut s)
+                    s.media.busy=false
+                    s.media.slip_view.message=""
+                    direction_commit(mut s)
+                    assert s.media.director.review && !s.media_job.submitting && read_local(request)==wire
+                    assert std.json.encode(s.media.cut)==before && s.media.frame==f && s.media.layer==0
+                    media_director_cancel(mut s)
+                    assert !s.media.slip_view.valid && !s.media.director.review && s.media.seq==10
+                    std.sys.Fs.remove(request)?
+                }
+            }
+        }
+    }
+}
+
+test "a switch preview accepts only its own sequence and approval sends one edit after both plates load" {
+    provide {ui.WindowHost,std.sys.MemFs} {
+        let sh=ui.Window.headless(.Dark)
+        let dir=media_dir(7)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/slip-1.bgra","ABCD")?
+        for pass in 0..3u64 {
+            let s=switch_director_fixture(20)
+            s.media.cut.pixels_w=1
+            s.media.cut.pixels_h=1
+            let before=std.json.encode(s.media.cut)
+            assert review_switch(mut s,-4)==""
+            let .Some(p)=s.media_job.proposal.clone() else {assert false;return}
+            update_slip(mut s,mut sh)
+            let wire=read_local("$dir/request")
+            assert s.media.seq==10 && s.media.busy && s.media.slip_view.plates.is_empty()
+            media_reply(mut s,mut sh,dir,"9\nSLIP")
+            assert s.media.busy && !switch_ready(s.media,p)
+            if pass==0 {
+                media_reply(mut s,mut sh,dir,"10\nSLIP")
+                assert s.media.director.error && !s.media.director.review && !s.media.busy
+            } else {
+                // The CPU test window has no texture backend. Read the
+                // two actual plate buffers and stand in for their handles.
+                std.sys.Fs.write_atomic("$dir/slip-2.bgra","EFGH")?
+                let .Some(left)=read_monitor_pixels("$dir/slip-1.bgra",1,1) else {assert false;return}
+                let .Some(right)=read_monitor_pixels("$dir/slip-2.bgra",1,1) else {assert false;return}
+                s.media.slip_view.plates=[Display {},Display {id:ui.ImageId {raw:1},w:1,h:1,pixels:move left},
+                    Display {id:ui.ImageId {raw:2},w:1,h:1,pixels:move right},Display {}]
+                s.media.busy=false
+                s.media.slip_view.message=""
+                assert switch_ready(s.media,p)
+                if pass==1 {s.media.slip_view.delta=4}
+            }
+            direction_commit(mut s)
+            if pass<2 {
+                assert !s.media_job.submitting && s.media.seq==10 && read_local("$dir/request")==wire
+            } else {
+                assert s.media_job.submitting && s.media.busy && s.media.seq==11 && !s.media.director.review
+                let job=std.json.decode<MediaJob>(read_local("$dir/request"))?
+                assert job.op=="camera-roll" && job.delta== -4 && job.frame==20 && job.clip_id=="two" && job.path=="three"
+                assert job.layer==0 && job.value==0 && job.revision==5 && job.bank==saved_bank_wire(s.media.cut)
+                direction_commit(mut s)
+                assert s.media.seq==11 && s.media_job.proposal.is_none()
+            }
+            assert std.json.encode(s.media.cut)==before
+            s.media.slip_view=SlipView {}
+            std.sys.Fs.remove("$dir/request")?
+        }
+    }
+}
+
+test "changes to either shot, saved order, selection or permissions invalidate switch review" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for i in 0..11u64 {
+            let s=switch_director_fixture(20)
+            assert review_switch(mut s,10)!="" && review_switch(mut s,-10)!=""
+            assert review_switch(mut s,4)==""
+            if i==0 {s.media.cut.clips[1].offset+=1}
+            if i==1 {s.media.cut.clips[2].id="another"}
+            if i==2 {s.media.cut.clips[2].path="/C.mov"}
+            if i==3 {s.media.cut.revision+=1}
+            if i==4 {s.media.cut.camera_offsets[4]+=1}
+            if i==5 {s.media.cut.position_locks=[0u64]}
+            if i==6 {s.media.cut.full_locks=[0u64]}
+            if i==7 {s.media.frame-=1}
+            if i==8 {s.media.layer=3}
+            if i==9 {s.media.sync_layer=3}
+            if i==10 {s.media.slip_ids=["two","three"]}
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.director.review && !s.media.busy
+            assert s.media.seq==9 && !std.sys.Fs.exists(".runtime/media-7/request")?
+        }
+    }
+}
+
+test "a delayed switch proposal cannot select a replacement pair at the original playhead" {
+    provide {std.sys.MemFs} {
+        let s=switch_director_fixture(19)
+        s.remote=true
+        s.media_job=direction_snapshot(s)
+        s.media.director.pending=true
+        let p=CutProposal {op:"camera-roll",frame:19,value:4,message:"Move the switch later."}
+        let ctx=std.json.decode<CutContext>(cut_context(s.media))?
+        assert ctx.switch_to==5
+        s.media.cut.clips[2].path="/C.mov"
+        let now=std.json.decode<CutContext>(cut_context(s.media))?
+        assert now.switch_to==3 && now.switch_at==ctx.switch_at && switch_warning(s.media,p)==""
+        direction_receive(mut s,"OK ${std.json.encode(p)}")
+        assert s.media.director.error && !s.media.director.review && !s.media.director.pending
+        assert !s.media.busy && s.media.seq==9 && !s.media.slip_view.valid
+        assert !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}

@@ -1,0 +1,211 @@
+namespace studio
+
+test "real paused mailbox prioritizes marked endpoints, caches the local packet and uses no peer" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        let s=ahead_fixture()?
+        s.shared.forecast=Forecast {}
+        s.media.record=RecordMarks {session:s.media.id,revision:s.media.cut.revision,start:.Some(7),end:.Some(62)}
+        let t=now_ms()
+        forecast_tick(mut s,Mouse {},jobs)
+        assert jobs.len()==0 && s.shared.forecast.after>=t+200
+        s.shared.forecast.after=t
+        forecast_tick(mut s,Mouse {},jobs)
+        let .Ok(task)=jobs.try_recv() else {assert false;return}
+        let .Some(q)=task.forecast else {assert false;return}
+        assert q.positions==[7u64,62,22,23] && !q.runway && forecast_current(q)
+        assert task.target.is_none() && task.pilot.is_none() && task.snapshot.is_empty() && !task.simulated
+        let packet=ahead_packet()
+        packet.id=task.id
+        packet.frames=[[7u8,2,3,4],[62u8,6,7,8],[22u8,0,0,0],[23u8,0,0,0]]
+        finish_range(mut s,move packet)
+        forecast_tick(mut s,Mouse {},jobs)
+        assert s.shared.forecast.token==0 && s.shared.forecast.loaded==4 && s.shared.footage.bytes==16
+        assert s.shared.footage.items[0].at==7 && s.shared.footage.items[0].rgba[0]==7
+        assert s.shared.footage.items[1].at==62 && s.shared.footage.items[1].rgba[0]==62
+        assert s.media.seen==21 && s.media.frame==21 && s.media.seq==q.sequence
+        assert s.exchange.ticket==0 && s.pc.job==0 && jobs.len()==0
+        jobs.close()
+    }
+}
+
+test "idle predictions yield before admission, including received bytes and changes to marks" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        for delivered in [true,false] {
+            for issue in 0..10u64 {
+                let s=ahead_fixture()?
+                if delivered {finish_range(mut s,ahead_packet())}
+                if issue==0 {s.quiet.id=3}
+                if issue==1 {s.shared.load.display_awake=true}
+                if issue==2 {s.auto_play=true}
+                if issue==3 {s.prefetch=false}
+                if issue==4 {s.native.job.id=4}
+                if issue==5 {s.take.id=2}
+                if issue==6 {s.exchange.ticket=9}
+                if issue==7 {s.preparation.running=true}
+                if issue==8 {s.media.record=RecordMarks {session:1,revision:14,start:.Some(3)}}
+                if issue==9 {s.shared.load.ram_mib=3950}
+                forecast_tick(mut s,Mouse {},jobs)
+                assert s.shared.forecast.token==0 && s.shared.forecast.pictures.is_empty()
+                assert s.shared.cancel!=delivered && jobs.len()==0
+                finish_range(mut s,ahead_packet())
+                assert s.shared.footage.items.is_empty() && s.shared.forecast.pictures.is_empty()
+            }
+        }
+        jobs.close()
+    }
+}
+
+test "both sides of each nearby cut obey direction, inclusive Out, source clocks and ends" {
+    let s=play_buffer_fixture()
+    let c=s.shared.footage
+    assert edit_targets(c,s.media,false,[],4)==[1640u64,1641,1546,1547]
+    assert edit_targets(c,s.media,true,[],4)==[1546u64,1547,1640,1641]
+    s.media.record=RecordMarks {session:s.media.id,revision:s.media.cut.revision,start:.Some(15),end:.Some(2199)}
+    assert edit_targets(c,s.media,false,[],4)==[15u64,14,2199,2200]
+    s.media.record.end=.Some(2255)
+    s.media.record.start=.Some(0)
+    assert edit_targets(c,s.media,false,[],4)==[0u64,2255,1640,1641]
+    s.media.record.revision+=1
+    assert forecast_marked(s.media,c,[1722,1901])==[1722u64,1901]
+    assert edit_targets(c,s.media,false,[],2)==[1640u64,1641]
+    s.media.frame=1547
+    assert edit_targets(c,s.media,true,[],2)==[1546u64,1640]
+    assert edit_targets(c,s.media,false,[],5).is_empty()
+    assert edit_targets(c,s.media,false,[1,2,3],1).is_empty()
+}
+
+priv fn edit_fixture() -> Studio {
+    let s=import_fixture()
+    s.media.frame=1980
+    s.media.seen=1980
+    s.shared.forecast=Forecast {media:s.media.id,revision:s.media.cut.revision,session:s.shared.session,
+        sequence:s.media.seq,origin:1980,asked:true,buffered:true,anchors:[2600,3000]}
+    for n in 1981..2077u64 {s.shared.footage.items.push(FootageFrame {at:n,prefetched:true,rgba:[]})}
+    s.shared.footage.bytes=96*921600
+    move s
+}
+
+test "after playback fills the edit pass queues only missing Record frames within its three local packets" {
+    let jobs=std.sync.Channel.new<RangeTask>(2)
+    defer std.sync.Channel.release<RangeTask>(move jobs)
+    let s=edit_fixture()
+    let expected:Vec<Vec<u64>>=[[2299,2300,2599,2600],[2999,3000,1979,1978],[1977,1976]]
+    assert edit_capacity(s,Mouse {},1000)==4
+    for i in 0..3u64 {
+        forecast_edits(mut s,Mouse {},1000,jobs)
+        forecast_edits(mut s,Mouse {},1000,jobs)
+        assert jobs.len()==1 && s.shared.forecast.edit_batches==i+1 && s.shared.forecast.editing
+        let .Ok(job)=jobs.try_recv() else {assert false;return}
+        let .Some(q)=job.forecast else {assert false;return}
+        assert forecast_shape(q) && !q.runway && q.positions==expected[i] && q.direct==s.shared.footage.direct
+        assert job.id==s.shared.forecast.token && job.target.is_none() && !job.simulated
+        assert job.count==expected[i].len() && s.shared.footage.bytes==s.shared.footage.items.len()*921600
+        // Placeholders simulate resident positions only. The mailbox test
+        // above covers the real packet admission and byte accounting.
+        for n in q.positions {s.shared.footage.items.push(FootageFrame {at:n,prefetched:true,rgba:[]})}
+        s.shared.footage.bytes+=job.count*921600
+        s.shared.forecast.token=0
+    }
+    s.shared.forecast.anchors=[3490,3651]
+    forecast_edits(mut s,Mouse {},1000,jobs)
+    assert jobs.len()==0 && buffer_depth(s.shared.footage,1980)==96 && s.media.seq==s.shared.forecast.sequence
+    jobs.close()
+}
+
+test "extra edits cannot displace playback, foreground reserve or already seen pictures" {
+    let jobs=std.sync.Channel.new<RangeTask>(2)
+    defer std.sync.Channel.release<RangeTask>(move jobs)
+    for reason in 0..10u64 {
+        let s=edit_fixture()
+        let m=Mouse {}
+        if reason==0 {s.shared.footage.items[36].at=1100}
+        if reason==1 {s.media.playing=true}
+        if reason==2 {s.shared.load.battery=true}
+        if reason==3 {s.shared.load.thermal=1}
+        if reason==4 {s.shared.cancel=true}
+        if reason==5 {s.scenes.open=true}
+        if reason==6 {m.motion.until=1200}
+        if reason==7 {s.shared.bytes=1024*SHARED_MIB-104*921600}
+        if reason==8 {s.media.cut.offsets[1]+=1}
+        if reason==9 {s.media.sound.mix="preparing"}
+        forecast_edits(mut s,m,1000,jobs)
+        assert jobs.len()==0 && s.shared.forecast.token==0 && s.shared.forecast.edit_batches==0
+        assert s.shared.footage.items.len()==96 && s.shared.footage.bytes==96*921600
+    }
+    jobs.close()
+}
+
+test "quiet rendering yields an idle Studio job but leaves explicit playback intact" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        for requested in [false,true] {
+            let s=Studio {project:initial(),revision:4,prepared_rev:4,idle_since:5,
+                batch:TaskInfo {id:12,rev:4,kind:"preview"},stream:PreviewStream {background:true}}
+            s.quiet.id=31
+            s.auto_play=requested
+            prefetch_idle(mut s,Mouse {},2000)
+            assert (s.batch.id==12)==requested && s.stream.background==requested && s.idle_since==2000
+            if !requested {
+                assert s.prepared_rev==0 && std.sys.Fs.read_text(".runtime/12.cancel")?=="cancel"
+                std.sys.Fs.remove(".runtime/12.cancel")?
+            } else {assert !std.sys.Fs.exists(".runtime/12.cancel")?}
+        }
+    }
+}
+
+test "only matching source analysis supplies extra cut hints when marks take priority" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        for changed in [false,true] {
+            let s=ahead_fixture()?
+            let key=exchange_stamp(s.media.path,s.shared.footage.stamps[0])
+            s.exchange=Exchange {owner:1,revision:14,stamp:if changed {"stale"} else {key.clone()},cuts:[72,170]}
+            s.media.record=RecordMarks {session:1,revision:14,start:.Some(25),end:.Some(50)}
+            s.shared.forecast=Forecast {}
+            let t=now_ms()
+            forecast_tick(mut s,Mouse {},jobs)
+            s.shared.forecast.after=t
+            forecast_tick(mut s,Mouse {},jobs)
+            let .Ok(task)=jobs.try_recv() else {assert false;return}
+            assert task.target.is_none() && s.shared.forecast.plan.positions==[25u64,50,22,23]
+            if changed {assert s.shared.forecast.anchors.is_empty()}
+            else {assert s.shared.forecast.anchors==[72u64,170]}
+        }
+        jobs.close()
+    }
+}
+
+test "a pending edit packet is retired immediately when the user moves or playback loses a frame" {
+    provide {std.sys.MemFs} {
+        let jobs=std.sync.Channel.new<RangeTask>(2)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        for change in 0..8u64 {
+            let s=edit_fixture()
+            let t=now_ms()
+            let m=Mouse {}
+            s.shared.sample_at=t+700
+            s.shared.forecast.checked_sample=s.shared.sample_at
+            forecast_edits(mut s,m,t,jobs)
+            let .Ok(job)=jobs.try_recv() else {assert false;return}
+            if change==0 {m.motion.until=t+1500}
+            if change==1 {s.shared.footage.items[3].at=500}
+            if change==2 {s.media.frame+=5;s.media.seen=s.media.frame}
+            if change==3 {s.media.cut.revision+=1}
+            if change==4 {s.shared.load.display_awake=true}
+            if change==5 {s.quiet.id=1}
+            if change==6 {s.media.playing=true}
+            if change==7 {s.shared.load.ram_mib=4000}
+            forecast_tick(mut s,m,jobs)
+            assert jobs.len()==0 && s.shared.forecast.token==0 && s.shared.cancel
+            finish_range(mut s,RangePacket {predicted:true,id:job.id,session:job.session,rev:job.rev,
+                attempt:1,width:job.width,first:job.first,frames:[]})
+            assert !s.shared.forecast.received && s.shared.footage.items.len()==96 && s.shared.footage.bytes==96*921600
+        }
+        jobs.close()
+    }
+}

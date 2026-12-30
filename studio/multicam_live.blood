@@ -1,0 +1,188 @@
+namespace studio
+
+/// A pass only records source decisions. No project worker edits occur until
+/// the operator stops transport or the sequence reaches its natural end.
+@derive(std.Json)
+pub struct CameraDecision {
+    frame:u64
+    path:str
+    value:u64
+    // Exclusive end of the original base picture containing this choice.
+    until:u64
+}
+
+pub struct CameraPass {
+    revision:u64=0
+    decisions:Vec<CameraDecision>=[]
+}
+
+priv fn camera_recording(v:Media) -> bool {!v.multicam.live.decisions.is_empty()}
+
+// The pass can remain armed after its last picture has finished. Program
+// then returns to Record until the operator chooses another camera.
+priv fn live_picture(v:Media) -> bool {
+    let entries=v.multicam.live.decisions
+    if entries.is_empty() || v.multicam.live.revision!=v.cut.revision {return false}
+    let current=entries[entries.len()-1]
+    current.frame<=v.frame && v.frame<current.until
+}
+
+priv fn live_camera(v:Media) -> u64 {
+    if !live_picture(v) {return angle_program(v)}
+    let entries=v.multicam.live.decisions
+    angle_index(v.multicam,entries[entries.len()-1].path) ?? 8
+}
+
+priv fn camera_discard(mut v:Media,why:str) {
+    v.multicam.live=CameraPass {}
+    v.multicam.message=why.clone()
+    v.playing=false
+}
+
+priv fn camera_take(mut v:Media,i:u64) {
+    let n=v.multicam.live.decisions.len()
+    if !v.playing || !v.multicam.open || !media_can_edit(v) || v.frame>=v.frames {return}
+    if v.prime_record {v.multicam.message="Wait for the record picture.";return}
+    let lock=track_locked(v,0,true)
+    if lock!="" {v.multicam.message=move lock;return}
+    if v.multicam.session!=v.id || !angle_visible(v.multicam,i) {v.multicam.message="Choose a camera on this page.";return}
+    let source=angle_source(v,i)
+    let cam=v.multicam.angles[i]
+    if source<0 || source.to_u64()>=cam.duration || !cam.ready {
+        v.multicam.message="This camera has no preview at the playhead."
+        return
+    }
+    if !angle_fresh(v,i) {
+        v.multicam.message="Cut skipped. Wait for the preview and choose again."
+        return
+    }
+    let .Some(ix)=angle_base(v) else {
+        v.multicam.message="Choose a frame on the picture track."
+        return
+    }
+    let base=v.cut.clips[ix]
+    if base.nested || base.frames>v.frames-base.at {
+        v.multicam.message="Choose a direct picture clip."
+        return
+    }
+    let path=cam.path.clone()
+    if n>0 {
+        let last=v.multicam.live.decisions[n-1]
+        if last.frame>v.frame || v.cut.revision!=v.multicam.live.revision {
+            camera_discard(mut v,"The sequence changed. Live cuts discarded.")
+            return
+        }
+        if last.path==path && v.frame<last.until {return}
+        // One saved sync per camera. Preserve the current pass if a later
+        // section of the master uses a different source clock.
+        for p in v.multicam.live.decisions {
+            if p.path==path && p.frame!=v.frame && p.value.to_i64()-p.frame.to_i64()!=source-v.frame.to_i64() {
+                v.multicam.message="Camera sync changed. Apply this pass before switching back."
+                return
+            }
+        }
+        if last.frame==v.frame {
+            let _=v.multicam.live.decisions.pop() ?? CameraDecision {frame:0,path:"",value:0,until:0}
+        }
+    }
+    let size=v.multicam.live.decisions.len()
+    // Re-evaluate the prior picture after a same-frame substitution.
+    // The same camera on the far side of a join is a new decision.
+    if live_picture(v) {
+        if v.multicam.live.decisions[size-1].path==path {return}
+    } else if base.path==path && base.offset+v.frame-base.at==source.to_u64() {return}
+    if size>=128 {v.multicam.message="Pass full. Press Space to apply.";return}
+    if size==0 {v.multicam.live.revision=v.cut.revision}
+    v.multicam.live.decisions.push(CameraDecision {frame:v.frame,path:move path,value:source.to_u64(),
+        until:base.at+base.frames})
+    v.multicam.message=""
+}
+
+// The position of the stop button does not determine the source time of
+// a previously recorded choice. Rebuild the stamp from the accepted cut at
+// each decision, including upon dispatch of an edit queued behind a seek.
+priv fn live_bank_wire(v:Media,entries:Vec<CameraDecision>) -> str {
+    let slots=camera_slots(v)
+    if slots.is_empty() || slots.len()>8 || entries.is_empty() || entries.len()>128 {return ""}
+    let used:Set<u64>=Set.new()
+    for p in entries {
+        let .Some(i)=angle_index(v.multicam,p.path) else {return ""}
+        if i>=slots.len() || slots[i].path!=p.path || p.frame>v.frame || p.frame>=v.frames {return ""}
+        let shift=bank_shift_at(v,i,p.path,v.multicam.angles[i].shift,p.frame)
+        if shift+p.frame.to_i64()<0 || (shift+p.frame.to_i64()).to_u64()!=p.value {return ""}
+        if !used.insert(i) && shift!=slots[i].shift {return ""}
+        slots[i].shift=shift
+    }
+    std.json.encode(slots)
+}
+
+priv fn live_job(v:Media) -> Option<MediaJob> {
+    if track_lock_mode(v,0)!=0 {return .None}
+    if !v.multicam.open || !camera_recording(v) || !media_can_edit(v) || v.multicam.session!=v.id ||
+        v.frame>=v.frames || v.cut.rate==0 || v.cut.scale==0 ||
+        v.multicam.live.revision!=v.cut.revision || v.err!="" || v.multicam.fault!="" {return .None}
+    let entries=v.multicam.live.decisions
+    for i in 0..entries.len() {
+        let entry=entries[i]
+        let .Some(camera)=angle_index(v.multicam,entry.path) else {return .None}
+        if entry.frame>v.frame || entry.frame>=v.frames {return .None}
+        let .Some(k)=angle_at_frame(v,entry.frame) else {return .None}
+        let clip=v.cut.clips[k]
+        if clip.nested || clip.frames>v.frames-clip.at || entry.until!=clip.at+clip.frames {return .None}
+        let end=if i+1<entries.len() {std.num.min(entry.until,entries[i+1].frame)} else {entry.until}
+        let available=v.multicam.angles[camera].duration
+        if end<=entry.frame || entry.value>=available || end-entry.frame>available-entry.value {return .None}
+    }
+    let bank=live_bank_wire(v,entries)
+    if bank=="" {return .None}
+    .Some(MediaJob {seq:v.seq+1,op:"switches",bank:move bank,frame:v.frame,layer:0,path:std.json.encode(entries),
+        revision:v.cut.revision,rate:v.cut.rate,scale:v.cut.scale})
+}
+
+/// Called only on an explicit pause or natural end. A blur, decoder failure
+/// or window teardown must never convert buffered decisions into an edit.
+pub fn multicam_end(mut s:Studio) needs {std.sys.Fs} {
+    if !camera_recording(s.media) {return}
+    s.media.playing=false
+    s.dirty=true
+    if !s.show_media || s.show_native || s.settings_open || s.model_open {
+        camera_discard(mut s.media,"Live cuts discarded.")
+        return
+    }
+    let .Some(job)=live_job(s.media) else {
+        camera_discard(mut s.media,"Could not cover the live pass. Timeline unchanged.")
+        return
+    }
+    let count=s.media.multicam.live.decisions.len()
+    s.media.multicam.live=CameraPass {}
+    s.media.multicam.message=""
+    s.media.layer=0
+    if s.media.busy {s.media.queued=.Some(move job)}
+    else {media_send(mut s,job)}
+    notify(mut s,if count==1 {"Checking live camera cut…"} else {"Checking $count live camera cuts…"})
+}
+
+pub fn multicam_intercept(mut s:Studio,action:str) -> bool needs {std.sys.Fs} {
+    if s.media.multicam.swap_mark!="" {
+        if action=="media-cam-target" || action=="media-cam-cancel" ||
+            action=="media-cam-swap" || action=="media-cam-reorder" {return false}
+        swap_cancel(mut s.media.multicam)
+        // A tile click while choosing a destination can never trigger a cut.
+        if action.starts_with("media-cam-") && action!="media-cam-close" {s.dirty=true;return true}
+    }
+    if !camera_recording(s.media) {return false}
+    if action=="media-cam-close" {
+        camera_discard(mut s.media,"")
+        notify(mut s,"Live cuts discarded. The timeline is unchanged.")
+        return false
+    }
+    if action=="media-play" {
+        if s.media.playing {multicam_end(mut s)}
+        else {camera_discard(mut s.media,"Live cuts discarded.")}
+        return true
+    }
+    if action=="media-cam-cut" || action=="media-cam-page" || action=="media-cam-grid" || action=="media-mute" ||
+        action=="media-zoom-in" || action=="media-zoom-out" || action=="media-fit" {return false}
+    notify(mut s,"Press Space to apply live cuts or Esc to discard before editing.")
+    true
+}

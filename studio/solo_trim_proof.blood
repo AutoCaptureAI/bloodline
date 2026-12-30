@@ -1,0 +1,70 @@
+namespace studio
+
+// Run only with the private Clock fixture and the pinned Media worker.
+priv fn solo_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Picture-only slip",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 3}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve("exports/Clock media/Reference.mov") ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.remote || s.provider!="offline" ||
+        s.media.frames!=72 || !s.media.cut.audio {return 4}
+    for f in [24u64,48] {
+        if !proof_step(mut s,mut sh,"media-scrub",f) || !proof_step(mut s,mut sh,"media-split") {return 5}
+    }
+    media_action(mut s,mut sh,"media-precision",0)
+    if !proof_step(mut s,mut sh,"media-scrub",24) || !proof_step(mut s,mut sh,"media-precision-detach") ||
+        s.media.layer!=1 || s.media.cut.clips.len()!=6 || audio_correction(s.media,24,1)!=.Some(0) {return 6}
+    media_action(mut s,mut sh,"media-layer",0)
+    media_action(mut s,mut sh,"media-precision-link",0)
+    if s.media.layer!=0 || s.media.sync_layer!=1 {return 7}
+    let revision=s.media.cut.revision
+    let original=std.json.encode(s.media.cut.clips)
+    let first=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    let moved=s.media.cut.clips.clone()
+    moved[1].offset=25
+    let both=moved.clone()
+    both[1].offset=26
+    both[4].offset=25
+    media_action(mut s,mut sh,"media-precision-preview",0)
+    if !proof_step(mut s,mut sh,solo_action("media-precision-show",4),1) ||
+        !s.media.director.review || !s.media.slip_view.valid || s.media.slip_view.span.linked ||
+        s.media.slip_view.plates.len()!=4 || s.media.slip_view.span.in_frame!=25 {return 8}
+    let second=std.enc.hex_32(std.crypto.sha256(s.media.slip_view.plates[1].pixels))
+    if first==second || !proof_step(mut s,mut sh,"media-director-cancel") || s.media.director.review ||
+        s.media.sync_layer!=1 || s.media.cut.revision!=revision || std.json.encode(s.media.cut.clips)!=original {return 9}
+    if !s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+    command_draft(mut s,"Slip +1 picture only")
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        !s.media.director.description.contains("Picture only") || s.media.slip_view.plates.len()!=4 ||
+        s.media.slip_view.span.linked || s.media.cut.revision!=revision || std.json.encode(s.media.cut.clips)!=original ||
+        std.enc.hex_32(std.crypto.sha256(s.media.slip_view.plates[1].pixels))!=second {return 10}
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/solo-review.png") {return 11}
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.sync_layer!=1 ||
+        audio_correction(s.media,24,1)!=.Some(1) || std.json.encode(s.media.cut.clips)!=std.json.encode(moved) ||
+        s.media.frame!=24 || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=second {return 12}
+    std.sys.Stdio.eprintln("Option preview and Local review matched committed f24 · picture source 25, sound 24 · $second")
+    if s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+    if !s.media.precision {media_action(mut s,mut sh,"media-precision",0)}
+    if s.media.preview_trims {media_action(mut s,mut sh,"media-precision-preview",0)}
+    if !proof_step(mut s,mut sh,"media-precision-slip",1) || s.media.sync_layer!=1 ||
+        audio_correction(s.media,24,1)!=.Some(1) || std.json.encode(s.media.cut.clips)!=std.json.encode(both) {return 13}
+    let third=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    if third==first || third==second {return 14}
+    std.sys.Stdio.eprintln("Following ordinary slip kept L1 linked · picture source 26, sound 25 · $third")
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=std.json.encode(moved) ||
+        s.media.sync_layer!=1 || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=second {return 15}
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=original ||
+        s.media.sync_layer!=1 || s.media.frame!=24 || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=first {return 16}
+    std.sys.Stdio.eprintln("Two undos restored the six clips, L1 link, playhead f24 and monitor · $first")
+    0
+}

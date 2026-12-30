@@ -1,0 +1,58 @@
+namespace setup
+
+// Patch the disposable Native Film stage, never the author's source or the
+// pinned checkout. Require one exact anchor for each integration point.
+priv fn cloud_api(mut api: str) fails { Problem } {
+    let head = "pub fn Scene3D.sphere_cloud(mut s: Scene3D, cloud: SphereCloud3D, m: Transform3D, mat: Material3D) {"
+    let old = host_section(api,head,"/// Linear affine motion over the same shutter")?
+    require(old.contains("s.spheres.spans.push(first)"), "Unexpected sphere cloud packet layout")?
+    host_change(mut api,old,"$head\n    bloodline_cloud(mut s, cloud, m, mat)\n}\n\n")?
+}
+
+priv fn cloud_state(mut state: str) fails { Problem } {
+    let head = "pub struct SceneSpheres3D {"
+    host_change(mut state,head,"$head\n    pub windows_mesh: Option<MeshId> = .None\n    pub windows_count: u64 = 0\n    pub windows_issue: str = \"\"")?
+    let clear = "pub fn SceneSpheres3D.clear(mut s: SceneSpheres3D) {"
+    host_change(mut state,clear,"$clear\n    s.windows_count = 0\n    s.windows_issue = \"\"")?
+}
+
+priv fn cloud_eval(mut body: str) fails { Problem } {
+    let draw = "    Painter.draw(scene.rig, sample, mut stage, mut slab.v)"
+    let before = "    stage.scene3d.spheres.windows_mesh = .Some(MeshId { index: (scene.geometry.spans.len()/4).to_u32() })"
+    host_change(mut body,draw,"$before\n$draw")?
+}
+
+priv fn cloud_verify(mut body: str) fails { Problem } {
+    let check = "    st.stage.scene3d.patch.check()?"
+    host_change(mut body,check,"$check\n    bloodline_cloud_check(scene.geometry, st.stage.scene3d)?")?
+}
+
+priv fn cloud_capture(mut body: str) fails { Problem } {
+    let check = "    current.patch.check()?"
+    host_change(mut body,check,"$check\n    bloodline_cloud_check(scene.geometry, current)?")?
+    let packet = "    let ok = if current.patch.state is .Ready {"
+    let cloud = "    let ok = if current.spheres.windows_count > 0 {\n        bloodline_cloud_submit(scene.geometry, current)?\n    } else if current.patch.state is .Ready {"
+    host_change(mut body,packet,cloud)?
+}
+
+priv fn stage_native_clouds(stage: str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let src = "$stage/src"
+    let helper = "$src/scene/bloodline_clouds.blood"
+    require(!std.sys.Fs.exists(helper)?, "The upstream workspace already contains $helper")?
+    let api = read("$src/scene/scene3d.blood")?
+    let state = read("$src/geometry/mesh/sphere_cloud3d.blood")?
+    let draw = read("$src/stage/eval.blood")?
+    let audit = read("$src/verify/check.blood")?
+    let capture = read("$src/host/ffi/history3d.blood")?
+    cloud_api(mut api)?
+    cloud_state(mut state)?
+    cloud_eval(mut draw)?
+    cloud_verify(mut audit)?
+    cloud_capture(mut capture)?
+    std.sys.write_text(helper,read("compatibility/windows/bloodline_clouds.blood")?)?
+    std.sys.write_text("$src/scene/scene3d.blood",api)?
+    std.sys.write_text("$src/geometry/mesh/sphere_cloud3d.blood",state)?
+    std.sys.write_text("$src/stage/eval.blood",draw)?
+    std.sys.write_text("$src/verify/check.blood",audit)?
+    std.sys.write_text("$src/host/ffi/history3d.blood",capture)?
+}

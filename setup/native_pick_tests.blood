@@ -1,0 +1,90 @@
+namespace setup.native_jobs
+
+priv const PICK_MISS:str=r#"{"pixel":{"x":640,"y":360},"frame_size":{"w":1280,"h":720},"hit":false,"lights":[]}"#
+
+priv const PICK_HIT:str=r#"{
+    "pixel":{"x":640,"y":360},"frame_size":{"w":1280,"h":720},"hit":true,
+    "pos":[0,0,-1],"normal":[0,0,1],"geom_normal":[0,0,1],"distance":4,
+    "instance_id":1,"mesh_id":2,"material_id":2361062043,"uv":[0,1],"albedo":[0.2,0.7,1],
+    "roughness":0.3,"metallic":0,"coat":0.1,"coat_roughness":0.2,"view_dir":[0,0,1],
+    "reflect_dir":[0,0,1],"reflection_hit":{"hit":false,"is_light":false,"is_emissive":false,"distance":0},
+    "aim_highlight":[{"dist_m":1,"pos":[0,0,0]},{"dist_m":2,"pos":[0,0,1]},{"dist_m":3,"pos":[0,0,2]}],
+    "exposure":1,"total_luma":1,"total_lights":1,
+    "lights":[{"index":0,"draw_index":5,"kind":"studio_light","dominant":"diffuse",
+       "in_reflection":false,"occluded":false,"partially_occluded":false,
+       "angle_from_reflect_deg":66,"visibility":1,"luma":0.9,"unoccluded_luma":0.9,"share_pct":90,
+       "rgb":[0.9,0.9,0.9],"diffuse_rgb":[0.9,0.9,0.9],"specular_rgb":[0,0,0],"coat_rgb":[0,0,0]}],
+    "env":{"in_reflection":true,"luma":0.1,"share_pct":10,"rgb":[0.1,0.1,0.1],
+           "diffuse_rgb":[0.1,0.1,0.1],"specular_rgb":[0,0,0]},
+    "indirect":{"luma":0,"share_pct":0,"rgb":[0,0,0]}
+}"#
+
+test "native pick uses the same frame and controls without leaking options into lint or export" {
+    let q=selection("pick",["@pick=1279,719","key_x=-2.85","@frame=42","sweep=14"])?
+    assert film_args("pick","",q)==["--fps","24","--size","1280x720","--scale","1",
+        "--pick","1279,719","--at","f42","--json","--set","key_x=-2.85","--set","sweep=14"]
+    assert film_args("verify","",q)==["--fps","24","--size","1280x720","--scale","1",
+        "--lint","--json","--set","key_x=-2.85","--set","sweep=14"]
+    let first=selection("pick",["@pick=0,0"])?
+    assert film_args("pick","",first).contains("f0")
+    assert !film_args("negative","pair",q).contains("--pick")
+    let args:Vec<str>=["@pick=640,360","@frame=0"]
+    for i in 0..64 {args.push("p$i=1")}
+    assert selection("pick",args)?.sets.len()==64
+    args.push("p64=1")
+    assert (try selection("pick",args)) is .Err(_)
+}
+
+test "native pick coordinates require exactly one canonical in-bounds pair" {
+    for value in ["","0","1,","0,-1","1280,0","0,720","0,0,0","0, 0","1,2.0","01,2","+1,2",
+                  "2,1\n","2,1 --render","3,2=cmd","../0,0","18446744073709551616,1"] {
+        assert (try selection("pick",["@pick=$value"])) is .Err(_)
+    }
+    for op in ["build","params","verify","render","still","negative"] {
+        assert (try selection(op,["@pick=3,4"])) is .Err(_)
+    }
+    assert (try selection("pick",[])) is .Err(_)
+    assert (try selection("pick",["@pick=0,0","@pick=0,0"])) is .Err(_)
+    assert (try selection("pick",["@pick=0,0","@frame=0","@frame=1"])) is .Err(_)
+    assert (try selection("pick",["@pick=0,0","@frame=01"])) is .Err(_)
+}
+
+test "native pick publishes only complete reports for the requested physical pixel" {
+    let point=pick_point("640,360")?
+    assert !pick_report(PICK_MISS,point)?
+    assert pick_report(PICK_HIT,point)?
+    for bad in ["","{}","$PICK_HIT$PICK_MISS",PICK_HIT.replace("640","639"),PICK_MISS.replace("720","360"),
+        PICK_HIT.replace("\"hit\":true","\"hit\":false"),PICK_HIT.replace("2361062043","4294967296"),
+        PICK_HIT.replace("\"normal\":[0,0,1]","\"normal\":[0,0]"),PICK_HIT.replace("studio_light","unknown text"),
+        PICK_HIT.replace("\"share_pct\":90","\"share_pct\":150"),PICK_HIT.replace("\"total_lights\":1","\"total_lights\":2"),
+        PICK_HIT.replace("\"dist_m\":2","\"dist_m\":5")] {
+        let result:Option<bool>=try pick_report(bad,point)
+        assert result.is_none()
+    }
+}
+
+test "native pick binds the reviewed source and binary and does not overwrite another probe" {
+    provide {std.sys.MemFs} {
+        let source="namespace bloodshot.custom_film\n"
+        std.sys.Fs.make_dir_all("native/Lamp")?
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text("native/Lamp/film.blood",source)?
+        std.sys.write_text("native/Lamp/film","one")?
+        let point=pick_point("640,360")?
+        let untrusted:Option<str>=try publish_pick("18","Lamp",source,48,point,PICK_HIT)
+        assert untrusted.is_none() && unused(".runtime/18.pick")
+        approve("Lamp",source)?
+        assert publish_pick("18","Lamp",source,48,point,PICK_HIT)?=="CLEAN · 48 frames · Pick 640,360 · HIT"
+        let used:Option<str>=try publish_pick("18","Lamp",source,48,point,PICK_MISS)
+        assert used.is_none() && text(".runtime/18.pick",65536)==PICK_HIT
+        assert publish_pick("19","Lamp",source,48,point,PICK_MISS)?.ends_with("MISS")
+        assert !std.sys.Fs.exists("exports")?
+        std.sys.write_text("native/Lamp/film.blood","$source\n")?
+        let edited:Option<str>=try publish_pick("20","Lamp",source,48,point,PICK_HIT)
+        assert edited.is_none() && unused(".runtime/20.pick")
+        std.sys.write_text("native/Lamp/film.blood",source)?
+        std.sys.write_text("native/Lamp/film","different binary")?
+        let stale:Option<str>=try publish_pick("21","Lamp",source,48,point,PICK_HIT)
+        assert stale.is_none() && unused(".runtime/21.pick")
+    }
+}

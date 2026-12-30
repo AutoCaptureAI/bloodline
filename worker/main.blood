@@ -1,0 +1,236 @@
+namespace worker
+
+/// Publish exactly one .done receipt after output files can be opened.
+priv fn finish(id: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = base(id)
+    std.sys.Fs.write_atomic("$prefix.done", compact(text))?
+    remove_file("$prefix.job")
+    remove_file("$prefix.cancel")
+    remove_file("$prefix.progress")
+}
+
+priv fn pending() -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<u64> = []
+    for entry in std.sys.Fs.list(".runtime")? {
+        if !(entry.kind is .File) { continue }
+        if job_id(entry.name) is .Some(id) { ids.push(id) }
+    }
+    ids.sort()
+    ids
+}
+
+/// An idle refinement must yield to a new viewport request even if the
+/// editor has not yet sent a cancellation. Never consume jobs in this probe.
+priv fn newer_picture(id: u64) -> bool needs { std.sys.Fs } {
+    let ids = pending() ?? []
+    for n in ids {
+        if n <= id { continue }
+        let prefix = base(n)
+        if exists("$prefix.cancel") || exists("$prefix.done") || !exists("$prefix.json") { continue }
+        let raw = fetch("$prefix.job", 256) ?? ""
+        if (try parse_job(n, raw)) is .Ok(job) && interactive(job) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum Lane { All, Interactive, Background }
+
+priv fn select_job(lane: Lane, default_trace: Trace = .Cpu) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next: Option<Job> = .None
+    let mix: Option<Job> = .None
+    let polish: Option<Job> = .None
+    for id in pending()? {
+        let prefix = base(id)
+        if exists("$prefix.done") {
+            remove_file("$prefix.job")
+            continue
+        }
+        let raw = fetch("$prefix.job", 256) catch {
+            std.sys.IoError { .. } => continue
+            Issue { description } => {
+                if lane != .Background {
+                    finish(id, "ERROR $description")?
+                    record_receipt(Job { id, op: .Stop }, false)
+                }
+                continue
+            }
+        }
+        let job = parse_job(id, raw) catch {
+            Issue { description } => {
+                if lane != .Background {
+                    finish(id, "ERROR $description")?
+                    record_receipt(Job { id, op: .Stop }, false)
+                }
+                continue
+            }
+        }
+        if job.op == .Stop { return .Some(job) }
+        let fast = interactive(job)
+        if (lane == .Interactive && !fast) || (lane == .Background && fast) { continue }
+        track_input(mut job)
+        if exists("$prefix.cancel") {
+            finish(id, "ERROR Cancelled")?
+            record_receipt(job, false)
+            continue
+        }
+        if picture_op(job.op) {
+            job.trace = requested_trace(job.id, default_trace) catch {
+                Issue { description } => {
+                    finish(id, "ERROR $description")?
+                    record_receipt(job, false)
+                    continue
+                }
+            }
+        }
+        if refinement(job) {
+            if polish is .Some(old) {
+                finish(old.id, "ERROR Superseded by a newer refinement")?
+                record_receipt(old, false)
+            }
+            polish = .Some(job)
+            continue
+        }
+        if job.op == .Wave {
+            // Discard obsolete mixes even across intervening verifies or exports.
+            if mix is .Some(old) {
+                finish(old.id, "ERROR Superseded by a newer mix")?
+                record_receipt(old, false)
+            }
+            mix = .Some(job)
+            continue
+        }
+        if next is .Some(prior) {
+            // Intermediate scrubs are obsolete. Verifies and deliveries are FIFO.
+            if interactive(prior) && fast {
+                finish(prior.id, "ERROR Superseded by a newer frame")?
+                record_receipt(prior, false)
+            }
+            else { continue }
+        }
+        next = .Some(job)
+    }
+    if polish is .Some(extra) {
+        if next is .Some(active) {
+            if interactive(active) && active.id > extra.id {
+                finish(extra.id, "ERROR Superseded by a newer frame")?
+                record_receipt(extra, false)
+            }
+        } else if mix.is_none() { return polish }
+    }
+    if mix is .Some(job) {
+        if next is .Some(other) && other.id < job.id { return next }
+        return mix
+    }
+    next
+}
+
+priv fn process_one(
+    runner: Engine, mut session: Session, j: Job, mut cache: FrameCache
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let fresh_report = j.op == .Verify && !exists("${base(j.id)}.jsonreport")
+    let status = try {
+        let summary = execute(runner, mut session, j, mut cache)?
+        "OK $summary"
+    } catch {
+        Issue { description } => "ERROR $description"
+        std.sys.IoError { kind, path } => "ERROR ${error_text(std.sys.IoError { kind, path })}"
+    }
+    finish(j.id, status)?
+    record_receipt(j, fresh_report || status.starts_with("OK "), j.overview && status.contains(" peaks="))
+}
+
+priv fn work(runner: Engine, lane: Lane, once: bool, serial: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let state = new_session(!once, serial)
+    let cache = FrameCache {}
+    while !expired(mut state) && !stopping(state) {
+        if (select_job(lane, runner.trace)?) is .Some(job) {
+            if stopping(state) { return }
+            if job.op == .Stop {
+                std.sys.Fs.write_atomic(".runtime/worker.halt", "terminate")?
+                finish(job.id, "OK Stopped")?
+                return
+            }
+            if job.op == .Scrub {
+                scrub(runner, mut state, job, lane)?
+            } else {
+                process_one(runner, mut state, job, mut cache)?
+            }
+        } else {
+            if once { return }
+            pause(if lane == .Background { 48 } else { 17 })
+        }
+    }
+}
+
+priv fn background(runner: Engine, serial: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    defer { std.sys.Fs.write_atomic(".runtime/worker.halt", "terminate") ?? () }
+    work(runner, .Background, false, serial)?
+}
+
+priv fn workers(runner: Engine, once: bool, serial: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if once || std.tasks.Tasks.width() <= 1 {
+        work(runner, .All, once, serial)?
+        return
+    }
+    scope {
+        let bg = fork { background(runner, serial)? }
+        let result = try work(runner, .Interactive, false, serial)
+        std.sys.Fs.write_atomic(".runtime/worker.halt", "terminate") ?? ()
+        let other = bg.join()
+        result?
+        other?
+    }
+}
+
+priv fn start() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, Issue } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "--help" {
+        std.sys.Stdio.write_out("Bloodline worker [--once | --session SERIAL] · run from the studio directory\n")?
+        return
+    }
+    let once = args.len() == 1 && args[0] == "--once"
+    let serial = session_arg(args)?
+    ensure_dir(".runtime")?
+    ensure_dir(".runtime/.receipts")?
+    // A previous process can still be unwinding a renderer on quick reopen.
+    let wait = std.time.Duration { ns: if once { 0 } else { 5_000_000_000 } }
+    let lock = std.sys.Fs.lock_path_within(".runtime/worker", wait) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return
+        _ => ?
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    remove_file(".runtime/worker.pid")
+    remove_file(".runtime/worker.halt")
+    defer remove_file(".runtime/worker.halt")
+    recover_active()
+    if !open_session(serial)? { return }
+    let runner = engine()?
+    std.sys.Fs.write_atomic(".runtime/worker.pid", "${std.sys.Process.pid()}")?
+    defer remove_file(".runtime/worker.pid")
+    workers(runner, once, serial)?
+    // Leave session-specific stop markers in place for a queued duplicate.
+    if serial == 0 { remove_file(".runtime/worker.stop") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            start()?
+            0
+        } catch {
+            Issue { description } => {
+                std.sys.Stdio.eprintln(description)
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln(error_text(std.sys.IoError { kind, path }))
+                1
+            }
+        }
+    }
+}

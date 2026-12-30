@@ -1,0 +1,199 @@
+namespace worker
+
+test "range requires bounded canonical coordinates and cannot change a full preview ticket" {
+    let request = parse_job(3, "range\r\n1916\r\n1280\r\ntransient\r\ncount=4\r\n")?
+    assert request.op == .Range && request.frame == 1916 && request.width == 1280
+    assert request.transient && request.total == 4 && !interactive(request) && picture_op(request.op)
+    assert child_budget(request.op) == child_budget(.Preview)
+    let args = engine_args(request, "snap", "../.runtime/3")
+    for arg in ["project=snap", "first=1916", "count=4", "1280x720", "frames=../.runtime/3/source", "wav=../.runtime/3/mix.wav"] {
+        assert args.contains(arg)
+    }
+    let host = Engine { cwd: "engine", film: "film", probe: "probe", env: [] }
+    let .Some(env) = child_command(host, request, host.film, []).env else { assert false; return }
+    assert env.contains("BLOODSHOT_SPP=4") && env.contains("BLOODSHOT_BOUNCES=4")
+    assert preview_status(request, 2).starts_with("Preview · 2/4 frames")
+    assert parse_job(4, "range\n34559\n640\ntransient\ncount=1")?.total == 1
+    assert parse_job(4, "range\n0\n640\ntransient\ncount=1800")?.total == 1800
+    for value in ["0", "01", "-1", "1801", "18446744073709551615", "2\nfps=24", "../../3", "two"] {
+        assert (try parse_job(4, "range\n0\n640\ntransient\ncount=$value")).is_err()
+    }
+    for bad in ["range\n0\n640", "range\n0\n640\ntransient", "range\n0\n640\ntransient\nfine",
+        "range\n0\n960\ntransient\ncount=2", "range\n34559\n640\ntransient\ncount=2",
+        "range\n34560\n640\ntransient\ncount=1", "preview\n0\n640\ntransient\ncount=1"] {
+        assert (try parse_job(4, bad)).is_err()
+    }
+    assert (try parse_job(0, "range\n0\n640\ntransient\ncount=1")).is_err()
+    let full=Job { id: 8, op: .Preview, total: 101, frame: 50 }
+    let full_args=engine_args(full, "snap", "plates")
+    assert full_args.contains("first=0") && full_args.contains("count=101")
+    assert full_args.contains("frames=plates") && full_args.contains("wav=../.runtime/8.wav")
+}
+
+test "range honors source boundaries and requires GPU proof only inside the selected interval" {
+    let cut = r#"{"shots":[{"frames":1000},{"frames":144,"scene":"relic"},{"frames":900}]}"#
+    let j = parse_job(3, "range\n1144\n640\ntransient\ncount=900")?
+    let exact = bind_frame(j, project_clock(cut, j.frame, j.total)?)?
+    assert exact.source_frames == 2044 && exact.total == 900 && exact.shot == 2 && !exact.traced
+    assert !bind_frame(Job {frame: 100, ..j}, project_clock(cut, 100, 900)?)?.traced
+    assert bind_frame(Job {frame: 101, ..j}, project_clock(cut, 101, 900)?)?.traced
+    assert bind_frame(Job {frame: 1143, ..j}, project_clock(cut, 1143, 900)?)?.traced
+    let clock = project_clock(cut, j.frame, j.total)?
+    assert (try bind_frame(Job {total: 901, ..j}, clock)).is_err()
+    assert (try bind_frame(Job {frame: 2044, ..j}, clock)).is_err()
+    assert bind_frame(Job {op:.Preview, ..j}, clock)?.traced
+}
+
+priv fn range_mix() -> Vec<u8> {
+    let bytes: Vec<u8> = [
+        82,73,70,70, 0,0,0,0, 87,65,86,69, 102,109,116,32,
+        16,0,0,0, 1,0,2,0, 128,187,0,0, 0,238,2,0,
+        4,0,16,0, 100,97,116,97, 0,0,0,0
+    ]
+    bytes.put_u32_le(4, 32036)
+    bytes.put_u32_le(40, 32000)
+    for i in 0..32000 { bytes.push((i % 251).to_u8()) }
+    move bytes
+}
+
+test "range publishes the correct local samples with its first complete plate and keeps a separate lease" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.Fs.make_dir_all(".runtime/1")?
+        std.sys.Fs.write(".runtime/1/0.bgra", [1u8])?
+        std.sys.write_text(".runtime/1.wav", "full mix")?
+        record_preview(1, 1)
+        let previous = read_log(".runtime/.receipts/preview")
+        let j = Job {id: 2, op:.Range, frame: 1, total: 2, source_frames: 4, width: 640}
+        std.sys.Fs.make_dir_all(".runtime/2/source")?
+        let full = range_mix()
+        std.sys.Fs.write(".runtime/2/mix.wav", full)?
+        assert !advance_preview(j, 0)? && !exists(".runtime/2.wav")
+        for i in 0..2 {
+            std.sys.Fs.write(".runtime/2/source/${i+1}.bgra", Vec.filled(921_600, (i+1).to_u8()))?
+            assert advance_preview(j, i)? && advance_preview(j, i)?
+            assert !exists(".runtime/2/source/${i+1}.bgra")
+            assert std.sys.Fs.read(".runtime/2/$i.bgra")?[0] == (i+1).to_u8()
+        }
+        assert !exists(".runtime/2/mix.wav")
+        validate_wave(".runtime/2.wav", 2)?
+        let clip = std.sys.Fs.read(".runtime/2.wav")?
+        for i in 0..16000 { assert clip[i+44] == full[i+8044] }
+        std.sys.Fs.remove(".runtime/2/source")?
+        publish_device(j.id, "GPU · Card")
+        record_range(j)?
+        record_receipt(j)
+        let lease = std.json.decode<Receipt>(read_log(RANGE_LEASE))?
+        assert lease.files.len()==4 && lease.files[0].slot==2 && lease.files[1].slot==7
+        assert lease.files[2].slot==100 && lease.files[3].slot==101
+        for n in 3..105 {record_receipt(Job {id:n,op:.Wave})}
+        assert exists(".runtime/2.device") && exists(".runtime/2/0.bgra")
+        replace_receipt(RANGE_LEASE, preview_receipt(106, 0))
+        assert !exists(".runtime/2.device") && !exists(".runtime/2.wav") && !exists(".runtime/2/0.bgra")
+        assert exists(".runtime/1/0.bgra") && exists(".runtime/1.wav")
+        assert read_log(".runtime/.receipts/preview")==previous
+    }
+}
+
+test "range slot selection accepts one optional final line and never changes the renderer" {
+    let plain = "range\n1856\n1280\ntransient\ncount=64"
+    let current = parse_job(7, plain)?
+    let next = parse_job(7, "$plain\nslot=1\n")?
+    assert !current.alternate_range && next.alternate_range
+    assert next.total == 64 && next.frame == 1856 && next.op == .Range
+    assert engine_args(current, "snapshot", "dir") == engine_args(next, "snapshot", "dir")
+    for extra in ["slot=0", "slot=01", "slot=2", "slot=../1", "slot=1\nslot=1", "slot=1\nfps=24"] {
+        assert (try parse_job(7, "$plain\n$extra")).is_err()
+    }
+    for bad in ["range\n0\n640\ntransient\nslot=1\ncount=1", "preview\n0\n640\ntransient\ncount=2\nslot=1",
+        "range\n0\n640\ntransient\nslot=1", "render\n0\n640\ntransient\nfine\nslot=1"] {
+        assert (try parse_job(7,bad)).is_err()
+    }
+}
+
+priv fn range_fixture(id: u64, alternate: bool) needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let folder = base(id)
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/0.bgra", "plate $id")?
+    std.sys.write_text("$folder.wav", "audio $id")?
+    publish_device(id, "GPU · card")
+    record_range(Job { id, op: .Range, total: 1, alternate_range: alternate })?
+}
+
+test "range lookahead can alternate indefinitely without retiring the playing slot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        range_fixture(101, false)?
+        range_fixture(102, true)?
+        assert read_log(".runtime/101/0.bgra") == "plate 101" && exists(".runtime/101.wav")
+        assert (try { record_range(Job {id:103, op:.Range, total:2})?; false } catch { Issue { .. } => true, _ => ? })
+        assert exists(".runtime/101/0.bgra") && exists(".runtime/102/0.bgra")
+        range_fixture(104, false)?
+        assert !exists(".runtime/101/0.bgra") && !exists(".runtime/101.device")
+        assert exists(".runtime/102/0.bgra") && exists(".runtime/102.wav")
+        range_fixture(105, true)?
+        assert !exists(".runtime/102.wav") && !exists(".runtime/102/0.bgra")
+        assert exists(".runtime/104/0.bgra") && exists(".runtime/104.device")
+        assert std.json.decode<Receipt>(read_log(RANGE_LEASE))?.id == 104
+        assert std.json.decode<Receipt>(read_log(NEXT_RANGE_LEASE))?.id == 105
+    }
+}
+
+test "range restart keeps live slots and new sessions reclaim only expired unchanged takes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        range_fixture(11, false)?
+        range_fixture(21, true)?
+        assert open_session(0)? && open_session(10)?
+        assert exists(".runtime/11.wav") && exists(".runtime/21.wav")
+        std.sys.write_text(".runtime/11/0.bgra", "independent edited content")?
+        std.sys.write_text(".runtime/11/other", "keep")?
+        assert open_session(20)?
+        assert !exists(RANGE_LEASE) && exists(NEXT_RANGE_LEASE)
+        assert !exists(".runtime/11.wav") && !exists(".runtime/11.device")
+        assert exists(".runtime/11/0.bgra") && exists(".runtime/11/other")
+        assert exists(".runtime/21.wav") && exists(".runtime/21/0.bgra")
+        assert open_session(22)?
+        assert !exists(NEXT_RANGE_LEASE) && !exists(".runtime/21.wav") && !exists(".runtime/21/0.bgra")
+    }
+}
+
+test "stale range receipts cannot evict another cache or unrelated stamped files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        range_fixture(50, false)?
+        record_preview(50, 1)
+        std.sys.write_text(".runtime/51.done", "independent result")?
+        let forged = Receipt { id: 51, files: [] }
+        collect(mut forged, 0)
+        std.sys.write_text(NEXT_RANGE_LEASE, std.json.encode(forged))?
+        assert open_session(60)?
+        assert exists(".runtime/50/0.bgra") && exists(".runtime/50.wav")
+        assert exists(".runtime/51.done") && exists(".runtime/.receipts/preview")
+    }
+}
+
+test "range fails closed on short audio and reclaims interrupted mixed indexing without touching other files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.Fs.make_dir_all(".runtime/4/source")?
+        let ticket="range\n30\n640\ntransient\ncount=2"
+        let r=parse_job(4,ticket)?
+        let j=Job {source_frames:40,..r}
+        std.sys.write_text(".runtime/4.job",ticket)?
+        std.sys.write_text(".runtime/4.snapshot","cut")?
+        mark_active(j,2)?
+        std.sys.Fs.write(".runtime/4/mix.wav",range_mix())?
+        std.sys.Fs.write(".runtime/4/source/30.bgra",Vec.filled(921_600,0u8))?
+        assert (try {advance_preview(j,0)?;false} catch {Issue {..}=>true,_=>?})
+        assert !exists(".runtime/4.wav") && !exists(".runtime/4/0.bgra")
+        std.sys.write_text(".runtime/4/0.bgra","local")?
+        std.sys.write_text(".runtime/4/source/31.bgra","source")?
+        std.sys.write_text(".runtime/4/source/32.bgra","other")?
+        std.sys.write_text(".runtime/4/other.txt","other")?
+        recover_active()
+        assert !exists(".runtime/4/source/30.bgra") && !exists(".runtime/4/source/31.bgra")
+        assert !exists(".runtime/4/0.bgra") && !exists(".runtime/4/mix.wav")
+        assert exists(".runtime/4/source/32.bgra") && exists(".runtime/4/other.txt")
+    }
+}

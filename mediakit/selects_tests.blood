@@ -1,0 +1,45 @@
+namespace mediakit
+
+priv fn select_example() -> (Version,Job) {
+    let cut=MediaCut {frames:99,rate:30000,scale:1001,width:1920,height:1080,
+        clips:[MediaClip {id:"shot3",path:"/Volumes/Media/Rushes/Interview.mov",frames:99}]}
+    (Version {rev:2,names:["shot3"],sources:["movie3"],info:cut},
+        Job {op:"select",revision:2,seq:3,path:"/Volumes/Media/Rushes/Day two.mp4",frame:50,value:120,duration:30,rate:30000,scale:1001})
+}
+
+test "Selects appends exact in and duration, avoiding occupied names at mixed source dimensions" {
+    let (v,j)=select_example()
+    select_request(v,j)?
+    let out=select_ops(v,j,150,1280,720)?
+    let doc=std.json.Cursor.new(out)
+    assert doc.index(0)?.field("path")?.as_str()?==j.path
+    let c=doc.index(1)?.field("clip")?
+    assert c.field("src")?.as_str()?=="movie4" && c.field("id")?.as_str()?=="shot4"
+    assert c.field("in")?.as_u64()?==120 && c.field("duration")?.as_u64()?==30
+    assert c.field("at")?.as_u64()?==99 && c.field("track")?.as_u64()?==0
+    assert (try select_ops(v,j,149,1280,720)).is_err()
+    assert (try select_ops(v,j,0,1280,720)).is_err()
+    select_request(v,Job {rate:60000,scale:2002,..j})?
+}
+
+test "Selects refuses stale jobs, bad rates, missing ranges and non-local sources" {
+    let (v,j)=select_example()
+    for bad in [Job {revision:1,..j.clone()}, Job {frame:99,..j.clone()}, Job {rate:24,..j.clone()}, Job {scale:0,..j.clone()},
+        Job {value:std.u64.MAX,..j.clone()},Job {duration:0,..j.clone()},Job {duration:std.u64.MAX,..j.clone()},
+        Job {path:"/Volumes/Media/a.json",..j.clone()},Job {path:"\\\\host\\f.mp4",..j.clone()},Job {path:"/Volumes/Media/../c.mp4",..j.clone()}] {
+        assert (try select_request(v,bad)).is_err()
+    }
+}
+
+test "Selects verifies actual preflighted clips before acknowledging a change" {
+    let (v,j)=select_example()
+    let next=v.info.clone()
+    next.frames+=30
+    next.clips.push(MediaClip {id:"shot4",at:99,path:j.path.clone(),frames:30,offset:120})
+    verify_select(v.info,next,j)?
+    next.clips[1].offset=119
+    assert (try verify_select(v.info,next,j)).is_err()
+    next.clips[1].offset=120
+    next.clips[0].gain=0
+    assert (try verify_select(v.info,next,j)).is_err()
+}

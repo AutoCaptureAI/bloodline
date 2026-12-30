@@ -1,0 +1,56 @@
+namespace studio
+
+// One render only. The preview canvas, inspector and future jobs retain their defaults.
+@derive(Copy)
+priv struct NativeDelivery {width:u64,height:u64,fps:u64}
+
+priv fn delivery_format(args:str) -> Option<NativeDelivery> {
+    let fields:Vec<str>=[]
+    for item in args.replace("\t"," ").split(" ") {
+        if !item.is_empty() {fields.push(item.clone())}
+        if fields.len()>2 {return .None}
+    }
+    if fields.len()!=2 {return .None}
+    let size=fields[0].replace("X","x").replace("×","x")
+    let dims=size.split("x")
+    if dims.len()!=2 {return .None}
+    let w=std.num.parse_u64(dims[0]) ?? 0
+    let h=std.num.parse_u64(dims[1]) ?? 0
+    let fps=std.num.parse_u64(fields[1]) ?? 0
+    if size!="${w}x$h" || fields[1]!="$fps" || w<16 || h<16 || w>7680 || h>7680 ||
+        w%2!=0 || h%2!=0 || fps<1 || fps>240 {return .None}
+    .Some(NativeDelivery {width:w,height:h,fps})
+}
+
+priv fn delivery_argument(fmt:NativeDelivery) -> str {
+    "@delivery=${fmt.width}x${fmt.height}@${fmt.fps}"
+}
+
+priv fn delivery_direct(mut s:Studio,prompt:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let line=std.text.ascii_lower_str(prompt.trim().replace("\t"," "))
+    let prefix=if line.starts_with("/bloodshot render ") {"/bloodshot render "} else {"/bs render "}
+    if !line.starts_with(prefix) {return false}
+    if s.native.job.id!=0 || s.ai.id!=0 {notify(mut s,"Finish the current job first.");return true}
+    let .Some(fmt)=delivery_format(line[prefix.len()..]) else {
+        notify(mut s,"Use /bs render 1920x1080 60 · Even sides 16–7680 · 1–240 fps")
+        return true
+    }
+    s.prompt=""
+    s.cursor=TextCursor {}
+    s.prompt_scroll=0
+    s.attach_frame=false
+    s.show_native=true
+    s.model_open=false
+    s.focus=""
+    native_refresh(mut s)
+    tool_open(mut s)
+    s.native.tab="source"
+    if !trusted_film(s.native) {
+        notify(mut s,"Review the source and confirm Build film before running it.")
+        return true
+    }
+    // Dispatch checks the same trusted binary, CLEAN source and parameter
+    // snapshot as Render MP4. The helper verifies again at delivery settings.
+    native_dispatch(mut s,"native-render",.Some(fmt))
+    true
+}

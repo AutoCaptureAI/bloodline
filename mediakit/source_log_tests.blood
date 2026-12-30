@@ -1,0 +1,88 @@
+namespace mediakit
+
+priv fn logging_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"/A/x.mov","two":"/A/x.mov"},
+    "clips":[{"id":"B","src":"two","track":0,"at":8,"in":8,"duration":4,"gain_db":-2.4307},
+    {"id":"A","src":"src1","track":0,"at":0,"in":3,"duration":8}]}"#
+}
+
+priv fn log_refused(raw:str,key:str,n:u64,text:str="") -> bool {
+    let attempt:Option<str>=try log_document(raw,key,n,text)
+    attempt.is_none()
+}
+
+test "unrated differs from zero, two source IDs can share a file and extended metadata is untouched" {
+    let raw=logging_fixture()
+    assert log_refused(raw,"src1",0)
+    let initial=log_document(raw,"src1",1,"")?
+    let extended=initial.replace("\"stars\":0",r#""extra":"new field","ok":true,"z": -13, "stars":0"#)
+    let rated=log_document(extended,"src1",6,"")?
+    let take=log_document(rated,"src1",13,"0001A")?
+    let cleared=log_document(take,"src1",0,"")?
+    let second=log_document(cleared,"two",1,"")?
+    let logs=saved_cut(second)?.time.logs
+    assert logs.len()==2 && logs[0].key=="src1" && logs[0].stars== -1 && logs[0].take=="0001A"
+    assert logs[1].key=="two" && logs[1].stars==0 && logs[1].take==""
+    assert second.contains(r#""extra":"new field","ok":true,"z": -13, "stars":-1"#)
+    assert second.contains("\"gain_db\":-2.4307")
+    let info=MediaCut {clips:[MediaClip {id:"A"},MediaClip {id:"B"}]}
+    read_source_logs(mut info,std.json.Cursor.new(second),["B","A"],["two","src1"])?
+    assert info.source_ids==["src1","two"] && info.logs[0].take=="0001A"
+}
+
+test "keywords preserve spelling and punctuation, allow explicit removal, and enforce a bounded set" {
+    let raw=logging_fixture()
+    let tagged=log_document(raw,"src1",16,"Été à Lyon")?
+    assert log_refused(tagged,"src1",16,"été à lyon")
+    let noted=log_document(tagged,"src1",11,"A, \"Main\" 4")?
+    let untagged=log_document(noted,"src1",17,"ÉTÉ À LYON")?
+    let rows=saved_cut(untagged)?.time.logs
+    assert rows[0].scene=="A, \"Main\" 4" && rows[0].tags.is_empty()
+    let log=SourceLog {}
+    for i in 0..32u64 {assert log_change(mut log,16,"tag$i")==""}
+    assert log_change(mut log,16,"last")!="" && log.tags.len()==32
+    assert log_change(mut log,17,"tag8")=="" && log_change(mut log,16,"last")==""
+    assert log.tags[8]=="tag9" && log.tags[31]=="last"
+}
+
+test "foreign events, duplicate values, unknown graphs and unsupported requests cannot be rewritten" {
+    let raw=log_document(logging_fixture(),"src1",4,"")?
+    let event=std.json.Cursor.new(raw).field("events")?.field("src1")?.index(0)?
+    let body=std.text.from_utf8_slice(event.raw()?) ?? ""
+    for changed in [
+        raw.replace("bl_source_log_v1","custom")
+        raw.replace("bloodline.source_log","other")
+        raw.replace("\"picture\":0","\"picture\":4")
+        raw.replace("\"stars\":3","\"stars\":0,\"stars\":3")
+        raw.replace("\"stars\":3","\"stars\":42")
+        raw.replace("\"stars\":3","\"new\":{}")
+        raw.replace("\"tags\":[]","\"tags\":[\"day\",\"DAY\"]")
+        raw.replace(body,"$body,$body")
+        raw.replace("\"version\":1","\"version\":1,\"custom\":{}")
+        raw.replace("\"events\":","\"events\":{},\"events\":")
+    ] {assert log_refused(changed,"src1",7)}
+    assert log_refused(raw,"missing",2) && log_refused(raw,"src1",18)
+    assert log_refused(raw,"src1",7,"extra") && log_refused(raw,"src1",16)
+    assert log_refused(raw,"src1",13,"a\nb")
+    assert log_refused(raw,"src1",13,"12345678901234567890123456789012345678901234567890123456789012345")
+}
+
+test "source log CSV joins sorted uses, quotes keywords and guards spreadsheet operators" {
+    let v=metadata_fixture()
+    let original=metadata_csv(v)?
+    assert !original.contains("stars") && !original.contains("keywords_json")
+    let row=SourceLog {key:"src1",stars:0,flag:true,scene:"=2+2",shot:"＠A",take:"0007",
+        reel:"B, 4",camera:"A \"wide\"",tags:["=1+2","café, bistro","two words"]}
+    v.info.logs=[SourceLog {key:"-wav"},row.clone()]
+    let csv=metadata_csv(v)?
+    assert csv.contains("nested,stars,favorite,flag,scene,shot,take,reel,camera,keywords_json\r\n")
+    assert csv.contains("true,true,0,false,0,false,true,\"'=2+2\",\"'＠A\",\"0007\",\"B, 4\",\"A \"\"wide\"\"\",\"[\"\"=1+2\"\",\"\"café, bistro\"\",\"\"two words\"\"]\"\r\n")
+    assert csv.contains("true,false,,true,,,,,,,,,\r\n")
+    assert csv.contains("false,true,50,false,,false,false,\"\",\"\",\"\",\"\",\"\",\"[]\"\r\n")
+    v.info.logs.push(move row)
+    assert (try metadata_csv(v)).is_err()
+    v.info.logs=[SourceLog {key:"missing"}]
+    assert (try metadata_csv(v)).is_err()
+    v.info.logs=[]
+    assert metadata_csv(v)?==original
+}

@@ -1,0 +1,36 @@
+namespace studio
+
+// Source frames 12–14 on L0 and the matching recorder on L3. Queue
+// during a seek to exercise the UI without waiting on a decoder.
+test "locked record and playhead destinations reject the whole marked edit before submission" {
+    provide {std.sys.MemFs} {
+        for phrase in ["Smart insert","Insert at playhead","Overwrite at playhead","Record insert","Record overwrite"] {
+            for layer in [0u64,3] {
+                let open=smart_session()
+                open.media.record=RecordMarks {session:7,revision:5,start:.Some(15),end:.Some(17)}
+                let .Some(p)=cut_local(phrase,open.media) else {assert false;return}
+                assert cut_warning(open.media,p)==""
+                open.media.selects.open=true
+                let control=open.clone()
+                smart_manual(mut control,p.op)
+                assert control.media.queued.is_some()
+                for mode in [1u64,2] {
+                    let s=open.clone()
+                    if mode==1 {s.media.cut.position_locks=[layer]}
+                    else {s.media.cut.full_locks=[layer]}
+                    let before=std.json.encode(s.media.cut)
+                    smart_manual(mut s,p.op)
+                    assert s.media.queued.is_none() && s.media.seq==9
+                    s.media.selects.open=false
+                    s.media.busy=false
+                    local_selection(mut s,phrase)
+                    assert s.media.director.error && !s.media.director.review && !s.media.director.pending
+                    assert s.media.director.answer.contains("L$layer")
+                    assert !s.media.busy && s.media.queued.is_none() && s.media.seq==9
+                    assert std.json.encode(s.media.cut)==before && s.media.frame==15
+                    assert record_target(s.media,3)==.Some(15) && selects_current(s.media).is_some()
+                }
+            }
+        }
+    }
+}

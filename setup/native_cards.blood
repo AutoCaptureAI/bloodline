@@ -1,0 +1,34 @@
+namespace setup
+
+// Replace the Metal binding in the copied Native Film package only. Keep the
+// regular Bloodshot plate, shutter, layer and grade passes around the new pass.
+priv fn card_capture(mut body: str) fails {Problem} {
+    let start = "    if stage.cards.params.len() > 4 {"
+    let old = host_section(body, start, "    if Host.canvas_arm_base(")?
+    require(old.contains("projected lens cards require Metal") && old.contains("Host.canvas_cards(stage.cards.params)"),
+        "The pinned lens card capture path changed")?
+    host_change(mut body,old,"$start\n        bloodline_card_stack(scene, stage.cards.params.view_of(), spec, mut sh)?\n    }\n")?
+}
+
+priv fn card_audit(mut body: str) fails {Problem} {
+    let check = "    st.stage.scene3d.patch.check()?"
+    let next = "    if st.stage.cards.params.len() > 4 {\n        bloodline_check_cards(scene.card_sources.view_of(), st.stage.cards.params.view_of())?\n    }"
+    host_change(mut body,check,"$check\n$next")?
+}
+
+priv fn stage_native_cards(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let root = "$stage/src"
+    let helper = "$root/host/capture/bloodline_cards.blood"
+    let post = "$root/host/capture/capture_post.blood"
+    let check = "$root/verify/check.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(root)?,std.sys.Fs.resolve(".engine/src")?),
+        "Use a private Windows staging workspace for lens cards")?
+    require(!std.sys.Fs.exists(helper)?, "Unexpected card helper at $helper")?
+    let body = read(post)?
+    let audit = read(check)?
+    card_capture(mut body)?
+    card_audit(mut audit)?
+    std.sys.write_text(helper,read("compatibility/windows/bloodline_cards.blood")?)?
+    std.sys.write_text(post,body)?
+    std.sys.write_text(check,audit)?
+}

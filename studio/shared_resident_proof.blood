@@ -1,0 +1,87 @@
+namespace studio
+
+// Only from --shared-analysis. Alternate two fresh full-read controls and
+// two RAM lookups on the same live revision after ordinary UI publication.
+// Timings are for worker verification and for queue round trips respectively,
+// neither includes a monitor seek or draw. Verify every returned candidate.
+priv struct ResidentProof {
+    edits:str="edit,revision,trim,frames,marks,initial_worker_us,hit,hits,misses,score_bytes\n"
+    trials:str="edit,revision,trim,frames,round,uncached_worker_us,resident_worker_us,uncached_roundtrip_ns,resident_roundtrip_ns,exact\n"
+    full:Vec<u64>=[],warm:Vec<u64>=[]
+}
+
+priv fn resident_probe(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+    q:PilotRequest,bypass:bool,invalid:bool) -> Option<RangePacket> {
+    s.serial+=1
+    let job=RangeTask {id:s.serial,rev:q.rev,session:s.shared.session,first:q.trim,queued:now_ms(),
+        pilot:.Some(q.clone()),pilot_uncached:bypass}
+    if jobs.try_send(move job) is .Err {return .None}
+    let .Ok(p)=returns.recv_timeout(5000000000) else {return .None}
+    if p.id!=s.serial || p.session!=s.shared.session || p.rev!=q.rev || p.attempt!=1 || p.first!=q.trim ||
+        p.width!=640 || p.remote || p.simulated || p.invalidate || p.predicted || !p.frames.is_empty() ||
+        !p.problem.is_empty() || p.pilot_frames!=q.frames || p.pilot_failed!=invalid {return .None}
+    let .Some(marks)=p.pilot else {return .None}
+    if invalid {
+        if !marks.is_empty() || p.pilot_hit || p.pilot_bytes!=0 {return .None}
+    } else if marks!=s.shared.pilot.cuts || !pilot_anchors(marks,q.trim,q.frames) {return .None}
+    .Some(move p)
+}
+
+priv fn resident_pair(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+    mut proof:ResidentProof,tag:str) -> bool needs {std.sys.Fs} {
+    let a=s.shared.pilot.clone()
+    let q=a.request
+    if !pilot_visible(s) || !pilot_current(q) || a.cache_bytes>3992 || a.cache_bytes==0 ||
+        (tag=="original" && (a.cache_hit || a.cache_bytes!=2016)) ||
+        (tag=="trim" && (a.cache_hit || a.cache_bytes!=3992)) ||
+        (tag!="original" && tag!="trim" && !a.cache_hit) {return false}
+    proof.edits.push("$tag,${q.rev},${q.trim},${q.frames},${a.cuts.len()},${a.worker_us},${a.cache_hit},${a.cache_hits},${a.cache_misses},${a.cache_bytes}\n")
+    for round in 0..2u64 {
+        let control=0u64
+        let warm=0u64
+        let full_time=0u64
+        let ram_time=0u64
+        for i in 0..2u64 {
+            let bypass=i==round
+            let start=std.perf.now_ns()
+            let .Some(p)=resident_probe(mut s,jobs,returns,q,bypass,false) else {return false}
+            let elapsed=std.perf.now_ns()-start
+            if bypass {
+                if p.pilot_hit || p.pilot_bytes!=0 {return false}
+                control=p.pilot_us
+                full_time=elapsed
+            } else {
+                if !p.pilot_hit || p.pilot_bytes!=a.cache_bytes {return false}
+                warm=p.pilot_us
+                ram_time=elapsed
+            }
+        }
+        proof.trials.push("$tag,${q.rev},${q.trim},${q.frames},$round,$control,$warm,$full_time,$ram_time,1\n")
+        proof.full.push(control)
+        proof.warm.push(warm)
+    }
+    pilot_current(q)
+}
+
+priv fn resident_finish(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
+    mut proof:ResidentProof,path:str) -> bool needs {std.sys.Fs,std.sys.Stdio} {
+    // No disk mutation. A stale source, receipt or plan stamp must fail the
+    // warm read. Restore the real request and require a fresh verification.
+    let q=s.shared.pilot.request.clone()
+    for i in 0..4u64 {
+        if i<3 {
+            let stale=q.clone()
+            // Keep mtime, length and file ID exact, changing only ctime.
+            stale.stamps[i].changed+=1
+            if resident_probe(mut s,jobs,returns,stale,false,true).is_none() {return false}
+        } else if jobs.try_send(RangeTask {idle:true}) is .Err {return false}
+        let .Some(p)=resident_probe(mut s,jobs,returns,q,false,false) else {return false}
+        if p.pilot_hit || p.pilot_hits!=0 || p.pilot_misses!=1 || p.pilot_bytes!=2016 {return false}
+    }
+    if proof.full.len()!=20 || proof.warm.len()!=20 ||
+        !put_local("$path/resident-edits.csv",proof.edits) || !put_local("$path/resident-pairs.csv",proof.trials) {return false}
+    proof.full.sort()
+    proof.warm.sort()
+    std.sys.Stdio.eprintln("Resident pilot verified 20 paired requests, 3 stale identities and 1 interrupt. Worker us p50/p95 full ${proof.full[9]}/${proof.full[18]}, RAM ${proof.warm[9]}/${proof.warm[18]}.")
+    true
+}

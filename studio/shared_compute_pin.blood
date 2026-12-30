@@ -1,0 +1,2 @@
+namespace studio
+priv const COMPUTE_IMAGE:str="b597650baf78a145b22a18ce0dddce29ad1b60b9de45888eb9bd0edf456afb37"

@@ -1,0 +1,105 @@
+namespace studio
+
+priv fn selects_fixture() -> Media {
+    let v=Media {id:42,seq:8,layer:1,frame:111,frames:300,
+        cut:MediaCut {revision:5,frames:300,rate:30000,scale:1001,starts:[0],offsets:[30],clips:[
+            MediaClip {id:"intro",path:"/Volumes/Media/Rushes/A.mov",frames:300,offset:30,video:true},
+            MediaClip {id:"rear",path:"/Volumes/Media/Rushes/Camera B.mov",layer:1,at:100,frames:80,offset:70,video:true},
+            MediaClip {id:"mix",path:"/Volumes/Media/Rushes/Voice.wav",layer:2,frames:300,audio:true}
+        ]}}
+    media_ready(mut v)
+    media_select(mut v,1)
+    v.selects.open=true
+    move v
+}
+
+test "Selects marks are inclusive on the chosen layer and resolve to source offsets" {
+    let v=selects_fixture()
+    let _=selects_mark(mut v,true)
+    v.frame=126
+    let _=selects_mark(mut v,false)
+    v.selects.name="The answer"
+    let .Some(c)=selects_current(v) else {assert false;return}
+    assert c.name=="The answer" && c.first==81 && c.frames==16 && c.rate==30000 && c.scale==1001
+    assert c.path=="/Volumes/Media/Rushes/Camera B.mov"
+    v.frame=0
+    v.layer=0
+    let _=selects_seek(mut v,c)
+    assert v.frame==111 && v.layer==1 && v.selects.marks.end==.Some(126)
+    v.id+=1
+    assert selects_current(v).is_none()
+    v.id-=1
+    v.cut.revision+=1
+    assert selects_current(v).is_none()
+}
+
+test "Selects refuses cross-clip and inverted marks, accepts a single frame, skips audio" {
+    let v=selects_fixture()
+    let _=selects_mark(mut v,true)
+    v.layer=0
+    let _=selects_mark(mut v,false)
+    assert selects_current(v).is_none()
+    v.layer=1
+    v.frame=104
+    let _=selects_mark(mut v,false)
+    assert selects_current(v).is_none()
+    v.frame=111
+    let _=selects_mark(mut v,false)
+    let .Some(c)=selects_current(v) else {assert false;return}
+    assert c.frames==1 && c.first==81
+    v.selects.marks=SelectMarks {}
+    v.layer=2
+    let _=selects_mark(mut v,true)
+    assert !selects_active(v)
+}
+
+test "Selects keeps proof bins separate, matches titles and files, and preserves a changed bin" {
+    provide {std.sys.MemFs} {
+        let v=selects_fixture()
+        let _=selects_mark(mut v,true)
+        v.frame=120
+        let _=selects_mark(mut v,false)
+        v.selects.name="Street lights"
+        let _=selects_save(mut v,true)
+        assert v.selects.bin.ranges.len()==1 && v.selects.marks.start.is_none()
+        let .Some(saved)=selects_read(true) else {assert false;return}
+        assert saved.ranges[0].first==81 && saved.ranges[0].frames==10
+        assert !std.sys.Fs.exists("selects/bin.json")?
+        assert selects_match(v.selects,"camera STREET")==[0u64]
+        assert selects_match(v.selects,"camera interview").is_empty()
+        let empty=SelectBin {version:1,ranges:[]}
+        std.sys.Fs.write_atomic(".runtime/media-proof-selects.json",std.json.encode(empty))?
+        assert !selects_store(mut v.selects,true,saved)
+        let .Some(restored)=selects_read(true) else {assert false;return}
+        assert restored.ranges.is_empty()
+        std.sys.Fs.write_atomic(".runtime/media-proof-selects.json","damaged")?
+        assert selects_read(true).is_none() && !selects_store(mut v.selects,true,empty)
+        assert std.sys.Fs.read_text(".runtime/media-proof-selects.json")?=="damaged"
+    }
+}
+
+test "Selects queues one append while seeking, guarded by exact rate and current revision" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial(),headless:true,media:selects_fixture()}
+        s.media.busy=true
+        s.media.op="seek"
+        let c=SelectRange {name:"First",path:"/Volumes/Media/Rushes/A.mov",first:81,frames:10,rate:24,scale:1}
+        selects_append(mut s,c)
+        assert s.media.queued.is_none()
+        c.rate=60000
+        c.scale=2002
+        selects_append(mut s,c)
+        let .Some(j)=s.media.queued else {assert false;return}
+        assert j.op=="select" && j.seq==9 && j.frame==111 && j.layer==1 && j.revision==5
+        assert j.value==81 && j.duration==10 && j.rate==60000 && j.scale==2002
+        assert j.path==c.path
+    }
+}
+
+test "Selects keeps Mac ranges local and rejects foreign or unsafe source paths" {
+    let valid=SelectRange {name:"First",path:"/Volumes/Media/Rushes/A.mov",first:81,frames:10,rate:24,scale:1}
+    assert select_range_ok(valid)
+    for bad in [r#"D:\Rushes\A.mov"#, "/Volumes/Media/../A.mov", "//host/media/A.mov", "file:///Volumes/Media/A.mov"] {
+        assert !select_range_ok(SelectRange {path:bad.clone(),..valid.clone()})
+    }
+}

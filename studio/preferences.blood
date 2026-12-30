@@ -1,0 +1,159 @@
+namespace studio
+
+priv const WAIT_PREF:str=".runtime/director-wait"
+priv fn wait_preference() -> u64 needs {std.sys.Fs} {
+    if (preview_text(WAIT_PREF,16) ?? "").trim()=="30" {30} else {10}
+}
+priv fn wait_flag(minutes:u64) -> str {if minutes==30 {"--wait-30"} else {"--wait-10"}}
+// Leave time for account lookups and final validation outside generation.
+priv fn director_wait_ms(minutes:u64) -> u64 {
+    if minutes==30 {1_870_000} else {670_000}
+}
+priv fn select_wait(mut s:Studio,minutes:u64) needs {std.sys.Fs} {
+    if (minutes!=10 && minutes!=30) || minutes==s.director_minutes {return}
+    s.director_minutes=minutes
+    s.dirty=true
+    if !put_local(WAIT_PREF,"$minutes") {notify(mut s,"Wait changed for this session. Check write access.")}
+    else {notify(mut s,"Director will wait up to $minutes minutes on new requests.")}
+}
+
+priv const PREFETCH_PREF:str=".runtime/preview-schedule"
+priv fn schedule_previews(mut s:Studio,enabled:bool) needs {std.sys.Fs} {
+    s.prefetch=enabled
+    s.idle_since=now_ms()
+    if enabled {s.prepared_rev=0}
+    if !put_local(PREFETCH_PREF,if enabled {"idle"} else {"manual"}) {
+        notify(mut s,"Preview schedule changed for this session only.")
+    }
+    s.dirty=true
+}
+
+priv const VIEWER_PREF:str=".runtime/preview-width"
+priv const MOTION_PREF:str=".runtime/motion"
+priv fn motion_preference() -> bool needs {std.sys.Fs} {
+    (preview_text(MOTION_PREF,16) ?? "").trim()=="reduced"
+}
+priv fn select_motion(mut s:Studio,reduced:bool) needs {std.sys.Fs} {
+    if reduced==s.reduced_motion {return}
+    s.reduced_motion=reduced
+    s.dirty=true
+    if !put_local(MOTION_PREF,if reduced {"reduced"} else {"full"}) {
+        notify(mut s,"Motion changed for this session. Check write access.")
+    }
+}
+pub fn startup_preview_width() -> u64 needs {std.sys.Fs} {
+    if (preview_text(VIEWER_PREF,16) ?? "").trim()=="640" {640} else {1280}
+}
+priv fn monitor_width(s:Studio) -> u64 {if s.preview_width==1280 {1280} else {960}}
+
+priv fn draft_active(s:Studio) -> bool {
+    s.preview_id!=0 && s.preview_id==s.draft_base && s.preview_width==1280
+}
+priv fn loaded_width(s:Studio) -> u64 {if draft_active(s) {640} else {s.preview_width}}
+
+// A full, verified Draft take owns playback and audio until HD is published.
+priv fn resume_preview(mut s:Studio) needs {std.sys.Fs} {
+    if restore_preview(mut s) || s.preview_width!=1280 || s.preview_id!=0 || s.batch.id!=0 {return}
+    s.preview_width=640
+    let available=restore_preview(mut s)
+    s.preview_width=1280
+    if available {
+        s.draft_base=s.preview_id
+        if s.prefetch && !foreground_media(s) {batch_job(mut s,"preview")}
+    }
+}
+
+priv fn select_preview(mut s:Studio,width:u64) needs {std.sys.Fs} {
+    if (width!=640 && width!=1280) || s.preview_width==width {return}
+    if s.batch.id>0 || s.queued_export || s.ai.id>0 {
+        notify(mut s,"Finish the active job before changing playback quality")
+        return
+    }
+    let upgrade=width==1280 && s.worker && s.preview_id!=0 && s.preview_count==0 &&
+        !patch_active(s) && !s.project.shots.is_empty() && total(s.project)<=FULL_TAKE
+    s.preview_width=width
+    if upgrade {
+        s.draft_base=s.preview_id
+        batch_job(mut s,"preview")
+    } else {
+        refresh_pictures(mut s)
+        let _=restore_preview(mut s)
+    }
+    let mode=if width==1280 {"HD 720p"} else {"Draft 360p"}
+    if !put_local(VIEWER_PREF,"$width") {notify(mut s,"Changed for this session. Check write access.")}
+    else if upgrade && s.batch.id!=0 {notify(mut s,"Playing Draft while HD renders")}
+    else {notify(mut s,"$mode playback  ·  Press Space to prepare frames")}
+}
+
+priv fn pref_row(mut sh:ui.Window,x:f32,y:f32,w:f32,icon:u32,title:str,detail:str) {
+    bar(mut sh,x,y-29.0,w,1.0,LINE)
+    symbol(mut sh,icon,x+14.0,y,17.0,SOFT)
+    txt(mut sh,title,x+42.0,y-10.0,w-299.0,14.0,INK,2)
+    txt(mut sh,detail,x+42.0,y+12.0,w-297.0,12.5,SUB,1)
+}
+priv fn pref_pair(mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,a:str,b:str,action:str,left:u64,right:u64,on:bool) {
+    fill(mut sh,rr(x,y-18.0,236.0,36.0),BASE,8.0,LINE)
+    for i in 0..2u64 {
+        let r=rr(x+3.0+115.0*i.to_f32(),y-15.0,115.0,30.0)
+        let active=(i==0)==on
+        let hot=hit(mut m,r,action,if i==0 {left} else {right})
+        if active || hot {fill(mut sh,r,if active {0x40232A} else {HOVER},6.0,if active {0x863B41} else {LINE})}
+        txt(mut sh,if i==0 {a} else {b},r.x,y,r.w,12.5,if active {0xFF978D} else {SOFT},2,1)
+    }
+}
+pub fn draw_preferences(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if s.shared.page {shared_panel(s,mut sh,mut m,r);return}
+    fill(mut sh,r,BASE)
+    let w=std.num.min(874.0,r.w-90.0)
+    let x=r.x+(r.w-w)*0.5
+    let h=std.num.min(560.0,r.h-18.0)
+    let y=r.y+(r.h-h)*0.5
+    let l=x+30.0
+    let row=w-60.0
+    let bx=l+row-236.0
+    surface(mut sh,rr(x,y,w,h),PANEL,14.0,LINE)
+    txt(mut sh,"Studio settings",l,y+38.0,row-100.0,23.0,INK,3)
+    button(mut sh,mut m,rr(l+row-279.0,y+23.0,180.0,32.0),"Shared computing","shared-page",1,s.shared.enabled)
+    txt(mut sh,"Saved on this computer. Your film and export resolution stay unchanged.",l,y+67.0,row-24.0,12.5,SOFT)
+    button(mut sh,mut m,rr(l+row-84.0,y+23.0,84.0,32.0),"Done","settings",0,false,"Return to your workspace   Esc")
+    let cy=y+108.0
+    let hd=s.preview_width==1280
+    let info=if hd {"1280 × 720 at 24 fps. Allow about 7 GiB for a 75-second cache."}
+        else {"640 × 360 at 24 fps. Faster 3D playback with more grain."}
+    pref_row(mut sh,l,cy,row,0xE714,"Viewer quality",info)
+    pref_pair(mut sh,mut m,bx,cy,"HD 720p","Draft 360p","preview-width",1280,640,hd)
+    cy+=58.0
+    pref_row(mut sh,l,cy,row,0xE950,"3D rendering","Bloodshot uses MetalRT on this Mac. The viewer reports the active renderer.")
+    cy+=52.0
+    pref_row(mut sh,l,cy,row,0xE768,"Prepare previews","While idle, prepare edited cuts up to 30 seconds. Space plays when ready.")
+    pref_pair(mut sh,mut m,bx,cy,"While idle","On play","preview-schedule",1,0,s.prefetch)
+    cy+=52.0
+    if s.startup_cut=="" {
+        pref_row(mut sh,l,cy,row,0xE8B7,"On launch","Open the sample or resume your last saved Studio project.")
+        pref_pair(mut sh,mut m,bx,cy,"Sample","Resume last","startup-setting",0,1,!s.resume_last)
+    } else {
+        pref_row(mut sh,l,cy,row,0xE8B7,"On launch","Media cut · ${media_name(s.startup_cut)}")
+        let active=if s.start_media {2u64} else if s.resume_last {1u64} else {0u64}
+        fill(mut sh,rr(bx,cy-18.0,236.0,36.0),BASE,8.0,LINE)
+        for i in 0..3u64 {
+            let cell=rr(bx+3.0+76.5*i.to_f32(),cy-15.0,76.5,30.0)
+            let label=if i==0 {"Sample"} else if i==1 {"Last Studio"} else {"Media cut"}
+            let hot=hit(mut m,cell,"startup-setting",i)
+            if i==active || hot {fill(mut sh,cell,if i==active {0x40232A} else {HOVER},6.0,if i==active {0x863B41} else {LINE})}
+            txt(mut sh,label,cell.x,cy,cell.w,12.0,if i==active {0xFF978D} else {SOFT},2,1)
+        }
+    }
+    cy+=58.0
+    pref_row(mut sh,l,cy,row,0xE7FC,"Interface motion","Reduce panel and control animations. Playback stays unchanged.")
+    pref_pair(mut sh,mut m,bx,cy,"Full","Reduced","motion-setting",0,1,!s.reduced_motion)
+    cy+=58.0
+    pref_row(mut sh,l,cy,row,0xE753,"Director","Local commands work offline. Connect a model for full prompts.")
+    button(mut sh,mut m,rr(bx,cy-16.0,236.0,32.0),provider_name(s.provider),"mode",0,false,"Choose a Director model")
+    cy+=58.0
+    pref_row(mut sh,l,cy,row,0xE823,"Director wait limit","For new requests. Providers may time out sooner.")
+    pref_pair(mut sh,mut m,bx,cy,"10 min","30 min","director-wait",10,30,s.director_minutes!=30)
+    cy+=58.0
+    pref_row(mut sh,l,cy,row,0xE943,"Native Film","Write or review a Bloodshot film in Blood. Requires build tools.")
+    button(mut sh,mut m,rr(bx,cy-16.0,236.0,32.0),"Open Native Film","native-open",0,false,"Review native source, build and render")
+    bar(mut sh,l,cy+30.0,row,1.0,LINE)
+}

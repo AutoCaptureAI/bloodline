@@ -1,0 +1,21 @@
+namespace studio
+
+test "director waits are local, bounded and fixed when a request starts" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:initial()}
+        let original=next_task(mut s,"director")
+        assert original.wait_minutes==10 && wait_preference()==10
+        select_wait(mut s,30)
+        let second=next_task(mut s,"media-director")
+        assert second.wait_minutes==30 && wait_preference()==30
+        assert wait_flag(original.wait_minutes)=="--wait-10" && wait_flag(second.wait_minutes)=="--wait-30"
+        assert director_wait_ms(original.wait_minutes)==670000 && director_wait_ms(second.wait_minutes)==1870000
+        select_wait(mut s,90)
+        assert s.director_minutes==30
+        select_wait(mut s,10)
+        assert wait_preference()==10 && second.wait_minutes==30
+        std.sys.write_text(WAIT_PREF,"999999")?
+        assert wait_preference()==10
+    }
+}

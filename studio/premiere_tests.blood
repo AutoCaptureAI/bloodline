@@ -1,0 +1,73 @@
+namespace studio
+
+test "premiere is opt-in and round trips without changing legacy project bytes" {
+    provide {std.sys.MemFs} {
+        let p=initial()
+        let plain=std.json.decode<Shot>("{\"scene\":\"pulse\"}")?
+        assert !plain.premiere
+        p.shots[0].stage=StagePlan {parts:[Part {}]}
+        p.shots[0].narration=17
+        p.shots[0].voice_off=true
+        let legacy=project_source(p)
+        assert !legacy.contains("premiere:")
+        let .Some(loaded)=parse_project(legacy) else {assert false;return}
+        assert !loaded.shots[0].premiere && project_source(loaded)==legacy
+        p.shots[0].premiere=true
+        let src=project_source(p)
+        assert src.replace("                premiere: true,\n","")==legacy
+        assert save_project(p)
+        let .Some(saved)=load_project(p.name) else {assert false;return}
+        assert saved.shots[0].premiere && !saved.shots[1].premiere
+        assert project_source(saved)==src
+        let .Some(id)=mod_capture(saved.shots[0]) else {assert false;return}
+        let .Some(module)=mod_read(id,false) else {assert false;return}
+        assert module.shot.premiere && module.shot.voice_off
+        for bad in ["1","null","render()","true,\npremiere: false"] {
+            assert parse_project(src.replace("premiere: true","premiere: $bad")).is_none()
+        }
+        let .Some(disabled)=parse_project(src.replace("premiere: true","premiere: false")) else {assert false;return}
+        assert project_source(disabled)==legacy
+    }
+}
+
+test "premiere survives split, history, trim, duplication, reset and local direction" {
+    let s=Studio {project:Project {shots:[Shot {scene:"optic",premiere:true}]},frame:37}
+    shot_action(mut s,"split",0)
+    assert s.project.shots.len()==2 && s.project.shots[0].premiere && s.project.shots[1].premiere
+    history(mut s,false)
+    assert s.project.shots.len()==1 && s.project.shots[0].premiere
+    history(mut s,true)
+    assert s.project.shots.len()==2 && s.project.shots[1].premiere && s.project.shots[1].offset==37
+    s.frame=46
+    shot_action(mut s,"trim_in",0)
+    shot_action(mut s,"reset",0)
+    assert s.project.shots[1].premiere && s.project.shots[1].offset==46
+    shot_action(mut s,"duplicate",0)
+    assert s.project.shots[2].premiere
+    let _=direct(mut s.project,2,"make it colder")
+    assert s.project.shots[2].premiere && s.project.shots[2].palette=="ice"
+    shot_action(mut s,"add",0)
+    assert !s.project.shots[3].premiere
+}
+
+test "premiere reaches worker snapshots and survives replies from older agents" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:Project {shots:[Shot {scene:"pulse",premiere:true}]},serial:75}
+        for kind in ["preview","scrub","still","render"] {
+            let task=submit(mut s,kind,640)
+            let id=task.id
+            assert id>0
+            let raw=std.sys.Fs.read_text(".runtime/$id.json")?
+            let p=std.json.decode<Project>(raw)?
+            assert p.shots[0].premiere && p.shots[0].scene=="pulse"
+        }
+        s.ai=TaskInfo {id:81,rev:s.revision}
+        std.sys.write_text(".runtime/81.reply","OK Raise light")?
+        std.sys.write_text(".runtime/81.edit",r#"{"shots":[{"scene":"pulse","light":93.0}]}"#)?
+        check_reply(mut s)
+        assert s.project.shots[0].premiere && s.project.shots[0].light==93.0
+        history(mut s,false)
+        assert s.project.shots[0].premiere && s.project.shots[0].light==78.0
+    }
+}

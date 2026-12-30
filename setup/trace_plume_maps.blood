@@ -1,0 +1,116 @@
+namespace setup
+
+// Staggered 24-tick Aether flow maps. The pressure solver and the two
+// rendering backends all consume the same corrected wind and gas fields.
+priv fn plume_pullback(metal:str) -> str fails {Problem} {
+    let pull=host_section(metal,"inline float4 ae_pullback_u(","inline float3 ae_curl_pot(")?
+    let args=host_section(pull,"inline float4 ae_pullback_u(","    float3 dx =")?
+    host_change(mut pull,args,r#"static V4 ae_pullback_u(const V4 *rTex,const V4 *sF,const V4 *dF,V dc,V uvS,V h,V span,bool rst,Size3 n) {
+"#)?
+    pull=pull.replace("field(rTex, clamp(","ae_field(n,rTex,").replace(",0.0f,1.0f)).xyz",").xyz")
+    pull=pull.replace("field(sF,","ae_field(n,sF,").replace("field(dF,","ae_field(n,dF,")
+    host_change(mut pull,"float3x3 J = float3x3(","Axes J = {")?
+    host_change(mut pull," + dz);"," + dz};")?
+    host_change(mut pull,"determinant(J)","dot(J.x,cross(J.y,J.z))")?
+    host_change(mut pull,"transpose(J) * sf.xyz","project(J,sf.xyz)")?
+    pull=pull.replace("float3(","v3(").replace("float3 ","V ").replace("float4 ","V4 ")
+    pull=pull.replace("float4(0.0f)","(V4){0}").replace("return float4(","return v4(").replace("max(","hi(")
+    require(pull.contains("0.82f") && !pull.contains("clamp("),"Unexpected Aether pullback")?
+    move pull
+}
+
+priv fn plume_predict(metal:str) -> str fails {Problem} {
+    let code=r#"static inline V4 ae_field(Size3 n,const V4 *v,V uv) {
+  return sample4(v,stencil(n,uv*vec3(n)-.5f));
+}
+"#
+    code.push(plume_pullback(metal)?)
+    let start=r#"static void plume_predict(const Slab *s,unsigned i,V p,V from) {
+    Fire *f=s->f;
+    Size3 n=f->box.n;
+    unsigned count=volume(n),tick=s->tick%24;
+    State *a=s->before,*b=s->after;
+    V pos=(p+.5f)/vec3(n),raw=(from+.5f)/vec3(n),dc=clip(raw);
+    bool outDom=(f->plume_mode & BS_PLUME_OPEN_BOUNDS) && (peak(raw)>1 || peak(-raw)>0);
+    V span=vec3(n)*f->box.pitch,h=1.f/vec3(n);
+    V trace=(dc-pos)*span;
+    V rA=outDom ? rgb(0) : (tick==0 ? trace : trace+ae_field(n,a->a,dc).xyz);
+    V rB=outDom ? rgb(0) : (tick==12 ? trace : trace+ae_field(n,a->b,dc).xyz);
+    b->a[i]=v4(rA,0); b->b[i]=v4(rB,0);
+    V4 uStd=outDom ? v4(a->wind[i].xyz,0) : f->predicted[i];
+    V4 qStd=outDom ? (V4){0} : f->mixed[i];
+    V4 *snapFA=f->maps,*snapGA=snapFA+count,*snapFB=snapGA+count,*snapGB=snapFB+count;
+    V4 *dFlowA=f->maps+(4+4*((s->tick+1)&1))*count,*dGasA=dFlowA+count;
+    V4 *dFlowB=dGasA+count,*dGasB=dFlowB+count;
+    V4 *out=f->maps+(4+4*(s->tick&1))*count;
+    // Cache the four advected differences while the donor is live. After
+    // projection add post-minus-predicted at this cell, as in ae_fm_accum.
+    out[i]=tick==0 ? (V4){0} : ae_field(n,dFlowA,dc);
+    out[i+count]=tick==0 ? (V4){0} : ae_field(n,dGasA,dc);
+    out[i+2*count]=tick==12 ? (V4){0} : ae_field(n,dFlowB,dc);
+    out[i+3*count]=tick==12 ? (V4){0} : ae_field(n,dGasB,dc);
+    V uvA=clip(pos+rA/span),uvB=clip(pos+rB/span);
+    V4 gA=high4((V4){0},ae_field(n,snapGA,uvA)+out[i+count]);
+    V4 gB=high4((V4){0},ae_field(n,snapGB,uvB)+out[i+3*count]);
+"#
+    let blend=host_section(metal,"    float4 uA = ae_pullback_u(","    Near n = nearby(i, s.grid.xyz);")?
+    blend=blend.replace("fromA,","a->a,").replace("fromB,","a->b,").replace("s.span.xyz","span")
+    blend=blend.replace("tick == 0u);","tick == 0u,n);").replace("tick == 12u);","tick == 12u,n);")
+    blend=blend.replace("float4 ","V4 ").replace("cos(float(tick)","cosf((float)tick")
+    blend=blend.replace("length(","norm(").replace("normalize(","unit(").replace("max(","hi(").replace("mix(","lerp4(")
+    host_change(mut blend,"uOut.write(half4(outDom ? uStd : lerp4(uStd, uFM, 0.78f)), i);",
+        "f->predicted[i]=outDom ? uStd : lerp4(uStd,uFM,.78f);")?
+    host_change(mut blend,"qOut.write(half4(outDom ? float4(0.0f) : lerp4(qStd, qFM, 0.86f)), i);",
+        "f->mixed[i]=outDom ? (V4){0} : lerp4(qStd,qFM,.86f);")?
+    code.push(start)
+    code.push(blend)
+    code.push("}\n")
+    move code
+}
+
+priv fn plume_maps(mut header:str,mut domain:str,mut ticks:str,mut flow:str,metal:str,mac:str) fails {Problem} {
+    require(mac.contains("resetFm || tk == 12u") && mac.contains("resetFm || tk == 0u") &&
+        metal.contains("voxel(postQ, i) - voxel(advQ, i)") && metal.contains("voxel(postU, i) - voxel(advU, i)") &&
+        metal.contains("tick == 12u ? float4(0.0f) : field(inFB, dc)"),"Unexpected Aether flow register lifecycle")?
+    host_change(mut header,"  Fire *coarse;","  Fire *coarse;\n  V4 *maps;")?
+    host_change(mut domain,"  free(f->key);","  free(f->maps);\n  free(f->key);")?
+    let limit="  f->limit=lo(Anchors,(384<<20)/(n*fields*sizeof(V4)));"
+    let allocation=r#"  if (f->plume_mode & BS_PLUME_FLOW_MAP) {
+    f->limit=0;
+    f->maps=calloc(12*n,sizeof(V4));
+    if (!f->maps) return false;
+  }"#
+    host_change(mut domain,limit,"$limit\n$allocation")?
+    let begin="void fire_predict(const Slab *s) {"
+    let predict=plume_predict(metal)?
+    host_change(mut flow,begin,"$predict$begin")?
+    let sample="    f->mixed[i]=sample4(a->gas,donor);"
+    host_change(mut flow,sample,"$sample\n    if (f->maps) plume_predict(s,i,p,from);")?
+    // Flow snapshots are tied to the clock, never restored from base
+    // checkpoints. Backward seeks rewind all 12 fields, even at tick 0.
+    let reset="    memset(f->state[0].block,0,bytes);"
+    host_change(mut ticks,reset,"$reset\n    if (f->maps) memset(f->maps,0,12ull*volume(f->box.n)*sizeof(V4));")?
+    let snapshot=r#"    if (f->maps && !(s.tick%12)) {
+      unsigned count=volume(f->box.n);
+      V4 *snapshot=f->maps+(s.tick%24 ? 2*count : 0);
+      if (!id) {
+        memcpy(snapshot,s.before->wind,count*sizeof(V4));
+        memcpy(snapshot+count,s.before->gas,count*sizeof(V4));
+      }
+      sync_phase(t);
+    }"#
+    let step="    fire_predict(&s); sync_phase(t);"
+    host_change(mut ticks,step,"$snapshot\n$step")?
+    let post=r#"    if (f->maps) {
+      unsigned count=volume(f->box.n),plane=f->box.n.x*f->box.n.y;
+      V4 *out=f->maps+(4+4*(s.tick&1))*count;
+      for (unsigned i=s.begin*plane;i<s.end*plane;i++) {
+        V4 du=s.after->wind[i]-f->predicted[i],dq=s.after->gas[i]-f->mixed[i];
+        out[i]+=du; out[i+count]+=dq;
+        out[i+2*count]+=du; out[i+3*count]+=dq;
+      }
+      sync_phase(t);
+    }"#
+    let project="    fire_project(&s); sync_phase(t);"
+    host_change(mut ticks,project,"$project\n$post")?
+}

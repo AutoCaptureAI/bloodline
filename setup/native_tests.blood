@@ -1,0 +1,96 @@
+namespace setup
+
+priv const NATIVE_FIXTURE: str = "/// A film\r\n\r\nnamespace bloodshot.custom_film\r\npub fn main() -> u8 { 0 }\r\n"
+
+test "native film names allow a slug only and avoid Windows device aliases" {
+    for good in ["A", "FirstLight", "shot-2_V1", "Compose", "S12345678901234567890123456789012345678901234567"] {
+        check_native_slug(good)?
+    }
+    for bad in ["", ".", "..", "../x", "A/../B", "Z:\\film", "a\\b", "A:B", "A.b", "shot 1",
+                "-a", "--help", "3D", "a ", " x", "a&echo", "a\n", "A*B", "Été",
+                "cOn", "AUX", "Prn", "nUL", "COM1", "Lpt9", "S123456789012345678901234567890123456789012345678"] {
+        assert (try check_native_slug(bad)).is_err()
+    }
+}
+
+test "native source reads only a bounded UTF-8 file with the required namespace" {
+    provide { std.sys.MemFs } {
+        dir("native/One")?
+        let file = "native/One/film.blood"
+        assert reviewed_film("One").is_empty()
+        for bad in ["", "// empty", "namespace studio", "namespace bloodshot.custom_film_extra",
+                    "pub fn main() -> u8 { 0 }\nnamespace bloodshot.custom_film"] {
+            std.sys.write_text(file,bad)?
+            assert reviewed_film("One").is_empty()
+        }
+        std.sys.Fs.write(file,[255u8,254u8,0u8])?
+        assert reviewed_film("One").is_empty()
+        let embedded = std.bytes.Bytes.new()
+        embedded.push_str(NATIVE_FIXTURE)
+        embedded.push_byte(0u8)
+        std.sys.Fs.write_atomic(file,embedded.view_of())?
+        assert reviewed_film("One").is_empty()
+        let bytes = Vec.filled<u8>(NATIVE_MAX_BYTES+1, 32u8)
+        std.sys.Fs.write(file,bytes)?
+        assert reviewed_film("One").is_empty()
+        std.sys.write_text(file,NATIVE_FIXTURE)?
+        assert reviewed_film("One") == NATIVE_FIXTURE
+        assert reviewed_film("../One").is_empty()
+    }
+}
+
+test "native film staging never adopts a neighboring manifest or source" {
+    provide { std.sys.MemFs } {
+        dir("native/Sketch")?
+        dir("temp/src/examples/flagship")?
+        std.sys.write_text("native/Sketch/film.blood",NATIVE_FIXTURE)?
+        std.sys.write_text("native/Sketch/package.blood","ignored manifest")?
+        std.sys.write_text("native/Sketch/more.blood","ignored code")?
+        std.sys.write_text("temp/src/package.blood","pinned manifest")?
+        stage_native_source("temp",native_source("Sketch")?)?
+        assert read("temp/src/package.blood")? == "pinned manifest"
+        assert read("temp/src/examples/flagship/custom_film.blood")? == NATIVE_FIXTURE
+        assert std.sys.Fs.list("temp/src/examples/flagship")?.len() == 1
+        assert !std.sys.Fs.exists(".engine")?
+        assert !std.sys.Fs.exists("native/Sketch/film")?
+    }
+}
+
+test "native film input and output reject symbolic links and directories" {
+    provide { std.sys.MemFs } {
+        dir("native/One")?
+        dir("elsewhere")?
+        std.sys.write_text("elsewhere/film.blood",NATIVE_FIXTURE)?
+        std.sys.Fs.symlink("../elsewhere","native/Other")?
+        assert reviewed_film("Other").is_empty()
+        std.sys.Fs.symlink("../../elsewhere/film.blood","native/One/film.blood")?
+        assert reviewed_film("One").is_empty()
+        dir("native/Two")?
+        std.sys.write_text("native/Two/film.blood",NATIVE_FIXTURE)?
+        std.sys.Fs.symlink("../../elsewhere/missing","native/Two/film")?
+        assert reviewed_film("Two").is_empty()
+        dir("native/Three/film")?
+        std.sys.write_text("native/Three/film.blood",NATIVE_FIXTURE)?
+        assert reviewed_film("Three").is_empty()
+    }
+}
+
+test "native publication preserves the previous build if the source changes or linking fails" {
+    provide { std.sys.MemFs } {
+        dir("native/One")?
+        let out = "native/One/film"
+        let film = "native/One/film.blood"
+        std.sys.write_text(film,NATIVE_FIXTURE)?
+        std.sys.write_text(out,"MZ previous")?
+        std.sys.write_text("candidate","broken")?
+        let broken: Option<()> = try finish_native("One",NATIVE_FIXTURE,"candidate")
+        assert broken.is_none() && read(out)? == "MZ previous"
+        std.sys.write_text("candidate","MZ next")?
+        std.sys.write_text(film,"$NATIVE_FIXTURE\n// changed")?
+        let changed: Option<()> = try finish_native("One",NATIVE_FIXTURE,"candidate")
+        assert changed.is_none() && read(out)? == "MZ previous"
+        std.sys.write_text(film,NATIVE_FIXTURE)?
+        finish_native("One",NATIVE_FIXTURE,"candidate")?
+        assert read(out)? == "MZ next" && read(film)? == NATIVE_FIXTURE
+    }
+}

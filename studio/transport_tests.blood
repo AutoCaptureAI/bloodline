@@ -1,0 +1,65 @@
+namespace studio
+
+priv fn transport_test_take(id:u64,width:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let folder=".runtime/$id"
+    std.sys.Fs.make_dir_all(".runtime/.receipts")?
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic("$folder.wav",Vec.filled<u8>(44+8000*2,0))?
+    let .Some(audio)=preview_stamp("$folder.wav",2) else {assert false;return}
+    let files:Vec<PreviewStamp>=[move audio]
+    for i in 0..2u64 {
+        let path="$folder/$i.bgra"
+        let raw=Vec.filled<u8>(width*width*9/16*4,80)
+        std.sys.Fs.write_atomic(path,raw)?
+        let .Some(stamp)=preview_stamp(path,100+i) else {assert false;return}
+        files.push(move stamp)
+    }
+    std.sys.write_text(PREVIEW_RECEIPT,std.json.encode(PreviewReceipt {id,files}))?
+    std.sys.write_text("$folder.done","OK Preview · 2 frames · 24 fps · 1280 × 720")?
+}
+
+test "transport rejects non-HD, stale, incomplete and failed takes" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        transport_test_take(1,640)?
+        assert build_transport(1,2)==2
+        transport_test_take(2,1280)?
+        assert build_transport(2,1)==2
+        assert build_transport(1,2)==2
+        std.sys.write_text(".runtime/2.done","ERROR")?
+        assert build_transport(2,2)==3
+        assert !std.sys.Fs.exists(".runtime/2/transport")?
+    }
+}
+
+test "transport encodes HD proxies and safely reuses a complete pack" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        transport_test_take(2,1280)?
+        assert build_transport(2,2)==0
+        assert warm_playback(2,2,91,1)==0
+        assert warm_playback(2,2,91,2)==2
+        assert warm_playback(2,1,91,0)==4
+        let bytes=std.sys.Fs.read(".runtime/2/transport/0.jpg")?
+        let img=image.jpeg_decode(bytes.view_of(),image.Caps {max_pixels:921600},8)?
+        assert img.w==1280 && img.h==720
+        assert build_transport(2,2)==0
+        let thumb=image.jpeg_decode(bytes.view_of(),image.Caps {max_pixels:921600},1)?
+        assert thumb.w==160 && thumb.h==90
+        assert std.sys.Fs.stat(".runtime/2/0.bgra")?.len==3686400
+    }
+}
+
+test "transport retirement removes only unchanged generated JPEGs" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        transport_test_take(2,1280)?
+        assert build_transport(2,2)==0
+        std.sys.write_text(".runtime/2/transport/1.jpg","changed")?
+        std.sys.write_text(".runtime/2/transport/unrelated","saved")?
+        transport_test_take(3,1280)?
+        assert build_transport(3,2)==0
+        assert !std.sys.Fs.exists(".runtime/2/transport/0.jpg")?
+        assert std.sys.Fs.read_text(".runtime/2/transport/1.jpg")?=="changed"
+        assert std.sys.Fs.read_text(".runtime/2/transport/unrelated")?=="saved"
+        assert std.sys.Fs.stat(".runtime/2/0.bgra")?.len==3686400
+        assert std.sys.Fs.exists(".runtime/3/transport/1.jpg")?
+    }
+}

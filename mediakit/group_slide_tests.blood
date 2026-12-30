@@ -1,0 +1,101 @@
+namespace mediakit
+
+// Selected members have zero spare source frames. A linked recorder
+// imposes stricter exterior bounds than the corresponding pictures.
+priv fn slide_set_fixture(count:u64=2) -> (Version,Job) fails {std.sys.IoError} {
+    let len=16+count
+    let cut=MediaCut {revision:7,frames:len,rate:24000,scale:1001,width:256,height:144}
+    let j=Job {op:"slide",group_slide:true,seq:8,revision:7,rate:48000,scale:2002,
+        clip_id:"p$count",frame:7+count,delta:1,value:3}
+    for layer in [0u64,3] {
+        let audio=layer==3
+        let name=if audio {"s"} else {"p"}
+        let src=if audio {"/rec.wav"} else {"/pic.mov"}
+        cut.clips.push(MediaClip {id:"${name}A",layer,at:0,offset:1,frames:8,source_frames:if audio {11} else {13},
+            path:src.clone(),video:!audio,audio})
+        for k in 1..count+1 {
+            if !audio {j.slip_ids.push("p$k")}
+            cut.clips.push(MediaClip {id:"$name$k",layer,at:7+k,offset:0,frames:1,source_frames:1,
+                path:src.clone(),video:!audio,audio,gain:85})
+        }
+        cut.clips.push(MediaClip {id:"${name}Z",layer,at:8+count,offset:if audio {3} else {5},frames:8,source_frames:16,
+            path:src.clone(),video:!audio,audio})
+    }
+    cut.clips.push(MediaClip {id:"independent",path:"/bed.wav",layer:5,at:0,frames:len,
+        source_frames:len,video:false,audio:true,gain:72})
+    pack_timeline(mut cut)?
+    (Version {rev:7,info:move cut},move j)
+}
+
+test "group slide shifts the cursor and every interior picture with only the linked outer handles limiting travel" {
+    for n in [2u64,8,64] {
+        let (v,base)=slide_set_fixture(n)?
+        let before=std.json.encode(v.info)
+        for link in [0u64,3] {
+            for d in [-6i64,-5,-4,-3,-1,1,2,3,4,5] {
+                let j=Job {value:link,delta:d,..base.clone()}
+                let allowed=if link==0 {d>= -5 && d<=4} else {d>= -3 && d<=2}
+                if !allowed {assert (try precision_edit(v,j)).is_err();continue}
+                let plan=precision_plan(v.info,j)?
+                let lanes=if link==0 {1u64} else {2u64}
+                assert plan.focus==(j.frame.to_i64()+d).to_u64() && plan.frames==v.info.frames
+                assert plan.ops.len()==(n+2)*lanes
+                let expected=v.info.clone()
+                expected.frame=plan.focus
+                for lane in 0..lanes {
+                    let left=lane*(n+2)
+                    let right=left+n+1
+                    expected.clips[left].frames=(8+d).to_u64()
+                    for k in left+1..right+1 {
+                        expected.clips[k].at=(expected.clips[k].at.to_i64()+d).to_u64()
+                    }
+                    expected.clips[right].offset=(expected.clips[right].offset.to_i64()+d).to_u64()
+                    expected.clips[right].frames=(8-d).to_u64()
+                }
+                assert std.json.encode(plan.clips)==std.json.encode(expected.clips)
+                verify_precision(v.info,expected,j)?
+                expected.clips[2].offset=1
+                assert (try verify_precision(v.info,expected,j)).is_err()
+                let alt=precision_plan(v.info,Job {frame:8,clip_id:"p1",..j.clone()})?
+                assert alt.ops==plan.ops && alt.focus==(8+d).to_u64()
+            }
+        }
+        assert std.json.encode(v.info)==before
+    }
+}
+
+test "group slide refuses stale selections, missing neighbors, invalid sound and cross-mode requests atomically" {
+    let (v,j)=slide_set_fixture()?
+    assert std.json.decode<Job>(std.json.encode(j))?.group_slide
+    for bad in [Job {group_slide:false,..j.clone()},Job {op:"slip",..j.clone()},Job {op:"slide-preview",..j.clone()},
+        Job {slip_ids:[],..j.clone()},Job {slip_ids:["p2"],..j.clone()},Job {slip_ids:["p2","p1"],..j.clone()},
+        Job {slip_ids:["p1","p1"],..j.clone()},Job {slip_ids:["p2","pZ"],..j.clone()},
+        Job {slip_ids:["pA","p1","p2"],..j.clone()},Job {frame:12,clip_id:"pZ",..j.clone()},
+        Job {slip_ids:["pA","p2"],..j.clone()},Job {clip_id:"p1",..j.clone()},Job {value:5,..j.clone()},
+        Job {value:7,..j.clone()},Job {seq:7,..j.clone()},Job {revision:6,..j.clone()},Job {rate:24,..j.clone()},
+        Job {layer:3,..j.clone()},Job {delta:0,..j.clone()},Job {delta: -8,..j.clone()},Job {delta:8,..j.clone()},
+        Job {ripple_hold:[5],..j.clone()},Job {duration:1,..j.clone()},Job {path:"/tmp/x.mov",..j.clone()},
+        Job {log_text:"Scene",..j.clone()},Job {undo_cursor:12,..j.clone()}] {
+        assert (try precision_edit(v,bad)).is_err()
+    }
+    for i in 0..8u64 {
+        let invalid=v.clone()
+        invalid.info.clips[i].frames=0
+        assert (try precision_edit(invalid,j)).is_err()
+        invalid=v.clone()
+        invalid.info.clips[i].source_frames=0
+        assert (try precision_edit(invalid,j)).is_err()
+        invalid=v.clone()
+        invalid.info.clips[i].nested=true
+        assert (try precision_edit(invalid,j)).is_err()
+        invalid=v.clone()
+        invalid.info.clips[i].id="independent"
+        assert (try precision_edit(invalid,j)).is_err()
+        invalid=v.clone()
+        invalid.info.clips[i].video=i>=4
+        assert (try precision_edit(invalid,j)).is_err()
+    }
+    let (long,too_many)=slide_set_fixture(65)?
+    assert (try precision_edit(long,too_many)).is_err()
+    for d in [-10001i64,10001] {assert (try validate_group_use(Job {delta:d,..j.clone()})).is_err()}
+}

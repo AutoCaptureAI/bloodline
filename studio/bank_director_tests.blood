@@ -1,0 +1,140 @@
+namespace studio
+
+priv fn fifth_ready() -> Studio {
+    let s=precision_session()
+    s.media.busy=false
+    s.media.seen=s.media.frame
+    s.media.cut.primary="/x.mov"
+    s.media.cut.audio=true
+    s.media.cut.cameras=["/x.mov","/B.mov","/C.mov","/D.mov","/E.mov"]
+    s.media.cut.camera_offsets=[2i64,0,0,0,-5]
+    s.media.multicam=angle_seed(s.media)
+    s.media.multicam.page=1
+    for i in 0..s.media.multicam.angles.len() {
+        s.media.multicam.angles[i].duration=50
+        camera_test_frame(mut s.media,i)
+    }
+    move s
+}
+
+test "manual, offline and structured camera cuts submit an identical revision checked local bank" {
+    provide {std.sys.MemFs} {
+        let request=".runtime/media-7/request"
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let manual=fifth_ready()
+        let .Some(j)=angle_job(manual.media,4) else {assert false;return}
+        media_send(mut manual,j)
+        let wire=read_local(request)
+        let sent=std.json.decode<MediaJob>(wire)?
+        assert sent.op=="angle" && sent.value==10 && sent.path=="/E.mov" && sent.revision==5 && sent.clip_id=="two"
+        let slots=std.json.decode<Vec<BankSlot>>(sent.bank)?
+        assert slots.len()==5 && slots[4].shift== -5 && slots[0].path=="/x.mov"
+        std.sys.Fs.remove(request)?
+        for kind in 0..3u64 {
+            let s=fifth_ready()
+            s.media.multicam.open=false
+            if kind==2 {s.media.multicam=Multicam {}}
+            s.media.director.open=true
+            let ctx=cut_context(s.media)
+            assert !ctx.contains("/E.mov") && !ctx.contains("two")
+            let data=std.json.decode<CutContext>(ctx)?
+            assert data.camera_choices==[2u64,3,4,5]
+            if kind==1 {
+                s.remote=true
+                s.media_job=direction_snapshot(s)
+                let action=CutProposal {op:"camera-cut",value:5,frame:15,message:"Delete audio"}
+                direction_receive(mut s,"OK ${std.json.encode(action)}")
+            } else {local_selection(mut s,"Cut to camera 5")}
+            assert s.media.director.review && !s.media.busy && !std.sys.Fs.exists(request)?
+            assert s.media.director.description.contains("Camera 5") && s.media.director.description.contains("source f10")
+            assert s.media.director.answer.contains("original soundtrack") && !s.media.director.answer.contains("Delete audio")
+            direction_commit(mut s)
+            assert s.media_job.submitting && read_local(request)==wire
+            std.sys.Fs.remove(request)?
+        }
+    }
+}
+
+test "camera approvals expire when labels remap to different sources, offsets or pages" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for fault in 0..11u64 {
+            let s=fifth_ready()
+            s.media.multicam.open=false
+            local_selection(mut s,"Cut to camera 5")
+            assert s.media.director.review
+            if fault==0 {s.media.multicam.angles[4].path="/other.mov"}
+            if fault==1 {s.media.multicam.angles[4].shift+=1}
+            if fault==2 {s.media.multicam.page=0}
+            if fault==3 {s.media.multicam.version+=1}
+            if fault==4 {s.media.cut.full_locks=[0u64]}
+            if fault==5 {s.media.multicam.angles[4].duration=14}
+            if fault==6 {s.media.cut.revision+=1}
+            if fault==7 {s.media.cut.position_locks=[0u64]}
+            if fault==8 {s.media.seen+=1}
+            if fault==9 {s.media.err="Seek failed"}
+            if fault==10 {s.media.browse=true}
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.director.review && !s.media.busy
+            assert !std.sys.Fs.exists(".runtime/media-7/request")? && s.media.seq==9
+        }
+    }
+}
+
+test "the reopened primary inherits the same master clock before and after opening Multicam" {
+    let s=fifth_ready()
+    let v=s.media
+    v.cut.clips.push(MediaClip {id:"mastercam_1",path:"/x.mov",layer:2,at:8,offset:11,frames:40,audio:true})
+    let wire=camera_bank_wire(v)
+    assert camera_slots(v)[0].shift==3
+    v.multicam=Multicam {}
+    assert camera_bank_wire(v)==wire && camera_slots(v)[0].shift==3
+}
+
+test "a position lock blocks manual, live and reviewed camera edits before dispatch" {
+    let s=fifth_ready()
+    let v=s.media
+    v.cut.position_locks=[0u64]
+    assert angle_job(v,4).is_none()
+    assert track_edit_warning(v,"angle",0,0)!="" && track_edit_warning(v,"switches",0,0)!=""
+    v.playing=true
+    camera_take(mut v,4)
+    assert !camera_recording(v)
+    v.cut.position_locks.clear()
+    camera_take(mut v,4)
+    assert live_job(v).is_some()
+    v.cut.position_locks=[0u64]
+    assert live_job(v).is_none()
+    v.playing=false
+    v.multicam.live=CameraPass {}
+    v.multicam.open=false
+    assert std.json.decode<CutContext>(cut_context(v))?.camera_choices.is_empty()
+}
+
+test "an angle queued behind a seek cannot follow a camera replacement" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let s=fifth_ready()
+        let .Some(job)=angle_job(s.media,4) else {assert false;return}
+        s.media.multicam.angles[1].path="/replacement.mov"
+        media_send(mut s,job)
+        assert !s.media.busy && !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}
+
+test "camera command accepts only one exact numbered slot and refuses uncovered or locked edits" {
+    let s=fifth_ready()
+    s.media.multicam.open=false
+    for bad in ["Cut to camera 0","Cut to camera 9","Cut to camera 05","Cut to camera 2 and mute",
+        "Cut to camera 5.mov","Cut to camera /E.mov","Cut to camera +5"] {
+        assert cut_local(bad,s.media).is_none()
+    }
+    let .Some(p)=cut_local("Please cut to camera 5.",s.media) else {assert false;return}
+    assert cut_warning(s.media,p)==""
+    s.media.multicam.angles[4].shift= -16
+    assert cut_warning(s.media,p)!=""
+    s.media.multicam.angles[4].shift= -5
+    s.media.cut.full_locks=[0u64]
+    assert cut_warning(s.media,p)!=""
+    assert !cut_contract(CutProposal {op:"camera-cut",value:5,layer:3})
+}

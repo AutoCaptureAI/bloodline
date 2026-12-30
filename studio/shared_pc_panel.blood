@@ -1,0 +1,130 @@
+namespace studio
+
+// A preference, never a source of trust. Neither an address, a key nor a
+// command can be supplied here. Only the existing, independently pinned
+// Mac / Helios pairing can be selected. Scope pixels are session-only.
+priv const PC_PREF:str=".runtime/helios-pc"
+priv const PC_HOME_ID:str="helios18-360edcc2-mac5fd00f5d"
+priv fn pc_preference(auto:bool) -> str {
+    if auto {"Bloodline PC 1 $PC_HOME_ID auto-connect\n"} else {"Bloodline PC 1 $PC_HOME_ID manual\n"}
+}
+priv fn pc_missing() -> bool needs {std.sys.Fs} {
+    (try std.sys.Fs.lstat(PC_PREF)) is .Err(std.sys.IoError {kind:.NotFound,..})
+}
+priv fn pc_read() -> Option<bool> needs {std.sys.Fs} {
+    if !project_directory(".runtime") {return .None}
+    let .Ok(st)=try std.sys.Fs.lstat(PC_PREF) else {return .None}
+    if st.kind!=.File || st.nlink!=1 || st.len==0 || st.len>128 {return .None}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(PC_PREF,128) else {return .None}
+    let .Ok(after)=try std.sys.Fs.lstat(PC_PREF) else {return .None}
+    if st!=after {return .None}
+    for auto in [false,true] {
+        if std.bytes.eq(data.view_of(),pc_preference(auto)) {return .Some(auto)}
+    }
+    .None
+}
+priv fn pc_save(auto:bool) -> bool needs {std.sys.Fs} {
+    if !project_directory(".runtime") {return false}
+    if !pc_missing() {
+        let .Ok(st)=try std.sys.Fs.lstat(PC_PREF) else {return false}
+        if st.kind!=.File || st.nlink!=1 || st.len>128 {return false}
+    }
+    if (try std.sys.Fs.write_atomic(PC_PREF,pc_preference(auto))) is .Err {return false}
+    pc_read()==.Some(auto)
+}
+priv fn pc_unremember() -> bool needs {std.sys.Fs} {
+    if !project_directory(".runtime") {return false}
+    if pc_missing() {return true}
+    if pc_read().is_none() || (try std.sys.Fs.remove(PC_PREF)) is .Err {return false}
+    pc_missing()
+}
+priv fn pc_start_request(mut s:Studio) {
+    if !s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+    s.pc.want=true
+    s.pc.status="Waiting for Helios"
+    s.pc.result=""
+    s.pc.retry=0
+    s.pc.port_wait=0
+    s.pc.next=0
+}
+priv fn pc_load(mut s:Studio) needs {std.sys.Fs} {
+    if s.headless || helios_build() || s.pc.active!=0 || s.pc.paired {return}
+    let .Some(auto)=pc_read() else {return}
+    s.pc.paired=true
+    s.pc.auto=auto
+    if auto {pc_start_request(mut s)}
+}
+// Keep the outstanding worker identity until the supervisor has closed it.
+// Replacing the whole struct here would lose the handle to a running helper.
+priv fn pc_release(mut s:Studio,forget:bool) needs {std.sys.Fs} {
+    let paired=s.pc.paired
+    let auto=s.pc.auto
+    let old=s.pc.active
+    let serial=s.pc.serial
+    s.pc=DeskPC {paired,active:old,serial}
+    if !paired {return}
+    if forget {
+        if pc_unremember() {s.pc.paired=false;return}
+        s.pc.result="Could not forget this PC. Check write access."
+    }
+    if auto && !pc_save(false) {
+        // Never leave a stale auto grant on disk merely because an atomic
+        // replacement failed (e.g. a full disk). Try removing it instead.
+        if pc_unremember() {s.pc.paired=false;return}
+        s.pc.result="Auto connect may persist. Check write access."
+    }
+}
+priv fn pc_action(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs} {
+    if action=="shared-page" {s.pc.page=false;s.pc.confirm=false;return}
+    if action=="shared-disconnect" || action=="shared-revoke" ||
+        (action=="shared-enable" && s.shared.enabled) || (action=="shared-test" && !s.shared.simulation) {
+        pc_release(mut s,false)
+        return
+    }
+    if !action.starts_with("shared-pc-") || arg!=0 || !s.settings_open || !s.shared.page {return}
+    s.dirty=true
+    if action=="shared-pc-disconnect" {pc_release(mut s,false);return}
+    if action=="shared-pc-back" {s.pc.page=false;s.pc.confirm=false;return}
+    if helios_build() || s.shared.simulation || (s.shared.helios.issued && !s.shared.helios.ended) {return}
+    if !s.pc.paired {
+        if action=="shared-pc-add" {s.pc.page=true;s.pc.result=""}
+        else if action=="shared-pc-remember" && s.pc.page {
+            if !pc_save(false) {s.pc.result="Could not save. Check local write access.";return}
+            s.pc.paired=true
+            s.pc.page=false
+            s.pc.result=""
+        }
+        return
+    }
+    if s.pc.confirm {
+        if action=="shared-pc-forget-now" {pc_release(mut s,true)}
+        return
+    }
+    if action=="shared-pc-forget" {s.pc.confirm=true;return}
+    if action=="shared-pc-auto" {
+        let enable= !s.pc.auto
+        if enable && !s.pc.want && s.pc.active!=0 {return}
+        if !pc_save(enable) {
+            s.pc.result="Could not save Auto connect. Check write access."
+            return
+        }
+        s.pc.auto=enable
+        if !enable && !s.pc.online {
+            s.pc.want=false
+            s.pc.next=0
+            s.pc.status="Offline"
+        }
+        if enable && !s.pc.want {pc_start_request(mut s)}
+        return
+    }
+    if action=="shared-pc-connect" && !s.pc.want && s.pc.active==0 {
+        pc_start_request(mut s)
+        return
+    }
+    if !s.shared.enabled || !s.pc.want || !s.pc.online || s.pc.active==0 {return}
+    if action=="shared-pc-check" && s.pc.job==0 && !s.pc.checking && !s.pc.check {
+        s.pc.check=true
+        s.pc.result=""
+    }
+    if action=="shared-pc-scopes" {s.pc.scopes= !s.pc.scopes}
+}

@@ -1,0 +1,54 @@
+namespace studio
+
+test "grid commands focus camera five on a reopened or existing session without editing" {
+    provide {std.sys.MemFs} {
+        for count in [1u64,2,4] {
+            for route in 0..3u64 {
+                let s=reviewed_sound_fixture()
+                s.media.multicam.page=0
+                if route==1 {s.media.multicam=Multicam {}}
+                let before=std.json.encode(s.media.cut)
+                let ctx=std.json.decode<CutContext>(cut_context(s.media))?
+                assert ctx.can_show_grid
+                let label=grid_description(count.to_i64())
+                if route==2 {
+                    s.remote=true
+                    s.media_job=direction_snapshot(s)
+                    let p=CutProposal {op:"camera-grid",value:count.to_i64(),frame:15,message:"Sound changed"}
+                    direction_receive(mut s,"OK ${std.json.encode(p)}")
+                } else {local_selection(mut s,label)}
+                assert s.media.multicam.open && s.media.multicam.page==4/count && angle_visible(s.media.multicam,4)
+                assert angle_capacity(s.media.multicam)==count && angle_program(s.media)==4
+                assert !s.media.director.open && !s.media.director.review && !s.media.director.error
+                assert s.media.director.answer==label && s.media.seq==9 && !s.media.busy
+                assert s.media.frame==15 && std.json.encode(s.media.cut)==before
+            }
+        }
+    }
+}
+
+test "grid commands cannot change a pending or unregistered camera session" {
+    provide {std.sys.MemFs} {
+        let s=reviewed_sound_fixture()
+        for intent in ["Show 3 camera tiles","Show 8 camera tiles","Show 02 camera tiles",
+            "Show 2 camera tiles and cut","Show camera 5"] {
+            assert cut_local(intent,s.media).is_none()
+        }
+        let p=CutProposal {op:"camera-grid",value:2,frame:15}
+        s.media.multicam=Multicam {}
+        s.media.cut.banked=false
+        assert cut_warning(s.media,p)!="" && !std.json.decode<CutContext>(cut_context(s.media))?.can_show_grid
+        s.media.cut.banked=true
+        s.media.need=true
+        assert cut_warning(s.media,p)!=""
+        s.media.need=false
+        s.media.multicam=angle_seed(s.media)
+        s.media.multicam.open=false
+        s.remote=true
+        s.media_job=direction_snapshot(s)
+        s.media.multicam.capacity=1
+        direction_receive(mut s,"OK ${std.json.encode(p)}")
+        assert !s.media.multicam.open && s.media.director.error && s.media.seq==9
+        assert s.media.multicam.capacity==1 && s.media.cut.revision==5
+    }
+}

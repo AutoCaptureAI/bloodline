@@ -1,0 +1,105 @@
+namespace studio
+
+@derive(std.Json)
+priv struct SharedTurn {who:str,body:str}
+@derive(std.Json)
+priv struct SharedContext {frame:u64,history:Vec<SharedTurn> = []}
+
+// Only complete prompt/reply pairs since selecting the current provider.
+priv fn current_context(s:Studio) -> str {
+    let context=SharedContext {frame:s.frame}
+    let label=provider_name(s.provider)
+    let i=s.chat.len()
+    let size:u64=0
+    while i>=s.history_start+2 && context.history.len()<12 {
+        let answer=s.chat[i-1]
+        let question=s.chat[i-2]
+        if answer.who==label && question.who=="You" && !answer.body.starts_with("ERROR ") {
+            size+=answer.body.len()+question.body.len()
+            if size>24576 {break}
+            context.history.insert(0,SharedTurn {who:answer.who.clone(),body:answer.body.clone()}) ?? ()
+            context.history.insert(0,SharedTurn {who:question.who.clone(),body:question.body.clone()}) ?? ()
+            i-=2
+        } else {i-=1}
+    }
+    let json=std.json.encode(context)
+    if json.len()>65536 {return std.json.encode(SharedContext {frame:s.frame})}
+    move json
+}
+
+priv fn ignore_direction(mut s:Studio) {
+    if s.ai.id==0 {return}
+    s.ai=TaskInfo {}
+    s.pending_prompt=""
+    s.attach_frame=false
+    say(mut s,"Director","Reply ignored. The provider may still finish the request.")
+    notify(mut s,"Kept this cut")
+}
+
+priv fn submit_direction(mut s:Studio,prompt:str) needs {std.sys.Fs,std.sys.Process} {
+    let job=next_task(mut s,"director")
+    let id=job.id
+    let base=".runtime/$id"
+    let args:Vec<str>=["$id",s.provider.clone()]
+    let attached=s.attach_frame
+    if attached {
+        if s.shown_frame!=s.frame || s.shown_rev!=s.revision || s.poster.id.is_none() ||
+            s.project.shots.is_empty() || s.batch.kind=="preview" || s.playing {
+            notify(mut s,"Pause and wait for the current frame before sending")
+            return
+        }
+        if !s.poster.share_png("$base.frame.png") {notify(mut s,"Cannot attach this frame. Nothing was sent.");return}
+        args.push("--frame")
+    }
+    let index=index_of(s)
+    args.push(wait_flag(job.wait_minutes))
+    if !put_local("$base.context",current_context(s)) ||
+        !put_local("$base.ai","$index\n${std.json.encode(s.project)}\n$prompt") ||
+        !spawn_local(DIRECTOR_TOOL,move args,"$base.agentlog") {
+        if attached {std.sys.Fs.remove("$base.frame.png") ?? ()}
+        std.sys.Fs.remove("$base.context") ?? ()
+        std.sys.Fs.remove("$base.ai") ?? ()
+        s.attach_frame=false
+        say(mut s,"Director","Could not start the Director. Your cut is unchanged.")
+        notify(mut s,"Direction not sent")
+        return
+    }
+    s.attach_frame=false
+    if attached {say(mut s,"Director","Shared the viewer at ${tc(s.frame)} with ${provider_name(s.provider)}.")}
+    say(mut s,"You",prompt)
+    s.ai=move job
+    s.pending_prompt=prompt.clone()
+    s.prompt=""
+    s.prompt_scroll=0
+    s.focus=""
+    notify(mut s,"Directing with ${provider_name(s.provider)}…")
+}
+
+priv fn accept_direction(mut s:Studio,p:Project,reply:str) {
+    if !valid_project(p) || p.name!=s.project.name {
+        say(mut s,"Director","Rejected an invalid project. No changes made.")
+        notify(mut s,"Original cut kept")
+        return
+    }
+    let old=snapshot(s)
+    let target:u64=0
+    while target<p.shots.len() && target<old.project.shots.len() &&
+        std.json.encode(p.shots[target])==std.json.encode(old.project.shots[target]) {target+=1}
+    if target==p.shots.len() && target==old.project.shots.len() {
+        say(mut s,"Director","This edit matches the current cut.")
+        notify(mut s,"Already applied")
+        return
+    }
+    // Reordering and splits carry the original shot's source timing and
+    // Premiere treatment with them. Never copy flags by the old array index.
+    s.project=p.clone()
+    if s.frame==s.ai.frame && !s.playing && !p.shots.is_empty() {
+        let show=std.num.min(target,p.shots.len()-1)
+        if index_of(s)!=show || old.project.shots.is_empty() {
+            seek(mut s,start_frame(p,show))
+        }
+    }
+    commit(mut s,move old)
+    say(mut s,provider_name(s.provider),reply)
+    notify(mut s,"Direction applied  ·  Cmd+Z to undo")
+}

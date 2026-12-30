@@ -1,0 +1,76 @@
+namespace studio
+
+priv fn switch_local(v:Media,text:str) -> Option<CutProposal> {
+    let prefix=if text.starts_with("trim switch ") {"trim switch "} else {"roll camera cut "}
+    if !text.starts_with(prefix) {return .None}
+    let part=text[prefix.len()..]
+    if !part.starts_with("+") && !part.starts_with("-") {return .None}
+    let .Some(n)=cut_uint(part[1..]) else {return .None}
+    if n==0 || n>10000 || part[1..]!="$n" {return .None}
+    let delta=if part.starts_with("-") { -n.to_i64()} else {n.to_i64()}
+    .Some(CutProposal {op:"camera-roll",frame:v.frame,layer:0,value:delta})
+}
+
+// Bind both original clips locally. No clip IDs, paths or bank data are
+// copied into the provider's numeric description of this edit.
+priv fn switch_identity(v:Media) -> str {
+    if !v.cut.banked || v.layer!=0 {return ""}
+    let .Some(k)=switch_pair(v) else {return ""}
+    if k>=v.cut.clips.len().saturating_sub(1) {return ""}
+    let left=v.cut.clips[k]
+    let right=v.cut.clips[k+1]
+    "${k}:${std.json.encode(left)}:${std.json.encode(right)}"
+}
+
+priv fn same_switch(s:Studio) -> bool {
+    s.media_job.switch_key!="" && s.media_job.switch_key==switch_identity(s.media)
+}
+
+priv fn switch_context(v:Media,mut data:CutContext) {
+    if !v.cut.banked || v.layer!=0 || v.multicam.open || v.selects.open {return}
+    let (early,late)=switch_limits(v)
+    if early==0 && late==0 {return}
+    let .Some(k)=switch_pair(v) else {return}
+    if k>=v.cut.clips.len().saturating_sub(1) {return}
+    let a=v.cut.clips[k]
+    let b=v.cut.clips[k+1]
+    // A dense edit can push one side outside the bounded context window.
+    // Offer the operation only when the provider can see both timings.
+    let left=false
+    let right=false
+    for c in data.clips {
+        if c.layer!=0 || !c.video || c.linked {continue}
+        if c.at==a.at && c.frames==a.frames {left=true}
+        if c.at==b.at && c.frames==b.frames {right=true}
+    }
+    if !left || !right {return}
+    let first=switch_slot(v.cut,a.path)
+    let second=switch_slot(v.cut,b.path)
+    if first==0 || second==0 || first==second || first>8 || second>8 {return}
+    data.switch_from=first
+    data.switch_to=second
+    data.switch_at=b.at
+    data.switch_earlier=early
+    data.switch_later=late
+}
+
+// Manual controls use the same approval and automatic preview as Local.
+priv fn review_switch(mut s:Studio,delta:i64) -> str needs {std.sys.Fs} {
+    if !s.show_media || s.show_native || s.model_open || s.settings_open {return "Return to Media first."}
+    if s.media.director.pending || s.media.director.review || s.media_job.submitting {
+        return "Finish the current review first."
+    }
+    let p=CutProposal {op:"camera-roll",frame:s.media.frame,layer:0,value:delta}
+    let reason=cut_warning(s.media,p)
+    if reason!="" {return move reason}
+    s.media_job=direction_snapshot(s)
+    s.media.director.open=true
+    s.media.director.attach=false
+    s.media.director.details=false
+    s.media.director.examples=false
+    s.media.director.provider="Trim tools"
+    s.media.director.sent=if delta>0 {"Trim switch +$delta"} else {"Trim switch $delta"}
+    media_prompt_blur(mut s)
+    direction_intent(mut s,p)
+    if s.media.director.review {""} else {s.media.director.answer.clone()}
+}

@@ -1,0 +1,83 @@
+namespace setup
+
+// A canvas adapter alone does not prove that path tracing ran on hardware.
+// Bloodshot prints a wgpu receipt after all tiles are read back successfully.
+priv fn gpu_evidence(raw: str, cpu: bool, expected: u64) -> bool {
+    let adapter = false
+    let count: u64 = 0
+    for row in raw.lines() {
+        let line = row.trim()
+        if line.starts_with("compute: Vulkan ") {
+            adapter = line.contains("type=") && !line.ends_with(" CPU")
+        } else if line.starts_with("trace: wgpu ") {
+            if cpu || !adapter || !line.starts_with("trace: wgpu 1280x720, 16 spp, ") { return false }
+            count += 1
+        } else if line.starts_with("trace: CPU ") {
+            if !cpu || line != "trace: CPU (requested)" { return false }
+            count += 1
+        } else if line.starts_with("trace: failed") { return false }
+    }
+    expected != 0 && count == expected
+}
+
+priv fn gpu_measure(root: str, dir: str, mode: str, frames: Vec<str>) -> Vec<str>
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env,std.sys.Clock}
+    fails {Problem,std.sys.IoError} {
+    let cmd = std.sys.command(std.path.join(root,"target/bloodline.exe"))
+    cmd.cwd = root.clone()
+    cmd.args = ["--set","scene=relic","--fps","24","--size","1280x720","--scale","1",
+                "--stills",dir.clone(),"--at",std.text.join(frames,",")]
+    let env: Vec<str> = [
+        "BLOODSHOT_GPU_INFO=1","BLOODSHOT_BOUNCES=4","BLOODSHOT_SPP=16",
+        "BLOODSHOT_TRACE=$mode","BLOODSHOT_NATIVE_ROOT=$root","PATH=$root\\target\\win\\bin"
+    ]
+    for key in ["SystemRoot","WINDIR","TEMP","TMP","USERPROFILE","LOCALAPPDATA","APPDATA",
+                "PROGRAMDATA","ProgramFiles","ProgramFiles(x86)","COMSPEC","PATHEXT",
+                "NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 240_000_000_000
+    log("Rendering $mode on six Relic frames at 1280 × 720, 16 samples, four bounces")
+    let start = std.sys.Clock.now()
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output} => fail Problem {detail:"$mode renderer failed\n${output.stderr}"}
+        _ => ?
+    }
+    let ms = (std.sys.Clock.now()-start)/1_000_000
+    let cpu = mode == "cpu"
+    let problem = if cpu {"CPU receipt missing. Rebuild the engine."}
+        else {"GPU tracing unconfirmed. CPU mode remains available. Check the Vulkan driver and engine build."}
+    require(gpu_evidence(result.stderr,cpu,frames.len()),"$problem\n${result.stderr}")?
+    let hashes: Vec<str> = []
+    for frame in frames {
+        let path = std.path.join(dir,"$frame.png")
+        require(std.sys.Fs.stat(path)?.len > 128, "Missing or empty $mode frame $frame")?
+        hashes.push(checksum(path)?)
+    }
+    require(hashes[0] != hashes[hashes.len()-1],"The $mode frames did not advance")?
+    for row in result.stderr.lines() {
+        if row.starts_with("compute: ") { log(row.trim()) }
+    }
+    log("$mode · ${ms} ms including startup, tracing and PNG output")
+    move hashes
+}
+
+// Optional diagnostic. It renders a built-in shot in temporary directories,
+// without touching the editor's selection or requiring a user project.
+priv fn gpu_check()
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Env,std.sys.Clock}
+    fails {Problem,std.sys.IoError} {
+    let root = std.sys.Fs.resolve(".engine")?
+    check_file("$root/target/bloodline.exe")?
+    let temp = std.r#test.TempDir.new_in(std.path.join(root,"target"),"gpu-check")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let frames: Vec<str> = ["f30","f32","f34","f36","f38","f40"]
+    let _ = gpu_measure(root,temp.join("cpu")?,"cpu",frames)?
+    let direct = gpu_measure(root,temp.join("direct")?,"wgpu",frames)?
+    let automatic = gpu_measure(root,temp.join("auto")?,"auto",frames)?
+    for i in 0..frames.len() {
+        require(direct[i] == automatic[i],"Automatic and explicit GPU output differed at ${frames[i]}")?
+    }
+    log("Hardware tracing confirmed. Six GPU frames matched across independent renders.")
+}

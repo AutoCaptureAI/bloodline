@@ -1,0 +1,342 @@
+namespace studio
+
+// A range is an immutable cache unit. Only the editor thread can move a
+// completed unit into this cache, and only from its own private channel.
+priv struct PreviewLane {
+    helios:HeliosLink=HeliosLink {}
+    forecast:Forecast=Forecast {}
+    pilot:PilotCuts=PilotCuts {}
+    footage:FootageCache=FootageCache {}
+    peer:Option<PreviewPeer>=.None
+    enabled:bool=false, page:bool=false, paused:bool=false, simulation:bool=false
+    revoked:bool=false, unavailable:bool=false, mode:str="Mac Only", preset:str="Balanced", fault:str=""
+    session:u64=0, rev:u64=0, width:u64=0, head:u64=0, due:u64=0, sample_at:u64=0
+    active:RangeTask=RangeTask {}, cancel:bool=false
+    cache:Vec<RangePacket>=[], bytes:u64=0, frames:u64=0, hits:u64=0, rejected:u64=0
+    reason:str="Disabled", renderer:str="No range yet", last_ms:u64=0, completed:u64=0
+    load:SharedLoad=SharedLoad {}, costs:SharedCosts=SharedCosts {}
+    attempt:u64=1, failed:bool=false, suspended:bool=false
+    audio_id:u64=0, audio_rev:u64=0, previewing:bool=false
+    wave_hits:u64=0
+}
+
+priv fn purge_units(mut lane:PreviewLane) {
+    forecast_cancel(mut lane)
+    lane.pilot=PilotCuts {}
+    lane.footage=FootageCache {}
+    lane.cache.clear()
+    lane.frames=0
+    lane.bytes=0
+}
+
+priv fn abort_range(mut lane:PreviewLane) {
+    if lane.active.id>0 {lane.cancel=true}
+    lane.active=RangeTask {}
+    lane.attempt=1
+    lane.failed=false
+    lane.due=0
+}
+
+priv fn range_cached(s:Studio,f:u64) -> bool {
+    if !s.shared.enabled || s.shared.rev!=s.revision || s.shared.width!=s.preview_width {return false}
+    for unit in s.shared.cache {
+        if f>=unit.first && f-unit.first<unit.frames.len() {return true}
+    }
+    false
+}
+
+priv fn range_picture(mut s:Studio,mut sh:ui.Window) -> bool needs {ui.WindowHost} {
+    if !range_cached(s,s.frame) {return false}
+    let w=s.shared.width
+    for unit in s.shared.cache {
+        if s.frame<unit.first || s.frame-unit.first>=unit.frames.len() {continue}
+        let path="verified/${unit.id}/${s.frame}.rgba"
+        if s.poster.path==path && s.shown_rev==s.revision && !s.poster.id.is_none() {
+            s.need_frame=false
+            return true
+        }
+        let plate=image.Image {w:w.to_u32(),h:(w*9/16).to_u32(),pixels:unit.frames[s.frame-unit.first].clone()}
+        if !display_frame(mut s.poster,mut sh,path,move plate,.None,false) {return false}
+        s.frame_trace=if unit.remote {"Windows"} else if unit.simulated {"Mac test"} else {"Mac 2D"}
+        s.trace_id=0
+        s.shared.hits+=1
+        s.shown_rev=s.revision
+        s.shown_frame=s.frame
+        s.frame_error=""
+        s.need_frame=false
+        s.dirty=true
+        return true
+    }
+    false
+}
+
+priv fn finish_range(mut s:Studio,move p:RangePacket) {
+    if p.predicted {forecast_receipt(mut s.shared,move p);return}
+    if p.pilot is .Some(cuts) {pilot_accept(mut s,p,cuts);return}
+    if p.invalidate {
+        if s.shared.enabled {
+            abort_range(mut s.shared)
+            purge_units(mut s.shared)
+            s.serial+=1
+            s.shared.session=s.serial
+            s.shared.peer=.None
+            s.shared.cancel=true
+            s.shared.failed=true
+            s.shared.reason="Inputs changed · cache cleared"
+            s.need_frame=true
+            s.dirty=true
+        }
+        return
+    }
+    let lane=s.shared
+    let task=lane.active
+    if p.id==0 || task.id!=p.id || task.rev!=p.rev || task.session!=p.session ||
+        p.rev!=s.revision || p.session!=lane.session || task.attempt!=p.attempt ||
+        task.first!=p.first || task.width!=p.width || p.width!=s.preview_width ||
+        task.target.is_some()!=p.remote || task.simulated!=p.simulated || !lane.enabled || lane.paused ||
+        (p.simulated && (!lane.simulation || lane.revoked)) {
+        s.shared.rejected+=1
+        return
+    }
+    let count=task.count
+    let age=now_ms().saturating_sub(task.queued)
+    let problem=p.problem.clone()
+    if p.remote && problem.is_empty() && !peer_current(lane,task,now_ms()) {
+        problem="Peer approval changed"
+    }
+    if problem.is_empty() {
+        if count==0 || count>24 || p.frames.len()!=count || p.receipt.is_empty() ||
+            task.snapshot!=std.json.encode(s.project) {problem="Incomplete or stale range"}
+        for pixels in p.frames {
+            if pixels.len()!=p.width*(p.width*9/16)*4 {problem="Invalid frame"}
+        }
+    }
+    s.shared.active=RangeTask {}
+    s.dirty=true
+    if !problem.is_empty() {
+        s.shared.rejected+=1
+        s.shared.reason=problem.clone()
+        s.shared.failed=true
+        if p.remote || p.simulated {
+            s.shared.simulation=false
+            s.shared.peer=.None
+            if s.shared.mode!="Windows Only" && p.attempt<shared_limits(s.shared.preset,p.width).attempts {
+                s.shared.reason.push(" · recovering on Mac")
+                s.shared.attempt=p.attempt+1
+                s.shared.failed=false
+            } else {s.shared.reason.push(" · choose Mac Only")}
+        } else {s.shared.reason.push(" · select mode to retry")}
+        return
+    }
+    let size=count*p.width*(p.width*9/16)*4
+    let quota=(shared_limits(s.shared.preset,p.width).cache_mib*SHARED_MIB).saturating_sub(s.shared.footage.bytes)
+    if size>quota {s.shared.reason="Cache limit";return}
+    // Keep verified frames during rejection, queue pressure and transport loss.
+    // Evict whole units only when a verified replacement is ready to publish.
+    while !s.shared.cache.is_empty() && (s.shared.cache.len()>=6 || s.shared.bytes>quota-size) {
+        let n=s.shared.cache[0].frames.len()
+        s.shared.frames-=n
+        s.shared.bytes-=n*p.width*(p.width*9/16)*4
+        let _=s.shared.cache.try_remove(0)
+    }
+    let setup=if p.reused || count<2 {0u64} else {
+        p.first_ms.saturating_sub(p.compute_ms.saturating_sub(p.first_ms)/(count-1))
+    }
+    shared_observe(mut s.shared.costs,p.simulated || p.remote,count,std.num.max(1u64,p.compute_ms.saturating_sub(setup)),setup+p.queue_ms,p.verify_ms)
+    s.shared.renderer=if p.remote {"Windows · Vulkan"} else if p.simulated {"Offline test · Mac Bloodshot 2D"} else {"Mac · Bloodshot 2D"}
+    s.shared.last_ms=age
+    s.shared.attempt=1
+    s.shared.completed+=1
+    s.shared.bytes+=size
+    s.shared.frames+=count
+    if s.frame>=p.first && s.frame-p.first<count {s.need_frame=true}
+    s.shared.cache.push(move p)
+}
+
+priv fn range_maintenance(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) {
+    if returns.is_closed() {
+        if !s.shared.unavailable || s.shared.cancel || s.shared.active.id!=0 || s.shared.pilot.ticket!=0 {
+            abort_range(mut s.shared)
+            s.shared.pilot=PilotCuts {}
+            s.shared.cancel=false
+            s.shared.unavailable=true
+            footage_maintenance(mut s.shared,now_ms())
+            s.shared.reason="Background worker unavailable"
+            s.dirty=true
+        }
+        return
+    }
+    let t=now_ms()
+    if s.shared.rev!=s.revision || s.shared.width!=s.preview_width {
+        abort_range(mut s.shared)
+        purge_units(mut s.shared)
+        if s.shared.width!=s.preview_width {s.shared.costs=SharedCosts {}}
+        s.shared.rev=s.revision
+        s.shared.width=s.preview_width
+        s.shared.previewing=false
+        s.shared.suspended=false
+        s.shared.due=t+100
+    }
+    if s.shared.head!=s.frame {
+        let jumps= !s.playing || s.frame<s.shared.head || s.frame-s.shared.head>4
+        s.shared.head=s.frame
+        if jumps {
+            let job=s.shared.active
+            if job.id!=0 && (s.frame<job.first || s.frame>=job.first+job.count) {abort_range(mut s.shared)}
+            s.shared.suspended=false
+            s.shared.due=t+90
+        }
+    }
+    if s.shared.cancel && jobs.try_send(RangeTask {idle:!s.shared.enabled || s.shared.cache.is_empty()}) is .Ok {s.shared.cancel=false}
+    for _ in 0..2u64 {
+        let .Ok(packet)=returns.try_recv() else {break}
+        finish_range(mut s,move packet)
+    }
+}
+
+priv fn locally_planned(s:Studio,f:u64) -> bool {
+    preview_covers(s,f) || continuation_covers(s,f) ||
+        (s.batch.id!=0 && s.batch.kind=="preview" && s.batch.rev==s.revision && pending_covers(s,f))
+}
+
+priv fn next_missing(s:Studio) -> (u64,u64) {
+    if s.project.name!="Bloodline Premiere" || s.project.shots.len()!=20 || s.trace_mode!="auto" {return (0,0)}
+    let ix=index_of(s)
+    let shot=s.project.shots[ix]
+    // Do not split a traced shot, cut across boundaries or mix text devices.
+    if !shot.premiere || (shot.scene!="pulse" && shot.scene!="interface") {return (0,0)}
+    let cap=shared_limits(s.shared.preset,s.preview_width).frames
+    let end=std.num.min(start_frame(s.project,ix)+shot.frames,s.frame+std.num.max(24u64,cap*3))
+    let first=s.frame
+    while first<end && (range_cached(s,first) || locally_planned(s,first)) {first+=1}
+    if first>=end {return (0,0)}
+    let count=1u64
+    while first+count<end && count<cap && !range_cached(s,first+count) &&
+        !locally_planned(s,first+count) {count+=1}
+    if !shared_eligible(s.project,.Preview,first,count,s.preview_width) {return (0,0)}
+    (first,count)
+}
+
+// Media work can outlive the Media tab. Studio lookahead must keep yielding
+// until the Mac has finished the edit or delivery and drained queued work.
+priv fn foreground_media(s:Studio) -> bool {
+    s.show_media || s.media.busy || s.media.pending!=0 || s.media.queued.is_some() ||
+        s.media_job.submitting || s.media.director.pending
+}
+
+// A film render or an approved transfer can continue after its panel
+// closes. Leave the local renderer and disk to that job and to playback.
+priv fn idle_compute_busy(s:Studio) -> bool {
+    s.media.playing || s.quiet.id!=0 || s.native.job.id!=0 || s.take.id!=0 || s.exchange.ticket!=0 ||
+        preparation_busy(s.preparation) || (s.shared.enabled && s.shared.load.display_awake)
+}
+
+priv fn pump_ranges(mut s:Studio,m:Mouse,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>)
+    needs {FolderHost} {
+    if !s.shared.enabled && !s.shared.cancel && returns.len()==0 {return}
+    range_maintenance(mut s,jobs,returns)
+    if !s.shared.enabled || s.shared.unavailable {return}
+    let t=now_ms()
+    if t>=s.shared.sample_at {
+        s.shared.load=shared_local_load()
+        s.shared.sample_at=t+700
+        footage_maintenance(mut s.shared,t)
+        if s.shared.page && s.settings_open {s.dirty=true}
+    }
+    let pressure=s.shared.load.thermal>=2 || s.shared.load.disk_mib<2048 || s.shared.load.ram_mib<1536
+    let active=s.shared.active
+    let duplicate=active.id!=0 && (locally_planned(s,active.first) || locally_planned(s,active.first+active.count-1))
+    if duplicate || pressure || s.show_native || foreground_media(s) || s.queued_export ||
+        (!s.playing && !s.auto_play && (!s.prefetch || idle_compute_busy(s))) || (s.batch.id!=0 && s.batch.kind!="preview") {
+        if s.shared.active.id!=0 {
+            abort_range(mut s.shared)
+            s.shared.reason=if pressure {"Yielding to resource limits"} else {"Yielding to foreground work"}
+            s.dirty=true
+        }
+        return
+    }
+    if s.shared.paused || s.shared.suspended || s.shared.failed || s.shared.cancel ||
+        s.shared.active.id!=0 || t<s.shared.due || m.drag!="" {return}
+    s.shared.due=t+200
+    if returns.is_closed() {s.shared.reason="Background worker unavailable";return}
+    let (first,count)=next_missing(s)
+    if count==0 {
+        if s.shared.mode=="Windows Only" && !s.shared.simulation {s.shared.reason="No paired node · choose Mac Only"}
+        else if !range_cached(s,s.frame) {s.shared.reason="Local viewer · no eligible 2D range"}
+        return
+    }
+    // Bound cache and renderer separately. Drop complete oldest units only.
+    let cap=shared_limits(s.shared.preset,s.preview_width)
+    let bytes=count*s.preview_width*(s.preview_width*9/16)*4
+    let planned=s.shared.bytes+s.shared.footage.bytes
+    for unit in s.shared.cache {
+        if planned+bytes<=cap.cache_mib*SHARED_MIB {break}
+        planned=planned.saturating_sub(unit.frames.len()*s.preview_width*(s.preview_width*9/16)*4)
+    }
+    let sim=s.shared.simulation
+    let plan=SharedPlan {mode:s.shared.mode.clone(),preset:s.shared.preset.clone(),simulation:sim,
+        online:sim,revoked:s.shared.revoked,compatible:sim,local:s.shared.load.clone(),
+        width:s.preview_width,frames:count,costs:s.shared.costs.clone(),attempt:s.shared.attempt,
+        cache_bytes:planned,deadline_ms:if s.playing {1+(first-s.frame)*1000/24} else {0}}
+    if !sim && s.shared.peer is .Some(peer) {
+        plan.paired=peer.identity.verified_both && peer.identity.approved
+        plan.online=t<peer.authorized_until
+        plan.peer=peer.load.clone()
+        plan.compatible=shared_eligible(s.project,.Preview,first,count,s.preview_width,true) &&
+            peer_qualified(peer,first,count,s.preview_width,t)
+        plan.authenticated=peer.authenticated
+        plan.age_ms=t.saturating_sub(peer.load.sampled_ms)
+    }
+    let d=shared_decide(plan)
+    s.shared.reason=d.reason.clone()
+    if d.lane=="wait" || (d.lane=="peer" && !sim && s.shared.peer.is_none()) {return}
+    if d.lane=="local" && s.shared.mode=="Windows Only" {return}
+    let pending=next_task(mut s,"shared-preview")
+    let task=RangeTask {id:pending.id,session:s.shared.session,rev:s.revision,first,count,width:s.preview_width,
+        simulated:sim && d.lane=="peer",fault:s.shared.fault.clone(),queued:t,threads:d.threads,
+        attempt:s.shared.attempt,snapshot:std.json.encode(s.project)}
+    if d.lane=="peer" && !sim {task.target=s.shared.peer.clone()}
+    if jobs.try_send(task.clone()) is .Ok {
+        s.shared.active=move task
+        s.dirty=true
+    }
+}
+
+// Space can use a completed sequence immediately with the worker's exact Mac
+// mix. The transport stays on its original 24 fps / audio clock. Guard the
+// end of the available runway before asking the standard player to continue.
+priv fn cached_runway(s:Studio) -> bool {
+    let id=s.shared.audio_id
+    if !s.shared.enabled || s.shared.paused || !s.worker || s.picker || s.shared.unavailable ||
+        preview_covers(s,s.frame) || s.batch.id!=0 ||
+        id==0 || s.shared.audio_rev!=s.revision || !range_cached(s,s.frame) {return false}
+    let until=std.num.min(total(s.project),s.frame+24)
+    for f in s.frame..until {if !range_cached(s,f) {return false}}
+    true
+}
+
+priv fn begin_cached_play(mut s:Studio,mut sh:ui.Window,mut m:Mouse) -> bool needs {std.sys.Fs,SoundHost,ui.WindowHost} {
+    if !cached_runway(s) {return false}
+    let id=s.shared.audio_id
+    if !patch_wave(PreviewPatch {wave:id},total(s.project)) {return false}
+    // Put the verified picture on the canvas before starting the audio clock.
+    // First texture creation and cold glyph work can exceed a frame interval.
+    // Preserve the normal post-start redraw and audio-clock synchronization.
+    if !range_picture(mut s,mut sh) {return false}
+    let w=m.view_w
+    let h=m.view_h
+    if w>0.0 && h>0.0 {draw_studio(mut s,mut sh,mut m,w,h)}
+    if !play_sound(".runtime/$id.wav",s.frame) {s.need_frame=true;return false}
+    s.preview_id=0
+    s.preview_first=0
+    s.preview_count=0
+    s.shared.previewing=true
+    s.play_base=s.frame
+    s.play_start=now_ms()
+    s.playing=true
+    s.auto_play=false
+    s.fraction=0.0
+    s.need_frame=true
+    s.dirty=true
+    true
+}

@@ -1,0 +1,243 @@
+namespace studio
+
+priv fn media_prompt_toggle(d:MediaPrompt,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let tip=if d.open {"Show the clip inspector"} else if d.review {"Review the proposed change"}
+        else {"Direct this cut · Press / to focus the open panel"}
+    button(mut sh,mut m,r,"Director","media-director",0,d.open,tip)
+    if !d.open && (d.pending || d.review || d.error) {
+        bar(mut sh,r.x+r.w-10.0,r.y+4.0,6.0,6.0,if d.error {ACCENT} else if d.review {GOLD} else {SKY},3.0)
+    }
+}
+
+priv fn media_prompt_editor(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) -> f32 needs {ui.WindowHost} {
+    let d=s.media.director
+    let active=s.focus=="media-prompt"
+    let text=d.prompt.clone()
+    let sel=ui.FieldSelection {anchor:text.len(),caret:text.len()}
+    if active && s.cursor.field=="media-prompt" && s.cursor.editor.value==text {
+        if s.cursor.editor.marked_line.is_empty() {sel=s.cursor.editor.selection}
+        else {text=s.cursor.editor.marked_line.clone();sel=s.cursor.editor.clause}
+    }
+    if text!=m.director_view.draft.text || m.director_view.draft.rows.is_empty() {
+        let rows=director_wrap(sh,text,m.director_view.width)
+        m.director_view.draft=DirectorBlock {text:move text,rows:move rows}
+    }
+    let shown=std.num.clamp(m.director_view.draft.rows.len(),2,if r.h<330.0 {3} else if r.h<430.0 {4} else {6})
+    let line=director_row(m.director_view.draft.rows.view_of(),sel.caret)
+    m.director_view.max_first=m.director_view.draft.rows.len().saturating_sub(shown)
+    m.director_view.first=std.num.min(m.director_view.max_first,if d.draft_scroll>0 {d.draft_scroll-1} else {line.saturating_sub(shown-1)})
+    let height=58.0+shown.to_f32()*18.0
+    let bottom=r.y+r.h
+    let box=rr(r.x,bottom-34.0-height,r.w,height)
+    m.director_view.box=rr(box.x,box.y,box.w,box.h-40.0)
+    let search=searching_commands(d)
+    let film=film_command(d.prompt.trim())!=""
+    let hot=hit(mut m,m.director_view.box,"media-prompt",0,if film {"Enter opens Native Film for review"} else if search {"Search locally · Enter drafts"} else {"Enter sends · Shift + Enter adds a line"})
+    surface(mut sh,box,0x20212A,10.0,if active {ACCENT} else if hot {0x646575} else {0x434550})
+    prompt_text(s,mut sh,mut m,box,sel,shown,true)
+    if active && m.director_view.draft.text.is_empty() {
+        txt(mut sh,"Edit · / commands · /film for a new film",box.x+16.0,box.y+18.0,box.w-26.0,13.0,SUB)
+    }
+    let cy=bottom-56.0
+    let left=r.x+8.0
+    if search || film {
+        txt(mut sh,if film {"Native Film"} else {"Local search"},left+6.0,cy,r.w-108.0,12.0,OKAY,2)
+        button(mut sh,mut m,rr(r.x+r.w-83.0,cy-13.0,74.0,26.0),if film {"Review"} else {"Draft"},"media-director-send")
+        txt(mut sh,if film {"Review locally · No footage attached"} else {"Search stays on this Mac"},r.x+1.0,bottom-17.0,r.w-4.0,11.5,SUB)
+        return box.y-10.0
+    }
+    if s.remote {
+        let ready=direction_attachable(s.media)
+        let tip=if d.attach {"Remove the frame from this request"} else if ready {"Include this paused viewer image once"} else {"Pause on a decoded frame to attach it"}
+        let area=rr(left,cy-14.0,28.0,28.0)
+        let over=hit(mut m,area,"media-director-attach",0,tip)
+        if over || d.attach {fill(mut sh,area,if d.attach {0x244267} else {HOVER},6.0)}
+        symbol(mut sh,0xEB9F,left+14.0,cy,14.0,if d.attach {SKY} else if ready {INK} else {FAINT})
+        left+=32.0
+    }
+    let name=provider_name(s.provider)
+    let send=r.x+r.w-23.0
+    let available=send-left-22.0
+    let mode=rr(left,cy-13.0,available,26.0)
+    let over=hit(mut m,mode,"mode",0,"$name · Choose a Director")
+    if over {fill(mut sh,mode,HOVER,5.0)}
+    let pad=if s.remote {4.0} else {24.0}
+    if !s.remote {symbol(mut sh,0xE977,left+11.0,cy,12.0,OKAY)}
+    txt(mut sh,name,left+pad,cy,available-pad-16.0,12.0,if over {INK} else {SOFT},2)
+    let label_w=sh.measure_text(name,12.0,2,"")
+    symbol(mut sh,0xE70D,left+std.num.min(available-8.0,pad+label_w+11.0),cy,9.0,SUB)
+    let ready= !d.prompt.trim().is_empty() && media_can_edit(s.media) && !s.media.links_stale
+    let hint=if s.remote {"Send direction to $name · Enter"} else {"Run locally · Enter"}
+    let btn=rr(send-15.0,cy-15.0,30.0,30.0)
+    let hover=hit(mut m,btn,"media-director-send",0,hint)
+    fill(mut sh,btn,if ready {if hover {0xFF877D} else {ACCENT}} else if hover {0x525461} else {0x393B47},15.0)
+    symbol(mut sh,0xE74A,send,cy,14.0,if ready {0x190E12} else {SOFT})
+    let disclosure=if !s.remote {"Offline · Runs locally"}
+        else if d.attach {"Prompt, cut data + frame ${s.media.frame}"}
+        else {"Prompt and cut data"}
+    let info=if !s.remote {"How local commands work"}
+        else {"OpenCode includes a temporary path that may reveal your Mac account name. Click for details."}
+    let over_info=hit(mut m,rr(r.x,bottom-30.0,r.w,26.0),"media-director-info",0,info)
+    txt(mut sh,disclosure,r.x+1.0,bottom-17.0,r.w-68.0,11.5,if d.attach {SKY} else {SUB})
+    txt(mut sh,if d.details {"Back"} else {"Details"},r.x+r.w-64.0,bottom-17.0,62.0,11.5,if over_info {INK} else {SOFT},2,2)
+    box.y-10.0
+}
+
+// The colored proposal is computed by the local cut validator, never drawn
+// from model prose. Keep the approval controls separate from the reply.
+priv fn media_prompt_review(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) -> f32 needs {ui.WindowHost} {
+    let bottom=r.y+r.h-12.0
+    let d=s.media.director
+    let rows=director_wrap(sh,d.description,r.w-24.0)
+    let y=bottom-81.0-rows.len().to_f32()*18.0
+    fill(mut sh,rr(r.x,y,r.w,bottom-y),0x27221E,9.0,0x524332)
+    txt(mut sh,if d.output {"Review output"} else {"Review edit"},r.x+12.0,y+17.0,r.w-24.0,12.0,GOLD,2)
+    for i in 0..rows.len() {
+        let row=rows[i]
+        txt(mut sh,d.description[row.first..row.end],r.x+12.0,y+38.0+i.to_f32()*18.0,r.w-23.0,13.0,INK)
+    }
+    let w=(r.w-27.0)*0.5
+    button(mut sh,mut m,rr(r.x+10.0,bottom-39.0,w,29.0),"Dismiss","media-director-cancel")
+    if s.media_job.proposal is .Some(p) && p.op=="camera-roll" {
+        let ready=direction_matches(s) && same_switch(s) && switch_ready(s.media,p)
+        let apply=rr(r.x+17.0+w,bottom-39.0,w,29.0)
+        if ready {button(mut sh,mut m,apply,"Apply edit","media-director-apply",0,true)}
+        else {
+            fill(mut sh,apply,FIELD,5.0,LINE)
+            txt(mut sh,if s.media.busy {"Decoding…"} else {"Check preview"},apply.x,bottom-24.0,w,12.0,SUB,2,1)
+        }
+        return switch_adjust_buttons(s.media,p,mut sh,mut m,r,y,ready)
+    }
+    button(mut sh,mut m,rr(r.x+17.0+w,bottom-39.0,w,29.0),if d.output {"Create output"} else {"Apply edit"},"media-director-apply",0,true)
+    y-10.0
+}
+
+priv fn media_prompt_examples(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let group=s.media.director.sample_group
+    let height=if r.h>=174.0 {151.0} else if r.h>=105.0 {95.0} else {61.0}
+    let y=r.y+std.num.max(0.0,(r.h-height)*0.35)
+    if r.h>=174.0 {
+        txt(mut sh,"Direct this cut",r.x,y+12.0,r.w,17.0,INK,3)
+        txt(mut sh,"Review edits before applying them.",r.x,y+36.0,r.w,12.0,SOFT)
+        y+=56.0
+    }
+    if r.h>=54.0 {
+        if s.media.director.answer!="" {
+            button(mut sh,mut m,rr(r.x,y,105.0,22.0),"Back to reply","media-director-examples")
+        } else if s.media.director.prompt.trim().is_empty() {
+            button(mut sh,mut m,rr(r.x,y,123.0,22.0),"Commands   /","media-director-search",0,false,"Search local commands")
+        } else {
+            txt(mut sh,"Try a command",r.x,y+11.0,r.w-113.0,12.0,SUB,2)
+        }
+        let next=media_sample_group((group+1)%5)
+        button(mut sh,mut m,rr(r.x+r.w-108.0,y,108.0,22.0),"${media_sample_group(group)}  ${group+1}/5  ›",
+            "media-director-category",0,false,"Next examples · $next")
+        y+=27.0
+    }
+    let w=(r.w-7.0)*0.5
+    let h=if r.h>=74.0 && r.h<105.0 {std.num.min(28.0,(r.y+r.h-y-5.0)*0.5)} else {28.0}
+    for i in 0..4u64 {
+        let top=y+(h+5.0)*(i/2).to_f32()
+        if top+h>r.y+r.h {break}
+        let id=media_sample_id(group,i,s.media.frame)
+        let btn=rr(r.x+(w+7.0)*(i%2).to_f32(),top,w,h)
+        let hint=match id {
+            13=>"Draft a move that preserves the sound's source range"
+            14=>"Draft a slip that preserves the sound's timeline position"
+            _=>"Insert this example as a draft"
+        }
+        button(mut sh,mut m,btn,media_prompt_sample(id),"media-director-sample",id,false,hint)
+    }
+}
+
+priv fn media_prompt_answer(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) needs {ui.WindowHost} {
+    let d=s.media.director
+    if searching_commands(d) {draw_commands(d,mut sh,mut m,r);return}
+    if !d.pending && !d.review && !d.details && ((d.answer=="" && !d.error) || (d.examples && r.h>=54.0)) {
+        media_prompt_examples(s,mut sh,mut m,r)
+        return
+    }
+    let mine=d.pending || (d.review && d.answer==d.description)
+    let text=if d.details {media_prompt_disclosure(s)} else if mine {d.sent.clone()} else {d.answer.clone()}
+    if m.director_view.blocks.is_empty() {m.director_view.blocks.push(DirectorBlock {})}
+    if m.director_view.blocks[0].text!=text || m.director_view.blocks[0].rows.is_empty() {
+        let rows=director_wrap(sh,text,r.w-11.0)
+        m.director_view.blocks[0]=DirectorBlock {text:move text,rows:move rows}
+    }
+    let block=m.director_view.blocks[0]
+    let top=r.y
+    let end=r.y+r.h
+    if !mine && !d.details && d.sent!="" && r.h>=99.0 {
+        let b=rr(r.x,top,r.w,30.0)
+        fill(mut sh,b,0x21232C,6.0,0x303240)
+        let again= !d.review && hit(mut m,b,"media-director-reuse",0,"Reuse your last direction")
+        let line=d.sent.lines()
+        txt(mut sh,if line.is_empty() {""} else {line[0].clone()},r.x+10.0,top+15.0,r.w-40.0,12.0,if again {INK} else {SOFT})
+        if !d.review {symbol(mut sh,0xE70F,r.x+r.w-15.0,top+15.0,11.0,if again {INK} else {SUB})}
+        top+=37.0
+    }
+    let shown=std.num.max(1,((end-top-29.0)/18.0).to_u64())
+    let limit=block.rows.len().saturating_sub(shown)
+    m.director_view.limit=limit
+    let from=std.num.min(d.scroll,limit)
+    let title=if d.details {"What’s shared"} else if mine {"Your direction"} else if d.error {"Couldn’t finish"} else if d.provider!="" {d.provider.clone()} else {"Director"}
+    let right=r.x+r.w
+    let browse= !d.details && !mine && !d.review && d.answer!="" && r.h>=54.0
+    if browse {
+        button(mut sh,mut m,rr(right-166.0,top+1.0,76.0,22.0),"Examples","media-director-examples",0,false,
+            "Browse commands and keep this reply")
+    }
+    txt(mut sh,title,r.x,top+12.0,r.w-if browse {171.0} else {93.0},12.5,if d.error && !d.details {ACCENT} else {SOFT},2)
+    if !d.details && !mine && d.answer!="" {icon_btn(mut sh,mut m,right-12.0,top+12.0,0xE8C8,"media-director-copy","Copy full reply")}
+    if limit>0 {
+        for i in 0..2u64 {
+            let x=right-70.0+i.to_f32()*27.0
+            let up=i==0
+            let on=if up {from>0} else {from<limit}
+            let hover=on && hit(mut m,rr(x-12.0,top,24.0,24.0),if up {"media-director-up"} else {"media-director-down"},limit,if up {"Previous lines · Page Up"} else {"Next lines · Page Down"})
+            symbol(mut sh,if up {0xE70E} else {0xE70D},x,top+12.0,11.0,if !on {FAINT} else if hover {INK} else {SOFT})
+        }
+    }
+    top+=29.0
+    for i in from..std.num.min(block.rows.len(),from+shown) {
+        let row=block.rows[i]
+        txt(mut sh,block.text[row.first..row.end],r.x,top+9.0+(i-from).to_f32()*18.0,r.w-9.0,13.0,INK)
+    }
+    chat_meter(mut sh,right-3.0,top,end-top,from,limit,shown)
+}
+
+priv fn draw_media_prompt(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) needs {ui.WindowHost} {
+    let d=s.media.director
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,r.y,1.0,r.h,LINE)
+    let x=r.x+15.0
+    let w=r.w-30.0
+    let cy=r.y+22.0
+    let _=s.small_emblem.draw(mut sh,rr(x-1.0,cy-10.0,21.0,21.0))
+    txt(mut sh,"Media Director",x+27.0,cy,106.0,14.0,INK,3)
+    txt(mut sh,"L${s.media.layer} · f${s.media.frame}",x+136.0,cy,w-169.0,11.5,SOFT,4,2)
+    icon_btn(mut sh,mut m,x+w-10.0,cy,0xE711,"media-director","Show the clip inspector")
+    bar(mut sh,r.x,r.y+44.0,r.w,1.0,LINE)
+    let area=rr(x,r.y,w,r.h)
+    if m.director_view.width!=w-27.0 {m.director_view=DirectorView {width:w-27.0}}
+    m.director_view.limit=0
+    m.director_view.box=ui.Rect.zero()
+    m.director_view.max_first=0
+    let end=r.y+r.h
+    if d.pending {
+        let y=end-31.0
+        let who=if d.provider=="" {provider_name(s.provider)} else {d.provider.clone()}
+        if s.media_job.submitting {
+            txt(mut sh,"Applying edit and checking the cut…",x,y,w,12.0,SOFT,2)
+        } else {
+            txt(mut sh,"Waiting for $who…",x,y,w-80.0,12.0,SOFT,2)
+            button(mut sh,mut m,rr(x+w-71.0,y-13.0,71.0,26.0),"Ignore","media-director-cancel",0,false,
+                "Discard the reply · The provider may keep running")
+        }
+        sweep(mut sh,x,end-8.0,w,ACCENT,m.motion.last)
+        end-=58.0
+    } else if d.review {
+        end=media_prompt_review(s,mut sh,mut m,area)
+    } else {end=media_prompt_editor(s,mut sh,mut m,area)}
+    media_prompt_answer(s,mut sh,mut m,rr(x,r.y+54.0,w,end-r.y-54.0))
+}

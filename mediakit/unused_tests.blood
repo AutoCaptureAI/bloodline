@@ -1,0 +1,35 @@
+namespace mediakit
+
+test "Clean refs removes unused IDs across the source table while preserving timing, audio and layers" {
+    let expected=saved_snapshot_fixture()
+    let input=expected.replace(r#""media":{"#,r#""media":{"extra":"/Volumes/Media/Films/main.mp4","spare":"/Volumes/Media/Films/temp.wav","#)
+    let edit=unused_sources(input)?
+    assert edit.count==2
+    assert edit.expected==expected
+    assert edit.operations==r#"[{"op":"unmedia","id":"extra"},{"op":"unmedia","id":"spare"}]"#
+}
+
+test "Camera bank, primary movie and detached picture IDs are retained even after a switch" {
+    let expected=saved_snapshot_fixture().replace(r#""src":"src1""#,r#""src":"camref_2_0""#)
+        .replace(r#""media":{"#,r#""media":{"camref_2_0":"/Volumes/Alt.mp4","bl_picture_1_4":"/Volumes/Alt.mp4","#)
+    let input=expected.replace(r#""media":{"#,r#""media":{"extra":"/Volumes/Alt.mp4","#)
+    let edit=unused_sources(input)?
+    assert edit.count==1 && edit.expected==expected
+    let v=Version {
+        sources:["src1","movie2","camref_2_0","bl_picture_1_4","extra"]
+        used:["camref_2_0","camref_2_0","camref_2_0","movie2"]
+        info:saved_cut(input)?.time
+    }
+    assert unused_count(v)==edit.count
+    v.used=[]
+    assert unused_count(v)==0
+}
+
+test "Clean refs refuses unknown dependencies, malformed IDs, linked compositions and empty changes" {
+    let raw=saved_snapshot_fixture()
+    let extra=raw.replace(r#""media":{"#,r#""media":{"extra":"/Volumes/Alt.mp4","#)
+    for bad in [raw,link_fixture(),extra.replace("extra","src1"),extra.replace(r#""at":0"#,r#""at":0,"other":"extra""#)] {
+        let plan:Option<UnusedSources>=try unused_sources(bad)
+        assert plan.is_none()
+    }
+}

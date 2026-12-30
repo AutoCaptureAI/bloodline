@@ -1,0 +1,224 @@
+namespace setup
+
+// Ask the CPU tracer for a named emitter, without its scene-selection
+// probability. Copy the pinned function only in the private build. Beauty
+// and its hot loops are unaffected. pt_eval's clearcoat term is already
+// computed, so export it separately for the attribution breakdown.
+priv fn pick_kernels(mut light:str,mut bsdf:str) fails {Problem} {
+    let body=host_section(light,"static Source propose(","Source pt_propose(")?
+    let prefix=host_section(body,"static Source propose(","  const Material *m=&o->m;")?
+    require(prefix.contains("const Object *o=emitter("),"Unexpected Bloodshot light selector")?
+    host_change(mut body,prefix,r#"Source bl_named_source(const World *w,const Object *o,V p,float a,float b) {
+  const bool last=false,seed=false;
+  Source light={.length=FLT_MAX,.specular_scale=1};
+"#)?
+    host_change(mut body,"float pick=o->pmf*(1-w->env_p);","float pick=1;")?
+    let panel="light=panel(w,o,p,a,b,&at);"
+    host_change(mut body,panel,"$panel\n    light.pdf/=hi(1.e-30f,(1-w->env_p)*o->pmf);")?
+    let sky=host_section(light,"V pt_escaped(const World *w,V d,float pdf,const float *bg) {","  if (!bg && w->dome)")?
+    host_change(mut sky,"V pt_escaped(const World *w,V d,float pdf,const float *bg) {","V bl_pick_sky(const World *w,V d) {\n  const float *bg=NULL;")?
+    light.push("\n$body\n$sky  return sky;\n}\n")
+    let response=host_section(bsdf,"Response pt_eval(","V pt_scatter(")?
+    host_change(mut response,"Response pt_eval(const Lobes *l,V dir) {","Response bl_pick_eval(const Lobes *l,V dir,V *top) {\n  *top=rgb(0);")?
+    require(response.contains("r.spec+=dc*l->coat*pt_film("),"Unexpected Bloodshot coat model")?
+    host_change(mut response,"r.spec+=dc*l->coat","*top=dc*l->coat")?
+    host_change(mut response,"r.pdf+=l->pc*dc;","r.spec+=*top;\n    r.pdf+=l->pc*dc;")?
+    host_change(mut response,"r.spec*=att;","r.spec*=att;\n    *top*=att;")?
+    bsdf.push("\n$response")
+}
+
+// The only long-lived state is Bloodshot's thread-local mesh cache.
+// Blood owns all sample selection, weighting, IDs, light and colour sums.
+// Never export pointers or permit a second open to replace a live world.
+priv fn pick_bridge() -> str {
+    r#"
+#include "reservoir.h"
+#include "stellar.h"
+extern Source bl_named_source(const World*,const Object*,V,float,float);
+extern Response bl_pick_eval(const Lobes*,V,V*);
+extern V bl_pick_sky(const World*,V);
+typedef struct {
+  World world;
+  Surface surf;
+  Lobes lobes;
+  unsigned mask;
+  float pitch;
+  bool open;
+} BlPick;
+static _Thread_local BlPick probe;
+static inline void bp3(float *p,V x) {memcpy(p,&x,12);}
+static inline void bpi(float *p,uint32_t x) {memcpy(p,&x,4);}
+void bloodshot_pick_close(void) {
+  if (probe.open) pt_release(&probe.world);
+  probe=(BlPick){0};
+}
+const char *bl_pick_open(Input input,const Patch *pose,unsigned width,unsigned height,unsigned x,unsigned y,float *out) {
+  static _Thread_local Scene sensor;
+  if (probe.open) return "Nested Scene3D pick";
+  const char *err=pt_prepare(&sensor,input,pose,0);
+  if (err) return err;
+  pt_init_ggx();
+  pt_init_samples();
+  World *w=&probe.world;
+  err=pt_world(w,&sensor,sensor.packet);
+  if (err) {pt_release(w); return err;}
+  probe.open=true;
+  Lens lens=pt_lens(w->c,.5f);
+  Ray r={lens.eye,unit(axis_ray(lens,x+.5f,y+.5f,width,height))};
+  Hit h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);
+  bp3(out+23,-r.d); bp3(out+29,lens.eye);
+  out[47]=w->c[BS_CAM_EXPOSURE];
+  bpi(out+34,UINT32_MAX);
+  if (!found(h)) return NULL;
+  const Object *o=&w->objects[h.id];
+  probe.pitch=2*lens.slope*h.t/height;
+  Surface s=pt_surface(w,h,r,.5f,probe.pitch,(Axes){lens.right,lens.up,lens.fwd},true,true);
+  probe.surf=s;
+  probe.mask=reflection_mask(&o->m);
+  probe.lobes=pt_finish(&o->m,&s,-r.d);
+  Face f=face(w,h,.5f);
+  V2 uv=f.t.st+f.t.u*h.u+f.t.v*h.v;
+  Ray mirror={probe.lobes.fiber ? s.p : offset(s.p,s.geometric),unit(reflect(r.d,s.frame.z))};
+  Hit rh=pt_hit(w,mirror,.5f,probe.mask,0,FLT_MAX);
+  out[0]=1; bp3(out+1,s.p); bp3(out+4,s.frame.z); bp3(out+7,s.geometric);
+  out[10]=h.t; bpi(out+11,h.id); bpi(out+12,o->mesh); out[14]=uv.x; out[15]=uv.y;
+  bp3(out+16,s.base); out[19]=s.rough; out[20]=s.metal;
+  out[21]=probe.lobes.coat; out[22]=s.coat_rough; bp3(out+26,mirror.d);
+  unsigned count=w->light_count<64 ? w->light_count : 64;
+  bpi(out+32,w->light_count); bpi(out+33,count);
+  if (found(rh)) {
+    const Material *m=&w->objects[rh.id].m;
+    bpi(out+34,rh.id); bpi(out+35,m->finish.w>0 ? 7u : m->medium.w<=1 && peak(m->emit.xyz)>0 ? 5u : 1u);
+    out[36]=rh.t;
+  } else out[46]=1;
+  for (unsigned j=0;j<count;j++) bpi(out+48+16*j+1,w->lights[j]);
+  return NULL;
+}
+uint64_t bloodshot_pick_sample(unsigned op,unsigned j,const float *u,uint64_t nu,float *q,uint64_t nq) {
+  const World *w=&probe.world;
+  const Surface *s=&probe.surf;
+  const Lobes *l=&probe.lobes;
+  if (!probe.open || !l->m || !q || nq!=26 || !u || nu!=6 || op>2 || (op==0 && j>=w->light_count)) return 0;
+  for (unsigned k=0;k<6;k++) if (!(u[k]>=0 && u[k]<1)) return 0;
+  memset(q,0,26*sizeof(float));
+  if (l->m->finish.w>0) return 1;
+  V origin=l->fiber ? s->p : offset(s->p,s->geometric),wi;
+  Source src={.specular_scale=1};
+  if (op==0) {
+    const Object *o=&w->objects[w->lights[j]];
+    src=bl_named_source(w,o,origin,u[0],u[1]);
+    if (l->through && dot(l->frame.z,src.direction)<0) {
+      origin=offset(s->p,-s->geometric);
+      src=bl_named_source(w,o,origin,u[0],u[1]);
+    }
+    wi=src.direction;
+  } else if (op==1) {
+    if (!w->dome || w->env_p<=0) return 1;
+    src.length=FLT_MAX;
+    src.radiance=pt_env_sample(w,u[0],u[1],&wi,&src.pdf);
+    src.pdf/=w->env_p;
+    if (l->through && dot(l->frame.z,wi)<0) origin=offset(s->p,-s->geometric);
+  } else {
+    wi=unit(pt_scatter(l,u[0],u[1],u[2]));
+    if (l->through && dot(l->frame.z,wi)<0) origin=offset(s->p,-s->geometric);
+  }
+  if (!finite3(wi) || dot(wi,wi)<1.e-12f) return 1;
+  if (l->fiber) origin=pt_fiber_origin(s,wi);
+  V top;
+  Response f=bl_pick_eval(l,wi,&top);
+  bp3(q,f.diffuse); bp3(q+3,f.spec*src.specular_scale); bp3(q+6,top*src.specular_scale);
+  q[9]=f.pdf;
+  if (op!=2) {
+    if (!(src.pdf>0) || peak(src.radiance)<=0) return 1;
+    Candidate c={origin,wi,rgb(1),src.length,src.star,src.ignore};
+    V tau=pt_connect(w,c,1,.5f,j,s,l);
+    bp3(q+10,src.radiance); q[13]=src.pdf; bp3(q+14,tau); q[17]=src.delta;
+    q[18]=1;
+    return 1;
+  }
+  if (!(f.pdf>1.e-12f)) return 1;
+  Ray r={origin,wi};
+  float start=l->fiber ? pt_fiber_exit(w,s,l->m,r,.5f,FLT_MAX,probe.mask) : 0;
+  Hit h=pt_hit(w,r,.5f,probe.mask,start,FLT_MAX);
+  if (!found(h)) {
+    q[18]=2;
+    bp3(q+19,wi); bp3(q+22,bl_pick_sky(w,wi));
+    if (w->dome && w->env_p>0) {
+      float pdf;
+      bp3(q+10,pt_env(w,wi,&pdf)); q[13]=pdf/w->env_p;
+    }
+    return 1;
+  }
+  const Object *o=&w->objects[h.id];
+  const Material *m=&o->m;
+  if (m->finish.w>0) {
+    if (m->finish.w==8 || (m->finish.w==5 && m->lamp.w==2)) return 1;
+    bp3(q+10,pt_emitted(w,o,origin+h.t*wi,-wi));
+    q[13]=m->finish.w==4 ? 1/hi(1.e-20f,TAU*cap_height(m,m->origin.xyz-origin))
+        : pt_light_pdf(w,o,r,h.t)/hi(1.e-30f,(1-w->env_p)*o->pmf);
+    bpi(q+25,h.id); q[18]=1;
+    return 1;
+  }
+  q[18]=3;
+  if (m->medium.w<=1 && peak(m->emit.xyz)>0 && !m->pbr.y) {bp3(q+10,m->emit.xyz); return 1;}
+  Surface hs=pt_surface(w,h,r,.5f,probe.pitch+h.t*hi(.01f,s->rough),basis(wi),false,true);
+  Lobes hm=pt_finish(m,&hs,-wi);
+  Candidate c=pt_proposal(w,&hs,&hm,load3(u+3),true);
+  bp3(q+10,hs.emission+pt_connect(w,c,1,.5f,j,&hs,&hm));
+  return 1;
+}
+"#
+}
+
+priv fn pick_hooks(mut api:str,mut canvas:str,mut cli:str) fails {Problem} {
+    let raw=host_section(api,"    /// Single-pixel MetalRT hit","    /// Arm or finish a cancellable worker exposure")?
+    require(raw.contains("fn pathtrace_pick(") && raw.contains("bloodshot_pathtrace_pick"),"Unexpected pick ABI")?
+    let blood=r#"    fn bl_pick_open(vertices:[f32],indices:[u32],spans:[u32],maps:[u32],params:[f32],
+        mesh:u32,tail:[f32],w:u32,h:u32,x:u32,y:u32,mut out:[f32])->u64 = "bloodshot_pick_open"
+    fn bl_pick_sample(op:u32,index:u32,u:[f32],mut q:[f32])->u64 = "bloodshot_pick_sample"
+    fn bl_pick_close() = "bloodshot_pick_close"
+"#
+    host_change(mut api,raw,blood)?
+    let gate=host_section(cli,"    if std.os.target_os() != 1u8 {","    let buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS,")?
+    require(gate.contains("--pick requires the macOS MetalRT host"),"Unexpected pick host check")?
+    host_change(mut cli,gate,"")?
+    let hook="uint64_t bloodshot_canvas_arm_base("
+    let open=r#"extern const char *bl_pick_open(Input,const Patch*,unsigned,unsigned,unsigned,unsigned,float*);
+uint64_t bloodshot_pick_open(const float *v,uint64_t nv,const uint32_t *i,uint64_t ni,const uint32_t *s,uint64_t ns,
+    const uint32_t *maps,uint64_t nm,const float *p,uint64_t np,uint32_t id,const float *tail,uint64_t n,
+    uint32_t w,uint32_t h,uint32_t x,uint32_t y,float *out,uint64_t len) {
+  frame.error[0]=0;
+  if (!out || len<1072 || !w || !h || w>INT32_MAX || h>INT32_MAX || x>=w || y>=h || (n && !tail))
+    return fail("Invalid Scene3D pick size, position, pose or output buffer");
+  memset(out,0,1072*sizeof(float));
+  Patch patch={tail,n,id};
+  const char *err=bl_pick_open((Input){v,i,s,maps,p,nv,ni,ns,nm,np},n ? &patch : NULL,w,h,x,y,out);
+  return err ? fail(err) : 1;
+}
+"#
+    host_change(mut canvas,hook,"$open$hook")?
+}
+
+priv fn windows_pick(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let root="$stage/src"
+    let dir="$root/linux/trace"
+    let helper="$root/host/ffi/bloodline_pick.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(root)?,std.sys.Fs.resolve(".engine/src")?) &&
+        !std.sys.Fs.exists(helper)?,"Use a fresh private Windows stage for light attribution")?
+    let api=read("$root/host/ffi/service.blood")?
+    let cli=read("$root/host/ffi/pick.blood")?
+    let canvas=read("$root/win/canvas.c")?.replace("\r\n","\n")
+    let light=read("$dir/light.c")?.replace("\r\n","\n")
+    let bsdf=read("$dir/bsdf.c")?.replace("\r\n","\n")
+    let surface=read("$dir/surface.c")?.replace("\r\n","\n")
+    pick_kernels(mut light,mut bsdf)?
+    pick_hooks(mut api,mut canvas,mut cli)?
+    surface.push(pick_bridge())
+    std.sys.write_text("$root/host/ffi/service.blood",api)?
+    std.sys.write_text("$root/host/ffi/pick.blood",cli)?
+    std.sys.write_text("$root/win/canvas.c",canvas)?
+    std.sys.write_text("$dir/light.c",light)?
+    std.sys.write_text("$dir/bsdf.c",bsdf)?
+    std.sys.write_text("$dir/surface.c",surface)?
+    std.sys.write_text(helper,read("compatibility/windows/bloodline_pick.blood")?)?
+}

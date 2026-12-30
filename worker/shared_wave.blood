@@ -1,0 +1,33 @@
+namespace worker
+
+// Local-only display summary. Exact magnitudes across both PCM16 channels,
+// one per 2,000 stereo pairs. The editor retains the ordinary WAV lease.
+priv fn wave_bins(data:[u8],n:u64) -> Option<Vec<u64>> {
+    if n==0 || n>1800 || !valid_pcm(data,data.len(),n) {return .None}
+    let values:Vec<u64>=Vec.with_capacity(n)
+    for f in 0..n {
+        let peak=0i32
+        let first=44+f*8000
+        for i in 0..4000u64 {
+            let value=std.bytes.load_i16_le(data,first+i*2).to_i32()
+            peak=std.num.max(peak,if value<0 {-value} else {value})
+        }
+        values.push(peak.to_u64())
+    }
+    .Some(move values)
+}
+
+priv fn wave_report(id:u64,n:u64) -> Option<str> needs {std.sys.Fs} {
+    if id==0 || n==0 || n>1800 {return .None}
+    let file="${base(id)}.wav"
+    let stamp=fingerprint(file,2)?
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(file,n*8000+44) else {return .None}
+    let peaks=wave_bins(data.view_of(),n)?
+    if !unchanged(stamp,fingerprint(file,2)?) {return .None}
+    let body=std.json.encode(peaks)
+    let hash=std.enc.hex_32(std.crypto.sha256("$id/$n/$body"))
+    let target="${base(id)}.jsonreport"
+    if std.sys.Fs.exists(target) ?? true {return .None}
+    if (try std.sys.Fs.write_atomic(target,body)) is .Err {return .None}
+    .Some(move hash)
+}

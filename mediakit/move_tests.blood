@@ -1,0 +1,51 @@
+namespace mediakit
+
+priv fn move_fixture() -> Version fails {std.sys.IoError} {
+    let info=MediaCut {revision:4,frames:100,clips:[
+        MediaClip {id:"lead",frames:20,offset:11},
+        MediaClip {id:"mid",at:20,frames:50,offset:103},
+        MediaClip {id:"tail",at:70,frames:30,offset:55},
+        MediaClip {id:"top",layer:1,at:25,frames:18,position:3},
+        MediaClip {id:"bed",layer:2,at:4,frames:12,audio:true,video:false,gain:35},
+        MediaClip {id:"other",layer:2,at:31,frames:50,audio:true,video:false}
+    ]}
+    pack_timeline(mut info)?
+    Version {rev:4,info:move info}
+}
+
+test "reordering unequal picture clips keeps the whole sequence covered and layers anchored" {
+    let v=move_fixture()?
+    for drag in v.info.clips {
+        if drag.layer!=0 {continue}
+        let legal=0u64
+        for target in 0..101u64 {
+            let job=Job {op:"move",revision:4,clip_id:drag.id.clone(),value:target,frame:drag.at+2}
+            let .Ok(edit)=try edit_op(v,job) else {continue}
+            legal+=1
+            assert edit.1==target+2 && !edit.0.contains("bed") && !edit.0.contains("offset")
+            let next=MediaCut {frames:v.info.frames,clips:v.info.clips.clone()}
+            for clip in mut next.clips {clip.at=moved_start(clip,drag,target)}
+            pack_timeline(mut next)?
+            verify_move(v.info,next,job)?
+            assert next.clips[3].at==25 && next.clips[4].at==4 && next.clips[5].at==31
+            next.clips[0].offset+=1
+            assert (try verify_move(v.info,next,job)).is_err()
+        }
+        assert legal==2
+    }
+}
+
+test "layer moves reject overlap, stale clip IDs and invalid bounds while allowing exact edge contact" {
+    let v=move_fixture()?
+    let job=Job {op:"move",revision:4,clip_id:"bed",frame:9,layer:2,value:19}
+    let edit=edit_op(v,job)?
+    assert edit.1==24 && edit.0=="[{\"op\":\"set\",\"id\":\"bed\",\"fields\":{\"at\":19}}]"
+    for value in [4u64,20,32,80,89,100] {
+        assert (try edit_op(v,Job {value,..job.clone()})).is_err()
+    }
+    assert edit_op(v,Job {value:81,..job.clone()})?.1==86
+    assert (try edit_op(v,Job {revision:2,..job.clone()})).is_err()
+    assert (try edit_op(v,Job {clip_id:"other",..job.clone()})).is_err()
+    let top=edit_op(v,Job {clip_id:"top",layer:1,frame:28,value:82,..job})?
+    assert top.1==85 && top.0.contains("\"at\":82")
+}

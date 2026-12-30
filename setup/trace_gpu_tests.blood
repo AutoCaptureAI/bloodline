@@ -1,0 +1,39 @@
+namespace setup
+
+test "GPU check requires matching path readback receipts and a hardware adapter" {
+    let adapter = "compute: Vulkan Example (1.2.3), type=1"
+    let receipt = "trace: wgpu 1280x720, 16 spp, 4 strips x 1 batches"
+    let cpu = "trace: CPU (requested)"
+    assert gpu_evidence("$adapter\n$receipt\n$receipt",false,2)
+    assert gpu_evidence(cpu,true,1)
+    assert !gpu_evidence(adapter,false,1)
+    assert !gpu_evidence(receipt,false,1)
+    assert !gpu_evidence("$adapter CPU\n$receipt",false,1)
+    assert !gpu_evidence("$adapter\n$receipt\n$cpu",false,2)
+    assert !gpu_evidence("$adapter\n$receipt",false,2)
+    assert !gpu_evidence("$adapter\n$receipt",true,1)
+    assert !gpu_evidence("$adapter\n${receipt.replace("16 spp","8 spp")}",false,1)
+}
+
+test "Windows trace archive keeps CPU integration and pins all four upstream wgpu units" {
+    provide { std.sys.MemFs } {
+        dir("linux/trace/fire")?
+        dir("linux/trace/gpu")?
+        std.sys.write_text("linux/trace/integrate.c","")?
+        std.sys.write_text("linux/trace/gpu/extra.c","")?
+        for unit in ["dispatch","packet","pages"] {
+            std.sys.write_text("linux/trace/gpu/$unit.c","")?
+        }
+        let partial: Option<Vec<str>> = try trace_bundle("linux")
+        assert partial.is_none()
+        std.sys.write_text("linux/trace/gpu/plume.c","")?
+        let paths = trace_bundle("linux")?
+        assert paths.len() == 8
+        assert paths.contains("linux/trace/integrate.c")
+        for unit in ["dispatch","packet","pages","plume"] {
+            assert paths.contains("linux/trace/gpu/$unit.c")
+        }
+        assert !paths.contains("linux/trace/gpu/extra.c")
+        assert !paths.contains("linux/compute.c")
+    }
+}

@@ -1,0 +1,75 @@
+namespace studio
+
+test "director preference restores exact IDs without sending, signing in or recording prompts" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),prompt:"private shot"}
+        restore_provider(mut s)
+        assert !s.remote && s.provider=="offline" && !std.sys.Fs.exists(MODEL_PREF_PATH)?
+        model_action(mut s,"mode",0)
+        s.input="LocalBox/Family/Studio-V2:8b"
+        model_action(mut s,"model-use",0)
+        assert s.model_pref.saved && s.remote && !s.model_open
+        assert s.prompt=="private shot" && s.ai.id==0 && s.discovery.id==0
+        let saved=std.sys.Fs.read_text(MODEL_PREF_PATH)?
+        assert saved=="v1\nLocalBox/Family/Studio-V2:8b\nLocalBox/Family/Studio-V2:8b"
+        let again=Studio {project:initial()}
+        restore_provider(mut again)
+        assert again.provider==s.provider && again.remote
+        assert again.ai.id==0 && again.discovery.id==0 && again.chat.is_empty()
+        model_action(mut again,"mode",0)
+        model_action(mut again,"model-select",0)
+        assert !again.remote && again.model_pref.recent==s.provider
+        restore_provider(mut again)
+        assert !again.remote && again.model_pref.recent==s.provider
+        model_action(mut again,"mode",0)
+        model_action(mut again,"model-recent",0)
+        assert again.remote && again.provider==s.provider
+        model_action(mut again,"mode",0)
+        model_action(mut again,"model-reset",0)
+        restore_provider(mut again)
+        assert !again.remote && again.provider=="offline" && again.model_pref.recent.is_empty()
+    }
+}
+
+test "director preference corruption and unsafe routes fail closed" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:initial()}
+        for invalid in ["","v0\nchatgpt\n-","v1\nchatgpt\n-\nsecret","v1\n--model\n-",
+            "v1\nbad/../id\nbad/../id","v1\na/b\nc/d","v1\nopencode\nhttps://host/key"] {
+            std.sys.write_text(MODEL_PREF_PATH,invalid)?
+            restore_provider(mut s)
+            assert !s.remote && s.provider=="offline" && !s.model_pref.warning.is_empty()
+        }
+        model_action(mut s,"mode",0)
+        model_action(mut s,"model-select",1)
+        let original=std.sys.Fs.read_text(MODEL_PREF_PATH)?
+        assert original=="v1\nchatgpt\n-"
+        s.ai=TaskInfo {id:3}
+        model_action(mut s,"mode",0)
+        model_action(mut s,"model-select",2)
+        assert s.provider=="chatgpt" && s.model_open && s.model_note.starts_with("Wait")
+        model_action(mut s,"model-back",0)
+        assert std.sys.Fs.read_text(MODEL_PREF_PATH)?==original
+        let capture=Studio {project:initial(),headless:true}
+        restore_provider(mut capture)
+        model_action(mut capture,"mode",0)
+        model_action(mut capture,"model-select",0)
+        assert std.sys.Fs.read_text(MODEL_PREF_PATH)?==original
+    }
+}
+
+test "model catalog keeps the prior list on failed refresh and removes duplicate IDs" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial(),discovery:TaskInfo {id:14}}
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text(".runtime/14.models","x/Gemma\ninvalid\nx/Gemma\nllm/second:7b")?
+        poll_models(mut s)
+        assert s.models==["x/Gemma","llm/second:7b"] && s.discovery.id==0
+        s.discovery=TaskInfo {id:15}
+        std.sys.write_text(".runtime/15.models","")?
+        poll_models(mut s)
+        assert s.models.len()==2 && s.model_note.contains("previous list")
+        assert s.provider=="offline" && s.ai.id==0
+    }
+}

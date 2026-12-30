@@ -1,0 +1,28 @@
+namespace studio
+
+test "Light probe matches the selected source pixel and reports indirect illumination" {
+    let packet=r#"{"pixel":{"x":640,"y":360},"frame_size":{"w":1280,"h":720},"hit":true,"distance":5.0,"instance_id":0,"mesh_id":4,"normal":[1.0,0.0,0.0],"uv":[0.5,0.2],"lights":[{"index":0,"kind":"studio_light","dominant":"diffuse","draw_index":3,"occluded":false,"partially_occluded":false,"in_reflection":false,"visibility":1.0,"share_pct":86.57705,"rgb":[1,0,0]}],"env":{"share_pct":5.829},"indirect":{"share_pct":7.594}}"#
+    let p=NativeMeter {frame:29,x:640,y:360}
+    assert meter_response(mut p,packet)
+    assert p.summary.contains("86.58%") && p.detail.contains("f29") && p.detail.contains("Indirect")
+    assert p.detail.contains("Instance 0") && p.detail.contains("mesh 4")
+    assert !meter_response(mut p,packet.replace("640","642"))
+    assert !meter_response(mut p,packet.replace("1280","360"))
+    assert !meter_response(mut p,"{}")
+    let miss=r#"{"pixel":{"x":640,"y":360},"frame_size":{"w":1280,"h":720},"hit":false,"lights":[]}"#
+    assert meter_response(mut p,miss)
+    assert p.summary=="No surface hit" && !p.detail.contains("Instance 0")
+}
+
+test "Light probe uses native coordinates and clears selection with stale film settings" {
+    let n=NativeView {built:true,still:"still.png",tab:"still",meter:NativeMeter {frame:40,settings:"[]",marked:true}}
+    n.poster=Display {path:"still.png",id:ui.ImageId {raw:1},w:1280,h:720}
+    let bounds=rr(40.0,0.0,640.0,480.0)
+    assert n.poster.coords(bounds,360.0,240.0)==.Some((640u64,360u64))
+    assert n.poster.coords(bounds,100.0,20.0).is_none()
+    assert meter_available(n)
+    n.meter.settings="invalid"
+    assert !meter_available(n)
+    native_change(mut n)
+    assert !meter_available(n) && !n.meter.marked && n.meter.settings.is_empty()
+}

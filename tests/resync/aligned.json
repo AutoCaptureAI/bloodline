@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "size": [
+    256,
+    144
+  ],
+  "rate": "24/1",
+  "media": {
+    "src1": "Clock media/Reference.mov",
+    "bl_picture_2_1": "Clock media/Reference.mov"
+  },
+  "clips": [
+    {
+      "id": "A",
+      "src": "bl_picture_2_1",
+      "track": 0,
+      "at": 0,
+      "in": 2,
+      "duration": 15,
+      "audio": false
+    },
+    {
+      "id": "B",
+      "src": "bl_picture_2_1",
+      "track": 0,
+      "at": 15,
+      "in": 23,
+      "duration": 13,
+      "gain_db": -3.875,
+      "rect": [
+        0,
+        0,
+        256,
+        144
+      ],
+      "audio": false
+    },
+    {
+      "id": "C",
+      "src": "bl_picture_2_1",
+      "track": 0,
+      "at": 28,
+      "in": 43,
+      "duration": 15,
+      "audio": false
+    },
+    {
+      "id": "bl_sound_2_0",
+      "src": "src1",
+      "track": 1,
+      "at": 0,
+      "in": 2,
+      "duration": 15,
+      "video": false,
+      "audio": true
+    },
+    {
+      "id": "bl_sound_2_1",
+      "src": "src1",
+      "track": 1,
+      "at": 16,
+      "in": 24,
+      "duration": 11,
+      "gain_db": -3.875,
+      "rect": [
+        0,
+        0,
+        256,
+        144
+      ],
+      "video": false,
+      "audio": true
+    },
+    {
+      "id": "bl_sound_2_2",
+      "src": "src1",
+      "track": 1,
+      "at": 28,
+      "in": 43,
+      "duration": 15,
+      "video": false,
+      "audio": true
+    }
+  ]
+}

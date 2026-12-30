@@ -1,0 +1,236 @@
+namespace studio
+
+test "auto connect admits one current approval and no new work at the deadline" {
+    assert !helios_window(0,10,true)
+    assert !helios_window(1000,999,true)
+    assert helios_window(1000,1000,true)
+    assert helios_window(1000,1149,true)
+    assert !helios_window(1000,1150,true)
+    assert helios_window(1000,1599,false)
+    assert !helios_window(1000,1600,false)
+    assert !helios_build() && HELIOS_START==0 && HELIOS_IMAGE.is_empty()
+}
+
+test "session starts once, ignores other modes and yields on disable, pause or invalidation" {
+    for action in ["shared-pause","shared-enable","shared-disconnect","shared-cancel",
+        "shared-revoke","shared-purge","shared-mode","shared-test","shared-preset"] {
+        let commands=std.sync.Channel.new<u64>(1)
+        let events=std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release<u64>(move commands)
+        defer std.sync.Channel.release<str>(move events)
+        let s=Studio {project:initial()}
+        assert !helios_eligible(s.shared)
+        shared_control(mut s,"shared-enable",0)
+        assert helios_eligible(s.shared) && !s.shared.helios.requested
+        for mode in ["Mac Only","Windows Only"] {
+            s.shared.mode=mode.clone()
+            assert !helios_eligible(s.shared)
+        }
+        s.shared.mode="Both"
+        s.shared.helios.requested=true
+        helios_tick(mut s,commands,events)
+        assert commands.len()==1 && s.shared.helios.issued
+        let .Ok(id)=commands.try_recv() else {assert false;return}
+        assert id==s.shared.session && events.try_send("Waiting for Helios").is_ok()
+        helios_tick(mut s,commands,events)
+        assert commands.len()==0 && s.shared.helios.message=="Waiting for Helios"
+        shared_control(mut s,action,0)
+        helios_tick(mut s,commands,events)
+        assert commands.is_closed() && !s.shared.helios.ended && !s.shared.helios.requested
+        assert events.try_send("Closed · held for review").is_ok()
+        helios_tick(mut s,commands,events)
+        assert s.shared.helios.message=="Disconnecting"
+        events.close()
+        helios_tick(mut s,commands,events)
+        assert s.shared.helios.ended && s.shared.helios.message=="Disconnected"
+    }
+}
+
+test "reselecting the current mode and preset preserves a working connection and RAM" {
+    let s=Studio {project:initial()}
+    shared_control(mut s,"shared-enable",0)
+    let id=s.shared.session
+    s.shared.helios=HeliosLink {issued:true,requested:true,owner:id}
+    s.shared.pilot.cache_bytes=3992
+    shared_control(mut s,"shared-mode",3)
+    shared_control(mut s,"shared-preset",1)
+    assert s.shared.session==id && s.shared.helios.requested && s.shared.pilot.cache_bytes==3992
+    s.shared.failed=true
+    shared_control(mut s,"shared-mode",3)
+    assert s.shared.session!=id && s.shared.pilot.cache_bytes==0
+}
+
+test "closed worker never publishes a new grant and late status cannot relaunch it" {
+    let commands=std.sync.Channel.new<u64>(1)
+    let events=std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.release<u64>(move commands)
+    defer std.sync.Channel.release<str>(move events)
+    let s=Studio {project:initial()}
+    shared_control(mut s,"shared-enable",0)
+    s.shared.helios.requested=true
+    events.close()
+    helios_tick(mut s,commands,events)
+    assert s.shared.helios.ended && commands.len()==0
+    commands.close()
+}
+
+test "a closed or expired grant keeps app open local, including a late Enable" {
+    for t in [0u64,999,1150,2800] {
+        let s=Studio {project:initial()}
+        helios_open(mut s,true,1000,t)
+        assert !s.shared.enabled && !s.shared.helios.requested
+        shared_control(mut s,"shared-enable",0)
+        assert s.shared.enabled && !s.shared.helios.requested
+    }
+    let s=Studio {project:initial()}
+    helios_open(mut s,false,1000,1000)
+    assert !s.shared.enabled
+    assert helios_budget(0,1000000)==0 && helios_budget(1000,999999)==0
+    assert helios_budget(1000,1000000)==600000 && helios_budget(1000,1149999)==450001
+    assert helios_budget(1000,1150000)==0
+}
+
+test "one timed app opening admits exactly one approved review request after authentication" {
+    let commands=std.sync.Channel.new<u64>(1)
+    let events=std.sync.Channel.new<str>(16)
+    defer std.sync.Channel.release<u64>(move commands)
+    defer std.sync.Channel.release<str>(move events)
+    let s=Studio {project:initial()}
+    helios_open(mut s,true,1000,1020)
+    assert s.shared.enabled && helios_eligible(s.shared) && s.shared.helios.requested
+    helios_tick(mut s,commands,events)
+    let .Ok(owner)=commands.try_recv() else {assert false;return}
+    assert owner!=0 && owner==s.shared.session
+    assert events.try_send("Authenticating Helios").is_ok()
+    helios_tick(mut s,commands,events)
+    shared_control(mut s,"shared-c10",0)
+    assert !s.shared.helios.pending && !helios_requestable(s.shared)
+    assert events.try_send(HELIOS_READY.clone()).is_ok()
+    helios_tick(mut s,commands,events)
+    assert helios_requestable(s.shared)
+    shared_control(mut s,"shared-c10",1)
+    assert !s.shared.helios.pending
+    shared_control(mut s,"shared-c10",0)
+    shared_control(mut s,"shared-c10",0)
+    assert s.shared.helios.pending && !helios_requestable(s.shared) && !s.shared.helios.submitted
+    helios_tick(mut s,commands,events)
+    let .Ok(control)=commands.try_recv() else {assert false;return}
+    assert control==0 && s.shared.helios.submitted
+    shared_control(mut s,"shared-c10",0)
+    helios_tick(mut s,commands,events)
+    assert commands.len()==0 && !helios_requestable(s.shared)
+    assert events.try_send(HELIOS_HELD.clone()).is_ok()
+    events.close()
+    helios_tick(mut s,commands,events)
+    assert commands.is_closed() && s.shared.helios.ended && s.shared.helios.message==HELIOS_HELD
+    assert s.shared.enabled && s.shared.peer.is_none() && !s.media.busy && s.shared.mode=="Auto"
+    shared_control(mut s,"shared-enable",0)
+    helios_open(mut s,true,1000,1025)
+    assert !s.shared.enabled && !s.shared.helios.requested
+}
+
+test "disabling or invalidating the editor before request delivery wins over a queued review" {
+    for action in ["shared-enable","shared-cancel","shared-revoke","shared-pause",
+        "shared-disconnect","shared-stop-link","shared-mode","shared-preset","shared-test","shared-purge"] {
+        let commands=std.sync.Channel.new<u64>(1)
+        let events=std.sync.Channel.new<str>(16)
+        defer std.sync.Channel.release<u64>(move commands)
+        defer std.sync.Channel.release<str>(move events)
+        let s=Studio {project:initial()}
+        helios_open(mut s,true,1000,1000)
+        helios_tick(mut s,commands,events)
+        assert commands.try_recv().is_ok() && events.try_send(HELIOS_READY.clone()).is_ok()
+        helios_tick(mut s,commands,events)
+        shared_control(mut s,"shared-c10",0)
+        assert s.shared.helios.pending
+        shared_control(mut s,action,0)
+        helios_tick(mut s,commands,events)
+        assert commands.is_closed() && commands.len()==0 && !s.shared.helios.submitted && !s.shared.helios.pending
+        assert events.try_send(HELIOS_HELD.clone()).is_ok()
+        events.close()
+        helios_tick(mut s,commands,events)
+        assert s.shared.helios.message=="Disconnected"
+    }
+}
+
+test "only a complete authenticated three-render C10 receipt can reach held for review" {
+    let tls="mac_transport stage=tls_authenticated utc_ns=1 since_arm_ns=1\n"
+    let fresh="C10 waiting 1\nC10 rendering 1\nC10 waiting 2\nC10 rendering 2\nC10 waiting 3\nC10 rendering 3\n"
+    let hits="C10 waiting 4\nC10 cache request 4\nC10 hit sealed 4\nC10 waiting 5\nC10 cache request 5\nC10 hit sealed 5\n"
+    let renders="$fresh$hits"
+    let closed="mac_transport stage=shutdown_complete utc_ns=2 since_arm_ns=2\n"
+    let held="C10 held for review wait_and_tls_ns=1 exchange_ns=2 close_ns=3\n"
+    let digest="candidate_sha256=$HELIOS_DEMO\n"
+    let good="$tls$renders$closed$held$digest"
+    assert !helios_complete("$tls$fresh$closed$held$digest",true)
+    assert !helios_complete(good.replace("C10 hit sealed 5","C10 hit sealed 4"),true)
+    assert !helios_complete(good.replace("C10 cache request 4","C10 cache request 5"),true)
+    assert !helios_complete(good.replace("C10 cache request 4\n",""),true)
+    assert !helios_complete(good.replace("C10 hit sealed 4\n",""),true)
+    assert !helios_complete("${good}refused Error.Unavailable\n",true)
+    assert helios_complete(good,true) && !helios_complete(good,false)
+    assert !helios_complete("$renders$closed$held$digest",true)
+    assert !helios_complete("$tls$tls$renders$closed$held$digest",true)
+    assert !helios_complete("$tls$renders$held$closed$digest",true)
+    assert !helios_complete("$tls$renders$closed$held",true)
+    assert !helios_complete("$tls$renders$closed${held}candidate_sha256=bogus\n",true)
+    assert !helios_complete("$tls$renders${closed}C6 held for review text\n$digest",true)
+    assert !helios_complete("${tls}C10 rendering 1\nC10 rendering 2\n$closed$held$digest",true)
+    assert !helios_complete("$tls${renders}C10 rendering 4\n$closed$held$digest",true)
+    assert !helios_complete("$good$digest",true)
+    assert !helios_complete("$tls$renders$closed${held}candidate_sha256=$HELIOS_DEMO",true)
+    let .Some(p)=helios_log("${tls}C10 waiting 1\n") else {assert false;return}
+    assert helios_progress(p,false)==HELIOS_READY && helios_progress(p,true)!=HELIOS_READY
+    assert helios_log("mac_transport stage=tls_authenticated ").is_none()
+}
+
+test "an existing log or review directory cannot be reused across application launches" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/attempt")?
+        assert helios_missing("/attempt/mac.log") && helios_missing("/attempt/review")
+        assert helios_reserve("/attempt/mac.log").is_some() && !helios_missing("/attempt/mac.log")
+        assert helios_reserve("/attempt/mac.log").is_none()
+        assert helios_marker("/attempt") && project_directory("/attempt/review")
+        assert !helios_marker("/attempt") && !helios_missing("/attempt/review")
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.Fs.write("/other/review",b"stale")?
+        assert !helios_marker("/other")
+    }
+}
+
+test "staging precedes requests, and each fresh or RAM job needs its own new permission" {
+    let start="mac_transport stage=tls_authenticated utc_ns=5\n"
+    let .Some(upload)=helios_log(start) else {assert false;return}
+    assert helios_progress(upload,false)=="Helios · staging source"
+    for row in ["C10 waiting 0","C10 waiting 2","C10 rendering 1","C10 waiting 1\nC10 waiting 2",
+            "C10 waiting 1\nC10 waiting 1","C10 waiting 1\nC10 rendering 1\nC10 rendering 2"] {
+        assert helios_log("$start$row\n").is_none()
+    }
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("/case")?
+        assert !helios_marker("/case",2) && !helios_marker("/case",0)
+        for k in 1..6u64 {
+            assert helios_marker("/case",k)
+            assert !helios_marker("/case",k)
+        }
+        assert !helios_marker("/case",6)
+    }
+}
+
+test "resident control waits for consented idle, refuses duplication, expiration and loss" {
+    let s=Studio {project:initial()}
+    shared_control(mut s,"shared-enable",0)
+    s.shared.helios=HeliosLink {requested:true,issued:true,submitted:true,owner:s.shared.session,
+        offered_at:200,queued:1,offered:2}
+    assert !helios_due(s.shared,2799) && helios_due(s.shared,2800)
+    assert !helios_due(s.shared,75200) && !helios_due(s.shared,199)
+    s.shared.helios.offered=5
+    assert !helios_due(s.shared,17000)
+    s.shared.helios.queued=4
+    assert !helios_due(s.shared,12199) && helios_due(s.shared,12200)
+    for op in ["shared-revoke","shared-disconnect","shared-pause","shared-cancel","shared-purge"] {
+        let copy=s.clone()
+        shared_control(mut copy,op,0)
+        assert !helios_due(copy.shared,12200)
+    }
+}

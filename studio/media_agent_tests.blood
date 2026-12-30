@@ -1,0 +1,73 @@
+namespace studio.agent
+
+priv const MEDIA_EXAMPLE:str=r#"{"frames":144,"frame":36,"layer":0,"width":800,"height":450,"rate":24,"scale":1,"layer_count":2,"clip_count":2,"undo":true,"redo":false,"links_stale":false,"clips":[{"layer":0,"at":0,"frames":144,"offset":0,"video":true,"audio":true,"gain":100,"position":0,"linked":false},{"layer":1,"at":18,"frames":72,"offset":15,"video":true,"audio":false,"gain":0,"position":0,"linked":false}]}"#
+
+test "Media agent rebuilds a path-free context and enforces request limits" {
+    let (cut,text,readonly)=media_input("$MEDIA_EXAMPLE\nSplit here.")?
+    assert cut.frame==36 && cut.clips.len()==2 && !readonly && text.contains("No image is attached")
+    let (_,image,review)=media_input("$MEDIA_EXAMPLE\nWhat would you improve?",true)?
+    assert review && image.contains("READ ONLY") && image.contains("One image is attached")
+    let bad=MEDIA_EXAMPLE.replace("linked\":false","linked\":false,\"path\":\"SECRET\"")
+    assert (try media_input("$bad\nSplit here.")).is_err()
+    for prompt in ["","   ","Use C:\\Media\\private.mov","Use file:///C:/secret","Read /home/a.mp4"] {
+        assert (try media_input("$MEDIA_EXAMPLE\n$prompt")).is_err()
+    }
+    let large=""
+    for _ in 0..4097 {large.push("a")}
+    assert (try media_input("$MEDIA_EXAMPLE\n$large")).is_err()
+    cut.clips[0].offset=1_000_000_001
+    assert !valid_context(cut)
+    cut.clips[0].offset=0
+    cut.clips[1].frames=140
+    assert !valid_context(cut)
+}
+
+test "Media agent accepts one bounded proposal and leaves read-only questions immutable" {
+    let (cut,_,_)=media_input("$MEDIA_EXAMPLE\nSplit at playhead.")?
+    let split=r#"{"op":"split","frame":36,"layer":0,"value":0,"message":"Split at frame 36."}"#
+    let result=media_reply_json(cut,split,false)?
+    assert studio.cut_parse(result).is_some()
+    assert (try media_reply_json(cut,split,true)).is_err()
+    let advice=split.replace("split","summary")
+    assert media_reply_json(cut,advice,true)?==advice
+    for bad in ["[$split]","$split$split","$split\ntext","free text",split.replace("split","export"),
+        split.replace("split","open"),split.replace("36,","144,"),split.replace("36,","0,"),
+        split.replace("\"op\":","\"path\":\"secret\",\"op\":"),split.replace("\"op\":","\"op\":\"remove\",\"op\":"),
+        split.replace("Split at frame 36.","Use C:\\\\Private"),split.replace("Split at frame 36.","One\\nTwo")] {
+        assert (try media_reply_json(cut,bad,false)).is_err()
+    }
+    assert media_edit_ok(cut,studio.CutProposal {op:"gain",frame:36,value:200})
+    assert !media_edit_ok(cut,studio.CutProposal {op:"gain",frame:36,value:201})
+    assert media_edit_ok(cut,studio.CutProposal {op:"nudge",layer:1,frame:36,value: -18})
+    assert !media_edit_ok(cut,studio.CutProposal {op:"nudge",layer:1,frame:36,value: -19})
+    assert media_edit_ok(cut,studio.CutProposal {op:"position",layer:1,frame:36,value:4})
+    assert !media_edit_ok(cut,studio.CutProposal {op:"remove",frame:36})
+    cut.links_stale=true
+    assert !media_edit_ok(cut,studio.CutProposal {op:"split",frame:36})
+    assert media_edit_ok(cut,studio.CutProposal {op:"undo",frame:36})
+    assert !media_edit_ok(cut,studio.CutProposal {op:"redo",frame:36})
+}
+
+test "Media agent uses explicit provider and one-turn frame permissions" {
+    provide {std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test} {
+        let cmd=child_command("fixture/storyboard",false,false,true)
+        assert cmd.program=="opencode" && cmd.args.contains("--archived") && cmd.args.contains("fixture/storyboard")
+        assert !cmd.args.contains("--file") && cmd.args.contains("Bloodline Media")
+        assert MEDIA_POLICY.contains("\"effect\":\"deny\"") && MEDIA_POLICY.contains("\"steps\":2")
+        std.sys.Fs.make_dir_all(".runtime")?
+        assert dispatch_media("../1","opencode")?==2
+        std.sys.write_text(".runtime/11.media-ai","$MEDIA_EXAMPLE\nSplit.")?
+        std.sys.write_text(".runtime/11.frame.png","Do not attach this.")?
+        assert dispatch_media("11","chatgpt")?==1
+        assert std.sys.Fs.read_text(".runtime/11.media-reply")?.starts_with("ERROR ChatGPT needs")
+        assert !std.sys.Fs.exists(".runtime/11.media-ai")? && std.sys.Fs.exists(".runtime/11.frame.png")?
+        std.sys.write_text(".runtime/12.media-ai","$MEDIA_EXAMPLE\nReview.")?
+        std.sys.write_text(".runtime/12.frame.png","Not an image")?
+        assert dispatch_media("12","--bad",true)?==1
+        assert std.sys.Fs.read_text(".runtime/12.media-reply")?.starts_with("ERROR Expected a PNG")
+        assert !std.sys.Fs.exists(".runtime/12.frame.png")?
+        std.sys.write_text(".runtime/13.media-ai","$MEDIA_EXAMPLE\nSplit.")?
+        assert dispatch_media("13","--shell")?==1
+        assert std.sys.Fs.read_text(".runtime/13.media-reply")?.starts_with("ERROR Unknown provider")
+    }
+}

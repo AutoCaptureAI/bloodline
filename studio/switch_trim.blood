@@ -1,0 +1,174 @@
+namespace studio
+
+// Slots are one-based and derived from the committed bank. A pan, slip or
+// trim may change the clip clock independently of its camera's sync offset.
+priv fn switch_slot(cut:MediaCut,path:str) -> u64 {
+    for i in 0..cut.cameras.len() {
+        if cut.cameras[i]==path {return i+1}
+    }
+    0
+}
+
+// At an edit point the first frame belongs to the incoming clip. On a
+// one-frame shot this rule also disambiguates its two adjacent switches.
+priv fn switch_pair(v:Media) -> Option<u64> {
+    if !v.cut.banked || v.frame>=v.frames {return .None}
+    let .Some(i)=angle_base(v) else {return .None}
+    let k=if i>0 && v.frame==v.cut.clips[i].at {i-1} else {i}
+    if k+1>=v.cut.clips.len() {return .None}
+    let left=v.cut.clips[k]
+    let right=v.cut.clips[k+1]
+    if left.layer!=0 || right.layer!=0 || !left.video || !right.video ||
+        left.at>=right.at || right.at>=v.frames || right.frames==0 ||
+        right.at-left.at!=left.frames || (right.at!=v.frame && right.at-1!=v.frame) ||
+        left.id==right.id || left.path==right.path || switch_slot(v.cut,left.path)==0 ||
+        switch_slot(v.cut,right.path)==0 {return .None}
+    .Some(k)
+}
+
+priv fn switch_setup(v:Media) -> str {
+    if v.multicam.open || v.selects.open {return "Close the camera grid and Selects before reviewing."}
+    if v.sync_layer!=0 {return "Unlink audio trims to keep the soundtrack in place."}
+    if !v.slip_ids.is_empty() {return "Clear the group selection to trim one switch."}
+    if v.seq>=1_999_999_998 && (v.op!="camera-roll-preview" || !v.slip_view.valid || v.slip_view.seq!=v.seq) {return "Reopen this cut before trimming."}
+    let issue=swap_setup_warning(v)
+    if issue!="" {return move issue}
+    let .Some(k)=switch_pair(v) else {return "Pause on the last or first frame of a camera switch."}
+    if media_has_links(v.cut) || !boundary_lane(v,0) {return "Use a single direct picture track."}
+    for row in v.cut.clips {
+        if row.nested || (row.layer!=0 && row.video) {return "Trim a switch on a cut without picture overlays or nested edits."}
+    }
+    for i in k..k+2 {
+        let row=v.cut.clips[i]
+        if !row.canvas_fill || !dropped_movie(row.path) || !alignment_range(v,row) {
+            return "Choose two full-frame camera shots with verified source handles."
+        }
+        if row.audio || row.gain!=0 {return "Use cameras with the sound already separated."}
+    }
+    ""
+}
+
+priv fn switch_range(c:MediaCut,k:u64) -> (u64,u64) {
+    let left=c.clips[k]
+    let right=c.clips[k+1]
+    let earlier=std.num.min(left.frames-1,right.offset)
+    let later=std.num.min(right.frames-1,left.source_frames-left.offset-left.frames)
+    (std.num.min(10000,earlier),std.num.min(10000,std.num.min(later,1_000_000_000-right.offset)))
+}
+
+priv fn switch_limits(v:Media) -> (u64,u64) {
+    if switch_setup(v)!="" {return (0,0)}
+    let .Some(k)=switch_pair(v) else {return (0,0)}
+    switch_range(v.cut,k)
+}
+
+priv fn switch_warning(v:Media,p:CutProposal) -> str {
+    if p.op!="camera-roll" || p.frame!=v.frame || p.layer!=0 || p.value==0 || p.value< -10000 || p.value>10000 {
+        return "Choose a nonzero change at this switch."
+    }
+    let issue=switch_setup(v)
+    if issue!="" {return move issue}
+    let .Some(k)=switch_pair(v) else {return "Select a camera switch."}
+    let bounds=switch_range(v.cut,k)
+    if p.value< -bounds.0.to_i64() || p.value>bounds.1.to_i64() {
+        return "Available at this switch · ${bounds.0} frames earlier or ${bounds.1} later."
+    }
+    ""
+}
+
+priv fn switch_caption(v:Media,p:CutProposal) -> str {
+    let .Some(k)=switch_pair(v) else {return "Select a camera switch"}
+    if p.value< -10000 || p.value>10000 {return ""}
+    let a=v.cut.clips[k]
+    let b=v.cut.clips[k+1]
+    let end=b.at.to_i64()+p.value
+    "Camera ${switch_slot(v.cut,a.path)} → ${switch_slot(v.cut,b.path)}   ·   f${b.at} → f$end"
+}
+
+priv fn switch_note(v:Media,p:CutProposal) -> str {
+    let .Some(k)=switch_pair(v) else {return "Select a camera switch."}
+    let b=v.cut.clips[k+1]
+    let span=switch_limits(v)
+    let sign=if p.value<0 {"earlier"} else {"later"}
+    let n=if p.value<0 && p.value>= -10000 { -p.value} else {p.value}
+    let unit=if n==1 {"frame"} else {"frames"}
+    "Move the switch at f${b.at} $n $unit $sign. The soundtrack and sequence length stay fixed.\n\nAvailable here   −${span.0} / +${span.1} frames."
+}
+
+priv fn switch_job(v:Media,p:CutProposal,preview:bool) -> Option<MediaJob> {
+    if (preview && v.seq>=1_999_999_998) || switch_warning(v,p)!="" {return .None}
+    let .Some(k)=switch_pair(v) else {return .None}
+    .Some(MediaJob {op:if preview {"camera-roll-preview"} else {"camera-roll"},
+        seq:v.seq+1,frame:p.frame,revision:v.cut.revision,rate:v.cut.rate,scale:v.cut.scale,
+        clip_id:v.cut.clips[k].id.clone(),path:v.cut.clips[k+1].id.clone(),
+        bank:saved_bank_wire(v.cut),delta:p.value})
+}
+
+// A reviewed pair is identified by both cuts, source positions, duration,
+// bank order, session and proposal. A new adjustment needs new plates.
+priv fn switch_stamp(v:Media,p:CutProposal,k:u64) -> str {
+    let a=std.json.encode(v.cut.clips[k])
+    let b=std.json.encode(v.cut.clips[k+1])
+    "${v.id}:${v.cut.revision}:${p.frame}:${p.value}:$a:$b:${camera_identity(v)}"
+}
+
+priv fn switch_preview(mut s:Studio,p:CutProposal) needs {std.sys.Fs} {
+    let v=s.media
+    let .Some(j)=switch_job(v,p,true) else {direction_fail(mut s,switch_warning(v,p));return}
+    let .Some(k)=switch_pair(v) else {direction_fail(mut s,"Select the switch again.");return}
+    let a=v.cut.clips[k]
+    let b=v.cut.clips[k+1]
+    let end=(b.at.to_i64()+p.value).to_u64()
+    let bounds=switch_range(v.cut,k)
+    let span=SlipPreview {in_frame:a.offset+(end-a.at)-1,out_frame:(b.offset.to_i64()+p.value).to_u64(),
+        earlier:bounds.0,later:bounds.1}
+    let stamp=switch_stamp(v,p,k)
+    s.media.slip_view=SlipView {op:"camera-roll",edge:b.at,end,delta:p.value,seq:j.seq,span:move span,valid:true,
+        outgoing:switch_slot(v.cut,a.path),incoming:switch_slot(v.cut,b.path),stamp:move stamp,
+        message:"Checking both sides of the camera switch…"}
+    media_send(mut s,j)
+    if !s.media.busy {direction_fail(mut s,"Could not start the switch preview.")}
+}
+
+priv fn switch_ready(v:Media,p:CutProposal) -> bool {
+    let view=v.slip_view
+    if !view.valid || view.op!="camera-roll" || view.delta!=p.value || v.op!="camera-roll-preview" ||
+        view.seq!=v.seq || view.plates.len()!=4 || view.message!="" || switch_warning(v,p)!="" {return false}
+    let .Some(k)=switch_pair(v) else {return false}
+    let a=v.cut.clips[k]
+    let b=v.cut.clips[k+1]
+    let w=v.cut.pixels_w
+    let h=v.cut.pixels_h
+    if w==0 || h==0 || w>960 || h>540 {return false}
+    for i in 1..3 {
+        let row=view.plates[i]
+        if row.id.is_none() || row.w!=w || row.h!=h || row.pixels.len()!=w*h*4 {return false}
+    }
+    let end=(b.at.to_i64()+p.value).to_u64()
+    view.stamp==switch_stamp(v,p,k) && view.end==end && view.edge==b.at &&
+        view.outgoing==switch_slot(v.cut,a.path) && view.incoming==switch_slot(v.cut,b.path) &&
+        view.span.in_frame==a.offset+(end-a.at)-1 && view.span.out_frame==(b.offset.to_i64()+p.value).to_u64()
+}
+
+priv fn switch_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    if !s.media_job.submitting || !direction_matches(s) || !switch_ready(s.media,p) {
+        return "Review the two camera frames before applying."
+    }
+    let .Some(j)=switch_job(s.media,p,false) else {return "Review this switch again."}
+    media_send(mut s,j)
+    if s.media.busy {""} else {"Camera trim was not submitted."}
+}
+
+priv fn current_switch_request(s:Studio,j:MediaJob) -> bool {
+    let preview=j.op=="camera-roll-preview"
+    if !direction_matches(s) || !same_switch(s) || !s.media.director.open {return false}
+    let p=CutProposal {op:"camera-roll",value:j.delta,layer:0,frame:j.frame}
+    let .Some(expected)=switch_job(s.media,p,preview) else {return false}
+    if std.json.encode(expected)!=std.json.encode(j) {return false}
+    if preview {
+        let .Some(intent)=s.media_job.proposal else {return false}
+        return s.media.director.review && !s.media_job.submitting && intent.op==p.op && intent.frame==p.frame &&
+            intent.layer==0 && intent.value==p.value && s.media.slip_view.seq==j.seq
+    }
+    s.media_job.submitting && switch_ready(s.media,p)
+}

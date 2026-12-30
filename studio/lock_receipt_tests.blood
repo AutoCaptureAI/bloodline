@@ -1,0 +1,84 @@
+namespace studio
+
+test "lock receipts accept one transition and preserve the rest of the active policy" {
+    let s=precision_session()
+    s.media.op="track-lock"
+    s.media.lock_layer=3
+    s.media.lock_mode=1
+    let cut=s.media.cut.clone()
+    assert !valid_lock_receipt(s.media,cut)
+    cut.position_locks=[3u64]
+    assert valid_lock_receipt(s.media,cut)
+    cut.position_locks=[0u64,3]
+    assert !valid_lock_receipt(s.media,cut)
+    s.media.cut.position_locks=[0u64]
+    assert valid_lock_receipt(s.media,cut)
+    s.media.cut=cut.clone()
+    cut.full_locks=[3u64]
+    assert !valid_lock_receipt(s.media,cut)
+    cut.position_locks=[0u64]
+    s.media.lock_mode=2
+    assert valid_lock_receipt(s.media,cut)
+    s.media.cut=cut.clone()
+    s.media.op="gain"
+    assert valid_lock_receipt(s.media,cut)
+    cut.full_locks.clear()
+    assert !valid_lock_receipt(s.media,cut)
+    s.media.op="track-lock"
+    s.media.lock_mode=0
+    assert valid_lock_receipt(s.media,cut)
+}
+
+test "restored track locks are sorted unique mutually exclusive and refer to real lanes" {
+    let s=precision_session()
+    let cut=s.media.cut.clone()
+    for op in ["open","undo","redo"] {
+        s.media.op=op.clone()
+        cut.position_locks=[0u64,3]
+        assert valid_lock_receipt(s.media,cut)
+        cut.position_locks=[3u64,0]
+        assert !valid_lock_receipt(s.media,cut)
+        cut.position_locks=[3u64,3]
+        assert !valid_lock_receipt(s.media,cut)
+        cut.position_locks=[2u64]
+        assert !valid_lock_receipt(s.media,cut)
+        cut.position_locks=[0u64]
+        cut.full_locks=[0u64]
+        assert !valid_lock_receipt(s.media,cut)
+        cut.full_locks.clear()
+    }
+}
+
+test "timing changes cannot ride on a lock approval" {
+    let s=precision_session()
+    s.media.op="track-lock"
+    s.media.lock_layer=0
+    s.media.lock_mode=1
+    let cut=s.media.cut.clone()
+    cut.position_locks=[0u64]
+    assert valid_lock_receipt(s.media,cut)
+    cut.clips[1].offset+=1
+    assert !valid_lock_receipt(s.media,cut)
+}
+
+test "a busy seek and a stale Director request cannot smuggle a locked edit to the mailbox" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        s.media.cut.position_locks=[0u64]
+        let before=s.media.seq
+        media_submit(mut s,"split")
+        assert s.media.queued.is_none() && s.media.seq==before && s.media.busy
+        s.media.busy=false
+        s.media_job=direction_snapshot(s)
+        s.media_job.submitting=true
+        s.media.director.pending=true
+        media_send(mut s,MediaJob {op:"split",layer:0,seq:before+1,revision:s.media.cut.revision,frame:s.media.frame})
+        assert !s.media.busy && s.media.queued.is_none() && s.media.seq==before
+        assert !s.media_job.submitting && !s.media.director.pending && s.media.director.error
+        assert s.media.err=="" && s.media.cut.position_locks==[0u64]
+        let stale=MediaJob {op:"track-lock",seq:before+1,value:2,layer:0,frame:s.media.frame,revision:s.media.cut.revision+1}
+        assert reject_locked_request(mut s,stale) && s.media.seq==before
+        s.media.cut.position_locks.clear()
+        assert reject_locked_request(mut s,stale) && s.media.seq==before
+    }
+}

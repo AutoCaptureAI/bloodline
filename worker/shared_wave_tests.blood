@@ -1,0 +1,38 @@
+namespace worker
+
+test "overview is an explicit local waveform ticket with no change to render requests" {
+    assert !parse_job(1,"wave\n0\n640\ntransient")?.overview
+    assert parse_job(2,"wave\n0\n640\ntransient\npeaks-v1\n")?.overview
+    for invalid in ["wave\n0\n640\ntransient\npeaks-v2",
+        "render\n0\n640\ntransient\npeaks-v1", "wave\n0\n640\npeaks-v1"] {
+        assert (try parse_job(3,invalid)) is .Err
+    }
+}
+
+test "worker waveform is signed, stereo, exact at frame boundaries and fails closed" {
+    let pcm:Vec<u8>=[82,73,70,70,164,62,0,0,87,65,86,69,102,109,116,32,16,0,0,0,
+        1,0,2,0,128,187,0,0,0,238,2,0,4,0,16,0,100,97,116,97,128,62,0,0]
+    pcm.reserve(16000)
+    while pcm.len()<16044 {pcm.push(0)}
+    pcm[8042]=255
+    pcm[8043]=127
+    pcm[8045]=128
+    let .Some(peaks)=wave_bins(pcm.view_of(),2) else {assert false;return}
+    assert peaks.len()==2 && peaks[0]==32767 && peaks[1]==32768
+    assert wave_bins(pcm.view_of(),1).is_none()
+    assert wave_bins(pcm.view_of(),1801).is_none()
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.Fs.write_atomic(".runtime/1.wav",pcm.view_of())?
+        assert wave_report(1,2).is_some() && wave_report(1,2).is_none()
+        assert read_log(".runtime/1.jsonreport")=="[32767,32768]"
+        record_receipt(Job {id:1,op:.Wave,overview:true},true,true)
+        std.sys.write_text(".runtime/2.jsonreport","unowned")?
+        record_receipt(Job {id:2,op:.Wave,overview:true})
+        for i in 3..99u64 {record_receipt(Job {id:i,op:.Wave})}
+        assert read_log(".runtime/2.jsonreport")=="unowned"
+        assert !exists(".runtime/1.jsonreport") && exists(".runtime/1.wav")
+    }
+    pcm[22]=1
+    assert wave_bins(pcm.view_of(),2).is_none()
+}

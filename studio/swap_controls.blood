@@ -1,0 +1,96 @@
+namespace studio
+
+// A chooser is only a selection. Nothing is queued until a distinct
+// destination is chosen against the same playhead, revision and layout.
+priv fn swap_stamp(v:Media) -> str {
+    "${v.id}:${v.cut.revision}:${v.frame}:${camera_identity(v)}:${std.json.encode(swap_choices(v))}"
+}
+
+priv fn swap_cancel(mut c:Multicam) {
+    c.swap_mark=""
+    c.swap_from=0
+    c.swap_error=""
+}
+
+// A rejected R must consume the rest of the number sequence. Otherwise
+// a second digit can silently fall through to a normal picture cut.
+priv fn swap_block(mut c:Multicam,issue:str) {
+    c.swap_mark="blocked"
+    c.swap_from=0
+    c.swap_error=issue.clone()
+}
+
+priv fn swap_pick(mut s:Studio,action:str,i:u64) needs {std.sys.Fs} {
+    let v=s.media
+    let starting=action=="media-cam-swap" || action=="media-cam-reorder"
+    if action=="media-cam-cancel" {
+        swap_cancel(mut s.media.multicam)
+        return
+    }
+    if !starting && v.multicam.swap_error!="" {return}
+    if s.media_job.submitting || v.director.pending || v.director.review {
+        swap_block(mut s.media.multicam,"Finish the Director review first.")
+        return
+    }
+    if !starting && (v.multicam.swap_mark=="" || v.multicam.swap_mark!=swap_stamp(v)) {
+        swap_block(mut s.media.multicam,"Camera setup changed. Start the swap again.")
+        return
+    }
+    let a=if starting {0u64} else {v.multicam.swap_from}
+    let b=if i<8 {i+1} else {0u64}
+    let issue=if a>0 {swap_warning(v,a,b)} else {swap_setup_warning(v)}
+    if issue!="" {
+        swap_block(mut s.media.multicam,issue)
+        return
+    }
+    if a==0 {
+        let slots=swap_choices(v)
+        if action!="media-cam-reorder" && (b==0 || b>v.cut.cameras.len() ||
+            (action=="media-cam-swap" && !angle_visible(v.multicam,i))) {
+            swap_block(mut s.media.multicam,"Choose a registered camera number.")
+            return
+        }
+        if slots.is_empty() || (action!="media-cam-reorder" && !slots.contains(b)) {
+            swap_block(mut s.media.multicam,"Source logs protect these camera numbers.")
+            return
+        }
+        let mark=swap_stamp(v)
+        s.media.multicam.message=""
+        s.media.multicam.swap_error=""
+        s.media.multicam.swap_mark=move mark
+        s.media.multicam.swap_from=if action=="media-cam-reorder" {0} else {b}
+        return
+    }
+    let .Some(job)=swap_job(v,a,b) else {return}
+    swap_cancel(mut s.media.multicam)
+    s.media.multicam.message=""
+    media_send(mut s,job)
+}
+
+priv fn draw_swap(v:Media,mut sh:ui.Window,mut m:Mouse,x:f32,cy:f32,right:f32) {
+    let c=v.multicam
+    button(mut sh,mut m,rr(right-101.0,cy-14.0,101.0,28.0),"Cancel · Esc","media-cam-cancel")
+    if c.swap_error!="" {
+        txt(mut sh,c.swap_error,x,cy,right-x-114.0,12.5,INK,3)
+        return
+    }
+    let allowed=swap_choices(v)
+    let source=c.swap_from
+    let n=c.angles.len()
+    if n<2 || n>8 || source>n {return}
+    let title=if source==0 {"Choose a camera"} else {"Swap $source with"}
+    txt(mut sh,title,x,cy,123.0,12.5,INK,3)
+    let start=x+125.0
+    let width=std.num.min(147.0,(right-start-114.0)/n.to_f32())
+    for i in 0..n {
+        let selected=i+1==source || !allowed.contains(i+1)
+        let r=rr(start+i.to_f32()*width,cy-15.0,width-5.0,30.0)
+        let name=media_name(c.angles[i].path)
+        let hue=camera_color(i)
+        let hot= !selected && hit(mut m,r,"media-cam-target",i,"Camera ${i+1} · $name · Keep picture and sound")
+        fill(mut sh,r,blend(PANEL,hue,if selected {0.05} else if hot {0.28} else {0.12}),5.0,
+            if selected {LINE} else if hot {hue} else {blend(PANEL,hue,0.35)})
+        let label=if width>105.0 {"${i+1}  $name"} else {"${i+1}"}
+        txt(mut sh,label,r.x+4.0,cy,r.w-8.0,12.0,if selected {SUB} else {hue},2,1)
+    }
+}

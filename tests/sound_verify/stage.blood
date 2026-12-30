@@ -1,0 +1,36 @@
+namespace sound_verify
+
+// The two alternate sources contain different mechanical foley. Neither
+// the project, selected lane, playback buffer nor timing metadata is read.
+priv fn third_camera(i:u64) -> bool {i>=84_000 && i<120_000}
+
+test "camera three's stereo range is half open at the two sound cuts" {
+    assert !third_camera(83999) && third_camera(84000)
+    assert third_camera(119999) && !third_camera(120000)
+}
+
+priv fn stage_mix(base:[u8],third:[u8],result:[u8]) -> u8 needs {std.sys.Stdio} {
+    if base.len()!=576_000 || third.len()!=576_000 || result.len()!=576_000 {return 2}
+    let different=[0u64,0u64]
+    let wrong=[0u64,0u64]
+    for i in 0..144_000u64 {
+        for c in 0..2u64 {
+            let at=4*i+2*c
+            let a=std.bytes.load_i16_le(base,at)
+            let b=std.bytes.load_i16_le(third,at)
+            let v=std.bytes.load_i16_le(result,at)
+            let inside=third_camera(i)
+            if inside && a!=b {different[c]+=1}
+            if v!=if inside {b} else {a} {
+                if wrong[c]==0 {std.sys.Stdio.eprintln("Channel $c · first mismatch at pair $i")}
+                wrong[c]+=1
+            }
+        }
+    }
+    for c in 0..2u64 {
+        std.sys.Stdio.eprintln("Channel $c · 144000 samples · ${different[c]} distinguish camera 3 from 1 in f42–59 · ${wrong[c]} incorrect")
+    }
+    if wrong[0]!=0 || wrong[1]!=0 || different[0]<1000 || different[1]<1000 {return 3}
+    std.sys.Stdio.eprintln("PASS · original f0–41 · camera 3 f42–59 · original f60–71")
+    0
+}

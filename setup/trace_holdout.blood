@@ -1,0 +1,36 @@
+namespace setup
+
+// Port the opaque primary-ray case from Bloodshot's Metal transport to both
+// portable tracers. Keep the existing hit identity and depth for filtering.
+// At this point the ray has already accumulated foreground fog and fire.
+// Secondary rays must continue to see the actual object, including its shadow.
+priv fn holdout_hooks(mut scene:str, mut cpu:str, mut gpu:str, metal:str) fails {Problem} {
+    let ref=host_section(metal,"        if (has_holdout && primary && !depth && mask==1u && is_holdout(o)) {","        bool screen=screen_hit(o);")?
+    require(ref.contains("guide.depth=hit.distance;") && ref.contains("result.glossy+=weight*backing;"),
+        "Unexpected Bloodshot camera holdout contract")?
+    // The sign only flips the normal map. Native alpha tessellation clears
+    // the binding, leaving +/- (1 + INST_HOLDOUT_BIT) at the trace boundary.
+    let guard=host_section(scene,"  if (fabsf(m->pbr.w)!=1)","  if (!integer(m->close_y.w,")?
+    let validate="  if (fabsf(m->pbr.w)==65537.f) {\n    if (kind!=0 || m->lamp.x!=0) return mat_fail(reason,cap,\"holdout requires an ordinary instance without print_mix\");\n  } else if (fabsf(m->pbr.w)!=1) return mat_fail(reason,cap,\"alpha_map requires a Windows hard cutout\");\n"
+    host_change(mut scene,guard,validate)?
+    let visited="    } else if (depth==1) g->second=h.t;"
+    host_change(mut cpu,visited,"$visited\n    if (!depth && mask==Primary && fabsf(m->pbr.w)==65537.f) {\n      if (bg) sum+=weight*load3(bg);\n      break;\n    }")?
+    let shading="        let m=objects[hit.id];\n        if(hasGlass && inside!=none) {"
+    let address=host_section(gpu,"                    back=cam.backdrop+",";\n                }")?
+    host_change(mut address,"                    back=","")?
+    host_change(mut gpu,shading,"        let m=objects[hit.id];\n        if(depth==0u && mask==1u && abs(m.pbr.w)==65537.) {\n            if(cam.backdrop!=none) {sample.light+=weight*aux[$address].xyz;}\n            break;\n        }\n        if(hasGlass && inside!=none) {")?
+}
+
+priv fn windows_holdout(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let dir="$stage/src/linux/trace"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(dir)?,std.sys.Fs.resolve(".engine/src/linux/trace")?),
+        "Use a staged tracer for holdout support")?
+    let scene=read("$dir/scene.c")?.replace("\r\n","\n")
+    let cpu=read("$dir/integrate.c")?.replace("\r\n","\n")
+    let gpu=read("$dir/gpu/path.wgsl.inc")?.replace("\r\n","\n")
+    let metal=read("$stage/src/mac/shaders/pathtrace_msl_transport.metal.inc")?.replace("\r\n","\n")
+    holdout_hooks(mut scene,mut cpu,mut gpu,metal)?
+    std.sys.write_text("$dir/scene.c",scene)?
+    std.sys.write_text("$dir/integrate.c",cpu)?
+    std.sys.write_text("$dir/gpu/path.wgsl.inc",gpu)?
+}

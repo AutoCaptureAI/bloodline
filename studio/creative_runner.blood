@@ -1,0 +1,161 @@
+namespace studio.agent
+
+// The caller checks the tool, flags and review marker. Only the pinned
+// distribution, named input copies and a fresh environment enter this job.
+priv const CREATIVE_PIN:str="77da20a60cdfb62350a8d5d530d8c4bfa17f0304"
+
+priv fn creative_dir(path:str)->bool needs {std.sys.Fs} {
+    let .Ok(info)=try std.sys.Fs.lstat(path) else {return false}
+    info.kind is .Dir
+}
+
+priv fn creative_engine_ok(engine:str)->bool needs {std.sys.Fs} {
+    if !creative_dir(engine) || !creative_dir("$engine/scripts") || draft_text("$engine/PIN",64).trim()!=CREATIVE_PIN {return false}
+    let .Ok(wrapper)=try std.sys.Fs.lstat("$engine/scripts/bloodshot") else {return false}
+    (wrapper.kind is .File) && wrapper.len>0
+}
+
+priv fn creative_name(name:str)->bool {
+    if name.is_empty() || name.starts_with(".") || name.contains("..") || name.contains("/") ||
+        name.contains("\\") || name.contains(":") || name.trim()!=name {return false}
+    for c in name.chars() {if c<32 || c==127 {return false}}
+    true
+}
+
+// Check the physical clone before launching anything inside it. Repeat the
+// check on the entire output tree, including sidecars and numbered frames.
+priv fn creative_tree(path:str,outputs:bool,depth:u64=0)->bool needs {std.sys.Fs} fails {Rejected,std.sys.IoError} {
+    if depth>64 || !creative_dir(path) {fail Rejected {message:"Expected a regular Bloodshot folder."}}
+    let files=false
+    for entry in std.sys.Fs.list(path)? {
+        if outputs && !creative_name(entry.name) {fail Rejected {message:"Unexpected hidden or invalid output name."}}
+        let item="$path/${entry.name}"
+        let info=std.sys.Fs.lstat(item)?
+        match info.kind {
+            .Dir=>{if creative_tree(item,outputs,depth+1)? {files=true}}
+            .File=>{
+                if outputs && info.nlink>1 {fail Rejected {message:"Linked output files cannot be published."}}
+                files=true
+            }
+            _=>fail Rejected {message:"Bloodshot inputs and outputs must be regular files or directories."}
+        }
+    }
+    files
+}
+
+priv fn creative_stage(engine:str,args:Vec<str>) needs {std.sys.Fs} fails {Rejected,std.sys.IoError} {
+    std.sys.Fs.create_dir("$engine/in")?
+    std.sys.Fs.create_dir("$engine/out")?
+    let copied:Vec<str>=[]
+    for arg in args {
+        if arg.contains("..") || arg.contains("\\") || arg.starts_with(".") {
+            fail Rejected {message:"Invalid Bloodshot path."}
+        }
+        if !arg.contains("/") {continue}
+        if arg.starts_with("out/") && creative_name(arg[4..]) {continue}
+        if !arg.starts_with("in/") {fail Rejected {message:"Use in/<export> or out/<filename>."}}
+        if copied.contains(arg) {continue}
+        if !creative_dir("exports") {fail Rejected {message:"No local exports folder found."}}
+        let local=arg[3..].clone()
+        let parts=local.split("/")
+        let src="exports"
+        let dest="$engine/in"
+        for i in 0..parts.len() {
+            let name=parts[i]
+            if !creative_name(name) {fail Rejected {message:"Use visible files under exports."}}
+            src.push("/$name")
+            dest.push("/$name")
+            let info=std.sys.Fs.lstat(src) catch {std.sys.IoError {..}=>fail Rejected {message:"Missing input $arg."}}
+            if i+1<parts.len() {
+                if !(info.kind is .Dir) {fail Rejected {message:"Input folders cannot be links."}}
+                if !creative_dir(dest) {std.sys.Fs.create_dir(dest)?}
+            } else {
+                if !(info.kind is .File) {fail Rejected {message:"Choose a regular export file."}}
+                let n=std.sys.Fs.copy_file_with(src,dest,std.sys.CopyOptions {overwrite:.FailIfExists,mode:.Default})?
+                if n!=info.len || std.sys.Fs.lstat(src)?!=info || !(std.sys.Fs.lstat(dest)?.kind is .File) {
+                    fail Rejected {message:"The selected input changed during staging."}
+                }
+            }
+        }
+        copied.push(arg.clone())
+    }
+}
+
+priv fn creative_command(root:str,tmp:str,args:Vec<str>)->std.sys.Command {
+    let engine="$tmp/engine"
+    let tools="$root/.tools/blood/bin"
+    // The clone resets change times. Route stable, bundled CLI entry points
+    // directly so the wrapper doesn't recompile them on every request.
+    let family=args[0]
+    let bin=match family {
+        "probe"=>"target/probe"
+        "catalog"=>"target/tool-catalog"
+        "project"=>"target/project"
+        "sheet"|"image"=>"target/sheet"
+        _=>"scripts/bloodshot"
+    }
+    let cmd=std.sys.command("$engine/$bin")
+    let start=if family=="image" || bin=="scripts/bloodshot" {0u64} else {1u64}
+    for i in start..args.len() {cmd.args.push(args[i].clone())}
+    cmd.cwd=engine.clone()
+    cmd.env=.Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/opt/ffmpeg-full/bin",
+        "HOME=$tmp/home","CFFIXED_USER_HOME=$tmp/home","TMPDIR=$tmp/tmp/",
+        "XDG_CONFIG_HOME=$tmp/home/config","XDG_CACHE_HOME=$tmp/cache","CLANG_MODULE_CACHE_PATH=$tmp/cache/clang",
+        "BLOOD_CACHE_DIR=$tmp/cache/blood","BLOODSHOT_METAL_CACHE=$tmp/cache/metal",
+        "BLOOD_BIN=$tools/blood","BLOOD_STD_STORE=$tools/std-store",
+        "BLOODSHOT_ROOT=$engine","BLOODSHOT_NATIVE_ROOT=$engine","BLOODSHOT_WRAPPER=$engine/scripts/bloodshot"])
+    std.sys.timeout(mut cmd,43_200_000_000_000)
+    cmd
+}
+
+priv fn creative_clip(text:str,limit:u64)->str {
+    if text.len()<=limit {return text.clone()}
+    "${text[0..text.floor_char_boundary(limit-4)]}…"
+}
+
+priv fn creative_finish(id:str,engine:str,result:std.sys.Output)->str needs {std.sys.Fs} fails {Rejected,std.sys.IoError} {
+    if result.timed_out {fail Rejected {message:"Bloodshot timed out. No files published."}}
+    if result.status!=(std.sys.Exit.Code {code:0}) {
+        let detail=if result.stderr.trim()=="" {result.stdout.trim()} else {result.stderr.trim()}
+        fail Rejected {message:"Bloodshot stopped (${result.status}). ${creative_clip(detail,1200)}"}
+    }
+    let generated=creative_tree("$engine/out",true)?
+    let report="Bloodshot completed in ${result.elapsed_ms} ms."
+    if generated {
+        if !creative_dir("exports") {std.sys.Fs.create_dir("exports")?}
+        let dest="exports/Director-$id"
+        // Reserve exclusively. Rename only over our own fresh empty directory.
+        std.sys.Fs.create_dir(dest) catch {std.sys.IoError {..}=>fail Rejected {message:"Cannot reserve $dest. Existing files kept."}}
+        std.sys.Fs.rename("$engine/out",dest)?
+        report.push("\nSaved to $dest")
+    } else {report.push("\nNo output files.")}
+    if result.stdout!="" {report.push("\n${creative_clip(result.stdout,60000)}")}
+    if result.stderr!="" {report.push("\n${creative_clip(result.stderr,60000)}")}
+    creative_clip(report,60000)
+}
+
+priv fn run_creative(id:str,args:Vec<str>)->str needs {std.sys.Process,std.sys.Fs,std.sys.Env} fails {Rejected,std.sys.IoError} {
+    if !valid_id(id) || args.is_empty() || args.len()>64 {fail Rejected {message:"Invalid Bloodshot request."}}
+    if !creative_dir(".runtime") || !creative_engine_ok(".native-engine") {
+        fail Rejected {message:"Check the pinned Bloodshot installation."}
+    }
+    let root=std.sys.Fs.resolve(".")?
+    let job=std.r#test.TempDir.new_in("$root/.runtime","director-$id-")?
+    defer std.r#test.TempDir.close_quiet(move job)
+    let tmp=job.path()
+    let engine="$tmp/engine"
+    for folder in ["home/config","tmp","cache/clang","cache/blood","cache/metal"] {std.sys.Fs.make_dir_all("$tmp/$folder")?}
+    let cp=std.sys.command("/bin/cp")
+    cp.args=["-cR","$root/.native-engine",engine.clone()]
+    cp.cwd=tmp.clone()
+    cp.env=.Some(["PATH=/usr/bin:/bin","HOME=$tmp/home","TMPDIR=$tmp/tmp/"])
+    std.sys.timeout(mut cp,60_000_000_000)
+    let copy=std.sys.Process.run_status(cp)?
+    if copy.timed_out || copy.status!=(std.sys.Exit.Code {code:0}) || !creative_engine_ok(engine) {
+        fail Rejected {message:"Cannot prepare a temporary Bloodshot copy."}
+    }
+    let _=creative_tree(engine,false)?
+    creative_stage(engine,args)?
+    let result=std.sys.Process.run_status(creative_command(root,tmp,args))?
+    creative_finish(id,engine,result)?
+}

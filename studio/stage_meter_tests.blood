@@ -1,0 +1,72 @@
+namespace studio
+
+test "stage meter detects a frame held over or advanced inside the same color block" {
+    let row:Vec<u8>=[]
+    for x in 0..640u64 {
+        let channel=if x>=40 && x<52 {235u8} else {17u8}
+        row.push(channel)
+        row.push(channel)
+        row.push(channel)
+        row.push(255)
+    }
+    assert stage_scanline(row.view_of(),0)
+    assert !stage_scanline(row.view_of(),1)
+    assert !stage_scanline(row.view_of(),71)
+    for x in 40..52u64 {row[x*4]=8}
+    assert !stage_scanline(row.view_of(),0)
+}
+
+test "stage meter misses one fresh redraw without hiding later successes" {
+    let rows:Vec<StageResponse>=[]
+    rows.push(StageResponse {slot:1,frame:6,pressed:100,accepted:true})
+    stage_draw(mut rows,1,5,6,120)
+    stage_draw(mut rows,2,6,7,140)
+    assert rows[0].first.is_some() && rows[0].fresh.is_none()
+    rows.push(StageResponse {slot:2,frame:12,pressed:200,accepted:true})
+    stage_draw(mut rows,1,12,12,201)
+    stage_draw(mut rows,2,11,12,203)
+    stage_draw(mut rows,2,13,14,212)
+    stage_draw(mut rows,2,14,15,219)
+    let .Some(first)=rows[1].first else {assert false;return}
+    let .Some(fresh)=rows[1].fresh else {assert false;return}
+    assert first.shown==11 && first.elapsed==3 && fresh.shown==13 && fresh.elapsed==12
+    assert rows[0].fresh.is_none() && rows[1].last==14
+    rows.push(StageResponse {slot:3,frame:18,pressed:300,accepted:true})
+    stage_draw(mut rows,3,18,18,302)
+    rows.push(StageResponse {slot:0,frame:24,pressed:400,accepted:true})
+    stage_draw(mut rows,0,24,24,403)
+    assert !stage_delivered(rows)
+    let report=stage_result(rows)
+    assert report.contains("missed fresh redraw before next key f12")
+    assert report.contains("first redraw at or beyond decision f13")
+    assert report.contains("first redraw at or beyond decision f24")
+}
+
+test "stage meter rejects a skipped draw and an unaccepted switch even on later current images" {
+    let rows:Vec<StageResponse>=[]
+    rows.push(StageResponse {slot:1,frame:6,pressed:100,accepted:true})
+    rows.push(StageResponse {slot:2,frame:12,pressed:200,accepted:false})
+    stage_draw(mut rows,2,12,12,201)
+    rows.push(StageResponse {slot:3,frame:18,pressed:300,accepted:true})
+    stage_draw(mut rows,3,18,18,301)
+    assert rows[0].first.is_none() && rows[1].first.is_none() && rows[2].fresh.is_some()
+    assert stage_result(rows).contains("rejected") && stage_result(rows).contains("missed first redraw")
+    assert !stage_delivered(rows)
+    rows.clear()
+    for i in 0..4u64 {
+        let frame=(i+1)*6
+        rows.push(StageResponse {slot:i,frame,pressed:100,accepted:true})
+        stage_draw(mut rows,i,frame,frame,100)
+    }
+    assert stage_delivered(rows)
+}
+
+test "stage meter counts accepted sequence transitions once and separates the first wait" {
+    let r=StageReceipts {seq:4,last:100}
+    stage_receipt(mut r,4,130)
+    stage_receipt(mut r,5,180)
+    stage_receipt(mut r,5,202)
+    stage_receipt(mut r,7,220)
+    stage_receipt(mut r,8,230)
+    assert r.count==3 && r.first==80 && r.longest==40 && r.from==5 && r.to==7 && r.last==230
+}

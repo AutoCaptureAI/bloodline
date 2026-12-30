@@ -1,0 +1,176 @@
+namespace studio
+
+priv fn shuttle_fixture() -> Studio {
+    let s=precision_session()
+    s.media.busy=false
+    s.media.cut.rate=24
+    s.media.cut.scale=1
+    s.media.seen=15
+    s.media.monitor=Display {id:ui.ImageId {raw:1},w:1,h:1}
+    move s
+}
+
+test "rational shuttle is independent of polling cadence and saturates at the handles" {
+    let t=TrimShuttle {rate:24000,scale:1001,last:0,speed:1,earlier:10000,later:10000}
+    for i in 1..1001u64 {shuttle_elapsed(mut t,i)}
+    assert t.delta==23
+    shuttle_elapsed(mut t,1001)
+    assert t.delta==24 && t.phase==0
+    shuttle_elapsed(mut t,1000)
+    assert t.delta==24 && t.last==1001
+    for _ in 0..5 {shuttle_change(mut t,1)}
+    assert t.speed==8
+    shuttle_elapsed(mut t,2002)
+    assert t.delta==216
+    shuttle_change(mut t,0)
+    assert t.speed== -1 && t.phase==0
+    shuttle_elapsed(mut t,3003)
+    assert t.delta==192
+    t.rate=1_000_000_000
+    t.scale=1_000_000_000
+    t.speed= -8
+    shuttle_elapsed(mut t,18_446_744_073_709_551_615u64)
+    assert t.delta== -10_000 && t.speed==0 && t.phase==0
+    shuttle_change(mut t,4)
+    shuttle_change(mut t,0)
+    assert t.delta== -10_000 && t.speed==0
+    shuttle_change(mut t,5)
+    assert t.delta== -9999 && t.speed==0
+}
+
+test "J L speed reversal, one-frame jog and cancellation never send an edit" {
+    provide {std.sys.MemFs} {
+        let s=shuttle_fixture()
+        let original=std.json.encode(s.media.cut)
+        s.media.first=2
+        assert shuttle_key(mut s,108,0,1000) && s.media.shuttle.speed==1
+        assert shuttle_key(mut s,108,0,1125) && s.media.shuttle.speed==2 && s.media.shuttle.delta==3
+        assert s.media.frame==23 && s.media.need
+        assert shuttle_action(mut s,"media-split",0,1130) && !s.media.busy
+        assert shuttle_key(mut s,106,0,1188) && s.media.shuttle.speed== -1 && s.media.shuttle.delta==6
+        shuttle_tick(mut s,1313)
+        assert s.media.shuttle.delta==3 && s.media.frame==23
+        assert shuttle_key(mut s,63234,0,1313) && s.media.shuttle.delta==2
+        shuttle_tick(mut s,5000)
+        assert s.media.shuttle.delta==2 && s.media.shuttle.speed==0
+        assert shuttle_key(mut s,27,0,5100) && !s.media.shuttle.active
+        assert s.media.frame==15 && s.media.first==2 && !s.media.director.review
+        assert s.media.seq==9 && std.json.encode(s.media.cut)==original
+        assert !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}
+
+test "manual and Local shuttle use identical two-up gated roll jobs" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let manual=""
+        for local in [false,true] {
+            let s=shuttle_fixture()
+            if local {
+                let .Some(p)=cut_local("Please shuttle roll forward!",s.media) else {assert false;return}
+                s.media.director.open=true
+                s.media_job=direction_snapshot(s)
+                direction_intent(mut s,p)
+            } else {assert shuttle_action(mut s,"media-shuttle",1,1000)}
+            assert s.media.shuttle.active
+            let begin=s.media.shuttle.last
+            assert shuttle_key(mut s,106,0,begin+125)
+            assert shuttle_key(mut s,107,0,begin+167)
+            assert !s.media.shuttle.active && s.media.director.review && s.media.shuttle.review
+            let .Some(proposal)=s.media_job.proposal else {assert false;return}
+            assert proposal.op=="roll" && proposal.value==2 && proposal.frame==15 && s.media.frame==15
+            assert !shuttle_ready(s)
+            assert shuttle_key(mut s,13,0,begin+170) && !s.media.busy
+            assert !std.sys.Fs.exists(".runtime/media-7/request")?
+            s.media.slip_view=SlipView {valid:true,seq:9,end:22,delta:2,op:"roll",
+                plates:[Display {},Display {id:ui.ImageId {raw:2}},Display {},Display {}]}
+            assert !shuttle_ready(s)
+            s.media.slip_view.plates[2].id=ui.ImageId {raw:3}
+            assert shuttle_ready(s)
+            s.media.slip_view.seq=8
+            assert !shuttle_ready(s)
+            s.media.slip_view.seq=9
+            assert shuttle_key(mut s,13,0,begin+200)
+            assert s.media_job.submitting && s.media.busy && s.media.seq==10
+            let request=read_local(".runtime/media-7/request")
+            let job=std.json.decode<MediaJob>(request)?
+            assert job.delta==2 && job.op=="roll" && job.frame==15 && job.layer==0 && job.revision==5
+            assert job.clip_id=="two" && job.rate==24 && job.scale==1 && job.path.is_empty()
+            if local {assert request==manual} else {manual=request.clone()}
+            direction_commit(mut s)
+            assert s.media.seq==10
+            std.sys.Fs.remove(".runtime/media-7/request")?
+        }
+    }
+}
+
+test "linked audio headroom and tailroom narrow both directions of the picture roll" {
+    provide {std.sys.MemFs} {
+        let s=shuttle_fixture()
+        s.media.sync_layer=3
+        let p=CutProposal {op:"shuttle",frame:15,layer:0,value:1}
+        assert cut_warning(s.media,p)!=""
+        s.media.cut.clips[3].source_frames=25
+        s.media.cut.clips.push(MediaClip {layer:3,id:"B",at:20,frames:10,audio:true,offset:1,source_frames:50,path:"/b.wav"})
+        assert cut_warning(s.media,p)==""
+        shuttle_start(mut s,p,1000)
+        assert s.media.shuttle.earlier==1 && s.media.shuttle.later==3
+        shuttle_tick(mut s,2000)
+        assert s.media.shuttle.speed==0 && s.media.shuttle.delta==3 && s.media.frame==23
+        assert shuttle_key(mut s,106,0,2000)
+        s.media.need=false
+        shuttle_tick(mut s,3000)
+        assert s.media.shuttle.speed==0 && s.media.shuttle.delta== -1 && s.media.frame==18
+        assert shuttle_key(mut s,107,0,3100) && s.media.director.review && s.media_job.sync_layer==3
+        assert shuttle_key(mut s,27,0,3100) && !s.media.director.review && s.media.frame==15
+    }
+}
+
+test "focus, playback, end of cut, invalid contracts and missing handles cannot start a shuttle" {
+    provide {std.sys.MemFs} {
+        let s=shuttle_fixture()
+        let .Some(p)=cut_local("Shuttle roll backward",s.media) else {assert false;return}
+        assert p.value== -1 && cut_warning(s.media,p)==""
+        assert cut_local("shuttle roll backward then apply",s.media).is_none()
+        assert cut_warning(s.media,CutProposal {op:"shuttle",value:2,frame:15})!=""
+        assert cut_warning(s.media,CutProposal {op:"shuttle",value:1,frame:5})!=""
+        s.focus="media-prompt"
+        assert !shuttle_key(mut s,106,0,0)
+        s.focus=""
+        assert !shuttle_key(mut s,106,1,0) && !shuttle_key(mut s,108,ui.engine.MOD_REPEAT,0)
+        s.media.playing=true
+        assert cut_warning(s.media,p)!=""
+        s.media.playing=false
+        s.media.cut.clips[2].offset=0
+        assert cut_warning(s.media,p)!=""
+        s.media.cut.clips[2].offset=24
+        s.media.cut.clips[3].video=true
+        assert cut_warning(s.media,p)!=""
+        s.media.cut.clips[3].video=false
+        s.media.links_stale=true
+        assert cut_warning(s.media,p)!=""
+        s.media.links_stale=false
+        s.media.frame=29
+        assert shuttle_key(mut s,108,0,1000) && !s.media.shuttle.active
+    }
+}
+
+test "stale selection cancels shuttle and a zero-frame stop leaves no review" {
+    provide {std.sys.MemFs} {
+        for reason in ["revision","session","route","sync","clip","frame","layer","zero"] {
+            let s=shuttle_fixture()
+            assert shuttle_key(mut s,106,0,1000) && s.media.shuttle.active
+            if reason=="revision" {s.media.cut.revision+=1}
+            if reason=="session" {s.media.id+=1}
+            if reason=="route" {s.provider="changed"}
+            if reason=="sync" {s.media.sync_layer=3}
+            if reason=="clip" {s.media.cut.clips[2].id="new"}
+            if reason=="frame" {s.media.frame=4}
+            if reason=="layer" {s.media.layer=3}
+            if reason=="zero" {assert shuttle_key(mut s,107,0,1000)}
+            shuttle_tick(mut s,2000)
+            assert !s.media.shuttle.active && !s.media.director.review && !s.media.busy
+            if reason=="frame" {assert s.media.frame==4}
+        }
+    }
+}

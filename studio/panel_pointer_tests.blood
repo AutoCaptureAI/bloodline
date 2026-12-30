@@ -1,0 +1,70 @@
+namespace studio
+
+test "panel sliders include both knob edges without stretching the value rail" {
+    let sh=ui.Window.headless(.Dark)
+    let s=Studio {project:initial(),frame:0}
+    let m=Mouse {}
+    slider(s,mut sh,mut m,0,0.0,30.0,226.0)
+    lights_row(s,mut sh,mut m,rr(0.0,52.0,228.0,32.0),Lamp {},0)
+    native_track(mut sh,mut m,rr(100.0,90.0,200.0,24.0),0,1.0,true)
+    for action in ["slider","stage-light-slider","native-slide"] {
+        let found=false
+        for c in m.cells {
+            if c.action!=action {continue}
+            found=true
+            let rail=c.r
+            let probe=Mouse {cells:m.cells.clone(),y:rail.y+rail.h*0.5}
+            for x in [rail.x-4.0,rail.x,rail.x+rail.w,rail.x+rail.w+4.0] {
+                probe.x=x
+                let .Some(target)=mouse_cell(probe) else {assert false;return}
+                assert target.action==action && same_box(target.r,rail)
+                motion_event(mut probe,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:(x*16.0).to_i32(),b:(probe.y*16.0).to_i32(),mods:0,t_ns:0})
+                assert probe.motion.pressed==action
+            }
+        }
+        assert found
+    }
+    m.x=163.0
+    m.y=30.0
+    assert (mouse_cell(m) ?? Cell {action:"",r:ui.Rect.zero()}).action=="number"
+    m.x=131.0
+    m.y=68.0
+    assert (mouse_cell(m) ?? Cell {action:"",r:ui.Rect.zero()}).action=="stage-light-dec"
+}
+
+test "Director prompt clicks stay on visible lines above the controls" {
+    provide {ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=Studio {project:initial(),remote:true,prompt:"a\nb\nc\nd\ne\nf",prompt_scroll:2}
+        let m=Mouse {}
+        let composer=director_composer(s,mut sh,mut m,rr(0.0,80.0,235.0,330.0))
+        let d=m.director_view
+        assert d.max_first==2 && d.first==1
+        assert director_click_row(d,d.box.y+1.0)==1
+        assert director_click_row(d,d.box.y+37.0)==2
+        assert director_click_row(d,d.box.y+d.box.h-1.0)==4
+        let y=composer.y+composer.h-23.0
+        assert !inside(d.box,composer.x+20.0,y)
+        for c in m.cells {
+            if c.action=="mode" || c.action=="send" {assert c.r.y>=d.box.y+d.box.h}
+        }
+    }
+}
+
+test "Native Film option arrows and warning links have separate hit areas" {
+    let sh=ui.Window.headless(.Dark)
+    let m=Mouse {}
+    let raw=r#"{"params":[{"name":"active","type":"bool","default":true,"value":true}]}"#
+    let n=NativeView {params:native_parameters(raw) ?? NativeSettings {},limits:[
+        NativeLimit {api:"a",effect:"a",line:1},NativeLimit {api:"b",effect:"b",line:2}
+    ]}
+    native_row(n,mut sh,mut m,0,rr(0.0,0.0,506.0,110.0),true)
+    native_warning(n,mut sh,mut m,rr(0.0,120.0,534.0,62.0))
+    for i in 0..m.cells.len() {
+        let a=m.cells[i].r
+        for j in 0..i {
+            let b=m.cells[j].r
+            assert a.x+a.w<=b.x || b.x+b.w<=a.x || a.y+a.h<=b.y || b.y+b.h<=a.y
+        }
+    }
+}

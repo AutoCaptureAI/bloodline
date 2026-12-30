@@ -1,0 +1,75 @@
+namespace studio
+
+// A receipt lives only in MediaKit. Studio owns a generation marker in
+// the private Media directory and explicitly opts in each Review job.
+// A missing or mismatched pair means an ordinary fresh Mac render.
+priv struct ReviewGate {
+    owner:u64=0,session:u64=0,epoch:u64=0,retired:bool=false
+    stamp:Option<std.sys.Stat>=.None
+}
+
+priv fn review_permitted(s:Studio) -> bool {
+    let lane=s.shared
+    lane.enabled && lane.session!=0 && !lane.paused && !lane.suspended && !lane.revoked &&
+        !lane.simulation && lane.mode!="Windows Only" && s.media.id!=0 && s.media.pending==0 &&
+        !s.media.links_stale && s.media.offline.is_empty()
+}
+
+priv fn review_marker(id:u64) -> str {"${media_dir(id)}/review-active"}
+
+priv fn review_matches_gate(g:ReviewGate) -> bool needs {std.sys.Fs} {
+    if g.owner==0 || g.epoch==0 || !project_directory(".runtime") ||
+        !project_directory(media_dir(g.owner)) {return false}
+    let .Some(stamp)=g.stamp else {return false}
+    let path=review_marker(g.owner)
+    let expected="${g.epoch}"
+    if stamp.kind!=.File || stamp.len!=expected.len() {return false}
+    let .Ok(before)=try std.sys.Fs.lstat(path) else {return false}
+    if before!=stamp {return false}
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,20) else {return false}
+    let .Ok(after)=try std.sys.Fs.lstat(path) else {return false}
+    after==stamp && std.bytes.eq(bytes.view_of(),expected)
+}
+
+priv fn retire_review(mut v:Media) needs {std.sys.Fs} {
+    // Never remove a replacement or follow a link. A failed unlink cannot
+    // grant the next export reuse because its request carries epoch zero.
+    if review_matches_gate(v.review_gate) {
+        std.sys.Fs.remove(review_marker(v.review_gate.owner)) ?? ()
+    }
+    v.review_gate=ReviewGate {}
+}
+
+// No filesystem work during playback or seeks while the gate is current.
+priv fn sync_review_gate(mut s:Studio) needs {std.sys.Fs} {
+    let g=s.media.review_gate
+    if g.owner==0 {return}
+    if g.retired || g.owner!=s.media.id || g.session!=s.shared.session || !review_permitted(s) {
+        retire_review(mut s.media)
+    }
+}
+
+// Bind at mailbox dispatch, including exports queued behind a seek. The
+// first eligible request number is unique within this MediaKit session.
+priv fn review_export_epoch(mut s:Studio,id:u64,seq:u64) -> u64 needs {std.sys.Fs} {
+    sync_review_gate(mut s)
+    if !review_permitted(s) || id!=s.media.id || seq<=s.media.seq {return 0}
+    if s.media.review_gate.owner!=0 {
+        if !review_matches_gate(s.media.review_gate) {
+            s.media.review_gate=ReviewGate {}
+            return 0
+        }
+        return s.media.review_gate.epoch
+    }
+    if !project_directory(".runtime") || !project_directory(media_dir(id)) {return 0}
+    let path=review_marker(id)
+    let .Ok(fd)=try std.sys.Fs.open(path,.CreateNew) else {return 0}
+    let written=try std.sys.Fs.write_all(fd,"$seq")
+    let stamp:Option<std.sys.Stat>=try std.sys.Fs.stat_fd(fd)
+    let closed=try std.sys.Fs.close(move fd)
+    if written.is_err() || closed.is_err() {return 0}
+    let g=ReviewGate {owner:id,session:s.shared.session,epoch:seq,stamp}
+    if !review_matches_gate(g) {return 0}
+    s.media.review_gate=move g
+    seq
+}

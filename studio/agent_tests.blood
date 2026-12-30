@@ -1,0 +1,410 @@
+namespace studio.agent
+
+test "director conversation replies publish text only and cannot mutate the cut" {
+    let p=studio.initial()
+    let original=std.json.encode(p)
+    for prompt in ["how would you improve this?","What would you change","Please review the lighting",
+        "Give me feedback on this.","How can I improve the opening","Should I cut here?","Can you suggest a better ending?","Can you make it darker or would that hurt?","Don't edit this"] {
+        assert review_request(prompt)
+    }
+    for prompt in ["Apply the second suggestion","Split shot 1 at f24","Give shot 1 a colder palette","Can you please split the opening at f24?"] {
+        assert !review_request(prompt)
+    }
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        for text in [r#"{"edits":[],"message":"Hold the opening."}"#,r#"{"edits":[],"summary":"Hold the opening."}"#,
+            r#"{"answer":"Hold the opening."}"#] {
+            let result=interpret(p,0,true,text)?
+            assert publish(".runtime/2",result)?=="ANSWER Hold the opening."
+            assert !std.sys.Fs.exists(".runtime/2.edit")?
+        }
+    }
+    for text in [r#"{"edits":[{"shot":1,"zoom":160}]}"#,r#"{"commands":["delete shot 1"]}"#,r#"{"edits":[]}"#] {
+        let result=interpret(p,0,true,text)?
+        assert result.project.is_none() && !result.text.is_empty()
+    }
+    let plain=interpret(p,0,true,"Hold that reflection three more frames.")?
+    assert plain.project.is_none() && plain.text=="Hold that reflection three more frames."
+    assert (try interpret(p,0,false,"I edited it for you.")).is_err()
+    let reply=interpret(p,0,false,r#"{"edits":[],"message":"Which shot?"}"#)?
+    assert reply.project.is_none() && reply.text=="Which shot?"
+    assert std.json.encode(p)==original
+    assert (try interpret(p,0,false,r#"{"edits":[{"shot":1,"zoom":500}],"summary":"Fine"}"#)).is_err()
+}
+
+test "director timeline commands retain selection, per-shot identity and atomic rollback" {
+    let p=studio.Project {shots:[studio.Shot {name:"A"},studio.Shot {name:"B",premiere:true}]}
+    let original=std.json.encode(p)
+    let response=interpret(p,1,false,r#"{"commands":["split at f48","move shot 3 before shot 1"]}"#)?
+    let .Some(new)=response.project else {assert false;return}
+    assert new.shots.len()==3 && new.shots[0].premiere && !new.shots[1].premiere
+    assert new.shots[0].offset==48 && new.shots[2].frames==48
+    let (cut,_)=apply_plan(p,r#"{"commands":["duplicate shot 2","delete shot 1","trim out at f12"]}"#)?
+    assert cut.shots.len()==2 && cut.shots[0].premiere && cut.shots[1].premiere
+    let (keyed,_)=apply_plan(p,r#"{"commands":["key light 70 at f12"]}"#)?
+    assert studio.has_key(keyed.shots[0],12,0)
+    for bad in [r#"{"commands":["delete shot 2","split shot 4 at f12"]}"#,
+        r#"{"commands":["delete shot 1"],"edits":[{"shot":1,"light":88}]}"#,
+        r#"{"commands":["open project"]}"#,r#"{"commands":["split at f24 then delete shot 1"]}"#] {
+        assert (try interpret(p,0,false,bad)).is_err()
+        assert std.json.encode(p)==original
+    }
+}
+
+test "director conversation includes global and local playhead, history and sampled dense curves" {
+    let s=studio.Shot {offset:4,frames:140}
+    for i in 0..120u64 {studio.set_key(mut s,i,1,36.0)}
+    let p=studio.Project {shots:[studio.Shot {},move s,studio.Shot {}]}
+    let input="1\n${std.json.encode(p)}\nhow would you improve this?\nFocus on the haze."
+    let ctx=Context {frame:.Some(156),history:[Turn {who:"You",body:"This is a cold morning."}]}
+    let (original,payload)=prepare_direction(input,ctx,true)?
+    assert payload.contains("Timeline frame 156") && payload.contains("Shot-local frame 12") && payload.contains("Source frame 16")
+    assert payload.contains("Previous shot 1") && payload.contains("Next shot 3") && payload.contains("This is a cold morning.")
+    assert payload.contains("Focus on the haze.") && payload.contains("One selected frame is attached.") && payload.contains("READ ONLY")
+    assert payload.contains("sample of 120 keys") && payload.contains("\"frame\":119") && original.shots[1].keys.len()==120
+    let (_,plain)=prepare_direction(input)?
+    assert plain.contains("No image is attached.") && !plain.contains("This is a cold morning.")
+}
+
+test "director frame attachment stays request scoped and is removed on failed requests" {
+    provide {std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let project=std.json.encode(studio.initial())
+        std.sys.write_text(".runtime/8.ai","0\n$project\nReview this.")?
+        std.sys.write_text(".runtime/8.context",r#"{"frame":23,"history":[{"who":"You","body":"A question"}]}"#)?
+        let ctx=read_context(".runtime/8")
+        assert ctx.frame==.Some(23) && ctx.history.len()==1
+        assert (try attachment("../8")).is_err()
+        std.sys.write_text(".runtime/8.frame.png","not an image")?
+        assert dispatch("8","--bad")?==1
+        assert std.sys.Fs.exists(".runtime/8.frame.png")?
+        assert !std.sys.Fs.exists(".runtime/8.ai")? && !std.sys.Fs.exists(".runtime/8.context")?
+        std.sys.write_text(".runtime/8.ai","0\n$project\nReview this.")?
+        assert dispatch("8","--bad",true)?==1
+        assert !std.sys.Fs.exists(".runtime/8.frame.png")? && !std.sys.Fs.exists(".runtime/8.edit")?
+        assert std.sys.Fs.read_text(".runtime/8.reply")?.starts_with("ERROR Expected a PNG")
+    }
+}
+
+test "premiere selection survives agent patches and cannot be changed by an edit" {
+    let original=studio.Project {shots:[studio.Shot {scene:"optic",premiere:true}]}
+    let payload=std.json.encode(original)
+    let (input,_)=prepare_direction("0\n$payload\nRaise the light")?
+    let (edited,_)=apply_plan(input,r#"{"edits":[{"shot":1,"light":92,"scene":"pulse"},{"shot":0,"scene":"type"}]}"#)?
+    assert edited.shots[0].premiere && edited.shots[0].scene=="pulse"
+    assert !edited.shots[1].premiere
+    assert (try apply_plan(input,r#"{"edits":[{"shot":1,"premiere":false}]}"#)).is_err()
+}
+
+test "director agent maps trailer scenes and updates literal copy without losing animation" {
+    let original=studio.Project {shots:[studio.Shot {}]}
+    for id in ["optic","pulse","interface","type","signature","emo"] {
+        let edit="{\"edits\":[{\"shot\":1,\"scene\":\"$id\",\"frames\":48,\"keys\":[{\"frame\":40,\"param\":2,\"value\":160}]}]}"
+        let (p,_)=apply_plan(original,edit)?
+        assert studio.valid_project(p) && p.shots[0].scene==id
+        assert p.shots[0].stage.parts.is_empty() && p.shots[0].frames==48
+        let (next,_)=apply_plan(p,r#"{"edits":[{"shot":1,"title":"A new line."}]}"#)?
+        assert next.shots[0].title=="A new line." && next.shots[0].name==original.shots[0].name
+        assert next.shots[0].scene==id && studio.evaluated(next.shots[0],40,2)==160.0
+        assert INSTRUCTIONS.contains("\"$id\"")
+    }
+    assert original.shots[0].scene=="summit" && original.shots[0].keys.is_empty()
+}
+
+test "director agent uses the requested Foundation credit and keeps the mark editable" {
+    let credit="Built by The Emonad Foundation"
+    let (_,prompt)=prepare_direction("0\n${std.json.encode(studio.Project {})}\nAdd a Foundation credit")?
+    assert prompt.contains("scene \"emo\"") && prompt.contains(credit)
+    let (p,_)=apply_plan(studio.Project {},r#"{"edits":[{"shot":0,"scene":"emo","title":"Built by The Emonad Foundation","zoom":130}]}"#)?
+    assert p.shots[0].title==credit && p.shots[0].scene=="emo"
+    let (mark,_)=apply_plan(p,r#"{"edits":[{"shot":1,"title":""}]}"#)?
+    assert mark.shots[0].title=="" && mark.shots[0].scene=="emo" && mark.shots[0].zoom==130.0
+    assert (try apply_plan(p,r#"{"edits":[{"shot":1,"scene":"emo","stage":{"parts":[{"shape":"box"}]}}]}"#)).is_err()
+}
+
+test "director agent selects Bloodline interface views by palette and keeps Stage geometry separate" {
+    let palettes=["ember","ice","jade","rose","mono"]
+    let views=["Director","timeline","Stage","Media","overview"]
+    for i in 0..palettes.len() {
+        let edit="{\"edits\":[{\"shot\":0,\"scene\":\"interface\",\"palette\":${std.json.encode(palettes[i])}}]}"
+        let (p,_)=apply_plan(studio.Project {},edit)?
+        assert p.shots.len()==1 && p.shots[0].scene=="interface" && p.shots[0].palette==palettes[i]
+        assert p.shots[0].stage.parts.is_empty()
+        let (_,prompt)=prepare_direction("0\n${std.json.encode(p)}\nShow the next view")?
+        assert prompt.contains("${palettes[i]} = ${views[i]}")
+    }
+    let bad=r#"{"edits":[{"shot":0,"scene":"interface","palette":"jade","stage":{"parts":[{"shape":"sphere"}]}}]}"#
+    assert (try apply_plan(studio.Project {},bad)).is_err()
+    assert (try apply_plan(studio.Project {},r#"{"edits":[{"shot":0,"scene":"interface","palette":"timeline"}]}"#)).is_err()
+}
+
+test "director agent authors a new stage then applies sparse revisions without losing geometry or animation" {
+    let first=r#"{"edits":[{"shot":0,"scene":"stage","stage":{"parts":[{"shape":"sphere","color":"AACCEE","x":-1,"finish":"glass","rise":0.5},{"shape":"torus","pitch":90,"spin":180}],"lamps":[{"power":70,"x":-3}],"world":"dusk","orbit":46},"keys":[{"frame":5,"param":0,"value":61}]}]}"#
+    let (p,_)=apply_plan(studio.Project {},first)?
+    assert p.shots.len()==1 && p.shots[0].stage.parts.len()==2
+    assert p.shots[0].sun_x==50.0 && p.shots[0].sun_y==50.0 && p.shots[0].drift==50.0
+    let (_,prompt)=prepare_direction("0\n${std.json.encode(p)}\nChange the second part and lamp")?
+    assert prompt.contains("AACCEE") && prompt.contains("torus") && prompt.contains("lamps")
+    let revision=r#"{"edits":[{"shot":1,"stage":{"parts":[{"index":2,"finish":"ceramic"},{"index":0,"shape":"crystal"}],"lamps":[{"index":1,"power":30}],"yaw":18}}]}"#
+    let (next,_)=apply_plan(p,revision)?
+    let shot=next.shots[0]
+    assert shot.stage.parts.len()==3 && shot.stage.parts[2].shape=="crystal"
+    assert shot.stage.parts[1].spin==180.0 && shot.stage.parts[1].finish=="ceramic"
+    assert shot.stage.parts[0].color=="AACCEE" && shot.stage.parts[0].rise==0.5
+    assert shot.stage.lamps[0].power==30.0 && shot.stage.lamps[0].x== -3.0
+    assert shot.stage.yaw==18.0 && shot.stage.orbit==46.0 && shot.stage.world=="dusk"
+    assert shot.keys.len()==1 && shot.keys[0].value==61.0
+}
+
+test "director agent rejects empty unknown or invalid 3D geometry rather than using a default stage" {
+    for plan in [
+        r#"{"edits":[{"shot":0,"scene":"stage"}]}"#,
+        r#"{"edits":[{"shot":0,"scene":"stage","stage":{"parts":[]}}]}"#,
+        r#"{"edits":[{"shot":0,"scene":"stage","stage":{"parts":[{"color":"AAAAAA"}]}}]}"#,
+        r#"{"edits":[{"shot":0,"scene":"stage","stage":{"parts":[{"shape":"dragon"}]}}]}"#,
+        r#"{"edits":[{"shot":0,"scene":"stage","stage":{"parts":[{"shape":"box","mesh":"a.obj"}]}}]}"#,
+        r#"{"edits":[{"shot":0,"scene":"stage","stage":{"parts":[{"shape":"box","rise":22}]}}]}"#,
+    ] {assert (try apply_plan(studio.Project {},plan)).is_err()}
+}
+
+test "director agent prepares a truly empty project and creates exactly the first requested shot" {
+    let empty=studio.Project {name:"Empty",shots:[]}
+    let encoded=std.json.encode(empty)
+    let (p,prompt)=prepare_direction("0\n$encoded\nSwitch to Relic 3D")?
+    assert p.shots.is_empty() && prompt.contains("Empty timeline.") && prompt.contains("\"shots\":[]")
+    assert !prompt.contains("Selected shot 1.")
+    assert (try prepare_direction("1\n$encoded\nZoom in")).is_err()
+    let (created,reply)=apply_plan(p,r#"{"edits":[{"shot":0,"scene":"relic"}]}"#)?
+    assert reply.contains("Created shot 1") && created.shots.len()==1 && created.shots[0].scene=="relic"
+    let (first,_)=apply_plan(p,r#"{"edits":[{"shot":1,"palette":"ice","haze":57}]}"#)?
+    assert first.shots.len()==1 && first.shots[0].palette=="ice" && first.shots[0].haze==57.0
+    for plan in [r#"{"edits":[]}"#,r#"{"edits":[{"shot":0}]}"#,r#"{"edits":[{"shot":1,"keys":[]}]}"#,
+        r#"{"edits":[{"shot":2,"scene":"relay"}]}"#,r#"{"edits":[{"shot":0,"frames":2}]}"#] {
+        assert (try apply_plan(p,plan)).is_err()
+        assert p.shots.is_empty()
+    }
+}
+
+test "director streams text JSON only and keeps unrelated values" {
+    let fragment = r#"{"type":"step_start"}
+{"type":"text","part":{"text":"{\"edits\":[{\"shot\":"}}
+{"type":"text","part":{"text":"1,\"palette\":\"ice\",\"drift\":7.5,\"keys\":[{\"param\":0,\"frame\":4,\"value\":50}]}]}"}}
+{"type":"step_finish"}"#
+    let project = studio.Project { shots: [studio.Shot { offset: 3, frames: 100 }] }
+    let (result, response) = apply_plan(project, extract_events(fragment)?)?
+    assert result.shots[0].drift == 7.5
+    assert result.shots[0].palette == "ice"
+    assert result.shots[0].light == 78.0
+    assert result.shots[0].keys[0].frame == 7
+    assert response.contains("ice")
+    assert project.shots[0].palette == "ember"
+}
+
+test "director appends a timed shot and retimes automation" {
+    let plan = r#"{"edits":[{"shot":1,"frames":72},{"shot":0,"scene":"relay","frames":48,"muted":true}]}"#
+    let shot = studio.Shot {}
+    studio.set_key(mut shot, 143, 1, 70.0)
+    let (p, _) = apply_plan(studio.Project { shots: [move shot] }, plan)?
+    assert p.shots.len() == 2
+    assert p.shots[0].keys[0].frame == 71
+    assert p.shots[1].frames == 48
+    assert p.shots[1].span == 48
+    assert p.shots[1].muted
+    assert studio.valid_project(p)
+}
+
+test "director rejects tools, unknown fields, duplicate keys and out-of-range edits" {
+    let p = studio.Project { shots: [studio.Shot {}] }
+    for plan in [
+        r#"{"edits":[{"shot":1,"cmd":"calc"}]}"#,
+        r#"{"edits":[{"shot":1,"light":30,"light":70}]}"#,
+        r#"{"edits":[{"shot":1,"palette":"ice"},{"shot":1,"zoom":1}]}"#,
+        r#"{"edits":[{"shot":1,"palette":"invalid"}]}"#,
+        r#"{"edits":[{"shot":2,"frames":3}]}"#,
+        r#"{"edits":[{"shot":1,"keys":[{"param":8,"frame":0,"value":50}]}]}"#,
+        r#"{"edits":[{"shot":1,"keys":[{"param":0,"frame":144,"value":50}]}]}"#,
+        r#"{"edits":[{"shot":1,"keys":[{"param":0,"frame":1,"value":150}]}]}"#,
+        r#"{"edits":[]}"#,
+    ] { assert (try apply_plan(p, plan)).is_err() }
+    assert (try extract_events(r#"{"type":"tool_use"}"#)).is_err()
+    assert p.shots[0].palette == "ember"
+}
+
+test "director launches no shell and denies tools in child configuration" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("OPENCODE_CONFIG_CONTENT", "elevated")
+        let c = child_command()
+        assert c.timeout_ns==220_000_000_000
+        assert child_command("fixture/story",false,false,false,10).timeout_ns==600_000_000_000
+        assert child_command("fixture/story",false,true,false,30).timeout_ns==1_800_000_000_000
+        assert child_command("fixture/story",false,false,true,99).timeout_ns==220_000_000_000
+        assert c.program == "opencode"
+        assert c.args == ["run","--standalone","--format","json","--archived","--agent","bloodline-director","--title","Bloodline direction"]
+        assert c.args.contains("--standalone")
+        assert !c.args.contains("--auto")
+        assert c.raw_win_args.is_none()
+        let .Some(env) = c.env else {
+            assert false
+            return
+        }
+        assert env.contains("OPENCODE_CONFIG_CONTENT=$POLICY")
+        assert !env.contains("OPENCODE_CONFIG_CONTENT=elevated")
+        assert POLICY.contains(r#""effect":"deny""#)
+    }
+}
+
+test "director ignores nonnumeric request IDs and reports a failed event stream" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        assert dispatch("../1")? == 2
+        assert dispatch("2.ai")? == 2
+        std.sys.Fs.make_dir_all(".runtime")?
+        let film = std.json.encode(studio.Project { shots: [studio.Shot {}] })
+        std.sys.write_text(".runtime/9.ai","0\n$film\nMove the moon.\n")?
+        assert dispatch("9")? == 1
+        let reply = std.sys.Fs.read_text(".runtime/9.reply")?
+        assert reply.starts_with("ERROR ")
+        assert !std.sys.Fs.exists(".runtime/9.edit")?
+    }
+}
+
+test "director preserves automation while moving a base value" {
+    let (p, _) = apply_plan(studio.initial(), r#"{"edits":[{"shot":1,"light":90}]}"#)?
+    assert studio.evaluated(p.shots[0], 48, 0) == 90.0
+    assert p.shots[0].keys.len() == 3
+}
+
+test "director Mac runtime follows the installed agent even when Finder omits OpenCode from PATH" {
+    assert director_cli("/Users/Test/Director App/Bloodline/dist/agent")=="/Users/Test/Director App/Bloodline/mac/runtime/bin/opencode"
+    assert director_cli("dist/agent")=="opencode"
+    assert director_cli("/tmp/build/other-agent")=="opencode"
+    assert director_cli("")=="opencode"
+}
+
+test "director provider login uses explicit OpenCode methods and never accepts arbitrary targets" {
+    assert login_args("chatgpt")==["auth","login","openai","--method","chatgpt-token-sharing","--standalone"]
+    assert login_args("fortytwo")==["auth","login","fortytwo","--method","key","--standalone"]
+    assert login_args("claude")==["auth","login","claude-agent","--method","claude-login","--standalone"]
+    assert login_args("opencode")==["auth","login","--standalone"]
+    for id in ["offline","--help","openai/gpt-6","../x"] {
+        assert login_args(id).is_empty()
+        assert !studio.provider_login_supported(id)
+    }
+}
+
+test "director provider chatgpt only accepts an unambiguous stored OAuth account and offered model" {
+    let auth=r#"[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"1","method":"oauth","label":"Plan"}]},{"id":"other","connections":[{"type":"env","name":"OTHER_KEY"}]}]"#
+    let previous="fortytwo/fortytwo/laser-blue\nopenai/gpt-6-astra\nopenai/gpt-6.2-sol\n"
+    let catalog="${previous}openai/gpt-6.3-astra\r\n"
+    assert chatgpt_only(auth)
+    let selected=explicit_model("chatgpt",auth,catalog)?
+    assert selected=="openai/gpt-6.3-astra"
+    assert explicit_model("chatgpt",auth,previous)?=="openai/gpt-6.2-sol"
+    assert explicit_model("chatgpt",auth,"openai/gpt-6-astra\nopenai/gpt-6.1-sol")?=="openai/gpt-6.1-sol"
+    assert explicit_model("chatgpt",auth,"openai/gpt-6.3-astra-healthcare\nopenai/gpt-6-astra")?=="openai/gpt-6-astra"
+    assert (try explicit_model("chatgpt",auth,"anthropic/other")).is_err()
+    for refused in [
+        "", "[]", "not-json",
+        r#"[{"id":"openai","connections":[]}]"#,
+        r#"[{"id":"other","connections":[{"type":"credential","method":"oauth"}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"env","name":"OPENAI_API_KEY"}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"credential","method":"key"}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"credential","method":"oauth"},{"type":"credential","method":"key"}]}]"#,
+        r#"[{"id":"openai","connections":[{"type":"credential","method":"oauth","status":{"status":"needs_auth"}}]}]"#,
+    ] {
+        assert !chatgpt_only(refused)
+        assert (try explicit_model("chatgpt",refused,catalog)).is_err()
+    }
+    provide {std.sys.Env.Test,std.sys.Process.Test} {
+        std.sys.Env.Test.set("OPENAI_API_KEY","mock-api-key")
+        std.sys.Env.Test.set("OPENAI_BASE_URL","mock-endpoint")
+        std.sys.Env.Test.set("OPENCODE_SERVER","mock-server")
+        std.sys.Env.Test.set("PATH","mock-bin")
+        let cmd=child_command(selected,true)
+        assert cmd.timeout_ns==180_000_000_000
+        assert cmd.args[cmd.args.len()-1]==selected
+        assert cmd.args[cmd.args.len()-2]=="--model"
+        let vars=cmd.env ?? []
+        assert vars.contains("PATH=mock-bin")
+        assert !vars.contains("OPENAI_API_KEY=mock-api-key")
+        assert !vars.contains("OPENAI_BASE_URL=mock-endpoint")
+        assert !vars.contains("OPENCODE_SERVER=mock-server")
+    }
+}
+
+test "director provider supports Fortytwo Laser Blue Claude Agent and custom local IDs as literal arguments" {
+    assert explicit_model("fortytwo","","")?=="fortytwo/fortytwo/laser-blue"
+    assert explicit_model("claude","","")?=="claude-agent/sonnet"
+    assert explicit_model("opencode","","")?==""
+    for id in ["ollama/qwen3:8b","my-local/lm.studio-V2","fortytwo/fortytwo/laser-blue","vllm/foo/model_2"] {
+        assert studio.model_id_valid(id)
+        assert explicit_model(id,"","")?==id
+        provide {std.sys.Env.Test,std.sys.Process.Test} {
+            let cmd=child_command(id)
+            assert cmd.program=="opencode" && cmd.raw_win_args.is_none()
+            assert cmd.args[cmd.args.len()-1]==id
+            assert cmd.args[cmd.args.len()-2]=="--model"
+        }
+    }
+    for id in ["","unknown","--model","--auto/x","local/--agent","/model","a/","a//x","a/../x","a/x:y;z","a/x && y","a/x\nz","c:\\file","https://server/model","a/x#variant","a/x:","a/x|cmd","a/x\""] {
+        assert !studio.model_id_valid(id)
+        assert (try explicit_model(id,"","")).is_err()
+    }
+}
+
+test "director provider metadata publishes only validated IDs and skips inference on auth failure" {
+    let rows=catalog_rows("status: connected\nollama/qwen3:8b\r\n--x/args\nx/../../bad\nfortytwo/fortytwo/laser-blue\n")
+    assert rows==["ollama/qwen3:8b","fortytwo/fortytwo/laser-blue"]
+    provide {std.sys.Env.Test,std.sys.MemFs,std.sys.Process.Test} {
+        assert list_models("../2")?==2
+        assert list_models("2")?==1
+        assert std.sys.Fs.read_text(".runtime/2.models")?==""
+        let film=std.json.encode(studio.Project {shots:[studio.Shot {}]})
+        std.sys.write_text(".runtime/3.ai","0\n$film\nColder")?
+        assert dispatch("3","chatgpt")?==1
+        assert std.sys.Fs.read_text(".runtime/3.reply")?.starts_with("ERROR ChatGPT needs")
+        assert !std.sys.Fs.exists(".runtime/3.edit")?
+        assert !std.sys.Fs.exists(".runtime/3.ai")?
+        std.sys.write_text(".runtime/3.ai","0\n$film\nTry again")?
+        assert dispatch("3","--model")?==1
+        assert std.sys.Fs.read_text(".runtime/3.reply")?.starts_with("ERROR Unknown provider")
+    }
+}
+
+test "director classifies real OpenCode v2 errors without leaking the provider body or stderr" {
+    let auth=r#"{"type":"error","error":{"type":"provider.auth","message":"private-note","status":401,"response":{"body":"private-key"}}}"#
+    let output=std.sys.Output {status:.Code {code:1},stdout:"{\"type\":\"step_start\"}\n$auth\n",stderr:"private-stderr"}
+    let reason=process_problem(output)
+    assert reason.contains("Connect") && !reason.contains("private")
+    let clean=try {let _=extract_events(auth)?;""} catch {Rejected {message}=>message.clone()}
+    assert clean==reason
+    output.stdout=r#"{"type":"error","error":{"type":"provider.no-route","message":"Model unavailable: private-name"}}"#
+    assert process_problem(output).contains("Refresh")
+    assert !process_problem(output).contains("private")
+    output.stdout=r#"{"type":"error","error":{"type":"unknown","status":429,"message":"private-name"}}"#
+    assert process_problem(output).contains("rate limited")
+    output.stdout="private-input"
+    output.stderr="private-token: unknown option"
+    assert process_problem(output).contains("--version")
+    output.stderr="private-stderr"
+    assert process_problem(output).contains("code 1") && !process_problem(output).contains("private")
+    assert io_problem(.NotFound).contains("PATH")
+    assert io_problem(.TimedOut).contains("timed out")
+}
+
+test "director rejects text when a later event signals failed authorization" {
+    let stream=r#"{"type":"text","part":{"text":"{\"edits\":[{\"shot\":1,\"light\":55}]}"}}
+{"type":"error","error":{"type":"provider.auth","status":401,"message":"do not publish earlier text"}}"#
+    assert (try extract_events(stream)).is_err()
+}
+
+test "director OpenCode schema accepts a Relic edit with local keys and rejects arbitrary 3D subjects" {
+    let p=studio.initial()
+    let (result,reply)=apply_plan(p,r#"{"edits":[{"shot":1,"scene":"relic","actor":false,"size":130,"keys":[{"frame":23,"param":3,"value":40}]}]}"#)?
+    assert studio.valid_project(result) && result.shots[0].scene=="relic"
+    assert !result.shots[0].actor && !result.shots[0].hidden
+    assert result.shots[0].size==130.0 && studio.evaluated(result.shots[0],23,3)==40.0
+    assert reply.contains("relic") && INSTRUCTIONS.contains("relic")
+    assert (try apply_plan(p,r#"{"edits":[{"shot":1,"scene":"dragon"}]}"#)).is_err()
+    assert (try apply_plan(p,r#"{"edits":[{"shot":1,"scene":"relic","mesh":"arbitrary.obj"}]}"#)).is_err()
+    assert p.shots[0].scene=="summit"
+}

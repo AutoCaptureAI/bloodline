@@ -1,0 +1,23 @@
+namespace setup
+
+// Inspect decoded scene packets during both verification and capture.
+// Keep raw low-level calls from succeeding with missing geometry.
+priv fn windows_limits(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let root="$stage/src"
+    let out="$root/verify/bloodline_verify.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(root)?,std.sys.Fs.resolve(".engine/src")?) &&
+        !std.sys.Fs.exists(out)?,"Windows verification needs a fresh staging workspace")?
+    let verify=read("$root/verify/check.blood")?
+    let capture=read("$root/host/ffi/history3d.blood")?
+    let host=read("$root/linux/canvas.c")?
+    let check="    bloodline_reveal_check(st.stage.scene3d)?"
+    let submit="    bloodline_reveal_check(current)?"
+    host_change(mut verify,check,"$check\n    bl_windows_limits(st.stage.scene3d)?")?
+    host_change(mut capture,submit,"$submit\n    bl_windows_limits(current)?")?
+    let sphere="    return fail(\"invalid Scene3D sphere cloud slices\");"
+    host_change(mut host,sphere,"$sphere\n  if (nsp_f || nsp_s || nsp_m) return fail(\"Windows: submit sphere_cloud through Stage.scene3d in Painter.draw\");")?
+    std.sys.write_text(out,read("compatibility/windows/bloodline_verify.blood")?)?
+    std.sys.write_text("$root/linux/canvas.c",host)?
+    std.sys.write_text("$root/verify/check.blood",verify)?
+    std.sys.write_text("$root/host/ffi/history3d.blood",capture)?
+}

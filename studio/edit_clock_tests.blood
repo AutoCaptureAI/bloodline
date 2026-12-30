@@ -1,0 +1,68 @@
+namespace studio
+
+test "DF skips the first labels of short minutes, keeps tenth minutes and never changes the edit rate" {
+    let c=MediaCut {frames:1_000_000_000,rate:30000,scale:1001}
+    assert edit_clock(c,1799,2)=="00:00:59;29"
+    assert edit_clock(c,1800,2)=="00:01:00;02"
+    assert edit_clock(c,1800,1)=="00:01:00:00"
+    assert edit_clock(c,17981,2)=="00:09:59;29"
+    assert edit_clock(c,17982,2)=="00:10:00;00"
+    assert edit_clock(c,107892,2)=="01:00:00;00"
+    assert edit_clock(c,2589408,2)=="24:00:00;00"
+    assert (clock_seek(c,"00:01:00;02") ?? 0)==1800
+    assert (clock_seek(c,"00:01:00:02") ?? 0)==1802
+    assert clock_seek(c,"00:01:00;00").is_none() && clock_seek(c,"00:01:00;01").is_none()
+    let fast=MediaCut {rate:120000,scale:2002,..c.clone()}
+    assert edit_clock(fast,3600,2)=="00:01:00;04"
+    assert clock_seek(fast,"00:01:00;03").is_none()
+    let faster=MediaCut {rate:120000,..c}
+    assert edit_clock(faster,7200,2)=="00:01:00;008"
+    assert clock_seek(faster,"00:01:00;007").is_none()
+    assert (clock_seek(faster,"00:01:00;008") ?? 0)==7200
+}
+
+test "every display mode round trips before and after edit boundaries through a billion-frame timeline" {
+    for rate in [24000u64,30000,60000,120000,240240,1_000_000_000] {
+        let scale=if rate==1_000_000_000 {1_000_000_000u64} else {1001u64}
+        let c=MediaCut {rate,scale,frames:1_000_000_000}
+        for frame in [0u64,1,2,59,60,239,1799,1800,3597,3598,17981,17982,71928,107892,999_999_999] {
+            for mode in 1..4u64 {
+                let label=edit_clock(c,frame,mode)
+                assert (clock_seek(c,label) ?? std.u64.MAX)==frame
+            }
+        }
+    }
+    let normal=MediaCut {rate:24,frames:48}
+    assert edit_clock(normal,25,0)==movie_time(normal,25)
+    assert edit_clock(normal,25,2)=="00:00:01:01"
+    assert clock_seek(normal,"00:00:01;01").is_none()
+}
+
+test "48 kHz sample offsets match absolute renderer rounding, including half-sample ties" {
+    let c=MediaCut {rate:30000,scale:1001,frames:1000}
+    assert edit_clock(c,1,3)=="s1602"
+    assert edit_sample(c,2)==3203
+    assert edit_sample(c,5)==8008
+    assert (clock_seek(c,"sample 1602") ?? 0)==1
+    let ties=MediaCut {rate:256,scale:3,frames:20}
+    assert edit_sample(ties,1)==562 && edit_sample(ties,3)==1688
+    let film=MediaCut {rate:24,frames:100}
+    assert (clock_seek(film,"sample 999") ?? 100)==0 && (clock_seek(film,"s1000") ?? 0)==1
+    assert (clock_seek(film,"sample 199999") ?? 0)==99
+    assert clock_seek(film,"sample 200000").is_none()
+}
+
+test "seeking rejects malformed labels, overflowing integers, unsupported rates and the exclusive end" {
+    let c=MediaCut {rate:24,frames:48}
+    for label in ["","00:00:00","1:00:00:00","00:60:00:00","00:00:60:00","00:00:00:24","00:00:00:001",
+        "00:00:02:00","00:00:01;02","00:00:00:01x","00:00;00:00","00:00:00;01;02","00:00:00:é",
+        "sample ","sample +1","s-1","sample 1.0","sample 18446744073709551616","9999999:00:00:00"] {
+        assert clock_seek(c,label).is_none()
+    }
+    for bad in [MediaCut {rate:0},MediaCut {rate:24,scale:0},MediaCut {rate:7,scale:8},
+        MediaCut {rate:241},MediaCut {rate:std.u64.MAX,scale:std.u64.MAX}] {
+        assert edit_clock(bad,4,1)=="—"
+        assert clock_seek(bad,"00:00:00:00").is_none()
+    }
+    assert edit_clock(c,std.u64.MAX,3)=="—"
+}

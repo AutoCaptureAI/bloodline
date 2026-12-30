@@ -1,0 +1,369 @@
+namespace studio
+
+// A proposal is bound to the visible selection, the editing session and the
+// exact timeline revision. No provider-supplied path or command is evaluated.
+pub struct CutDirection {
+    id:u64=0, started:u64=0, polled:u64=0
+    wait_minutes:u64=10
+    session:u64=0, revision:u64=0, frame:u64=0, layer:u64=0
+    smart_key:str=""
+    canvas_width:u64=0,canvas_height:u64=0,canvas_rate:u64=0,canvas_scale:u64=0
+    requested_marks:str=""
+    source_key:str=""
+    bank_key:str=""
+    switch_key:str=""
+    master_key:str=""
+    route_picture:u64=0
+    route_sound:u64=0
+    select_key:str=""
+    sync_layer:u64=0
+    ripple_hold:Vec<u64>=[]
+    position_locks:Vec<u64>=[]
+    full_locks:Vec<u64>=[]
+    slip_ids:Vec<str>=[]
+    route:str=""
+    proposal:Option<CutProposal> = .None
+    submitting:bool=false
+}
+
+priv fn direction_snapshot(s:Studio) -> CutDirection {
+    CutDirection {session:s.media.id,revision:s.media.cut.revision,frame:s.media.frame,source_key:source_key(s.media),
+        switch_key:switch_identity(s.media),
+        canvas_width:s.media.cut.width,canvas_height:s.media.cut.height,canvas_rate:s.media.cut.rate,canvas_scale:s.media.cut.scale,
+        bank_key:camera_identity(s.media),master_key:sound_identity(s.media),route_picture:s.media.route_picture,route_sound:s.media.route_sound,requested_marks:smart_token(s.media),
+        layer:s.media.layer,sync_layer:s.media.sync_layer,ripple_hold:s.media.ripple_hold.clone(),
+        position_locks:s.media.cut.position_locks.clone(),full_locks:s.media.cut.full_locks.clone(),
+        slip_ids:s.media.slip_ids.clone(),route:s.provider.clone()}
+}
+
+priv fn direction_matches(s:Studio) -> bool {
+    let v=s.media
+    let t=s.media_job
+    t.session!=0 && v.id==t.session && v.cut.revision==t.revision && v.frame==t.frame &&
+        v.cut.width==t.canvas_width && v.cut.height==t.canvas_height && v.cut.rate==t.canvas_rate && v.cut.scale==t.canvas_scale &&
+        v.route_picture==t.route_picture && v.route_sound==t.route_sound && t.source_key==source_key(v) &&
+        t.bank_key==camera_identity(v) && t.master_key==sound_identity(v) && v.layer==t.layer && v.sync_layer==t.sync_layer && v.ripple_hold==t.ripple_hold &&
+        v.cut.position_locks==t.position_locks && v.cut.full_locks==t.full_locks &&
+        v.slip_ids==t.slip_ids && v.pending==0 && !v.links_stale && t.route==s.provider
+}
+
+priv fn direction_feedback(mut s:Studio,text:str,bad:bool) {
+    s.media.director.pending=false
+    s.media.director.error=bad
+    s.media.director.answer=text.clone()
+    s.media.director.scroll=0
+    s.dirty=true
+}
+
+priv fn direction_clear(mut s:Studio) {
+    s.media.slip_view.valid=false
+    s.media.shuttle.review=false
+    s.media_job=CutDirection {}
+    s.media.director.review=false
+    s.media.director.pending=false
+    s.media.director.description=""
+    s.media.director.output=false
+    s.media.director.attach=false
+    s.dirty=true
+}
+
+priv fn direction_fail(mut s:Studio,why:str) {
+    direction_clear(mut s)
+    direction_feedback(mut s,why,true)
+}
+
+priv fn media_director_cancel(mut s:Studio) needs {std.sys.Fs} {
+    let sent=s.media_job.id!=0
+    let in_worker=s.media_job.submitting
+    direction_clear(mut s)
+    if sent {direction_feedback(mut s,"Reply ignored. The provider may still finish the request.",false)}
+    else if !in_worker {direction_feedback(mut s,"Kept the current cut.",false)}
+}
+
+priv fn direction_intent(mut s:Studio,p:CutProposal) needs {std.sys.Fs} {
+    if p.op=="track-lock" && s.remote {direction_fail(mut s,"Use Local commands for track locks.");return}
+    let text=p.message.trim()
+    if !direction_matches(s) {
+        direction_fail(mut s,"The cut, selection or model changed. Ask again at the current frame.")
+        return
+    }
+    if p.op=="summary" {
+        let answer=if text.is_empty() {cut_summary(s.media)} else {text.clone()}
+        direction_clear(mut s)
+        direction_feedback(mut s,answer,false)
+        return
+    }
+    let issue=cut_warning(s.media,p)
+    if !issue.is_empty() {direction_fail(mut s,issue);return}
+    if p.op=="camera-roll" && !same_switch(s) {
+        direction_fail(mut s,"The camera switch changed. Review both angles again.")
+        return
+    }
+    if p.op=="shuttle" {
+        if s.remote {direction_fail(mut s,"Use Local commands to shuttle");return}
+        shuttle_start(mut s,p,now_ms())
+        return
+    }
+    if marked_edit(p.op) {
+        let key=smart_token(s.media)
+        if s.remote && (s.media_job.requested_marks!=key || !routed_available(s.media,p.op) ||
+            (p.op!="mark-insert" && p.op!="mark-overwrite" && !record_edit(p.op))) {
+            direction_fail(mut s,"Review the current routing and marks before requesting this edit.")
+            return
+        }
+        s.media_job.smart_key=move key
+    }
+    if p.op=="selects" {selects_intent(mut s,p);return}
+    let action=cut_description(s.media,p)
+    if p.op=="seek" || p.op=="layer" || monitoring_tool(p.op) {
+        if !s.show_media || !s.media.director.open || s.media.playing || s.media.trim.active {
+            direction_fail(mut s,"Pause at the original selection and try again.")
+            return
+        }
+        // A validated navigation reply has finished waiting. The shared
+        // record-mark handler refuses unrelated pending proposals.
+        if source_tool(p.op) {s.media.director.pending=false}
+        let error=cut_apply(mut s,p)
+        if !error.is_empty() {direction_fail(mut s,error);return}
+        direction_clear(mut s)
+        direction_feedback(mut s,if text.is_empty() || source_tool(p.op) || p.op=="camera-grid" {action.clone()} else {text.clone()},false)
+        return
+    }
+    if action.is_empty() {direction_fail(mut s,"No editable change was proposed.");return}
+    s.media.slip_view.valid=false
+    s.media_job.proposal=.Some(p.clone())
+    s.media.director.description=move action
+    s.media.director.output=p.op=="deliver" || canvas_op(p.op)
+    s.media.director.review=true
+    let note=if canvas_op(p.op) {canvas_note(p)}
+    else if p.op=="camera-roll" {switch_note(s.media,p)}
+    else if p.op=="camera-swap" {
+        "Exchange these camera numbers for future switches. Sync follows each source. Existing picture and sound edits stay in place. Save the cut to keep the new order."
+    } else if p.op=="camera-audio" {
+        "Use camera ${p.value} for sound only until the next audio edit. Keep the picture, level and other tracks unchanged."
+    } else if p.op=="camera-cut" {
+        "Replace only the base picture through this shot’s end. Keep the original soundtrack. Save after applying to retain the camera order and sync."
+    } else if p.op=="route" || p.op=="route-clear" {
+        "Change the destinations for subsequent marked edits in this session. The timeline stays unchanged."
+    } else if marked_edit(p.op) && (s.media.route_picture!=0 || s.media.route_sound!=0) {
+        route_note(s.media,p)
+    } else if (p.op=="smart-insert" || p.op=="mark-insert" || p.op=="record-insert") && s.media.sync_layer==0 && !s.media.layers.is_empty() {
+        "The insert opens space on all tracks. Crossing tracks split around the new range. Link matching sound to include it."
+    } else if p.op=="source-log" {"This label follows the source across this cut. Undo restores its previous value."}
+    else if text.is_empty() {"Review this edit before applying it."} else {text.clone()}
+    direction_feedback(mut s,note,false)
+}
+
+priv fn media_director_result(mut s:Studio,ok:bool) {
+    if !s.media_job.submitting {return}
+    let action=s.media.director.description.clone()
+    let copy=s.media.director.output && canvas_op(s.media.op)
+    let session=s.media_job.session
+    direction_clear(mut s)
+    if session!=s.media.id {return}
+    if ok && copy {direction_feedback(mut s,"Created · $action\n${s.media.saved}\nThe current cut stays open.",false)}
+    else if ok {direction_feedback(mut s,"Applied · $action",false)}
+    else {
+        let reason=if s.media.err.is_empty() {"Bloodshot could not apply this edit."} else {s.media.err.clone()}
+        direction_feedback(mut s,reason,true)
+    }
+}
+
+priv fn direction_commit(mut s:Studio) needs {std.sys.Fs} {
+    if !s.media.director.review || s.media_job.submitting || !s.show_media || !s.media.director.open {return}
+    if !direction_matches(s) {
+        direction_fail(mut s,"Selection changed. Ask again at the frame you want to edit.")
+        return
+    }
+    if s.media.trim.active || s.media.playing || s.media.busy || s.media.queued.is_some() ||
+        s.media.multicam.open || s.media.selects.open {
+        notify(mut s,"Pause and wait for the current operation before applying.")
+        return
+    }
+    if s.media.shuttle.review && !shuttle_ready(s) {notify(mut s,"Wait for the two-up trim preview");return}
+    let .Some(change)=s.media_job.proposal else {direction_fail(mut s,"The proposal expired.");return}
+    let p=change.clone()
+    if p.op=="track-lock" && s.remote {direction_fail(mut s,"Use Local commands for track locks.");return}
+    if marked_edit(p.op) && s.media_job.smart_key!=smart_token(s.media) {
+        direction_fail(mut s,"The marked range changed. Review the edit again.")
+        return
+    }
+    let issue=cut_warning(s.media,p)
+    if !issue.is_empty() {direction_fail(mut s,issue);return}
+    if p.op=="camera-roll" {
+        if !same_switch(s) {
+            direction_fail(mut s,"The camera switch changed. Review both angles again.")
+            return
+        }
+        if !switch_ready(s.media,p) {notify(mut s,"Wait for both camera previews.");return}
+    }
+    s.media_job.submitting=true
+    s.media.director.review=false
+    s.media.director.pending=true
+    s.media_job.proposal=.None
+    let reason=cut_apply(mut s,p)
+    if !reason.is_empty() {direction_fail(mut s,reason)}
+    else if p.op=="route" || p.op=="route-clear" {media_director_result(mut s,true)}
+    else if p.op=="selects" && p.value==6 {media_director_result(mut s,true)}
+    else if p.op=="audio-link" || p.op=="ripple-hold" || p.op=="ripple-follow" || p.op=="group-size" ||
+        p.op=="find-media" || p.op=="previous-cut" {
+        direction_clear(mut s)
+        direction_feedback(mut s,tool_description(p),false)
+    }
+    else if s.media_job.submitting && !s.media.busy && s.media.queued.is_none() {
+        media_director_result(mut s,false)
+    }
+    s.dirty=true
+}
+
+priv fn media_director_apply(mut s:Studio,mut sh:ui.Window) needs {std.sys.Fs,SoundHost} {
+    if s.media.playing {s.media.playing=false;media_stop(mut s.media.sound)}
+    direction_commit(mut s)
+}
+
+priv fn direction_attachable(v:Media) -> bool {
+    !v.playing && v.id!=0 && v.pending==0 && v.frame<v.frames && !v.busy && !v.need &&
+        v.queued.is_none() && !v.links_stale && v.seen==v.frame && !v.monitor.id.is_none() &&
+        v.err.is_empty() && !v.trim.active
+}
+
+priv fn direction_request(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if !s.show_media || !s.media.director.open || s.media.director.pending || s.media_job.submitting {return}
+    if s.media.director.review {notify(mut s,"Apply or dismiss the proposed edit first.");return}
+    let prompt=s.media.director.prompt.trim().clone()
+    let cmd=film_command(prompt)
+    if cmd!="" {stage_film(mut s,prompt,cmd,true);return}
+    if media_bs_command(prompt) {
+        if s.media_job.id!=0 || s.ai.id!=0 || s.native.job.id!=0 {notify(mut s,"Wait for the current request.");return}
+        let saved=s.prompt.clone()
+        let offset=s.prompt_scroll
+        let attached=s.attach_frame
+        let reference=director_reference(mut s,prompt,true)
+        if !reference {let _=tool_direct(mut s,prompt)}
+        s.prompt=move saved
+        s.prompt_scroll=offset
+        s.attach_frame=attached
+        if reference || s.show_native {
+            s.media.director.sent=prompt.clone()
+            s.media.director.prompt=""
+            s.media.director.draft_scroll=0
+            s.media.director.attach=false
+            s.media.director.details=false
+            s.media.director.examples=false
+            media_prompt_blur(mut s)
+        }
+        return
+    }
+    if s.media.director.prompt.starts_with("/") {return}
+    if prompt.is_empty() || prompt.len()>3000 {notify(mut s,"Enter a direction up to 3,000 bytes.");return}
+    if s.remote && cut_local(prompt,s.media) is .Some(local) && local.op=="track-lock" {
+        direction_fail(mut s,"Use Local commands for track locks. Nothing sent.")
+        return
+    }
+    if s.media.id==0 || s.media.frames==0 {direction_fail(mut s,"Open a movie or saved cut first.");return}
+    if s.media.links_stale {direction_fail(mut s,"Refresh links before directing this cut.");return}
+    if s.media.trim.active || s.media.pending!=0 || s.media.queued.is_some() || s.media.multicam.open ||
+        s.media.selects.open || (s.media.busy && s.media.op!="seek") {
+        notify(mut s,"Wait for the current edit to finish.");return
+    }
+    if s.media.director.attach && (!s.remote || !direction_attachable(s.media)) {
+        direction_fail(mut s,"Wait for the paused frame, then attach it again. Nothing sent.");return
+    }
+    s.media_job=direction_snapshot(s)
+    s.media.director.provider=provider_name(s.provider)
+    s.media.director.sent=prompt.clone()
+    s.media.director.description=""
+    s.media.director.error=false
+    s.media.director.scroll=0
+    s.media.director.answer=""
+    s.dirty=true
+    if !s.remote {
+        let .Some(p)=cut_local(prompt,s.media) else {
+            direction_fail(mut s,"Try “Split here”, “Go to frame 20”, “Mute”, “Undo” or “Summarize cut”. Choose a model for freeform questions.")
+            return
+        }
+        direction_intent(mut s,p)
+        if s.media.director.error {return}
+    } else {
+        let context=cut_context(s.media)
+        if context.is_empty() || context.contains("\n") || !director_route(s.provider) || s.provider=="offline" {
+            direction_fail(mut s,"Check the model and the current cut. Nothing sent.");return
+        }
+        let t=next_task(mut s,"media-director")
+        let id=t.id
+        let base=".runtime/$id"
+        let args:Vec<str>=["--media","$id",s.provider.clone()]
+        if !project_directory(".runtime") || (std.sys.Fs.exists("$base.media-reply") ?? true) ||
+            (std.sys.Fs.exists("$base.media-ai") ?? true) || (std.sys.Fs.exists("$base.frame.png") ?? true) {
+            direction_fail(mut s,"Could not reserve a request. Please try again.");return
+        }
+        let attach=s.media.director.attach
+        if attach {
+            if !s.media.monitor.share_png("$base.frame.png") {
+                direction_fail(mut s,"Could not attach the current frame. Nothing sent.");return
+            }
+            args.push("--frame")
+        }
+        args.push(wait_flag(t.wait_minutes))
+        if !put_local("$base.media-ai","$context\n$prompt") ||
+            !spawn_local(DIRECTOR_TOOL,move args,"$base.medialog") {
+            if attach {std.sys.Fs.remove("$base.frame.png") ?? ()}
+            std.sys.Fs.remove("$base.media-ai") ?? ()
+            direction_fail(mut s,"Could not start the Director. Check dist/agent.");return
+        }
+        s.media_job.id=id
+        s.media_job.started=t.started
+        s.media_job.wait_minutes=t.wait_minutes
+        s.media.director.pending=true
+        s.media.director.attach=false
+    }
+    s.media.director.prompt=""
+    s.media.director.draft_scroll=0
+    s.focus=""
+    s.cursor=TextCursor {}
+    s.replace=false
+}
+
+priv fn media_director_send(mut s:Studio,mut sh:ui.Window) needs {std.sys.Fs,std.sys.Process,SoundHost} {
+    if s.media.playing {
+        s.media.playing=false
+        media_stop(mut s.media.sound)
+        s.media.director.attach=false
+    }
+    direction_request(mut s)
+}
+
+priv fn direction_receive(mut s:Studio,reply:str) needs {std.sys.Fs} {
+    s.media_job.id=0
+    if !reply.starts_with("OK ") {
+        let reason=if reply.starts_with("ERROR ") && reply.len()>6 && reply.len()<=2048 {reply[6..reply.len()].clone()}
+            else {"The Director returned an invalid response. The current cut is unchanged."}
+        direction_fail(mut s,reason)
+        return
+    }
+    let body=reply[3..reply.len()].clone()
+    let .Some(p)=cut_parse(body) else {
+        direction_fail(mut s,"Could not validate this edit. The current cut is unchanged.");return
+    }
+    direction_intent(mut s,p)
+}
+
+priv fn media_director_poll(mut s:Studio,mut sh:ui.Window) needs {std.sys.Fs} {
+    if s.media.director.review && !direction_matches(s) {
+        direction_fail(mut s,"Proposal dismissed because the cut, selection or model changed.")
+        return
+    }
+    let id=s.media_job.id
+    if id==0 {return}
+    let now=now_ms()
+    if now<s.media_job.polled+75 {return}
+    s.media_job.polled=now
+    let path=".runtime/$id.media-reply"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if now>s.media_job.started+director_wait_ms(s.media_job.wait_minutes) {direction_fail(mut s,"Director timed out. Check the model connection and wait limit.")}
+        return
+    }
+    let reply=preview_text(path,32768) ?? ""
+    std.sys.Fs.remove(path) ?? ()
+    direction_receive(mut s,reply)
+}

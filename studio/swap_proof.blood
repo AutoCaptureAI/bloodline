@@ -1,0 +1,233 @@
+namespace studio
+
+// Path identities in this proof are the original camera numbers, regardless
+// of the current slot. The reference and the entire bed stay on old 1.
+priv fn swap_proof_shape(v:Media,paths:Vec<str>,swapped:bool,taken:bool) -> bool {
+    let c=v.cut
+    if paths.len()!=5 || c.cameras.len()!=5 || c.camera_offsets.len()!=5 || !c.banked ||
+        c.primary!=paths[0] || c.rate!=24 || c.scale!=1 || c.frames!=72 || v.frames!=72 || !c.audio ||
+        !v.sound.muted || v.playing || v.seen!=v.frame || v.frame>=72 || v.layer!=0 {return false}
+    let order:Vec<u64>=if swapped {[4,1,2,3,0]} else {[0,1,2,3,4]}
+    let slots=camera_slots(v)
+    if slots.len()!=5 {return false}
+    for i in 0..5u64 {
+        if c.cameras[i]!=paths[order[i]] || c.camera_offsets[i]!=0 ||
+            slots[i].path!=c.cameras[i] || slots[i].shift!=0 {return false}
+    }
+    let starts:Vec<u64>=if taken {[0,24,36]} else {[0,24]}
+    let ids:Vec<u64>=[0,2,4]
+    if c.starts!=starts || c.offsets!=starts || c.clips.len()!=starts.len()+1 {return false}
+    for i in 0..starts.len() {
+        let row=c.clips[i]
+        if row.path!=paths[ids[i]] || row.layer!=0 || !row.video || row.audio || row.gain!=0 ||
+            row.at!=starts[i] || row.offset!=row.at || row.frames!=(starts.get(i+1) ?? 72)-row.at {return false}
+    }
+    let bed=c.clips[starts.len()]
+    bed.id.starts_with("mastercam_") && bed.path==paths[0] && bed.layer==1 &&
+        bed.audio && !bed.video && bed.gain==100 && bed.at==0 && bed.offset==0 && bed.frames==72
+}
+
+priv fn swap_proof_open(mut s:Studio,mut sh:ui.Window,file:str,paths:Vec<str>,swapped:bool,taken:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !file.starts_with("exports/media-") || !file.ends_with(".json") || file.contains("..") {return false}
+    let id=s.media.id
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(file) ?? ""
+    !s.input.is_empty() && proof_step(mut s,mut sh,"media-open") && s.media.id!=id &&
+        swap_proof_shape(s.media,paths,swapped,taken)
+}
+
+priv fn swap_proof_sample(mut s:Studio,mut sh:ui.Window,taken:bool) -> str
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let key=""
+    for f in [0u64,12,23,24,35,36,71] {
+        let slot=if f<24 {0u64} else if taken && f>=36 {4u64} else {2u64}
+        if !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f ||
+            !grid_pixels(s.media.monitor,slot,f) {return ""}
+        key.push(std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)))
+    }
+    if !bank_wait(mut s,mut sh,"media-scrub",36) {return ""}
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key)))
+}
+
+priv fn swap_proof_shot(mut s:Studio,mut sh:ui.Window,name:str) -> bool needs {ui.WindowHost} {
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    sh.screenshot(".runtime/swap-$name.png")
+}
+
+priv fn swap_proof_ref(v:Media,paths:Vec<str>,swapped:bool,previous:str,hash:str) -> bool {
+    let i=if swapped {4u64} else {0u64}
+    swap_proof_shape(v,paths,swapped,false) && v.frame==12 && v.multicam.open &&
+        v.multicam.angles.len()==5 && live_camera(v)==i && v.multicam.page==i/4 &&
+        angle_fresh(v,i) && grid_pixels(v.multicam.angles[i].plate,0,12) &&
+        std.json.encode(v.cut.clips)==previous && std.enc.hex_32(std.crypto.sha256(v.monitor.pixels))==hash
+}
+
+priv fn swap_proof_manual(mut s:Studio,mut sh:ui.Window,original:str,paths:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !swap_proof_open(mut s,mut sh,original,paths,false,false) || s.media.cut.undo ||
+        !bank_wait(mut s,mut sh,"media-scrub",12) || !bank_wait(mut s,mut sh,"media-cam-open") {return 10}
+    let clips=std.json.encode(s.media.cut.clips)
+    let bed=std.json.encode(s.media.cut.clips[2])
+    let hash=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    let prior=std.json.encode(s.media.cut)
+    let revision=s.media.cut.revision
+    if !grid_pixels(s.media.monitor,0,12) || !swap_proof_ref(s.media,paths,false,clips,hash) ||
+        !grid_press(mut s,mut sh,"media-cam-swap",0) {return 11}
+    join_key(mut s,mut sh,27)
+    if !bank_wait(mut s,mut sh) || !swap_proof_ref(s.media,paths,false,clips,hash) ||
+        std.json.encode(s.media.cut)!=prior {return 12}
+    let mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    for cell in mouse.cells {if cell.action=="media-cam-target" {return 13}}
+    if !grid_press(mut s,mut sh,"media-cam-swap",0) || !swap_proof_shot(mut s,mut sh,"target") ||
+        std.json.encode(s.media.cut)!=prior {return 14}
+    let start=now_ms()
+    if !grid_press(mut s,mut sh,"media-cam-target",4) || !bank_wait(mut s,mut sh) ||
+        !swap_proof_ref(s.media,paths,true,clips,hash) || !s.media.cut.undo ||
+        s.media.cut.revision<=revision {return 15}
+    std.sys.Stdio.eprintln("Escape canceled · 1 ↔ 5 in ${now_ms()-start}ms · reference still on air f12, now slot 5")
+    if !swap_proof_shot(mut s,mut sh,"reference") ||
+        !bank_wait(mut s,mut sh,"media-undo") || !s.media.cut.redo || s.media.cut.undo ||
+        !swap_proof_ref(s.media,paths,false,clips,hash) ||
+        !bank_wait(mut s,mut sh,"media-scrub",36) || s.media.frame!=36 || live_camera(s.media)!=2 ||
+        !grid_pixels(s.media.monitor,2,36) || !s.media.cut.redo ||
+        !bank_wait(mut s,mut sh,"media-redo") || s.media.cut.redo || !s.media.cut.undo ||
+        !swap_proof_ref(s.media,paths,true,clips,hash) {return 16}
+    std.sys.Stdio.eprintln("Undo · seek to camera 3 f36 · Redo returned to f12 on slot 5, second page")
+    if !bank_wait(mut s,mut sh,"media-cam-close") || !join_save(mut s,mut sh,"swap-bank") ||
+        s.media.saved==original {return 17}
+    let bank=s.media.saved.clone()
+    let json=read_local(bank)
+    if json=="" || !bank_wait(mut s,mut sh,"media-cam-open") ||
+        !bank_wait(mut s,mut sh,"media-cam-page",0) || !bank_wait(mut s,mut sh,"media-scrub",36) ||
+        !swap_proof_shape(s.media,paths,true,false) || live_camera(s.media)!=2 ||
+        !grid_pixels(s.media.monitor,2,36) || !angle_fresh(s.media,0) ||
+        !grid_pixels(s.media.multicam.angles[0].plate,4,36) {return 18}
+    let key=now_ms()
+    key_event(mut s,mut sh,mut mouse,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:49,mods:0,t_ns:std.perf.now_ns()})
+    if !bank_wait(mut s,mut sh) || !swap_proof_shape(s.media,paths,true,true) ||
+        s.media.frame!=36 || !s.media.multicam.open || s.media.multicam.page!=0 || live_camera(s.media)!=0 ||
+        !grid_pixels(s.media.monitor,4,36) || std.json.encode(s.media.cut.clips[3])!=bed {return 19}
+    std.sys.Stdio.eprintln("Key 1 at f36 · original 5 on Program in ${now_ms()-key}ms · master held")
+    if !swap_proof_shot(mut s,mut sh,"take") || !bank_wait(mut s,mut sh,"media-cam-close") {return 20}
+    let samples=swap_proof_sample(mut s,mut sh,true)
+    if samples=="" || !put_local(".runtime/swap-frames",samples) || !join_save(mut s,mut sh,"swap-cut") ||
+        s.media.saved==bank || s.media.saved==original || read_local(bank)!=json {return 21}
+    std.sys.Stdio.eprintln("PASS · original 1 f0–23, 3 f24–35, 5 f36–71 · Record $samples")
+    0
+}
+
+priv fn swap_proof_apply(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,take:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let f=if take {36u64} else {12u64}
+    let label=if take {"take"} else {"bank"}
+    let command=if take {"Cut to camera 1"} else {"Swap cameras 1 and 5"}
+    let expected=if take {"Camera 1 · record f36–71 · source f36 · keep sound"} else {"Swap cameras 1 and 5 · keep picture and sound"}
+    if !select_command(mut s,mut sh,"Go to frame $f",false) || s.media.frame!=f ||
+        !grid_pixels(s.media.monitor,if take {2} else {0},f) {return false}
+    let prior=std.json.encode(s.media.cut)
+    let rev=s.media.cut.revision
+    s.media.director.prompt=command.clone()
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        !direction_matches(s) || !s.media.director.description.contains(expected) ||
+        prior!=std.json.encode(s.media.cut) || !swap_proof_shot(mut s,mut sh,"local-$label") {return false}
+    let start=now_ms()
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error ||
+        s.media.director.review || !swap_proof_shape(s.media,paths,true,take) ||
+        s.media.frame!=f || s.media.cut.revision<=rev ||
+        !grid_pixels(s.media.monitor,if take {4} else {0},f) {return false}
+    std.sys.Stdio.eprintln("Reviewed $command · f$f · applied in ${now_ms()-start}ms")
+    true
+}
+
+priv fn swap_proof_restart(mut s:Studio,mut sh:ui.Window,original:str,paths:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/swap-cut").trim()
+    let bank=read_local(".runtime/swap-bank").trim()
+    let samples=read_local(".runtime/swap-frames").trim()
+    if saved==bank || saved==original || bank==original || samples=="" ||
+        !swap_proof_open(mut s,mut sh,bank,paths,true,false) || !s.media.cut.undo ||
+        !join_record(mut s,mut sh,0) {return 30}
+    let prior=read_local(bank)
+    let clips=std.json.encode(s.media.cut.clips)
+    let bed=std.json.encode(s.media.cut.clips[2])
+    if !swap_proof_open(mut s,mut sh,saved,paths,true,true) ||
+        std.json.encode(s.media.cut.clips[3])!=bed || swap_proof_sample(mut s,mut sh,true)!=samples ||
+        !bank_wait(mut s,mut sh,"media-cam-open") || !angle_fresh(s.media,0) ||
+        live_camera(s.media)!=0 || !grid_pixels(s.media.multicam.angles[0].plate,4,36) ||
+        !swap_proof_shot(mut s,mut sh,"reopen") || !bank_wait(mut s,mut sh,"media-cam-close") {return 31}
+    let json=read_local(saved)
+    let final=std.json.encode(s.media.cut.clips)
+    if prior=="" || json=="" || !select_command(mut s,mut sh,"Undo",true) || !s.media.cut.redo ||
+        !swap_proof_shape(s.media,paths,true,false) || std.json.encode(s.media.cut.clips)!=clips {return 32}
+    if !select_command(mut s,mut sh,"Undo",true) || !s.media.cut.redo || s.media.cut.undo ||
+        !swap_proof_shape(s.media,paths,false,false) || std.json.encode(s.media.cut.clips)!=clips {return 33}
+    if !select_command(mut s,mut sh,"Redo",true) || !s.media.cut.redo ||
+        !swap_proof_shape(s.media,paths,true,false) || std.json.encode(s.media.cut.clips)!=clips {return 34}
+    if !select_command(mut s,mut sh,"Redo",true) || s.media.cut.redo ||
+        !swap_proof_shape(s.media,paths,true,true) || std.json.encode(s.media.cut.clips)!=final ||
+        swap_proof_sample(mut s,mut sh,true)!=samples {return 35}
+    if !join_save(mut s,mut sh,"swap-master","master") || !join_save(mut s,mut sh,"swap-mix","mix") {return 36}
+    let mix=s.media.saved.clone()
+    let .Ok(audio)=try std.sys.Fs.read_regular_bounded_nofollow(mix,1_000_000) else {return 37}
+    if !swap_proof_open(mut s,mut sh,original,paths,false,false) || s.media.cut.undo ||
+        std.json.encode(s.media.cut.clips)!=clips {return 38}
+    if !swap_proof_apply(mut s,mut sh,paths,false) || std.json.encode(s.media.cut.clips)!=clips {return 39}
+    if !swap_proof_apply(mut s,mut sh,paths,true) || std.json.encode(s.media.cut.clips[3])!=bed ||
+        swap_proof_sample(mut s,mut sh,true)!=samples {return 40}
+    if !join_save(mut s,mut sh,"swap-local-cut") || s.media.saved==bank || s.media.saved==saved ||
+        s.media.saved==original || !join_save(mut s,mut sh,"swap-local-master","master") ||
+        !join_save(mut s,mut sh,"swap-local-mix","mix") || s.media.saved==mix {return 41}
+    let .Ok(replay)=try std.sys.Fs.read_regular_bounded_nofollow(s.media.saved,1_000_000) else {return 42}
+    if audio.is_empty() || !std.bytes.eq(audio.view_of(),replay.view_of()) ||
+        read_local(bank)!=prior || read_local(saved)!=json {return 43}
+    std.sys.Stdio.eprintln("PASS · both cuts reopened · two Undo/Redo steps · reviewed Local replay · Record $samples and WAV agree")
+    0
+}
+
+pub fn swap_proof(mode:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let original=read_local(".runtime/join-original").trim()
+    if !original.starts_with("exports/media-") || !original.ends_with(".json") || original.contains("..") {return 2}
+    let prior=read_local(original)
+    if prior=="" {return 2}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if hashes.contains(digest) || paths.contains(path) {return 4}
+        paths.push(move path)
+        hashes.push(move digest)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Camera order",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=match mode {
+        "swap"=>swap_proof_manual(mut s,mut sh,original,paths)
+        "swap-reopen"=>swap_proof_restart(mut s,mut sh,original,paths)
+        _=>return 2
+    }
+    if code!=0 {
+        std.sys.Stdio.eprintln("Swap step $code · f${s.media.frame} · page ${s.media.multicam.page} · revision ${s.media.cut.revision} · ${s.media.err} ${s.media.multicam.message} ${s.media.director.description} ${s.media.director.answer}")
+        return code
+    }
+    for i in 0..5u64 {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 7}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hashes[i] {return 8}
+    }
+    if read_local(original)!=prior {return 9}
+    std.sys.Stdio.eprintln("PASS · original saved cut and five Stage movies unchanged")
+    0
+}

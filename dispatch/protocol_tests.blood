@@ -1,0 +1,275 @@
+namespace dispatch
+
+// The same local JSON is nodeworker/premiere.json on Windows. No network or
+// credential service is involved. All peer IDs and sessions below are synthetic.
+priv fn base_json() -> str needs {std.sys.Fs} {
+    for path in ["../mac/pilot/project.json","../nodeworker/premiere.json"] {
+        let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(path,65536) else {continue}
+        if digest(b.view_of())==BASE {return b.to_str() ?? ""}
+    }
+    ""
+}
+priv fn offer() -> Hello {
+    Hello {client:digest("test-client"),peer:digest("test-worker"),session:digest("test-session"),
+        build:digest("test-renderer"),dependencies:digest("test-dependencies")}
+}
+priv fn outgoing(first:u64=1500,count:u64=24) -> Ticket {
+    let h=offer()
+    Ticket {peer:h.peer.clone(),session:h.session.clone(),job:42,revision:7,first,count,
+        backend:"wgpu-vulkan",build:h.build.clone(),dependencies:h.dependencies.clone()}
+}
+
+test "exact worker JSON can be reconstructed after each approved pair of edits" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        assert digest(base)==BASE
+        for p in ["ice","rose","ember"] {
+            for trim in 0..30u64 {
+                let snapshot=apply_edits(base,edits(p,trim))
+                let raw=make_request(snapshot,outgoing(1500,std.num.min(24,30-trim))) ?? ""
+                assert validate(raw) && raw.len()<=4096
+                assert reconstruct(raw,base)==.Some(snapshot.clone())
+                assert !raw.contains("project.blood") && !raw.contains("namespace")
+                assert reconstruct(raw,base.replace("rose","jade")).is_none()
+            }
+        }
+    }
+}
+
+test "Mac preview admits the original and adjacent frames, traced or flat" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let t=outgoing(887,3)
+        t.backend="metal"
+        t.dependencies=""
+        assert make_request(base,t).is_some()
+        t.backend="metalrt"
+        assert make_request(base,t).is_none()
+        t.first=0
+        assert make_request(base,t).is_some()
+        t.first=1774
+        t.count=2
+        assert make_request(base,t).is_some()
+        assert make_request(apply_edits(base,edits("rose",6)),t).is_none()
+        t.count=3
+        assert make_request(base,t).is_none()
+    }
+}
+
+test "pin every other project byte and reject invalid snapshot arithmetic" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let t=outgoing()
+        for bad in ["","namespace studio",base.replace("Emonad","Other"),base.replace("ice","ember"),
+            base.replace(keyframes("ice"),keyframes("mono")),base.replace(iris(0),iris(30)),
+            base.replace("80.0","82.0"),base.replace("true","false"),"$base\n"] {
+            assert make_request(bad,t).is_none()
+        }
+        let raw=make_request(base,t) ?? ""
+        assert validate(raw)
+        assert reconstruct(raw.replace(BASE,digest("changed")),base).is_none()
+        assert reconstruct(raw.replace("\"trim_in\":0","\"trim_in\":6"),base).is_none()
+    }
+}
+
+test "canonical JSON rejects extra fields, numeric aliases, saturation and malicious input" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let raw=make_request(base,outgoing()) ?? ""
+        assert validate(raw)
+        for bad in ["", " $raw","$raw\r",raw.replace("preview_range","../run"),
+            raw.replace("preview_range","https://host/"),raw.replace("preview_range","setenv"),
+            raw.replace("premiere-convergence","premiere-keyframes"),
+            raw.replace("1500","1.5e3"),raw.replace("\"count\":24","\"count\":24.0"),
+            raw.replace("\"version\":2","\"version\":2,\"version\":2"),
+            raw.replace("\"version\":2","\"version\":2,\"command\":\"test\""),
+            raw.replace("\"attempt\":1,",""),raw.replace("\"attempt\":1","\"attempt\":4"),
+            raw.replace("\"job\":42","\"job\":0"),raw.replace("\"job\":42","\"job\":-1"),
+            raw.replace("\"revision\":7","\"revision\":9007199254740992"),
+            raw.replace("\"first\":1500","\"first\":18446744073709551615"),
+            raw.replace("\"trim_in\":0","\"trim_in\":18446744073709551615"),
+            raw.replace("\"spp\":1","\"spp\":2"),raw.replace("srgb","linear"),
+            raw.replace("authored","random"),raw.replace("wgpu-vulkan","cpu"),
+            raw.replace(ASSETS,digest("other")),raw.replace(FILM,digest("other")),
+            raw.replace(ENGINE,"other"),raw.replace(BASE,"a"),raw.replace("640","0"),
+            raw.replace("preview_range","[[[[[[x]]]]]]"),"$raw$raw$raw$raw$raw"] {
+            assert bad!=raw && !validate(bad)
+        }
+        for n in [0u64,25,18446744073709551615] {
+            assert make_request(base,outgoing(0,n)).is_none()
+        }
+    }
+}
+
+test "framing bounds and exact capability offer" {
+    provide {std.sys.Host} {
+        let h=offer()
+        let raw=make_request(base_json(),outgoing()) ?? ""
+        let message=hello(h) ?? ""
+        let ack=ready(h) ?? ""
+        assert message!="" && ack!="" && message!=ack
+        assert read_hello(message).is_some() && read_hello(ack).is_none()
+        assert read_hello(message.replace("hello","hello\u{0000}")).is_none()
+        assert allowed(h,raw)
+        let packet=frame(message) ?? []
+        assert payload_size(packet.view_of()[0..4])==.Some(message.len())
+        assert packet.len()==message.len()+4
+        let header:Vec<u8>=[0,0,16,1]
+        assert payload_size(header.view_of()).is_none()
+        assert payload_size(header.view_of()[0..3],true).is_none()
+        assert payload_size(header.view_of(),true)==.Some(4097)
+        for bytes in [[0u8,0,0,0],[0u8,0,32,1],[255u8,255,255,255]] {
+            assert payload_size(bytes,true).is_none()
+        }
+        for kind in ["accepted","rejected","cancel","cancelled","failed","end"] {
+            let status=control(raw,kind) ?? ""
+            assert frame(status).is_some() && status.contains(digest(raw))
+        }
+        assert control(raw,"shell").is_none()
+        h.max_frames=12
+        assert !allowed(h,raw)
+        h.max_frames=24
+        h.peer=digest("wrong-peer")
+        assert !allowed(h,raw)
+        h=offer()
+        h.session=digest("wake")
+        assert !allowed(h,raw)
+        h.disk_mib=127
+        assert hello(h).is_none()
+        h=offer()
+        h.threads=32
+        assert ready(h).is_none()
+        h=offer()
+        h.vram_mib=12288
+        assert hello(h).is_none()
+    }
+}
+
+test "byte-verified frame receipt rejects stale, forged, partial and reordered metadata" {
+    provide {std.sys.Host} {
+        let t=outgoing(887,3)
+        let raw=make_request(base_json(),t) ?? ""
+        let hashes:Vec<str>=[digest("a"),digest("b"),digest("c")]
+        let reply=receipt(raw,hashes) ?? ""
+        assert preflight(raw,reply) && accept(raw,reply,hashes)
+        assert !preflight(raw,reply.replace("887","888"))
+        assert !preflight(raw,reply.replace("921600","1"))
+        assert !preflight(raw,reply.replace("wgpu-vulkan","cpu"))
+        assert !preflight(raw,reply.replace(t.build,digest("impostor")))
+        assert !preflight(raw,"$reply$reply")
+        assert !accept(raw,reply.replace(hashes[1],digest("changed")),hashes)
+        assert !accept(raw,reply,[hashes[1].clone(),hashes[0].clone(),hashes[2].clone()])
+        assert !accept(raw,reply,[hashes[0].clone()])
+        assert !accept(raw,reply,["","x","y"])
+        t.revision=8
+        assert !accept(make_request(base_json(),t) ?? "",reply,hashes)
+        t.revision=7
+        t.session=digest("wake")
+        assert !accept(make_request(base_json(),t) ?? "",reply,hashes)
+        t.session=offer().session
+        t.attempt=2
+        assert !accept(make_request(base_json(),t) ?? "",reply,hashes)
+    }
+}
+
+test "one admission and commit per job, close and supersession fence late arrivals" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let t=outgoing(888,1)
+        let raw=make_request(base,t) ?? ""
+        let hashes:Vec<str>=[digest("example")]
+        let reply=receipt(raw,hashes) ?? ""
+        let .Some(l)=lease(offer()) else {assert false;return}
+        assert l.state()==.Idle && l.admit(raw,base)==.Start
+        assert l.admit(raw,base)==.Repeat
+        t.first=889
+        assert l.admit(make_request(base,t) ?? "",base)==.Conflict
+        t.job=43
+        let next=make_request(base,t) ?? ""
+        assert l.admit(next,base)==.Refused
+        assert l.cancel(raw) && !l.commit(raw,reply,hashes)
+        assert l.admit(next,base)==.Start && l.admit(raw,base)==.Refused
+        assert !l.cancel(raw) && !l.failed(raw)
+        let result=receipt(next,hashes) ?? ""
+        assert !l.commit(next,reply,hashes)
+        assert l.commit(next,result,hashes)
+        assert !l.commit(next,result,hashes) && l.admit(next,base)==.Repeat
+        assert l.committed_reply(next)==.Some(result.clone())
+        l.close()
+        assert l.admit(next,base)==.Refused && l.committed_reply(next).is_none()
+        let h=offer()
+        h.session=digest("new-connection")
+        let .Some(fresh)=lease(h) else {assert false;return}
+        assert fresh.admit(raw,base)==.Refused
+    }
+}
+
+test "failed jobs may retry twice with unchanged content" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let t=outgoing()
+        let .Some(l)=lease(offer()) else {assert false;return}
+        for i in 1..=3u64 {
+            t.attempt=i
+            let job=make_request(base,t) ?? ""
+            assert l.admit(job,base)==.Start && l.failed(job)
+            assert l.admit(job,base)==.Repeat
+            t.attempt+=1
+            t.first+=1
+            if i<3 {assert l.admit(make_request(base,t) ?? "",base)==.Conflict}
+            t.first-=1
+        }
+        assert make_request(base,t).is_none()
+    }
+}
+
+test "frame byte limits and opacity are checked before hashing" {
+    provide {std.sys.Host} {
+        let pixels=Vec.filled<u8>(921600,255)
+        assert frame_hash(pixels.view_of(),640)==.Some(digest(pixels.view_of()))
+        assert frame_hash(pixels.view_of(),1280).is_none()
+        assert frame_hash(pixels.view_of(),std.u64.MAX).is_none()
+        pixels[921599]=0
+        assert frame_hash(pixels.view_of(),640).is_none()
+    }
+}
+
+test "a session cannot reuse a project revision for different bytes" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let t=outgoing(1500,24)
+        let raw=make_request(base,t) ?? ""
+        let .Some(l)=lease(offer()) else {assert false;return}
+        assert l.admit(raw,base)==.Start && l.cancel(raw)
+        t.job+=1
+        let edited=apply_edits(base,edits("ice",6))
+        assert l.admit(make_request(edited,t) ?? "",base)==.Conflict
+        t.revision+=1
+        assert l.admit(make_request(edited,t) ?? "",base)==.Start
+    }
+}
+
+test "HD receipt covers all 24 exact frame lengths, end markers cannot cross jobs" {
+    provide {std.sys.Host} {
+        let base=base_json()
+        let h=offer()
+        let t=outgoing()
+        t.width=1280
+        let raw=make_request(base,t) ?? ""
+        assert validate(raw) && !allowed(h,raw)
+        h.width=1280
+        assert allowed(h,raw)
+        let hashes:Vec<str>=[]
+        for i in 0..24u64 {hashes.push(digest("frame-$i"))}
+        let reply=receipt(raw,hashes) ?? ""
+        assert preflight(raw,reply) && accept(raw,reply,hashes)
+        assert reply.contains("\"bytes\":3686400") && reply.contains("\"index\":1523")
+        assert !preflight(raw,reply.replace("1523","1524"))
+        assert !accept(raw,"$reply\n",hashes)
+        let end=control(raw,"end") ?? ""
+        t.job+=1
+        let next=make_request(base,t) ?? ""
+        assert end!="" && control(next,"end")!=.Some(end.clone())
+        assert !preflight(next,reply)
+    }
+}

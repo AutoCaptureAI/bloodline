@@ -1,0 +1,88 @@
+namespace studio
+
+// The clock inputs are deterministic. Only resident frame delivery uses wall
+// time. In jog mode the decoder can catch up even on a slow machine.
+priv fn shuttle_wait(mut s:Studio,mut sh:ui.Window,frame:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let start=now_ms()
+    loop {
+        media_tick(mut s,mut sh)
+        if s.media.err!="" || now_ms()>start+45_000 {return false}
+        if !s.media.busy && !s.media.need && s.media.frame==frame {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:10_000_000})
+    }
+    !s.media.monitor.id.is_none() && s.media.seen==frame
+}
+
+pub fn shuttle_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Shuttle check",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 3}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    let m=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve("exports/Clock media/Skyline.mov") ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=96 ||
+        s.media.cut.rate!=24*s.media.cut.scale || s.remote {return 4}
+    for at in [29u64,64] {
+        if !proof_step(mut s,mut sh,"media-scrub",at) || !proof_step(mut s,mut sh,"media-split") {return 5}
+    }
+    if s.media.cut.clips.len()!=3 || !proof_step(mut s,mut sh,"media-scrub",43) {return 6}
+    let original=std.json.encode(s.media.cut.clips)
+    let revision=s.media.cut.revision
+    let monitor=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    media_action(mut s,mut sh,"media-precision",0)
+    let start=now_ms()
+    if !shuttle_key(mut s,108,0,start) || !s.media.shuttle.active ||
+        !shuttle_key(mut s,63234,0,start+125) || s.media.shuttle.delta!=2 ||
+        !shuttle_wait(mut s,mut sh,66) || s.media.cut.revision!=revision ||
+        std.json.encode(s.media.cut.clips)!=original {return 7}
+    if !shuttle_key(mut s,27,0,now_ms()) || !shuttle_wait(mut s,mut sh,43) ||
+        monitor!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) ||
+        s.media.shuttle.active || s.media.cut.revision!=revision ||
+        std.json.encode(s.media.cut.clips)!=original {return 8}
+    std.sys.Stdio.eprintln("L and left jog reached +2f · Esc restored f43 and all clips")
+    media_action(mut s,mut sh,"media-director",0)
+    s.media.director.prompt="Shuttle roll backward"
+    media_action(mut s,mut sh,"media-director-send",0)
+    if !s.media.shuttle.active || s.media.shuttle.speed!= -1 {return 9}
+    let second=s.media.shuttle.last
+    if !shuttle_key(mut s,108,0,second+125) || s.media.shuttle.delta!= -3 || s.media.shuttle.speed!=1 ||
+        !shuttle_key(mut s,106,0,second+250) || s.media.shuttle.delta!=0 || s.media.shuttle.speed!= -1 ||
+        !shuttle_key(mut s,63235,0,second+375) || s.media.shuttle.delta!= -2 ||
+        !shuttle_wait(mut s,mut sh,61) || s.media.cut.revision!=revision {return 10}
+    let jog=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/shuttle.png") {return 11}
+    if !shuttle_key(mut s,107,0,now_ms()) || !shuttle_wait(mut s,mut sh,43) ||
+        !shuttle_ready(s) || s.media.cut.revision!=revision || std.json.encode(s.media.cut.clips)!=original ||
+        monitor!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 12}
+    let outgoing=std.enc.hex_32(std.crypto.sha256(s.media.slip_view.plates[1].pixels))
+    let incoming=std.enc.hex_32(std.crypto.sha256(s.media.slip_view.plates[2].pixels))
+    if jog!=outgoing || incoming==outgoing {return 13}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/shuttle-review.png") {return 14}
+    let expected=s.media.cut.clips.clone()
+    expected[1].frames=33
+    expected[2].offset=62
+    expected[2].at=62
+    expected[2].frames=34
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.cut.revision==revision ||
+        s.media.frames!=96 || std.json.encode(s.media.cut.clips)!=std.json.encode(expected) {return 15}
+    media_action(mut s,mut sh,"media-director",0)
+    if !proof_step(mut s,mut sh,"media-scrub",61) ||
+        outgoing!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) ||
+        !proof_step(mut s,mut sh,"media-scrub",62) ||
+        incoming!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 16}
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=original {return 17}
+    std.sys.Stdio.eprintln("Local backward, L, J and right jog · K · −2f · f61 $outgoing · f62 $incoming")
+    std.sys.Stdio.eprintln("Both review frames matched committed playback · one undo restored all shots")
+    if !overview_proof(mut s,mut sh,mut m) {return 18}
+    0
+}

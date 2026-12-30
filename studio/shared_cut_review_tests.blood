@@ -1,0 +1,80 @@
+namespace studio
+
+test "a cancelled cut discards a pending assembly and cannot apply a late reply" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        std.sys.Fs.make_dir_all("exports/Helios")?
+        s.exchange=Exchange {ticket:15,link:44,issued:2,sent:true,checked:true,stamp:"approved"}
+        s.preparation.render=true
+        s.preparation.pieces=2
+        s.preparation.ticket=15
+        std.sys.Fs.write_atomic(".runtime/compute-15.request","job")?
+        std.sys.Fs.write_atomic(".runtime/checked-cut-15.mp4","video")?
+        preparation_stop(mut s,"Cancelled")
+        assert !std.sys.Fs.exists(".runtime/checked-cut-15.mp4")? && !std.sys.Fs.exists(".runtime/compute-15.request")?
+        let r=ExchangeReply {state:"ready",stamp:"approved",cuts:[],encoder:"h264_nvenc",name:"helios-cut-15.mp4"}
+        std.sys.Fs.write_atomic(".runtime/compute-15.result",std.json.encode(r))?
+        exchange_tick(mut s)
+        assert s.exchange.output.is_empty() && s.exchange.ticket==0 && !s.preparation.running
+        assert std.sys.Fs.list("exports/Helios")?.is_empty()
+    }
+}
+
+test "cut review preserves trims and reorders, coalesces contiguous edits and caps each range" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        let v=s.media.clone()
+        assert cut_intervals(v,s.preparation.map).is_empty()
+        v.cut.width=1920
+        v.cut.height=1080
+        let pieces=cut_intervals(v,s.preparation.map)
+        assert pieces.len()==3 && pieces[0].first==10 && pieces[0].count==30 && pieces[1].slot==1 &&
+            pieces[2].first==50 && pieces[2].slot==0
+        v.cut.clips[0].source_frames=500
+        v.cut.clips[2].source_frames=500
+        v.cut.clips[2].frames=220
+        v.cut.clips[2].offset=0
+        v.cut.offsets[2]=0
+        v.cut.clips[1].path=v.cut.primary.clone()
+        v.cut.clips[1].source_frames=500
+        v.cut.clips[1].offset=40
+        v.cut.offsets[1]=40
+        v.cut.clips[2].path="/Users/test/B.mp4"
+        v.frames=280
+        v.cut.frames=280
+        let map=timeline_test_map(v)
+        assert cut_intervals(v,map).len()==2 && cut_intervals(v,map)[0].count==60
+        v.frames=310
+        v.cut.frames=310
+        v.cut.clips[2].frames=250
+        let parts=cut_intervals(v,map)
+        assert parts.len()==3 && parts[1].first==0 && parts[1].count==240 && parts[2].first==240 && parts[2].count==10
+        v.cut.scale=2
+        assert cut_intervals(v,map).is_empty()
+    }
+}
+
+test "only the next range is scheduled, with no skips or duplicate sends" {
+    let s=Studio {project:initial()}
+    s.exchange=Exchange {ticket:10,link:3,stamp:"manifest"}
+    s.preparation=CutPreparation {running:true,render:true,ticket:10,pieces:2}
+    let reply=ExchangeReply {state:"range",stamp:"manifest",cuts:[],encoder:"",name:"1"}
+    assert !cut_advance(mut s,reply)
+    reply.name="0"
+    assert cut_advance(mut s,reply) && s.exchange.waiting
+    s.exchange.waiting=false
+    s.exchange.issued=1
+    s.pc.job=10
+    assert cut_advance(mut s,reply) && !s.exchange.waiting
+    reply.name="1"
+    assert cut_advance(mut s,reply) && !s.exchange.waiting
+    s.pc.job=0
+    assert cut_advance(mut s,reply) && s.exchange.waiting
+    reply.name="01"
+    assert !cut_advance(mut s,reply)
+    reply.name="2"
+    assert !cut_advance(mut s,reply)
+    reply.name="1"
+    reply.stamp="stale"
+    assert !cut_advance(mut s,reply)
+}

@@ -1,0 +1,75 @@
+namespace setup
+
+// CryoSet has two vec4 bounds followed by 32 seven-vec4 fields. Copy the
+// already validated set, including the exact bends and advection offsets,
+// into each strip's batch. No new bindings or writable per-ray storage.
+priv fn cold_gpu_packet(mut header:str,mut packet:str,mut film:str) fails {Problem} {
+    host_change(mut header,"  uint32_t pad[11];","  uint32_t pad[3];\n  CryoSet cold;")?
+    host_change(mut header,"sizeof(Batch)==512",
+        "sizeof(Batch)==4096 && offsetof(Batch,cold)==480 && sizeof(CryoField)==112 && sizeof(CryoSet)==3616")?
+    host_change(mut packet,"  batch->mists=w->mists;","  batch->mists=w->mists;\n  batch->cold=w->cold;")?
+    let record="struct ColdField {lo:vec4f, hi:vec4f, origin:vec4f, axis:vec4f, bend:vec4f, flow:vec4f, medium:vec4f,}"
+    host_change(mut film,"struct Batch {","$record\nstruct Batch {")?
+    let anchor="    mists:u32, contactRange:f32, contactLoss:f32,"
+    host_change(mut film,anchor,"$anchor\n    coldLow:vec4f, coldHigh:vec4f, fields:array<ColdField,32>,")?
+}
+
+priv fn cold_gpu_dispatch(mut dispatch:str) fails {Problem} {
+    host_change(mut dispatch,"Paged=65536,","Paged=65536, ColdOn=262144,")?
+    let key="  if (w->mists || w->contact_range) key|=LocalOn;"
+    host_change(mut dispatch,key,"$key\n  if (w->cold.lo.w) key|=ColdOn;")?
+    // Avoid interpreting winds as skin radii or tear controls as maps.
+    let plume="    if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }"
+    host_change(mut dispatch,plume,"$plume\n    if (m->finish.w==BS_DRAW_CRYO) continue;")?
+    let constants="    int n=0;\n    for (unsigned i=0;i<sizeof flags/"
+    let extra="    int n=snprintf(source,512,\"const hasCold=%s;\\n\",key&ColdOn ? \"true\" : \"false\");"
+    host_change(mut dispatch,constants,"$extra\n    if (n<0 || n>=512) return NULL;\n    for (unsigned i=0;i<sizeof flags/")?
+    // No hardware or unsupported layouts still use Bloodshot's normal
+    // fallback. On a cold shader/dispatch failure Auto can replay the
+    // entire exposure on CPU. A forced GPU request must fail explicitly.
+    let active="  *active=!err;"
+    let fallback="  if (err && !force && (key&ColdOn)) {\n"
+    fallback.push("    if (getenv(\"BLOODSHOT_GPU_INFO\")) fprintf(stderr,\"trace: CPU (cryo GPU retry: %s)\\n\",err);\n")
+    fallback.push("    return NULL;\n  }\n")
+    host_change(mut dispatch,active,"$fallback$active")?
+}
+
+priv fn cold_gpu_segments(mut path:str,mut pane:str,mut light:str) fails {Problem} {
+    host_change(mut path,"if((hasLocal && cam.mists!=0u) ||","if(hasCold || (hasLocal && cam.mists!=0u) ||")?
+    host_change(mut path,"time,n,depth,spread,fireShare,inside==none);","time,n,depth,spread,width,fireShare,inside==none);")?
+    host_change(mut path,"if(hasFire) {fireShare=fireCone(","if(hasFire || hasCold) {fireShare=fireCone(")?
+    host_change(mut pane,"pitch:f32,share:vec3f,exterior:bool)->Segment","pitch:f32,incoming:f32,share:vec3f,exterior:bool)->Segment")?
+    host_change(mut pane,"s=panes(s,time,n,1u,pitch,vec3f(1),true);","s=panes(s,time,n,1u,pitch,width,vec3f(1),true);")?
+    let glint="if(hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}"
+    require(pane.split(glint).len()==3,"Unexpected Bloodshot WGSL glint paths")?
+    pane=pane.replace(glint,"if(hasCold || hasFire || (hasLocal && cam.mists!=0u)) {return vec4f(0);}")
+    let miss="        if(s.h.id==none) {break;}"
+    let march="        if(hasCold && exterior) {\n"
+    march.push("            let v=coldSegment(s.r,s.h.t,time,n,i,pitch,incoming+walked*pitch,select(vec3f(1),share,s.pdf>0.));\n")
+    march.push("            s.sum+=s.weight*v.xyz;\n            s.weight*=v.w;\n        }\n")
+    host_change(mut pane,miss,"$march$miss")?
+    let air="    vis*=attenuation(pick.p,pick.d,pick.distance,key);"
+    host_change(mut light,air,"    if(hasCold) {vis*=exp(-coldTau(ray,pick.distance));}\n$air")?
+}
+
+priv fn cold_gpu(dir:str,mut dispatch:str,metal:str,scattering:str,segment:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let header=read("$dir/packet.h")?.replace("\r\n","\n")
+    let packet=read("$dir/packet.c")?.replace("\r\n","\n")
+    let film=read("$dir/film.wgsl.inc")?.replace("\r\n","\n")
+    let path=read("$dir/path.wgsl.inc")?.replace("\r\n","\n")
+    let pane=read("$dir/pane.wgsl.inc")?.replace("\r\n","\n")
+    let light=read("$dir/light.wgsl.inc")?.replace("\r\n","\n")
+    cold_gpu_packet(mut header,mut packet,mut film)?
+    cold_gpu_dispatch(mut dispatch)?
+    cold_gpu_segments(mut path,mut pane,mut light)?
+    pane.push(cold_gpu_field(metal)?)
+    pane.push(cold_gpu_light(metal,scattering)?)
+    pane.push(cold_gpu_march(metal,segment)?)
+    std.sys.write_text("$dir/packet.h",header)?
+    std.sys.write_text("$dir/packet.c",packet)?
+    std.sys.write_text("$dir/film.wgsl.inc",film)?
+    std.sys.write_text("$dir/path.wgsl.inc",path)?
+    std.sys.write_text("$dir/pane.wgsl.inc",pane)?
+    std.sys.write_text("$dir/light.wgsl.inc",light)?
+}

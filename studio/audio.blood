@@ -1,0 +1,78 @@
+namespace studio
+
+pub fn stop_sound() needs {SoundHost} {audio_stop(0)}
+pub fn play_sound(path:str,frame:u64) -> bool needs {std.sys.Fs,SoundHost} {
+    stop_sound()
+    if !path.ends_with(".wav") || frame>1000000 || !(std.sys.Fs.exists(path) ?? false) {return false}
+    let rate=audio_open(0,path).to_u64()
+    rate>0 && rate<=384000 && audio_start(0,frame*rate/24)!=0
+}
+/// Peak across both channels for each 24fps frame. A malformed, unfinished or
+/// unsupported WAV returns an empty lane. Includes RIFF padding and metadata.
+priv fn wave_peaks(data: [u8]) -> Vec<f32> {
+    if data.len() < 44 || std.bytes.load_u32_le(data, 0) != 0x46464952
+        || std.bytes.load_u32_le(data, 8) != 0x45564157 { return [] }
+    let end = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    if end > data.len() { return [] }
+    let rate: u64 = 0
+    let stride: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= end {
+        let tag = std.bytes.load_u32_le(data, pos)
+        let count = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        pos += 8
+        if pos + count > end { return [] }
+        if tag == 0x20746D66 {
+            if count < 16 || std.bytes.load_u16_le(data, pos) != 1
+                || std.bytes.load_u16_le(data, pos + 14) != 16 { return [] }
+            rate = std.bytes.load_u32_le(data, pos + 4).to_u64()
+            stride = std.bytes.load_u16_le(data, pos + 2).to_u64() * 2
+            if rate < 8000 || rate > 384000 || (stride != 2 && stride != 4)
+                || std.bytes.load_u16_le(data, pos + 12).to_u64() != stride { return [] }
+        } else if tag == 0x61746164 {
+            if stride == 0 || rate == 0 || count % stride != 0 { return [] }
+            let samples = count / stride
+            let frames = (samples * 24 + rate - 1) / rate
+            let peaks: Vec<f32> = Vec.with_capacity(frames)
+            let audible = false
+            for f in 0..frames {
+                let first = (f * rate / 24) * stride + pos
+                let limit = std.num.min((f + 1) * rate / 24, samples) * stride + pos
+                let peak: i32 = 0
+                let i = first
+                while i < limit {
+                    let raw = std.bytes.load_i16_le(data, i).to_i32()
+                    let absolute = if raw < 0 { -raw } else { raw }
+                    if absolute > peak { peak = absolute }
+                    i += 2
+                }
+                if peak > 1 { audible = true }
+                peaks.push(peak.to_f32() / 32768.0)
+            }
+            // Bloodshot can add one unit of dither to nominally silent PCM.
+            if !audible { return [] }
+            return peaks
+        }
+        pos += count + count % 2
+    }
+    []
+}
+
+pub fn waveform(path: str) -> Vec<f32> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 280000000) catch { std.sys.IoError { .. } => return [] }
+    wave_peaks(bytes.view_of())
+}
+
+pub fn audio_playhead_us() -> i64 needs {SoundHost} {audio_position()}
+
+// Media time is relative to the start of the current WAV, including seeks.
+// A stopped or stalled device must never hold the UI or the end of a range.
+priv fn playback_ticks(s:Studio,t:u64) -> u64 needs {SoundHost} {
+    let timer=s.play_base*1000000+t.saturating_sub(s.play_start)*24000
+    let us=audio_playhead_us()
+    if us<0 {return timer}
+    let start=if s.stream.live || s.shared.previewing || s.preview_count==0 {0u64} else {s.preview_first}
+    let audio=start*1000000+us.to_u64()*24
+    if audio+12000000<timer || audio>timer+12000000 {return timer}
+    std.num.max(audio,s.play_base*1000000)
+}

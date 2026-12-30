@@ -1,0 +1,57 @@
+namespace studio
+
+test "motion press identifies an exact button, even with duplicate action names" {
+    let m=Mouse {}
+    let a=rr(10.0,20.0,72.0,30.0)
+    let b=rr(220.0,20.0,72.0,30.0)
+    let _=hit(mut m,a,"export")
+    let _=hit(mut m,b,"export")
+    motion_event(mut m,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,mods:0,a:3840,b:560,t_ns:0})
+    assert control_response(m,b,"export",0,true).1==1.0
+    assert control_response(m,a,"export",0,false).1==0.0
+    assert control_response(m,b,"export",1,true).1==0.0
+    motion_event(mut m,ui.engine.HostEvent {kind:ui.engine.EV_UP,mods:0,a:3840,b:560,t_ns:0})
+    m.motion.last=m.motion.released+30
+    let halfway=control_response(m,b,"export",0,true).1
+    assert halfway>0.0 && halfway<1.0
+    m.motion.last=m.motion.released+150
+    assert control_response(m,b,"export",0,true).1==0.0
+    assert m.cells[1].r.w==72.0 && m.cells[1].r.x==220.0
+}
+
+test "motion cancels a pressed state on window focus loss" {
+    let m=Mouse {}
+    let r=rr(0.0,0.0,100.0,50.0)
+    let _=hit(mut m,r,"save")
+    motion_event(mut m,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,mods:0,a:160,b:160,t_ns:0})
+    assert m.motion.held
+    motion_event(mut m,ui.engine.HostEvent {kind:ui.engine.EV_BLUR,mods:0,a:0,b:0,t_ns:0})
+    assert !m.motion.held && m.motion.pressed==""
+}
+
+test "motion reduced mode and playback never schedule chrome redraws" {
+    for k in 0..3u64 {
+        let m=Mouse {}
+        let s=Studio {project:initial(),reduced_motion:k==0,playing:k==1}
+        s.media.playing=k==2
+        animate(s,mut m)
+        s.wide=true
+        s.panel="projects"
+        s.right="export"
+        s.frame=200
+        s.ai.id=42
+        animate(s,mut m)
+        assert m.motion.wide.pos==1.0 && m.motion.left.pos==2.0 && m.motion.right.pos==3.0
+        assert m.motion.until==0 && shot_cue(m)==0.0
+    }
+}
+
+test "motion Native Film slot stays between existing controls across widths" {
+    for width in 1000..2001u64 {
+        let w=width.to_f32()
+        let b=native_nav_rect(w)
+        let end=if w>=1190.0 {w*0.5+129.0} else {589.0}
+        assert b.x>=end+8.0 && b.x+b.w<=w-316.0
+        assert b.w>=28.0 && b.h>=28.0
+    }
+}

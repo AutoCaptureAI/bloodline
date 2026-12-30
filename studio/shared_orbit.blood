@@ -1,0 +1,143 @@
+namespace studio
+
+// A fixed, silent background sample. No project, address, executable,
+// asset path or setting is supplied on the command line. Reuse the native
+// editor, normal saved permission and paired transport for the whole run.
+priv const ORBIT_KEY:str="6b9ab7788f3cce405f56b481c279ab132a16806db7b670d332908f78e0d7e5d2"
+priv const ORBIT_SOURCE:str="655292a3897345aff4cc466a508b7edf1c74ba276d9c049a307db25957efffd8"
+priv const ORBIT_IMAGE:str="4f69cade6b5128e506a8af3b6290c0733fc2784af9c70c850978857ca072815a"
+
+priv fn orbit_trust(mut n:NativeView) -> bool needs {std.sys.Fs} {
+    if n.slug!="OrbitSix" || dispatch.digest(n.source)!=ORBIT_SOURCE ||
+        !project_directory("native") || !project_directory("native/OrbitSix") {return false}
+    let path="native/OrbitSix/film"
+    let .Ok(st)=try std.sys.Fs.lstat(path) else {return false}
+    let .Ok(bin)=try std.sys.Fs.read_regular_bounded_nofollow(path,8388608) else {return false}
+    if dispatch.digest(bin.view_of())!=ORBIT_IMAGE {return false}
+    n.trusted_binary=.Some(st)
+    n.trusted_source=n.source.clone()
+    n.built=true
+    trusted_film(n)
+}
+
+priv fn orbit_prepare(mut s:Studio,mut sh:ui.Window) -> bool
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    s.show_native=true
+    s.trace_mode="auto"
+    native_refresh(mut s,"OrbitSix")
+    if !orbit_trust(mut s.native) {return false}
+    for action in ["native-params","native-verify"] {
+        native_dispatch(mut s,action)
+        if s.native.job.id==0 {return false}
+        let until=now_ms()+45000
+        while s.native.job.id!=0 && now_ms()<until {
+            std.sys.Clock.sleep(std.time.millis(50))
+            poll_native(mut s,mut sh)
+        }
+        if s.native.job.id!=0 {return false}
+        if action=="native-params" && (!native_set(mut s.native,0,"55") || !native_set(mut s.native,1,"2")) {return false}
+    }
+    if !s.native.clean {return false}
+    film_action(mut s,"native-range-open")
+    s.native.range_text="230-244"
+    take_start(mut s)
+    let end=now_ms()+45000
+    while s.take.id!=0 && now_ms()<end {
+        std.sys.Clock.sleep(std.time.millis(60))
+        take_tick(mut s)
+    }
+    if s.take.id!=0 {take_end(mut s,"Preparation timed out");return false}
+    s.native.take.key==ORBIT_KEY && s.native.range_peer && s.native.take.frames==360 && take_present(s.native)
+}
+
+priv fn orbit_run(paired:bool,queue:std.sync.Channel<DeskCommand>,events:std.sync.Channel<DeskEvent>) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1000.0,660.0,"OrbitSix",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 4}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    if !s.headless || s.pc.want || s.pc.active!=0 || s.shared.simulation {return 5}
+    if !s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+    shared_control(mut s,"shared-preset",0)
+    if !orbit_prepare(mut s,mut sh) {
+        std.sys.Stdio.eprintln("Check the installed OrbitSix sample and native build. ${s.status}")
+        return 6
+    }
+    std.sys.Stdio.eprintln("OrbitSix $ORBIT_KEY · 230–244 · Quiet · paired=$paired")
+    s.shared.load=shared_local_load()
+    if paired {
+        if pc_read()!=.Some(true) || helios_build() || (std.sys.Fs.resolve(".") ?? "")!=DESK_ROOT {return 7}
+        s.pc.paired=true
+        s.pc.auto=true
+        pc_start_request(mut s)
+        let until=now_ms()+195000
+        let last=""
+        while now_ms()<until && s.pc.want && !s.pc.online {
+            desk_tick(mut s,queue,events)
+            if s.pc.status!=last {last=s.pc.status.clone();std.sys.Stdio.eprintln(last)}
+            std.sys.Clock.sleep(std.time.millis(80))
+        }
+        if !film_online(s) || pc_read()!=.Some(true) {return 8}
+    }
+    let warm=now_ms()+1100
+    while now_ms()<warm {
+        std.sys.Clock.sleep(std.time.millis(350))
+        s.shared.load=shared_local_load()
+        s.shared.sample_at=now_ms()+700
+    }
+    let begin=now_ms()
+    quiet_start(mut s)
+    let id=s.quiet.id
+    if id==0 {std.sys.Stdio.eprintln(s.status);return 9}
+    std.sys.Stdio.eprintln("job=$id")
+    let report=0u64
+    while s.quiet.id!=0 && now_ms()<begin+240000 {
+        let t=now_ms()
+        if t>=s.shared.sample_at {
+            s.shared.load=shared_local_load()
+            s.shared.sample_at=t+700
+            if paired && pc_read()!=.Some(true) {quiet_stop(mut s,"Pairing preference changed");return 10}
+        }
+        if paired {film_guard(mut s);desk_tick(mut s,queue,events);exchange_tick(mut s)}
+        quiet_tick(mut s)
+        if t>=report {
+            let l=s.shared.load
+            let r=s.quiet.progress
+            std.sys.Stdio.eprintln("elapsed=${t-begin} cpu=${l.cpu_percent} gpu=${l.gpu_percent} heat=${l.thermal} awake=${l.display_awake} pc_gpu=${s.pc.gpu} mac=${r.mac} pc=${r.pc} reused=${r.hits} ticket=${s.quiet.ticket} ${s.quiet.status}")
+            report=t+1500
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if s.quiet.id!=0 {quiet_stop(mut s,"Timed out waiting for spare capacity");return 11}
+    let r=s.quiet.progress
+    std.sys.Stdio.eprintln("elapsed=${now_ms()-begin} ${s.status} ${s.native.movie}")
+    if r.phase!="ready" || s.native.movie!="exports/background-$id.mp4" || r.mac+r.pc+r.hits!=15 {return 12}
+    if paired && r.pc==0 {std.sys.Stdio.eprintln("Review complete without a new PC frame.");return 13}
+    0
+}
+
+priv fn orbit_review(paired:bool) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    if !project_directory(".runtime") || (paired && (pc_read()!=.Some(true) || std.tasks.Tasks.width()<2)) {return 3}
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/editor") catch {
+        std.sys.IoError {..}=>return 3
+    } else {return 3}
+    defer std.sys.Fs.Lock.release(move lock)
+    let queue=std.sync.Channel.new<DeskCommand>(2)
+    let reports=std.sync.Channel.new<DeskEvent>(20)
+    defer std.sync.Channel.release<DeskCommand>(move queue)
+    defer std.sync.Channel.release<DeskEvent>(move reports)
+    if !paired {return orbit_run(false,queue,reports)}
+    let caller=std.perf.thread_id()
+    scope {
+        let service=fork {desk_worker(caller,queue,reports,true)}
+        let code=orbit_run(true,queue,reports)
+        queue.close()
+        let joined=std.tasks.Task.join(move service)
+        reports.close()
+        if joined is .Err {return 14}
+        code
+    }
+}

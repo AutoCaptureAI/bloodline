@@ -1,0 +1,103 @@
+namespace studio
+
+// Local Record images never enlarge a render job or its in-flight budget.
+// A fresh sample from pump_ranges can lend Maximum additional space until
+// the next pressure change. Keep both foreground images and renderer units
+// under the existing preset quota. No system sampling on the hot seek path.
+priv const MAX_FOOTAGE_SLOTS:u64=256
+priv const MAX_FOOTAGE_BYTES:u64=256*SHARED_MIB
+priv const AC_FOOTAGE_SLOTS:u64=512
+priv const AC_FOOTAGE_BYTES:u64=512*SHARED_MIB
+
+priv fn maximum_ready(lane:PreviewLane,now:u64) -> bool {
+    let load=lane.load
+    // sample_at is the next refresh time. Its 700 ms interval is included
+    // in the freshness window. No host sampling occurs on a seek.
+    lane.enabled && lane.preset=="Maximum" && lane.mode!="Windows Only" &&
+        lane.sample_at>0 && load.sampled_ms>0 && !lane.revoked && !lane.unavailable &&
+        lane.sample_at.saturating_sub(now)<=700 && now.saturating_sub(lane.sample_at)<=2300 &&
+        !load.low_power && load.thermal==0 && load.ram_mib>=3072 &&
+        load.physical_mib>=load.ram_mib
+}
+
+// Four neighboring pictures and two verified cut destinations must leave
+// at least half the ring for other seeks. Playback keeps its ordinary clock.
+priv fn record_focus(s:Studio,slots:u64,n:u64,now:u64) -> Option<u64> {
+    if slots<12 || n!=s.media.frame || s.media.playing || s.playing ||
+        s.shared.paused || s.shared.suspended || !maximum_ready(s.shared,now) {return .None}
+    .Some(n)
+}
+
+// Only accelerate the current uncached Record request. The receipt
+// and window wake-up must agree. A delayed decoder reverts to the
+// normal cadence, and the 150 ms idle fallback remains in monitor_wait.
+priv fn record_poll_ms(s:Studio,t:u64) -> u64 {
+    let v=s.media
+    let lane=s.shared
+    let cache=lane.footage
+    // A wait requested at 39 ms wakes at or after 41 ms. Let the receipt
+    // consume this last short wait. media_tick then advances polled, so
+    // monitor_wait returns to 5 ms without skipping the scheduled read.
+    let age=t.saturating_sub(v.sent)
+    let crossing=v.polled>=v.sent && v.polled.saturating_sub(v.sent)<40 && age<45
+    if !v.busy || v.op!="seek" || v.playing || s.playing || t<v.sent || (age>=40 && !crossing) ||
+        cache.request==0 || cache.request!=v.seq || cache.requested_frame!=v.frame ||
+        cache.id!=v.id || cache.rev!=v.cut.revision || cache.session!=lane.session ||
+        cache.blocked || lane.paused || lane.suspended || !lane.load.power_known ||
+        lane.load.battery || !maximum_ready(lane,t) || !shared_record(s) {return 5}
+    2
+}
+
+priv fn footage_slots(lane:PreviewLane,length:u64,now:u64) -> u64 {
+    let load=lane.load
+    if length==0 || !lane.enabled || lane.mode=="Windows Only" ||
+        load.ram_mib<2048 || load.thermal>=2 {return 0}
+    let cap=shared_limits(lane.preset,640)
+    let available=(cap.cache_mib*SHARED_MIB).saturating_sub(lane.bytes)
+    if maximum_ready(lane,now) {
+        // The higher limit is a ceiling, never a reservation. Once the extra
+        // frames are being used, leave room for their own effect on the next
+        // memory reading. Losing AC or a fresh sample removes the allowance.
+        let expanded=lane.footage.items.len()>MAX_FOOTAGE_SLOTS || lane.footage.bytes>MAX_FOOTAGE_BYTES
+        if load.power_known && !load.battery && load.physical_mib>=8192 &&
+            (load.ram_mib>=4096 || (expanded && load.ram_mib>=3584)) {
+            return std.num.min(AC_FOOTAGE_SLOTS,std.num.min(AC_FOOTAGE_BYTES,available)/length)
+        }
+        return std.num.min(MAX_FOOTAGE_SLOTS,std.num.min(MAX_FOOTAGE_BYTES,available)/length)
+    }
+    std.num.min(cap.footage_frames,available/length)
+}
+
+// Move frame descriptors only. A shrink keeps the newest slots in order.
+// Popping the suffix avoids repeated front removal on a pressure transition.
+priv fn retain_recent(mut cache:FootageCache,keep:u64,length:u64) {
+    let n=cache.items.len()
+    if n<=keep {return}
+    if keep==0 {cache.items.clear()}
+    else if n-keep==1 {let _=cache.items.try_remove(0)}
+    else {
+        for i in 0..keep {cache.items.swap(i,i+n-keep)}
+        for i in 0..n-keep {let _=cache.items.try_remove(n-1-i)}
+    }
+    cache.bytes=length*keep
+}
+
+priv fn footage_maintenance(mut lane:PreviewLane,now:u64) {
+    if lane.footage.id==0 {return}
+    if lane.footage.session!=lane.session {
+        lane.footage=FootageCache {}
+        return
+    }
+    if lane.preset!="Maximum" {return}
+    let w=lane.footage.width
+    let h=lane.footage.height
+    if w==0 || h==0 || w>960 || h>540 {return}
+    let length=w*h*4
+    let slots=footage_slots(lane,length,now)
+    if slots==0 {lane.footage.request=0}
+    retain_recent(mut lane.footage,slots,length)
+}
+
+priv fn reverse_residents(mut cache:FootageCache,begin:u64,end:u64) {
+    for i in 0..(end-begin)/2 {cache.items.swap(begin+i,end-1-i)}
+}

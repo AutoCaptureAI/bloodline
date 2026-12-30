@@ -1,0 +1,34 @@
+namespace mediakit
+
+test "host handles 64 picture plus 64 sound slips atomically" {
+    provide {std.sys.Host} {
+        let doc="exports/LongGroup.json"
+        let rows:Vec<str>=[]
+        let j=Job {op:"slip",revision:1,seq:2,value:4,frame:23,rate:24,scale:1,delta:1}
+        for i in 0..64u64 {
+            let p="picture_with_a_long_stable_identity_preserved_in_the_edit_$i"
+            let a="external_audio_with_a_long_stable_identity_preserved_in_the_edit_$i"
+            rows.push("{\"id\":\"$p\",\"src\":\"src1\",\"track\":0,\"at\":$i,\"in\":$i,\"duration\":1,\"audio\":false}")
+            rows.push("{\"id\":\"$a\",\"src\":\"sync\",\"track\":4,\"at\":$i,\"in\":$i,\"duration\":1,\"video\":false,\"audio\":true}")
+            if i==23 {j.clip_id=p.clone()}
+            j.slip_ids.push(move p)
+        }
+        let raw="{\"version\":1,\"size\":[256,144],\"rate\":\"24/1\",\"media\":{\"src1\":\"Clock media/Reference.mov\",\"sync\":\"Clock media/Cues.wav\"},\"clips\":[${std.text.join(rows,",")}]}"
+        let rt=group_host_session(64,doc,raw)?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        let bytes=precision_edit(cut.current,j)?.0.len()
+        assert bytes>12000
+        let before=std.json.encode(cut.current.info.clips)
+        let first=cut.current.hash.clone()
+        change(rt,mut cut,j,false)?
+        assert cut.current.rev==2 && cut.past.len()==1 && cut.current.info.clips.len()==128
+        assert !std.sys.Fs.exists(".runtime/media-64/switches-2.json")?
+        assert cut.current.info.frames==64 && cut.current.info.frame==23
+        for c in cut.current.info.clips {assert c.offset==c.at+1 && c.frames==1}
+        change(rt,mut cut,Job {seq:3,revision:2,op:"undo",frame:23},false)?
+        assert cut.past.is_empty() && cut.future.len()==1 && std.json.encode(cut.current.info.clips)==before
+        assert cut.current.hash==first && portable_read(doc)?==raw && !std.sys.Fs.exists(".runtime/media-last.json")?
+        std.sys.Stdio.eprintln("128 slips via a $bytes-byte operation file. All offsets correct, one revision, file removed and single undo exact.")
+    }
+}

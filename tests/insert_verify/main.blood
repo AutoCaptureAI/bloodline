@@ -1,0 +1,61 @@
+namespace insert_verify
+
+// Paired real ProRes renders, independently decoded to planar yuv422p10le
+// and interleaved 24-bit stereo. Use the known source clock as the oracle.
+// The inserted picture is silent, so sound has a five-frame gap.
+priv fn compare(original:[u8],edited:[u8],picture:bool,at:u64,overwrite:bool) -> u8 needs {std.sys.Stdio} {
+    let size=if picture {640u64*360*4} else {2000u64*6}
+    let kind=if picture {"picture"} else {"stereo"}
+    let end=if overwrite {96u64} else {101u64}
+    if original.len()!=96*size || edited.len()!=end*size {
+        std.sys.Stdio.eprintln("$kind · unexpected byte counts ${original.len()} and ${edited.len()}")
+        return 2
+    }
+    let failed=0u64
+    let different=0u64
+    for f in 0..end {
+        let gap=f>=at && f<at+5
+        let src=if f<at || (overwrite && !picture) {f} else if gap {31+f-at}
+            else if overwrite {f} else {f-5}
+        let count=0u64
+        for i in 0..size {
+            let ref=if !overwrite && gap && !picture {0u8} else {original[src*size+i]}
+            if ref!=edited[f*size+i] {count+=1}
+        }
+        if count>0 {
+            if failed<6 {std.sys.Stdio.eprintln("$kind f$f · $count bytes differ")}
+            failed+=1
+            different+=count
+        }
+    }
+    std.sys.Stdio.eprintln("$kind · ${end-failed}/$end synchronized intervals byte-identical · $different different bytes")
+    if failed==0 {0} else {3}
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()==3 && args[2]=="group-slide" {
+            let clean=std.sys.Fs.read_regular_bounded_nofollow(args[0],96*640*360*4)?
+            let slide=std.sys.Fs.read_regular_bounded_nofollow(args[1],96*640*360*4)?
+            return verify_group_slide(clean.view_of(),slide.view_of())
+        }
+        if args.len()!=5 {return 1}
+        let at=match args[4] {"logged"=>29u64,"exact"|"overwrite"=>62u64,_=>return 1}
+        let overwrite=args[4]=="overwrite"
+        let a=std.sys.Fs.read_regular_bounded_nofollow(args[0],96*640*360*4)?
+        let b=std.sys.Fs.read_regular_bounded_nofollow(args[1],101*640*360*4)?
+        let c=std.sys.Fs.read_regular_bounded_nofollow(args[2],96*12000)?
+        let d=std.sys.Fs.read_regular_bounded_nofollow(args[3],101*12000)?
+        let image=compare(a.view_of(),b.view_of(),true,at,overwrite)
+        let audio=compare(c.view_of(),d.view_of(),false,at,overwrite)
+        if image==0 && audio==0 {
+            if overwrite {
+                std.sys.Stdio.eprintln("PASS overwrite f62–66 · 192000 original stereo pairs")
+            } else {
+                std.sys.Stdio.eprintln("PASS insert f31–35 at f$at · 202000 stereo pairs including 10000 silent pairs")
+            }
+        }
+        std.num.max(image,audio)
+    }
+}

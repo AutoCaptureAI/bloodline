@@ -1,0 +1,172 @@
+namespace studio
+
+// Record f22 is in camera 5's picture. Its picture ends at f35, the
+// wider master sound segment continues through f59 and begins on L7.
+priv fn audio_tile_fixture() -> Studio {
+    let v=Media {id:39,seq:16,frames:72,frame:22,seen:22,cut:MediaCut {
+        banked:true,primary:"/wide.mov",rate:24,scale:1,revision:9,frames:72,frame:22,audio:true,
+        cameras:["/wide.mov","/two.mov","/three.mov","/four.mov","/five.mov"],
+        camera_offsets:[0i64,0,2,0,-5],starts:[0,12,36],offsets:[0,7,36],
+        clips:[
+            MediaClip {id:"anglepic_8_a",path:"/wide.mov",video:true,gain:0,frames:12}
+            MediaClip {id:"anglepic_8_b",path:"/five.mov",video:true,gain:0,at:12,offset:7,frames:24}
+            MediaClip {id:"tail",path:"/wide.mov",video:true,gain:0,at:36,offset:36,frames:36}
+            MediaClip {id:"ambience",path:"/bed.wav",layer:3,frames:72,audio:true}
+            MediaClip {id:"mastercam_8",path:"/wide.mov",layer:7,at:3,offset:3,frames:57,audio:true,gain:78}
+        ]}}
+    media_ready(mut v)
+    v.multicam=angle_seed(v)
+    v.multicam.page=1
+    v.multicam.sent_version=v.multicam.version
+    v.multicam.sent_page=1
+    v.multicam.sent_revision=v.cut.revision
+    camera_test_frame(mut v,4)
+    v.multicam.angles[4].duration=72
+    Studio {project:initial(),show_media:true,media:move v}
+}
+
+test "audio row hit targets camera five on its own lane and a closed grid builds the same job" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=audio_tile_fixture()
+        let dir=media_dir(s.media.id)
+        std.sys.Fs.make_dir_all(dir)?
+        s.media.cut.full_locks=[0,3]
+        assert sound_bed(s.media)==.Some(4) && sound_warning(s.media,4)==""
+        let picture=std.json.encode(s.media.cut)
+        assert angle_job(s.media,4).is_none() && sound_job(s.media,1).is_none()
+        let saved=s.media.clone()
+        saved.multicam=Multicam {}
+        saved.director.pending=true
+        saved.director.review=true
+        let .Some(expected)=sound_job(saved,4) else {assert false;return}
+        assert expected.clip_id=="anglepic_8_b" && expected.op=="angle-sound"
+        assert expected.path=="/five.mov" && expected.value==17 && expected.frame==22 && expected.layer==7
+        assert expected.rate==24 && expected.scale==1 && expected.revision==9 && expected.seq==17
+        let m=Mouse {}
+        let w=1440.0f32
+        let h=900.0f32
+        draw_multicam(s,mut sh,mut m,rr(0.0,0.0,w,h))
+        assert !page_hit(m,"media-cam-audio",0) && page_hit(m,"media-cam-cut",4)
+        let rect=for c in m.cells {if c.action=="media-cam-audio" && c.arg==4 {break c.r}} else {ui.Rect.zero()}
+        assert rect.w>48.0
+        let a=((rect.x+rect.w*0.5)*16.0).to_i32()
+        let b=((rect.y+rect.h*0.5)*16.0).to_i32()
+        for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+            event(mut s,mut sh,mut m,ui.engine.HostEvent {kind,a,b,mods:0,t_ns:2},mut w,mut h)
+        }
+        assert s.media.busy && s.media.queued.is_none() && read_local("$dir/request")==std.json.encode(expected)
+        assert std.json.encode(s.media.cut)==picture && s.media.layer==0
+    }
+}
+
+test "the reference can take audio again while picture and other tracks remain locked" {
+    let s=audio_tile_fixture()
+    s.media.cut.position_locks=[0,3]
+    s.media.cut.clips[4].path="/five.mov"
+    s.media.cut.clips[4].offset=17
+    s.media.cut.clips[4].at=22
+    s.media.cut.clips[4].frames=38
+    assert sound_job(s.media,4).is_none()
+    angle_page(mut s.media.multicam,0)
+    s.media.multicam.sent_version=s.media.multicam.version
+    s.media.multicam.sent_page=0
+    s.media.multicam.angles[0].duration=72
+    camera_test_frame(mut s.media,0)
+    let .Some(j)=sound_job(s.media,0) else {assert false;return}
+    assert j.path=="/wide.mov" && j.value==22 && j.layer==7
+    assert sound_job(s.media,8).is_none()
+    s.media.cut.position_locks=[7]
+    assert sound_warning(s.media,0).contains("L7")
+    s.media.cut.position_locks.clear()
+    s.media.cut.full_locks=[7]
+    assert sound_warning(s.media,0).contains("L7") && sound_job(s.media,0).is_none()
+}
+
+test "audio switching requires a current saved setup, one audible master, and full tail coverage" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        std.sys.Fs.make_dir_all(".runtime/media-39")?
+        for fault in ["unsaved","changed","missing","muted","extra","nested","bed","bank","fresh","picture","clock",
+            "later","crossed","short","negative","revision","sync","stale","page","pending","seek","need","queue","busy","failed","session","playing"] {
+            let s=audio_tile_fixture()
+            if fault=="unsaved" {s.media.cut.banked=false}
+            if fault=="changed" {s.media.multicam.angles[1].path="/other.mov"}
+            if fault=="missing" {s.media.cut.clips[4].id="other"}
+            if fault=="muted" {s.media.cut.clips[4].gain=0}
+            if fault=="extra" {s.media.cut.clips[3].id="mastercam_3";s.media.cut.clips[3].path="/two.mov"}
+            if fault=="later" {s.media.cut.clips[2].audio=true;s.media.cut.clips[2].gain=100}
+            if fault=="crossed" {
+                s.media.cut.clips[3].id="mastercam_3";s.media.cut.clips[3].path="/two.mov"
+                s.media.cut.clips[3].at=38;s.media.cut.clips[3].frames=14
+            }
+            if fault=="nested" {s.media.cut.clips[1].nested=true}
+            if fault=="bed" {s.media.cut.clips[4].path="/unregistered.mov"}
+            if fault=="bank" {s.media.cut.clips[1].path="/unregistered.mov"}
+            if fault=="fresh" {s.media.multicam.angles[4].ready=false}
+            if fault=="picture" {s.media.cut.clips[1].audio=true}
+            if fault=="clock" {s.media.seen=21}
+            if fault=="short" {s.media.multicam.angles[4].duration=54}
+            if fault=="negative" {s.media.cut.camera_offsets[4]= -23;s.media.multicam.angles[4].shift= -23}
+            if fault=="revision" {s.media.cut.revision+=1}
+            if fault=="sync" {s.media.multicam.angles[4].shift+=1}
+            if fault=="stale" {s.media.multicam.angles[4].shown=21}
+            if fault=="page" {s.media.multicam.page=0}
+            if fault=="pending" {s.media.multicam.pending=true}
+            if fault=="seek" {s.media.busy=true;s.media.op="seek"}
+            if fault=="need" {s.media.need=true}
+            if fault=="queue" {s.media.queued=.Some(MediaJob {seq:17,op:"seek",frame:22})}
+            if fault=="busy" {s.media.pending=55}
+            if fault=="failed" {s.media.err="error"}
+            if fault=="session" {s.media.id+=1}
+            if fault=="playing" {s.media.playing=true}
+            assert sound_job(s.media,4).is_none()
+            media_action(mut s,mut sh,"media-cam-audio",4)
+            assert s.media.seq==16 && !std.sys.Fs.exists(".runtime/media-39/request")?
+        }
+    }
+}
+
+test "number keys are still picture only and rolling hides the audio actions" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=audio_tile_fixture()
+        let m=Mouse {}
+        std.sys.Fs.make_dir_all(".runtime/media-39")?
+        s.media.playing=true
+        draw_multicam(s,mut sh,mut m,rr(0.0,0.0,1024.0,640.0))
+        assert !page_hit(m,"media-cam-audio",4) && page_hit(m,"media-cam-cut",4)
+        s.media.playing=false
+        s.media.cut.clips[1].path="/wide.mov"
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:49,b:0,mods:0,t_ns:3})
+        let j=std.json.decode<MediaJob>(read_local(".runtime/media-39/request"))?
+        assert j.op=="angle" && j.layer==0 && j.path=="/five.mov"
+    }
+}
+
+test "a moved reference with an edited sound In leaves other audio switches available at saved offsets" {
+    let s=audio_tile_fixture()
+    let v=s.media
+    v.cut.camera_offsets[0]=1
+    v.cut.clips[4].offset=6
+    v.cut=flipped_bank(v.cut)
+    v.multicam=angle_seed(v)
+    angle_page(mut v.multicam,0)
+    v.multicam.angles[0].duration=72
+    camera_test_frame(mut v,0)
+    assert v.multicam.angles[4].shift==1 && angle_shift(v,4)==3
+    let .Some(j)=sound_job(v,0) else {assert false;return}
+    assert j.path=="/five.mov" && j.value==17 && j.bank==saved_bank_wire(v.cut)
+    assert j.bank!=camera_bank_wire(v) && current_sound_job(v,j)
+    v.multicam.angles[4].shift=3
+    assert !current_sound_job(v,j)
+    v.multicam=Multicam {}
+    let p=CutProposal {op:"camera-audio",value:1,layer:0,frame:22}
+    assert sound_review(v,p)=="" && current_sound_job(v,j) && sound_job(v,4).is_none()
+    v.cut.clips[4].path="/five.mov"
+    v.cut.clips[4].at=22
+    v.cut.clips[4].offset=17
+    v.cut.clips[4].frames=38
+    let .Some(back)=sound_job(v,4) else {assert false;return}
+    assert back.value==23 && back.path=="/wide.mov" && back.bank==j.bank
+}

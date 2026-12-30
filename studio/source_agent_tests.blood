@@ -1,0 +1,26 @@
+namespace studio.agent
+
+test "model viewer proposals require active controls and a frame in the advertised source interval" {
+    let (c,_,_)=media_input("$MEDIA_EXAMPLE\nSource viewer")?
+    let p=r#"{"op":"source-view","frame":36,"layer":0,"value":1,"message":"Open source."}"#
+    let seek=p.replace("source-view","source-frame").replace("\"value\":1","\"value\":13")
+    assert (try media_reply_json(c,p,false)).is_err()
+    c.viewer_ops=[1u64]
+    assert valid_context(c) && media_reply_json(c,p,false)?==p
+    assert (try media_reply_json(c,p,true)).is_err() && (try media_reply_json(c,seek,false)).is_err()
+    c.viewer_ops=[0u64,3,4,5,6,7,8]
+    c.source_first=12
+    c.source_count=2
+    c.source_cursor=12
+    assert valid_context(c) && media_reply_json(c,seek,false)?==seek
+    assert (try media_reply_json(c,p,false)).is_err()
+    for bad in [seek.replace(":13,",":11,"),seek.replace(":13,",":14,"),seek.replace(":36,",":37,"),
+        seek.replace("\"layer\":0","\"layer\":1"),seek.replace("\"op\"","\"path\":\"test\",\"op\"")] {
+        assert (try media_reply_json(c,bad,false)).is_err()
+    }
+    c.source_cursor=14
+    assert !valid_context(c)
+    c.source_cursor=12
+    c.viewer_ops=[0u64,4,4]
+    assert !valid_context(c)
+}

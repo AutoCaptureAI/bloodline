@@ -1,0 +1,80 @@
+namespace studio
+
+test "changed span follows shot boundaries and never borrows across retiming" {
+    let a=Project {shots:[Shot {frames:624,span:624},Shot {frames:102},Shot {frames:78},Shot {frames:60},Shot {frames:912,span:912}]}
+    let b=a.clone()
+    assert changed_span(a,b).is_none()
+    b.shots[1].palette="ice"
+    let .Some(single)=changed_span(a,b) else {assert false;return}
+    assert single.first==624 && single.count==102
+    b.shots[3].light=37.0
+    let .Some(pair)=changed_span(a,b) else {assert false;return}
+    assert pair.first==624 && pair.count==240
+    b.shots[1].frames-=1
+    b.shots[2].frames+=1
+    assert changed_span(a,b).is_none()
+    b=a.clone()
+    b.shots[0].palette="rose"
+    assert changed_span(a,b).is_none()
+    b=a.clone()
+    b.shots[2].volume=0.0
+    b.name="Another cut"
+    assert changed_span(a,b).is_none()
+}
+
+test "preview update selects the original full frames around the changed interval" {
+    let s=Studio {project:Project {},revision:7,preview_id:19,
+        patch:PreviewPatch {base:19,id:33,wave:32,first:624,count:102,rev:7}}
+    assert patch_active(s)
+    assert plate_address(s,623).0==19 && plate_address(s,623).1==623
+    assert plate_address(s,624).0==33 && plate_address(s,624).1==0
+    assert plate_address(s,725).0==33 && plate_address(s,725).1==101
+    assert plate_address(s,726).0==19 && plate_address(s,726).1==726
+    // Sound remains on the full project clock throughout.
+    assert local_plate(s,725)==725
+    s.revision+=1
+    assert !patch_active(s)
+    s.revision=7
+    s.preview_id=22
+    assert !patch_active(s)
+}
+
+test "preview update requires an unchanged full preview, separate range and whole mix" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.project.shots=[Shot {frames:1},Shot {frames:1}]
+        assert remember_preview(s.project,19)
+        s.project.shots[1].palette="ice"
+        modified(mut s)
+        assert !playback_ready(mut s) && s.auto_play
+        assert s.batch.id==44 && s.batch.patch.wave==43 && s.batch.patch.base==19
+        assert read_local(".runtime/43.job").starts_with("wave\n")
+        assert read_local(".runtime/44.job")=="range\n1\n640\ntransient\ncount=1\n"
+        assert !patch_install(mut s)
+        std.sys.Fs.make_dir_all(".runtime/44")?
+        for id in [43u64,44u64] {
+            let bytes=if id==43 {16044u64} else {8044u64}
+            std.sys.Fs.write_atomic(".runtime/$id.wav",Vec.filled<u8>(bytes,0))?
+            let .Some(audio)=preview_stamp(".runtime/$id.wav",2) else {assert false;return}
+            let receipt=PreviewReceipt {id,files:[move audio]}
+            let lease=if id==43 {"wave"} else {"range"}
+            if id==44 {
+                std.sys.Fs.write_atomic(".runtime/44/0.bgra",Vec.filled<u8>(921600,0))?
+                let .Some(plate)=preview_stamp(".runtime/44/0.bgra",100) else {assert false;return}
+                receipt.files.push(move plate)
+            }
+            std.sys.write_text(".runtime/$id.done","OK Preview")?
+            std.sys.write_text(".runtime/.receipts/$lease",std.json.encode(receipt))?
+        }
+        assert patch_install(mut s)
+        assert s.preview_id==19 && s.patch.id==44 && s.patch.wave==43
+        assert plate_address(s,0).0==19 && plate_address(s,1).0==44
+        s.preview_id=0
+        std.sys.write_text(".runtime/43.wav","short")?
+        assert !patch_install(mut s)
+        std.sys.write_text("assets/film/mark.png","new plate")?
+        assert patch_basis(s).is_none()
+        modified(mut s)
+        assert !patch_active(s) && s.patch.id==0
+    }
+}

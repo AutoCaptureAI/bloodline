@@ -1,0 +1,725 @@
+/// Run only from the empty, staged runtime described in docs/regression.md.
+/// This entry point uses a real D3D window and the normal editor event path.
+namespace studio.regression
+
+priv fn require(ok: bool, detail: str) fails {std.sys.IoError} {
+    if !ok { fail std.sys.io(.Invalid, detail) }
+}
+
+priv fn control(m: studio.Mouse, name: str, arg: u64) -> ui.Rect fails {std.sys.IoError} {
+    for c in m.cells {
+        if c.action == name && c.arg == arg { return c.r }
+    }
+    fail std.sys.io(.Invalid, "No visible $name control ($arg)")
+}
+
+priv fn paint(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse)
+    needs {ui.WindowHost} {
+    // Only drawing is offscreen. tick() must still see a live editor.
+    s.headless = true
+    studio.draw_studio(mut s, mut sh, mut m, 1280.0, 800.0)
+    s.headless = false
+}
+
+priv fn press(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse, op: str, arg: u64 = 0)
+    needs {std.sys.Fs, std.sys.Process, ui.WindowHost, studio.SoundHost} {
+    studio.act(mut s, mut sh, mut m, op, arg, ui.Rect.zero())
+}
+
+priv fn point(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse,
+    kind: u32, x: f32, y: f32) needs {ui.WindowHost, studio.SoundHost, std.sys.Fs, std.sys.Process} {
+    let w: f32 = 1280.0
+    let h: f32 = 800.0
+    let e = ui.engine.HostEvent {
+        kind, mods: 0, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: std.perf.now_ns()
+    }
+    studio.event(mut s, mut sh, mut m, e, mut w, mut h)
+}
+
+priv fn wait_for(mut s: studio.Studio, mut sh: ui.Window, m: studio.Mouse, phase: str)
+    needs {std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, studio.SoundHost}
+    fails {std.sys.IoError} {
+    let start = studio.now_ms()
+    loop {
+        studio.watch_worker(mut s)
+        studio.tick(mut s, mut sh, m)
+        let current = s.shown_rev == s.revision && s.shown_frame == s.frame && !s.poster.id.is_none()
+        let ready = match phase {
+            "verify" => current && s.checked == s.revision && s.verdict == "CLEAN"
+            "seek" => current && !s.need_frame
+            "released" => current && !s.need_frame && s.scrub_until==0 && s.still.id==0
+            "playback" => s.playing && s.preview_id > 0 && current && s.frame >= 2
+            _ => s.batch.id == 0 && !s.queued_export && s.progress.starts_with("OK ")
+        }
+        let elapsed = studio.now_ms() - start
+        if ready {
+            std.sys.Stdio.eprintln("PASS $phase · ${elapsed}ms · revision ${s.revision} frame ${s.frame}")
+            return
+        }
+        if !s.worker || s.verdict == "Review" || elapsed > 120000 ||
+            (phase == "playback" && s.batch.id == 0 && !s.playing) ||
+            (s.batch.id == 0 && s.progress.starts_with("ERROR ")) {
+            fail std.sys.io(.Invalid, "Failed $phase · ${s.verdict} · ${s.status} · ${s.progress}")
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns: 12000000})
+    }
+}
+
+priv fn inspect_video(receipt: str) -> bool fails {std.json.Bad} {
+    let streams = std.json.Cursor.new(receipt).field("streams")?
+    let video = false
+    let sound = false
+    while (streams.next_elem()?) is .Some(item) {
+        let kind = item.field("codec_type")?.as_str()?
+        if kind == "video" {
+            video = item.field("codec_name")?.as_str()? == "h264" && item.field("duration")?.as_str()? == "2.500000"
+                && item.field("width")?.as_u64()? == 960 && item.field("height")?.as_u64()? == 540
+                && item.field("nb_read_frames")?.as_str()? == "60"
+                && item.field("r_frame_rate")?.as_str()? == "24/1"
+        } else if kind == "audio" {
+            sound = item.field("codec_name")?.as_str()? == "aac" && item.field("duration")?.as_str()? == "2.500000"
+                && item.field("sample_rate")?.as_str()? == "48000" && item.field("channels")?.as_u64()? == 2
+        }
+    }
+    video && sound
+}
+
+priv fn verify_hit(mut m: studio.Mouse, op: str, arg: u64, label: str) fails {std.sys.IoError} {
+    let r = control(m, op, arg)?
+    m.x = r.x + r.w * 0.5
+    m.y = r.y + if op == "scrub" {4.0} else {r.h * 0.5}
+    let .Some(target) = studio.mouse_cell(m) else { fail std.sys.io(.Invalid, "$label · no hit on $op $arg") }
+    require(target.action == op && target.arg == arg, "$label · $op $arg is obscured by ${target.action}")?
+}
+
+priv fn sample_size(w: u64, h: u64) needs {std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost}
+    fails {std.sys.IoError} {
+    let label = "${w}x$h"
+    let sh = ui.Window.open(w.to_f32(), h.to_f32(), label, .Dark, .Headless {scale:.Scale1x})
+    defer sh.close()
+    require(sh.is_open(), "Cannot open $label offscreen window")?
+    let s = studio.init_studio(mut sh, true)
+    defer studio.close_images(mut s, mut sh)
+    let m = studio.Mouse {}
+    studio.draw_studio(mut s, mut sh, mut m, w.to_f32(), h.to_f32())
+    require(sh.screenshot("studio-$label.png"), "Could not capture $label")?
+    for c in m.cells {
+        let b = c.r
+        require(b.x >= 0.0 && b.y >= 0.0 && b.w > 0.0 && b.h > 0.0 && b.x+b.w <= w.to_f32()+0.1 &&
+            b.y+b.h <= h.to_f32()+0.1, "$label · invalid control bounds for ${c.action} ${c.arg}")?
+    }
+    for op in ["monitor", "library", "media", "save", "undo", "redo", "director", "shots", "projects",
+        "prompt", "mode", "send", "inspector", "report", "export", "canvas", "guides", "picker", "snapshot",
+        "play", "scrub", "split", "add", "zoom-in", "edge-in", "edge-out", "title"] {
+        verify_hit(mut m, op, 0, label)?
+    }
+    for i in 0..8u64 {
+        for op in ["slider", "number", "key"] {verify_hit(mut m, op, i, label)?}
+    }
+    verify_hit(mut m, "drag-key", 48*8, label)?
+    std.sys.Stdio.eprintln("PASS $label · ${m.cells.len()} controls in bounds")
+}
+
+priv fn click(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse, op: str)
+    needs {ui.WindowHost, studio.SoundHost, std.sys.Fs, std.sys.Process}
+    fails {std.sys.IoError} {
+    let r = control(m, op, 0)?
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    point(mut s, mut sh, mut m, ui.engine.EV_DOWN, x, y)
+    point(mut s, mut sh, mut m, ui.engine.EV_UP, x, y)
+}
+
+priv fn drag(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse,
+    op: str, arg: u64, frames: f32, dy: f32)
+    needs {ui.WindowHost, studio.SoundHost, std.sys.Fs, std.sys.Process}
+    fails {std.sys.IoError} {
+    let r = control(m, op, arg)?
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let dx = frames * m.time_rail.w / studio.view_range(s).to_f32()
+    point(mut s, mut sh, mut m, ui.engine.EV_DOWN, x, y)
+    require(m.drag == op && m.arg == arg, "Pointer missed $op $arg")?
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, x + dx*0.5, y + dy*0.5)
+    // Ripple trims change the visible duration while the pointer is held.
+    paint(mut s, mut sh, mut m)
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, x + dx, y + dy)
+    point(mut s, mut sh, mut m, ui.engine.EV_UP, x + dx, y + dy)
+    require(m.drag == "" && s.undo.len() == 1 && s.checked == 0, "Expected one undo step and pending verification for $op")?
+}
+
+priv fn exercise_timeline(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse)
+    needs {ui.WindowHost, studio.SoundHost, std.sys.Fs, std.sys.Process, std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let original = std.json.encode(s.project)
+    let frame = s.frame
+    let duration = studio.total(s.project)
+    require(frame == 48 && duration == 288 && s.undo.is_empty(), "Expected the starter timeline")?
+    click(mut s, mut sh, mut m, "zoom-in")?
+    require(s.scale == 2 && studio.view_range(s) == 144 && s.pan == 0, "Timeline did not zoom at playhead")?
+    paint(mut s, mut sh, mut m)
+    let rail = control(m, "scrub", 0)?
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, rail.x + 80.0, rail.y + 4.0)
+    point(mut s, mut sh, mut m, ui.engine.EV_SCROLL, 0.0, -1.0)
+    require(s.pan == 18 && s.frame == frame, "Wheel should pan without moving playhead when zoomed")?
+    paint(mut s, mut sh, mut m)
+    require(sh.screenshot("zoomed.png"), "Could not capture panned timeline")?
+    point(mut s, mut sh, mut m, ui.engine.EV_SCROLL, 0.0, 1.0)
+    require(s.pan == 0, "Wheel failed to pan back")?
+    click(mut s, mut sh, mut m, "zoom-out")?
+    require(s.scale == 1 && s.pan == 0 && studio.view_range(s) == duration && s.frame == frame, "Could not restore full timeline")?
+    for op in ["edge-in", "edge-out", "drag-key"] {
+        paint(mut s, mut sh, mut m)
+        if op == "drag-key" {
+            let light = studio.evaluated(s.project.shots[0], frame, 0)
+            drag(mut s, mut sh, mut m, op, frame*8, 12.0, 6.0)?
+            let shot = s.project.shots[0]
+            require(s.frame == 60 && studio.has_key(shot, 60, 0) && !studio.has_key(shot, 48, 0) &&
+                studio.evaluated(shot, 60, 0) < light && studio.total(s.project) == duration, "Key did not move in time and value")?
+        } else {
+            let front = op == "edge-in"
+            drag(mut s, mut sh, mut m, op, 0, if front {12.0} else {-12.0}, 0.0)?
+            let shot = s.project.shots[0]
+            require(shot.offset == (if front {12} else {0}) && shot.frames == 132 &&
+                studio.total(s.project) == duration - 12 && studio.has_key(shot, 48, 0), "Invalid ripple trim on $op")?
+        }
+        require(studio.valid_project(s.project), "Bad project after $op")?
+        click(mut s, mut sh, mut m, "undo")?
+        require(s.frame == frame && std.json.encode(s.project) == original && s.undo.is_empty(), "Undo did not restore $op")?
+    }
+    // A shortcut during capture must not invalidate the trim's saved shot index.
+    paint(mut s, mut sh, mut m)
+    let edge = control(m, "edge-out", 0)?
+    let x = edge.x + edge.w * 0.5
+    let y = edge.y + edge.h * 0.5
+    point(mut s, mut sh, mut m, ui.engine.EV_DOWN, x, y)
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, x - 35.0, y)
+    let in_progress = std.json.encode(s.project)
+    require(m.drag == "edge-out" && in_progress != original, "No live trim to cancel")?
+    let width: f32 = 1280.0
+    let height: f32 = 800.0
+    studio.event(mut s, mut sh, mut m, ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY, mods: 0, a: 127, b: 0, t_ns: std.perf.now_ns()
+    }, mut width, mut height)
+    require(m.drag == "edge-out" && std.json.encode(s.project) == in_progress, "Delete fired during trim")?
+    studio.event(mut s, mut sh, mut m, ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY, mods: 0, a: 27, b: 0, t_ns: std.perf.now_ns()
+    }, mut width, mut height)
+    require(m.drag.is_empty() && m.before.is_none(), "Escape did not release pointer capture")?
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, x - 45.0, y)
+    point(mut s, mut sh, mut m, ui.engine.EV_UP, x - 45.0, y)
+    require(s.frame == frame && std.json.encode(s.project) == original && s.undo.is_empty(),
+        "Cancelled trim changed the project, playhead or history")?
+    std.sys.Stdio.eprintln("PASS zoom, pan, both shot edges, key time and value, undo, Escape cancellation")
+}
+
+priv fn valid_report(raw: str, kind: str, frame: u64, duration: u64) -> bool fails {std.json.Bad} {
+    let doc = std.json.Cursor.new(raw)
+    if kind == "layout" {
+        return doc.field("frame")?.as_u64()? == frame &&
+            doc.field("timeline")?.field("total_frames")?.as_u64()? == duration
+    }
+    if kind == "params" {
+        let params = doc.field("params")?
+        while (params.next_elem()?) is .Some(p) {
+            if p.field("name")?.as_str()? == "project" {return p.field("type")?.as_str()? == "text"}
+        }
+        return false
+    }
+    let subjects = doc.field("subjects")?
+    doc.field("to")?.as_u64()? == duration && doc.field("fps")?.as_u64()? == 24 && !(subjects.next_elem()?).is_none()
+}
+
+priv fn exercise_reports(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse)
+    needs {std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, studio.SoundHost}
+    fails {std.sys.IoError} {
+    require(s.right == "report" && s.report_title == "Verification" && s.report.contains("288 frames"), "Missing starter verification")?
+    for kind in ["layout", "params", "scout"] {
+        paint(mut s, mut sh, mut m)
+        click(mut s, mut sh, mut m, kind)?
+        let id = s.batch.id
+        require(id > 0 && s.batch.kind == kind, "No $kind job")?
+        wait_for(mut s, mut sh, m, kind)?
+        require(s.right == "report" && s.report_title == kind && s.verdict == "CLEAN" && s.checked == s.revision &&
+            s.report == studio.read_local(".runtime/$id.jsonreport") &&
+            (valid_report(s.report, kind, s.frame, studio.total(s.project)) ?? false), "Unexpected $kind report")?
+        require(studio.analysis_scroll_limit(s,800.0).is_some(),"Could not display structured $kind report")?
+        paint(mut s, mut sh, mut m)
+        require(sh.screenshot("$kind.png"), "Could not capture $kind")?
+    }
+    click(mut s, mut sh, mut m, "verify")?
+    wait_for(mut s, mut sh, m, "verify")?
+    require(s.report_title == "Verification" && s.report.contains("288 frames"), "Verification did not replace scout report")?
+    click(mut s, mut sh, mut m, "inspector")?
+    paint(mut s, mut sh, mut m)
+}
+
+priv fn contact_sheet(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse)
+    needs {std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, studio.SoundHost}
+    fails {std.sys.IoError} {
+    click(mut s, mut sh, mut m, "strip")?
+    let id = s.batch.id
+    require(id > 0 && s.batch.kind == "strip", "No contact sheet job")?
+    wait_for(mut s, mut sh, m, "strip")?
+    let sheet = studio.Display {}
+    defer sheet.close(mut sh)
+    require(s.render_path == "exports/$id-strip.png" && sheet.load(mut sh, s.render_path) &&
+        sheet.w > s.render_width && sheet.h > s.render_width * 9 / 16, "Invalid contact sheet PNG")?
+    std.sys.Stdio.eprintln("PASS contact sheet · ${sheet.w}x${sheet.h} · ${s.render_path}")
+}
+
+priv fn exercise(mut s: studio.Studio, mut sh: ui.Window, mut m: studio.Mouse)
+    needs {std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, studio.SoundHost}
+    fails {std.sys.IoError} {
+    require(s.worker && s.worker_session > 0 && !s.remote, "Expected the local director and a running worker")?
+    wait_for(mut s,mut sh,m,"verify")?
+    paint(mut s,mut sh,mut m)
+    require(sh.screenshot("studio.png"),"Could not capture verified startup")?
+    click(mut s, mut sh, mut m, "report")?
+    press(mut s,mut sh,mut m,"guides")
+    paint(mut s,mut sh,mut m)
+    require(sh.screenshot("report.png"),"Could not capture report")?
+    press(mut s,mut sh,mut m,"guides")
+    exercise_reports(mut s, mut sh, mut m)?
+    // Simulate a worker exiting outside the editor. The session should resume
+    // with the same boundary and a new process, without resetting the cut.
+    let process = studio.read_local(".runtime/worker.pid")
+    let session = s.worker_session
+    require(!process.is_empty() && studio.put_local(".runtime/worker.halt","stop"), "Missing live worker")?
+    let until = studio.now_ms()+5000
+    while std.sys.Fs.exists(".runtime/worker.halt")? && studio.now_ms()<until {
+        std.sys.Clock.sleep(std.time.Duration {ns: 20000000})
+    }
+    require(!std.sys.Fs.exists(".runtime/worker.halt")?, "Worker did not stop")?
+    s.worker_probe=0
+    studio.watch_worker(mut s)
+    press(mut s,mut sh,mut m,"verify")
+    wait_for(mut s,mut sh,m,"verify")?
+    let resumed = studio.read_local(".runtime/worker.pid")
+    require(!resumed.is_empty() && resumed!=process && s.worker_session==session,"Worker did not reconnect")?
+    std.sys.Stdio.eprintln("PASS worker restart and reverification")
+    exercise_timeline(mut s, mut sh, mut m)?
+    press(mut s,mut sh,mut m,"mode")
+    paint(mut s,mut sh,mut m)
+    let preset = control(m,"model-select",2)?
+    point(mut s,mut sh,mut m,ui.engine.EV_DOWN,preset.x+10.0,preset.y+10.0)
+    point(mut s,mut sh,mut m,ui.engine.EV_UP,preset.x+10.0,preset.y+10.0)
+    require(s.remote && s.provider=="fortytwo" && s.ai.id==0,"Model selection must never initiate inference")?
+    press(mut s,mut sh,mut m,"mode")
+    press(mut s,mut sh,mut m,"model-select",0)
+    require(!s.remote && !s.model_open && s.ai.id==0,"Offline director was not restored")?
+    press(mut s, mut sh, mut m, "new")
+    press(mut s, mut sh, mut m, "director")
+    press(mut s, mut sh, mut m, "prompt")
+    for c in "Make a 2.5-second relay shot".chars() {
+        let key = ui.engine.HostEvent {
+            kind: if c == 32 {ui.engine.EV_KEY} else {ui.engine.EV_TEXT}
+            mods: 0, a: if c == 32 {32} else {0}, b: c.to_i32(), t_ns: std.perf.now_ns()
+        }
+        studio.key_event(mut s, mut sh, mut m, key)
+    }
+    studio.key_event(mut s, mut sh, mut m, ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY, mods: 0, a: 13, b: 0, t_ns: std.perf.now_ns()
+    })
+    require(s.project.shots.len() == 1 && s.project.shots[0].scene == "relay" &&
+        studio.total(s.project) == 60 && s.chat.len() >= 2, "Director did not create the 60-frame relay")?
+    press(mut s, mut sh, mut m, "width", 960)
+    press(mut s, mut sh, mut m, "render")
+    require(s.queued_export && s.batch.id==0,"An unchecked cut cannot render yet")?
+    press(mut s, mut sh, mut m, "cancel")
+    require(!s.queued_export && s.batch.id==0,"Cancelled export stayed in queue")?
+    press(mut s, mut sh, mut m, "verify")
+    wait_for(mut s, mut sh, m, "verify")?
+    require(s.report.contains("60 frames") && s.poster.path.starts_with(".runtime/"), "Missing live verifier or still")?
+    paint(mut s, mut sh, mut m)
+    require(sh.screenshot("directed.png"), "Could not capture director")?
+
+    let rail = control(m, "scrub", 0)?
+    point(mut s, mut sh, mut m, ui.engine.EV_DOWN, rail.x + rail.w * 0.205, rail.y + 4.0)
+    wait_for(mut s, mut sh, m, "seek")?
+    require(s.frame == 12 && s.poster.path.ends_with(".bgra") && s.poster.w == 640, "No interactive scrub preview")?
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, rail.x + rail.w * 0.305, rail.y + 4.0)
+    wait_for(mut s, mut sh, m, "seek")?
+    require(s.frame == 18 && s.poster.path.ends_with(".bgra"), "No second scrub preview")?
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, rail.x + rail.w * 0.405, rail.y + 4.0)
+    point(mut s, mut sh, mut m, ui.engine.EV_UP, rail.x + rail.w * 0.405, rail.y + 4.0)
+    require(s.frame == 24, "Unexpected scrub result")?
+    wait_for(mut s, mut sh, m, "released")?
+    require(s.poster.w == 1280 && s.poster.h == 720, "Expected a full still after releasing the timeline")?
+    let clip = s.poster.pixels.clone()
+    press(mut s, mut sh, mut m, "split")
+    require(s.project.shots.len() == 2 && studio.index_of(s) == 1 && s.project.shots[1].offset == 24 &&
+        studio.total(s.project) == 60 && s.checked == 0, "Split timing or verification invalidation")?
+    paint(mut s, mut sh, mut m)
+    let rail2 = control(m, "slider", 0)?
+    let before = std.json.encode(s.project)
+    point(mut s, mut sh, mut m, ui.engine.EV_DOWN, rail2.x + rail2.w * 0.41, rail2.y + 5.0)
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, rail2.x + rail2.w * 0.63, rail2.y + 5.0)
+    point(mut s, mut sh, mut m, ui.engine.EV_UP, rail2.x + rail2.w * 0.63, rail2.y + 5.0)
+    require(s.project.shots[1].light == 63.0 && s.project.shots[0].light != 63.0, "Slider did not isolate second clip")?
+    let after = std.json.encode(s.project)
+    press(mut s, mut sh, mut m, "undo")
+    require(std.json.encode(s.project) == before, "A drag must undo in one step")?
+    press(mut s, mut sh, mut m, "redo")
+    require(std.json.encode(s.project) == after, "Redo failed")?
+    press(mut s, mut sh, mut m, "save")
+    let .Some(reloaded) = studio.load_project(s.project.name) else { fail std.sys.io(.Invalid, "Reopen failed") }
+    require(s.saved && std.json.encode(reloaded) == after, "Saved project changed after reload")?
+    wait_for(mut s, mut sh, m, "verify")?
+    require(clip.len() == s.poster.pixels.len() && !std.bytes.eq(clip, s.poster.pixels), "Changing the light did not alter the rendered frame")?
+    std.sys.Stdio.eprintln("PASS split, drag, undo, redo, persistence and relight")
+    paint(mut s, mut sh, mut m)
+    let area = control(m, "canvas", 0)?
+    press(mut s, mut sh, mut m, "picker")
+    point(mut s, mut sh, mut m, ui.engine.EV_MOVE, area.x + area.w * 0.5, area.y + area.h * 0.5)
+    require(s.color.len() == 7 && s.color.starts_with("#") && s.color == s.poster.sample(area, m.x, m.y),
+        "No matching pixel color under pointer")?
+    paint(mut s, mut sh, mut m)
+    press(mut s, mut sh, mut m, "picker")
+    require(sh.screenshot("edited.png"), "Could not capture timeline")?
+
+    press(mut s, mut sh, mut m, "seek", 0)
+    press(mut s, mut sh, mut m, "play")
+    wait_for(mut s, mut sh, m, "playback")?
+    press(mut s, mut sh, mut m, "play")
+    require(!s.playing && s.peaks.len() == 60 && s.poster.w == 1280 && s.poster.h == 720, "Preview timing or waveform")?
+    // Time the complete 24 fps preview, including decoding, texture upload,
+    // studio layout and offscreen Metal draws. This is not a monitor refresh test.
+    press(mut s,mut sh,mut m,"seek",0)
+    wait_for(mut s,mut sh,m,"seek")?
+    s.looped=false
+    press(mut s,mut sh,mut m,"play")
+    let start=studio.now_ms()
+    let audio_samples=0u64
+    let worst=0u64
+    let drawn=Vec.filled<bool>(60,false)
+    let paints:u64=0
+    let seen:u64=0
+    while s.playing && studio.now_ms()-start<6000 {
+        studio.watch_worker(mut s)
+        studio.tick(mut s,mut sh,m)
+        let clock=studio.audio_playhead_us()
+        if clock>=0 && s.playing {
+            let f=clock.to_u64()*24/1000000
+            worst=std.num.max(worst,std.num.max(f,s.frame)-std.num.min(f,s.frame))
+            audio_samples+=1
+        }
+        if s.dirty {
+            paint(mut s,mut sh,mut m)
+            paints+=1
+            if s.shown_rev==s.revision && s.shown_frame<60 && !drawn[s.shown_frame] {
+                drawn[s.shown_frame]=true
+                seen+=1
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:7000000})
+    }
+    let elapsed=studio.now_ms()-start
+    require(s.frame==59 && !s.playing && seen>1 && elapsed<6000,"Playback stalled")?
+    std.sys.Stdio.eprintln("Mac audio clock · $audio_samples samples · worst playhead difference $worst frames")
+    require(audio_samples>0 && worst<=1,"Audio clock unavailable or out of sync")?
+    std.sys.Stdio.eprintln("Playback measurement · $seen of 60 distinct frames · $paints draws · $elapsed ms")
+    s.looped=true
+    press(mut s, mut sh, mut m, "seek", 36)
+    wait_for(mut s, mut sh, m, "seek")?
+    let contact = s.poster.pixels.clone()
+    press(mut s, mut sh, mut m, "seek", 9)
+    wait_for(mut s, mut sh, m, "seek")?
+    require(!std.bytes.eq(contact, s.poster.pixels), "Preview frozen")?
+    press(mut s, mut sh, mut m, "seek", 36)
+    wait_for(mut s, mut sh, m, "seek")?
+    require(std.bytes.eq(contact, s.poster.pixels), "Out-of-order preview changed contact")?
+    press(mut s, mut sh, mut m, "export")
+    paint(mut s, mut sh, mut m)
+    require(sh.screenshot("preview.png"), "Could not capture preview")?
+    contact_sheet(mut s, mut sh, mut m)?
+    press(mut s, mut sh, mut m, "snapshot")
+    wait_for(mut s, mut sh, m, "still")?
+    let first = std.sys.Fs.read(s.render_path)?
+    require(first.len() > 1000 && s.render_path.ends_with(".png"), "Expected a non-empty PNG")?
+    let still = studio.Display {}
+    require(still.load(mut sh, s.render_path) && still.w == 960 && still.h == 540, "Cannot decode exported PNG")?
+    still.close(mut sh)
+    let previous = s.render_path.clone()
+    press(mut s, mut sh, mut m, "snapshot")
+    wait_for(mut s, mut sh, m, "repeat still")?
+    let second = std.sys.Fs.read(s.render_path)?
+    require(previous != s.render_path && std.bytes.eq(first, second), "Independent still exports differ")?
+    press(mut s, mut sh, mut m, "render")
+    let render_id = s.batch.id
+    wait_for(mut s, mut sh, m, "render")?
+    let report = studio.read_local(".runtime/$render_id.delivery")
+    require(s.render_path == "exports/$render_id.mp4" && std.sys.Fs.stat(s.render_path)?.len > 1000 &&
+        (inspect_video(report) ?? false), "Missing video or decoded stream mismatch")?
+    std.sys.Stdio.eprintln("PASS two identical stills, 960x540 24fps 60 frames with stereo 48kHz · ${s.render_path}")
+    let movie=s.render_path.clone()
+    press(mut s,mut sh,mut m,"snapshot")
+    wait_for(mut s,mut sh,m,"post-render still")?
+    require(s.last_movie==movie && s.render_path.ends_with(".png"),"Still replaced the latest movie in Media")?
+}
+
+// Offline check for the blank project. Uses the real keyboard route and
+// an in-memory filesystem. No worker, project directory or render is needed.
+priv fn empty_window(w:u64,h:u64) needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let label="${w}x$h"
+    let sh=ui.Window.open(w.to_f32(),h.to_f32(),label,.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    require(sh.is_open(),"Offscreen window unavailable")?
+    let s=studio.init_studio(mut sh,true)
+    defer studio.close_images(mut s,mut sh)
+    let m=studio.Mouse {}
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        studio.key_event(mut s,mut sh,mut m,ui.engine.HostEvent {
+            kind:ui.engine.EV_KEY,mods:1,a:110,b:0,t_ns:std.perf.now_ns()
+        })
+        require(s.project.shots.is_empty() && s.frame==0 && s.verdict=="Empty" && s.saved,"New did not start empty")?
+        for key in [32i32,63272,63275,63235,63234,115,109,105,111,112,43] {
+            studio.key_event(mut s,mut sh,mut m,ui.engine.HostEvent {
+                kind:ui.engine.EV_KEY,mods:0,a:key,b:0,t_ns:std.perf.now_ns()
+            })
+        }
+        studio.draw_studio(mut s,mut sh,mut m,w.to_f32(),h.to_f32())
+        require(!s.need_check && !s.need_frame && s.poster.id.is_none() && s.peaks.is_empty(),"Old pixels or jobs survived New")?
+        for c in m.cells {
+            let r=c.r
+            require(r.x>=0.0 && r.y>=0.0 && r.x+r.w<=w.to_f32()+0.1 && r.y+r.h<=h.to_f32()+0.1,"Control outside $label")?
+            require(c.action!="scrub" && c.action!="play" && c.action!="canvas" && c.action!="slider","Live shot control without a shot")?
+        }
+        for op in ["direct-first","add","project-name","prompt","mode","send"] {verify_hit(mut m,op,0,label)?}
+        press(mut s,mut sh,mut m,"direct-first")
+        require(s.focus=="prompt","Cannot focus director")?
+        press(mut s,mut sh,mut m,"media")
+        studio.draw_studio(mut s,mut sh,mut m,w.to_f32(),h.to_f32())
+        verify_hit(mut m,"media-browse",0,label)?
+        press(mut s,mut sh,mut m,"media-browse")
+        require(s.media.browse,"File picker action did not reach the window")?
+        let .Some(saved)=studio.load_project(s.project.name) else {fail std.sys.io(.Invalid,"Empty save did not reopen")}
+        require(saved.shots.is_empty(),"Reload added shots")?
+        press(mut s,mut sh,mut m,"monitor")
+        press(mut s,mut sh,mut m,"add")
+        for i in 0..studio.SCENE_COUNT {
+            studio.draw_studio(mut s,mut sh,mut m,w.to_f32(),h.to_f32())
+            verify_hit(mut m,"scene",i,label)?
+            press(mut s,mut sh,mut m,"scene",i)
+            require(s.project.shots[0].scene==studio.scene_at(i),"Scene selection failed for ${studio.scene_at(i)} at $label")?
+        }
+        press(mut s,mut sh,mut m,"scene",5)
+        studio.draw_studio(mut s,mut sh,mut m,w.to_f32(),h.to_f32())
+        verify_hit(mut m,"stage-toggle",0,label)?
+        press(mut s,mut sh,mut m,"stage-toggle")
+        for page in 0..4u64 {
+            press(mut s,mut sh,mut m,"stage-page",page)
+            studio.draw_studio(mut s,mut sh,mut m,w.to_f32(),h.to_f32())
+            verify_hit(mut m,"stage-page",page,label)?
+            for c in m.cells {
+                if !c.action.starts_with("stage-") {continue}
+                let b=c.r
+                require(b.w>0.0 && b.h>0.0 && b.x+b.w<=w.to_f32()+0.1 && b.y+b.h<=h.to_f32()-26.0-studio.timeline_height(h.to_f32())+0.1,"Stage control outside $label · ${c.action}")?
+                verify_hit(mut m,c.action,c.arg,label)?
+            }
+        }
+        std.sys.Stdio.eprintln("PASS $label · Cmd+N, shortcuts, empty monitor and timeline, director and Media controls, reopen")
+    }
+}
+
+priv fn proof_refine() needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    require(studio.read_local("isolated-run.txt").trim()=="bloodline-frame" && !std.sys.Fs.exists("projects")?,"Isolated frame folder required")?
+    let .Some(p)=studio.parse_project(studio.read_local("input.blood")) else {fail std.sys.io(.Invalid,"Cannot read original frame data")}
+    let sh=ui.Window.open(1280.0,800.0,"Paused monitor",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    require(sh.is_open(),"No offscreen window")?
+    let s=studio.init_studio(mut sh,true)
+    defer studio.close_images(mut s,mut sh)
+    s.headless=false
+    s.project=p.clone()
+    s.frame=96
+    s.revision+=1
+    s.preview_width=640
+    s.preview_id=15
+    s.need_check=false
+    s.need_frame=true
+    s.peaks.clear()
+    let m=studio.Mouse {drag:"scrub"}
+    studio.launch(mut s)
+    defer {let _=studio.put_local(".runtime/worker.stop","${s.worker_session}")}
+    studio.tick(mut s,mut sh,m)
+    require(s.poster.path==".runtime/15/96.bgra" && s.poster.w==640 && s.still.id==0,"Cannot see cached frame")?
+    studio.release_drag(mut s,mut m)
+    let start=studio.now_ms()
+    let refining=false
+    while studio.now_ms()-start<45000 {
+        studio.tick(mut s,mut sh,m)
+        if s.still.kind=="refine" {refining=true}
+        if !s.frame_error.is_empty() {fail std.sys.io(.Invalid,s.frame_error)}
+        if s.poster.w==960 && s.still.id==0 {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:18000000})
+    }
+    let file=s.fine_cache.get(96) ?? ""
+    require(refining && file.ends_with(".png") && file==s.poster.path && s.preview_id==15 && s.frame==96,"Paused frame did not refine")?
+    let took=studio.now_ms()-start
+    let serial=s.serial
+    m.drag="scrub"
+    studio.seek(mut s,95)
+    studio.tick(mut s,mut sh,m)
+    require(s.poster.path==".runtime/15/95.bgra","Fine image stayed visible during seek")?
+    studio.seek(mut s,96)
+    studio.release_drag(mut s,mut m)
+    studio.tick(mut s,mut sh,m)
+    require(s.poster.path==file && s.serial==serial,"Fine image was not reused")?
+    paint(mut s,mut sh,mut m)
+    require(sh.screenshot("paused.png"),"Could not capture the paused monitor")?
+    std.sys.Stdio.eprintln("PASS cached playback, automatic 960 fine in ${took} ms, seek and reuse · $file")
+}
+
+priv fn window_playback(mut s:studio.Studio,mut sh:ui.Window,mut m:studio.Mouse)
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Stdio,ui.WindowHost,studio.SoundHost}
+    fails {std.sys.IoError} {
+    let p=studio.Project {name:"Eighty seconds",shots:[
+        studio.Shot {frames:1440,span:1440,scene:"type",title:"START"},
+        studio.Shot {frames:480,span:480,scene:"type",title:"END"}
+    ]}
+    require(studio.valid_project(p),"Invalid range test project")?
+    s.project=p.clone()
+    s.frame=1612
+    s.looped=false
+    s.preview_width=640
+    studio.modified(mut s)
+    s.saved=true
+    press(mut s,mut sh,mut m,"play")
+    wait_for(mut s,mut sh,m,"playback")?
+    let id=s.preview_id
+    let until=studio.now_ms()+2000
+    while s.playing && s.shown_frame<1614 && studio.now_ms()<until {
+        studio.tick(mut s,mut sh,m)
+        std.sys.Clock.sleep(std.time.Duration {ns:4000000})
+    }
+    require(s.shown_frame>=1614 && s.poster.path.ends_with("/${s.shown_frame-1612}.bgra"),"Wrong first range image · ${s.poster.path}")?
+    require(s.preview_first==1612 && s.preview_count==288 && s.poster.w==640,"Range started at wrong time")?
+    let start=studio.now_ms()
+    let transition=false
+    while studio.now_ms()-start<90000 {
+        studio.tick(mut s,mut sh,m)
+        if s.dirty {paint(mut s,mut sh,mut m)}
+        if s.preview_id!=id && s.preview_id>0 && s.playing {
+            require(s.preview_first==1900 && s.preview_count==20,"Bad handoff")?
+            transition=true
+        }
+        if !s.playing && !s.auto_play && s.batch.id==0 {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:8000000})
+    }
+    require(transition && s.frame==1919 && !s.playing && s.shown_frame==1919,"Range playback did not complete · ${s.frame} · ${s.status}")?
+    require(s.poster.path.ends_with("/19.bgra"),"Range ended on wrong local plate")?
+    require(std.json.encode(s.project)==std.json.encode(p) && s.undo.is_empty(),"Range changed authored data")?
+    press(mut s,mut sh,mut m,"seek",1700)
+    wait_for(mut s,mut sh,m,"seek")?
+    require(!s.poster.path.ends_with("/19.bgra"),"Stale frame after leaving a range")?
+    std.sys.Stdio.eprintln("PASS 80s cut · absolute start 1612 · handoff at 1900 · end 1919 · backward seek 1700")
+}
+
+priv fn proof_director() needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let sh=ui.Window.open(1280.0,800.0,"Director catalog",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    let s=studio.init_studio(mut sh,true)
+    defer studio.close_images(mut s,mut sh)
+    let m=studio.Mouse {}
+    let before=std.json.encode(s.project)
+    s.prompt="/find Scene3D.cryo_jet"
+    press(mut s,mut sh,mut m,"send")
+    require(s.library && s.results.len()==1 && s.lib.len()>5000,"Catalog lookup failed")?
+    let report=std.sys.Fs.read_text("BLOODSHOT_FEATURES.tsv") ?? ""
+    let rows=report.lines()
+    require(rows.len()>=s.lib.len()+1,"Missing coverage rows")?
+    for i in 0..s.lib.len() {
+        let item=s.lib[i]
+        let row=rows[i+1].split("\t")
+        let route=studio.feature_route(item)
+        let evidence=match route {
+            "reference"=>"source reference only","instrument"=>"instrument WAV preview",
+            "draft"=>"Native Film draft setup","/bs"=>"Tools panel",
+            "/bs build"=>"manual build approval",
+            "/bs list"|"/bs probe"|"/bs schema"=>"read-only command",
+            _=>"selected trusted Native Film only"
+        }
+        require(row.len()==8 && row[1]==item.label && row[4].contains(evidence),"Route mismatch · ${item.label}")?
+    }
+    paint(mut s,mut sh,mut m)
+    click(mut s,mut sh,mut m,"lib-direct")?
+    require(s.show_native && s.native.feature=="Scene3D.cryo_jet" && !s.native.armed,"Library to draft")?
+    paint(mut s,mut sh,mut m)
+    click(mut s,mut sh,mut m,"native-unpin")?
+    require(s.native.feature=="","Unpin")?
+    press(mut s,mut sh,mut m,"native-close")
+    s.prompt="/use Geometry::Mesh3D.sphere | Create a glass planet"
+    press(mut s,mut sh,mut m,"send")
+    require(s.native.feature=="Mesh3D.sphere" && s.input=="Create a glass planet","Direct brief")?
+    require(s.native.job.id==0 && s.ai.id==0 && !s.native.armed && std.json.encode(s.project)==before,"Unexpected execution or edit")?
+    std.sys.Stdio.eprintln("PASS ${s.lib.len()} routes agree with the report · search, use, unpin and direct brief · no inference")
+}
+
+pub fn main() -> u8 {
+    provide {ui.WindowHost, studio.SoundHost, std.sys.Host} {
+        if std.os.args().contains("--refine") {
+            try {proof_refine()?} catch {std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);return 1}}
+            return 0
+        }
+        if std.os.args().contains("--stage-thumbnail") {
+            let p=studio.Project {name:"Stage",shots:[studio.Shot {name:"Mobile",scene:"stage",stage:studio.default_stage(),sun_x:50.0,sun_y:50.0,drift:50.0}]}
+            if !studio.valid_project(p) {return 2}
+            std.sys.Stdio.write_out(std.json.encode(p)) ?? ()
+            return 0
+        }
+        if std.os.args().contains("--empty") {
+            try {
+                empty_window(1000,660)?
+                empty_window(1000,850)?
+                empty_window(1280,800)?
+                empty_window(1360,846)?
+                empty_window(1920,1080)?
+            } catch {std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);return 1}}
+            return 0
+        }
+        if studio.read_local("isolated-run.txt").trim() != "bloodline-regression"
+            || (std.sys.Fs.exists(".runtime") ?? true) || (std.sys.Fs.exists("projects") ?? true)
+            || (std.sys.Fs.exists("exports") ?? true) || (std.sys.Fs.exists(".git") ?? true) {
+            std.sys.Stdio.eprintln("Use a fresh temporary staging folder. See docs/regression.md.")
+            return 2
+        }
+        if !(std.sys.Fs.exists("dist/worker") ?? false)
+            || !(std.sys.Fs.exists(".engine/target/bloodline") ?? false) {
+            std.sys.Stdio.eprintln("Missing staged worker or film")
+            return 2
+        }
+        if std.os.args().contains("--catalog") {
+            try {proof_director()?} catch {std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);return 1}}
+            return 0
+        }
+        try {
+            sample_size(1000, 660)?
+            sample_size(1360, 846)?
+            sample_size(1920, 1080)?
+        } catch {
+            std.sys.IoError {path, ..} => { std.sys.Stdio.eprintln(path); return 1 }
+        }
+        let sh = ui.Window.open(1280.0, 800.0, "Regression", .Dark, .Headless {scale:.Scale1x})
+        defer sh.close()
+        if !sh.is_open() { return 3 }
+        defer studio.stop_sound()
+        let s = studio.init_studio(mut sh, false)
+        let m = studio.Mouse {}
+        studio.launch(mut s)
+        let result = try {
+            if std.os.args().contains("--range") {window_playback(mut s,mut sh,mut m)?}
+            else {exercise(mut s, mut sh, mut m)?}
+            0
+        } catch {
+            std.sys.IoError {path, ..} => { std.sys.Stdio.eprintln(path); 1 }
+        }
+        if s.worker {let _ = studio.put_local(".runtime/worker.stop", "${s.worker_session}")}
+        studio.close_images(mut s, mut sh)
+        result
+    }
+}

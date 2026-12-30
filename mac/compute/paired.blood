@@ -1,0 +1,131 @@
+namespace helios
+
+// Local adapter for the editor. Only a fresh ticket directory and the
+// canonical, path-free order are visible to the supervised connection.
+priv fn paired_inputs(s:Selection,m:Movie,t:Tools) -> str
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {Error,std.sys.IoError} {
+    if s.frames!=m.frames || s.first>=s.frames || s.count>s.frames-s.first || s.count>120 ||
+        (s.count==0 && s.first!=0) || source_stamp(s.source)?!=s.stamp {fail problem("Clip changed")}
+    let q=open_queue(".runtime/helios-paired")?
+    let scratch=directory(".runtime/helios-stage")?
+    let key=stage(q,scratch,s.source,t,s.stamp)?
+    let file=path(q.inputs,"$key.mp4")
+    if std.sys.Fs.lstat(file)?.len>268435456 {
+        std.sys.Fs.remove(file) ?? ()
+        fail problem("Video track exceeds 256 MiB")
+    }
+    move key
+}
+priv fn paired_file(dir:str,line:str,i:u64,backend:str) -> str needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    let fields=line.split(",")
+    if fields.len()!=5 || fields[0]!="$i" || fields[3]!=backend || !key_ok(fields[2]) ||
+        number(fields[4])?>7200000 {fail problem("Mismatched delivery")}
+    let file="$dir/$i.bin"
+    let st=std.sys.Fs.lstat(file)?
+    if st.kind!=.File || st.len>67108864 || st.len!=number(fields[1])? || identify(file)?!=fields[2] {
+        fail problem("Returned data changed")
+    }
+    file.clone()
+}
+priv fn paired_movie(file:str,m:Movie,n:u64,proxy:bool,t:Tools)
+    needs {std.sys.Process,std.sys.Stdio} fails {Error,std.sys.IoError} {
+    let check=inspect(file,t,true)?
+    let p=run(t.probe,["-v","error","-protocol_whitelist","file","-f","mov","-enable_drefs","0",
+        "-use_absolute_path","0","-show_entries","stream=codec_type","-of","csv=p=0",file.clone()],t)?
+    if p.stdout.trim()!="video" || !p.stderr.trim().is_empty() || check.frames!=n ||
+        (n>1 && check.rate!=m.rate) || (proxy && (check.width>960 || check.height>540)) ||
+        (!proxy && (check.width!=m.width || check.height!=m.height)) {fail problem("Movie verification failed")}
+}
+// B frames can arrive out of presentation order. Require a complete,
+// gapless 60 Hz set, including the duration of a single-frame result.
+priv fn native_clock(text:str,n:u64) -> bool {
+    if n==0 || n>240 {return false}
+    let rows=text.lines()
+    if rows.len()!=n+1 || !rows[n].starts_with("1/") {return false}
+    let rate=number(rows[n][2..]) ?? return false
+    if rate<60 || rate>1000000000 || rate%60!=0 {return false}
+    let step=rate/60
+    let seen=Set.new<u64>()
+    for i in 0..n {
+        let fields=rows[i].split(",")
+        if fields.len()!=3 || fields[1]!="$step" {return false}
+        let pts=number(fields[0]) ?? return false
+        if pts%step!=0 || pts/step>=n || !seen.insert(pts) ||
+            (i==0 && (pts!=0 || !fields[2].starts_with("K"))) {return false}
+    }
+    true
+}
+
+priv fn native_request(s:Selection) -> bool {
+    s.folder=="@paired" && s.source=="@native" && key_ok(s.stamp) &&
+        s.frames>0 && s.frames<=90000 && s.first<s.frames &&
+        s.count>0 && s.count<=240 && s.count<=s.frames-s.first
+}
+
+priv fn paired_compute(id:str,s:Selection,request:str,raw:str)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Process,std.sys.Stdio} fails {Error,std.sys.IoError} {
+    let native=native_request(s)
+    let film=sample_request(s) || native
+    if !film && (!s.source.starts_with("/Users/") || s.source.contains("/../") || s.source.contains("\n")) {
+        fail problem("Expected a single user-selected movie")
+    }
+    let dir=".runtime/peer-$id"
+    std.sys.Fs.create_dir(dir)?
+    let t=tools()?
+    let m=if film {Movie {width:1920,height:1080,frames:s.frames,rate:"60/1"}} else {inspect(s.source,t,false)?}
+    let key=if film {s.stamp.clone()} else {paired_inputs(s,m,t)?}
+    // Helios reuses its verified input during the connection. Keep the
+    // local remux only until this job ends, including on timeout or cancel.
+    defer {if !film {std.sys.Fs.remove(".runtime/helios-paired/inputs/$key.mp4") ?? ()}}
+    let order=if native {"native,$key,${s.frames},${s.first},${s.count}"}
+        else if film {"film,celadon,120,0,120"} else if s.count==0 {"prepare,$key,${s.frames},0,${s.frames}"}
+        else {"review,$key,${s.frames},${s.first},${s.count}"}
+    if small_text(request)?!=raw {fail problem("Selection withdrawn")}
+    std.sys.Fs.write_atomic("$dir/order",order)?
+    notice(id,Notice {state:"paired",stamp:s.stamp.clone()})?
+    let until=clock_ms()+1200000
+    while !std.sys.Fs.exists("$dir/complete")? {
+        if !std.sys.Fs.exists(request)? {return}
+        if clock_ms()>=until {fail problem("Paired job expired")}
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    let note=small_text("$dir/complete")?
+    let rows=note.lines()
+    let last=if film {0u64} else if s.count==0 {1u64} else {2u64}
+    if rows.len()!=last+2 || rows[0]!=order {fail problem("Unexpected result group")}
+    let cuts:Vec<u64>=[]
+    if !film {
+        let scores=paired_file(dir,rows[1],0,"CPU-scdet")?
+        let data=std.sys.Fs.read_regular_bounded_nofollow(scores,2097152)?
+        cuts=cut_list(data.to_str() ?? fail problem("Bad cut table"),m.frames)?
+        if last==2 {paired_movie(paired_file(dir,rows[2],1,"h264_nvenc")?,m,m.frames,true,t)?}
+    }
+    let backend=if film {"NVIDIA-wgpu"} else {"h264_nvenc"}
+    let movie=paired_file(dir,rows[last+1],last,backend)?
+    paired_movie(movie,m,if last==1 {m.frames} else {s.count},last==1,t)?
+    if (!film && source_stamp(s.source)?!=s.stamp) || small_text(request)?!=raw {fail problem("Selection changed")}
+    let root=directory("exports/Helios")?
+    if native {
+        let report=run(t.probe,["-v","error","-protocol_whitelist","file","-f","mov","-enable_drefs","0",
+            "-use_absolute_path","0","-select_streams","v:0","-show_entries","stream=time_base:packet=pts,duration,flags",
+            "-of","csv=p=0",movie.clone()],t,30)?
+        if !report.stderr.is_empty() || !native_clock(report.stdout,s.count) ||
+            small_text(request)?!=raw || identify(movie)?!=rows[1].split(",")[2] {
+            fail problem("Native movie failed frame or integrity checks")
+        }
+        // Keep the file private until Studio rechecks the active film
+        // and receives the matching completion from the transport.
+        let name="native-$id.mp4"
+        if std.sys.Fs.exists(path(root,name))? {fail problem("Existing output")}
+        std.sys.Fs.rename(movie,"$dir/verified.mp4")?
+        notice(id,Notice {state:"ready",stamp:s.stamp.clone(),encoder:backend,name})?
+        return
+    }
+    let prefix=if film {"celadon"} else if last==1 {"proxy"} else {"review"}
+    let name="$prefix-$id.mp4"
+    if std.sys.Fs.exists(path(root,name))? {fail problem("Existing output")}
+    std.sys.Fs.rename(movie,path(root,name))?
+    if last==2 {std.sys.Fs.rename("$dir/1.bin",path(root,"proxy-$id.mp4"))?}
+    if !film {std.sys.Fs.remove("$dir/0.bin") ?? ()}
+    notice(id,Notice {state:"ready",stamp:s.stamp.clone(),cuts:move cuts,encoder:backend,name})?
+}

@@ -1,0 +1,86 @@
+namespace studio
+
+priv fn switch_grid_fixture() -> Studio {
+    let s=audio_tile_fixture()
+    for c in mut s.media.cut.clips {c.source_frames=72;c.canvas_fill=c.video}
+    s.media.frame=12
+    s.media.seen=12
+    move s
+}
+
+test "Switch navigation wraps and comma, period and Escape respect review, locks and focus" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=switch_grid_fixture()
+        let m=Mouse {}
+        let before=std.json.encode(s.media.cut)
+        let find=ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:116,mods:0,t_ns:0}
+        key_event(mut s,mut sh,mut m,find)
+        assert s.media.frame==36 && s.media.need && s.media.multicam.open
+        key_event(mut s,mut sh,mut m,find)
+        assert s.media.frame==12
+        s.media.need=false
+        s.media.cut.full_locks=[0]
+        switch_from_grid(mut s,1)
+        assert s.media.multicam.open && !s.media.director.review && !s.media.busy
+        s.media.cut.full_locks=[]
+        let comma=ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:44,mods:0,t_ns:0}
+        let dot=ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:46,mods:0,t_ns:0}
+        let esc=ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:27,b:0,mods:0,t_ns:0}
+        key_event(mut s,mut sh,mut m,comma)
+        assert !s.media.multicam.open && s.media.director.review
+        let .Some(early)=s.media_job.proposal else {assert false;return}
+        assert early.value== -1 && early.frame==12 && early.op=="camera-roll"
+        key_event(mut s,mut sh,mut m,dot)
+        assert s.media_job.proposal is .Some(held) && held.value== -1
+        key_event(mut s,mut sh,mut m,esc)
+        assert !s.media.director.review && !s.media.slip_view.valid && !s.media.busy
+        s.media.director.open=false
+        s.media.multicam.open=true
+        key_event(mut s,mut sh,mut m,dot)
+        assert s.media_job.proposal is .Some(late) && late.value==1
+        assert std.json.encode(s.media.cut)==before && s.media.frame==12
+        assert switch_step(-1,1)==1 && switch_step(1,0)== -1 && switch_step(1,3)== -4
+    }
+}
+
+test "Switch receipts require exact picture offsets, held sound, cursor, IDs, order and sequence" {
+    for d in [ -4i64,4] {
+        let s=switch_grid_fixture()
+        let v=s.media
+        v.multicam.open=false
+        let .Some(j)=switch_job(v,CutProposal {op:"camera-roll",frame:12,value:d},false) else {assert false;return}
+        assert switch_limits(v)==(7u64,23u64)
+        v.op="camera-roll"
+        v.seq=j.seq
+        v.switch_commit=.Some(j.clone())
+        let next=v.cut.clone()
+        let edge=if d<0 {8u64} else {16u64}
+        next.revision=j.seq
+        next.frame=edge-1
+        next.clips[0].frames=edge
+        next.clips[1].at=edge
+        next.clips[1].offset=edge-5
+        next.clips[1].frames=36-edge
+        next.starts[1]=edge
+        next.offsets[1]=edge-5
+        assert valid_switch_receipt(v,next)
+        v.frame=58
+        assert valid_switch_receipt(v,next)
+        for i in 0..9u64 {
+            let wrong=next.clone()
+            if i==0 {wrong.frame=edge}
+            if i==1 {wrong.clips[1].offset+=1}
+            if i==2 {wrong.clips[4].gain=79}
+            if i==3 {wrong.clips[0].id="other"}
+            if i==4 {wrong.camera_offsets[4]=0}
+            if i==5 {wrong.offsets[1]=edge}
+            if i==6 {wrong.revision+=1}
+            if i==7 {wrong.audio=false}
+            if i==8 {wrong.starts[1]=12}
+            assert !valid_switch_receipt(v,wrong)
+        }
+        v.switch_commit=.None
+        assert !valid_switch_receipt(v,next)
+    }
+}

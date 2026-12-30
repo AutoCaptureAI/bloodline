@@ -1,0 +1,52 @@
+namespace studio
+
+test "display assertions allow useful Mac progress with extra headroom and longer breaks" {
+    let s=quiet_fixture()
+    s.shared.load.display_awake=true
+    let b=quiet_budget(s,10000)
+    assert b.mac && b.pc && b.pack && b.rest==300
+    for i in 0..3u64 {
+        let v=quiet_fixture()
+        v.shared.load.display_awake=true
+        if i==0 {v.shared.load.gpu_percent=41}
+        if i==1 {v.shared.load.cpu_percent=46}
+        if i==2 {v.shared.load.ram_mib=5119}
+        let limited=quiet_budget(v,10000)
+        assert !limited.mac && !limited.pack && limited.pc
+        assert quiet_load_note(v,10000).contains("Display")
+        v.shared.load.display_awake=false
+        assert quiet_budget(v,10000).mac
+    }
+    s.shared.load.threads=10
+    s.shared.load.cpu_percent=65
+    assert !quiet_spare_gpu(s.shared)
+    s.shared.load.display_awake=false
+    assert quiet_spare_gpu(s.shared)
+}
+
+test "estimates count fresh frames only and disappear on holds and failover" {
+    let q=QuietJob {id:9,started:5000,count:10,progress:QuietProgress {phase:"render",mac:2,hits:5}}
+    assert quiet_eta(q,14000)==""
+    q.progress.pc=1
+    assert quiet_eta(q,14000)=="Frames left · ~6s"
+    q.paused=true
+    assert quiet_eta(q,14000)==""
+    q.paused=false
+    q.peer_failed=true
+    assert quiet_eta(q,14000)==""
+    q.peer_failed=false
+    for state in ["hold","scan","pack","ready"] {
+        q.progress.phase=state.clone()
+        assert quiet_eta(q,14000)==""
+    }
+    assert quiet_time(60001)=="1m 1s" && quiet_time(3600000)=="1h 0m"
+    assert quiet_rate(0)=="—" && quiet_rate(60001)=="—" && quiet_rate(1500)=="1.5 s/frame"
+}
+
+test "renewal guidance matches the one week window and helper admission cutoff" {
+    assert pc_renewal_message(HELIOS_PAIR_END-604801)==""
+    assert pc_renewal_message(HELIOS_PAIR_END-604800).contains("Jan 26")
+    assert pc_renewal_message(HELIOS_PAIR_END-201).contains("Jan 26")
+    assert pc_renewal_message(HELIOS_PAIR_END-200).contains("reconnecting")
+    assert pc_renewal_message(HELIOS_PAIR_END).contains("expired")
+}

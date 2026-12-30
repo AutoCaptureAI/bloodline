@@ -1,0 +1,207 @@
+namespace studio
+
+priv fn chat_meter(mut sh:ui.Window,x:f32,y:f32,h:f32,off:u64,limit:u64,shown:u64) {
+    if limit==0 || h<16.0 {return}
+    let size=std.num.max(12.0,h*shown.to_f32()/(shown+limit).to_f32())
+    bar(mut sh,x,y,2.5,h,0x30313B,1.25)
+    bar(mut sh,x,y+(h-size)*off.to_f32()/limit.to_f32(),2.5,size,0x858896,1.25)
+}
+
+priv fn chat_history(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) needs {ui.WindowHost} {
+    let visible=std.num.max(1,(r.h/18.0).to_u64())
+    let count:u64=0
+    for i in 0..s.chat.len() {
+        let body=s.chat[i].body
+        if i>=m.director_view.blocks.len() {m.director_view.blocks.push(DirectorBlock {})}
+        if body!=m.director_view.blocks[i].text || m.director_view.blocks[i].rows.is_empty() {
+            m.director_view.blocks[i]=DirectorBlock {text:body.clone(),rows:director_wrap(sh,body,r.w-25.0)}
+        }
+        count+=m.director_view.blocks[i].rows.len()+2
+    }
+    let limit=count.saturating_sub(visible)
+    m.director_view.limit=limit
+    let offset=std.num.min(s.chat_offset,limit)
+    let first=limit-offset
+    let end=first+visible
+    let start:u64=0
+    let top=r.y+std.num.max(0.0,r.h-std.num.min(count,visible).to_f32()*18.0)
+    for i in 0..s.chat.len() {
+        let block=m.director_view.blocks[i]
+        let stop=start+block.rows.len()+2
+        if start>=end {break}
+        if stop<=first {start=stop;continue}
+        let mine=s.chat[i].who=="You"
+        let y=top+18.0*start.saturating_sub(first).to_f32()
+        let h=(std.num.min(stop,end)-std.num.max(first,start)).to_f32()*18.0
+        let x=r.x+10.0
+        if mine {
+            fill(mut sh,rr(r.x,y,r.w-4.0,h-3.0),0x21232C,9.0,0x303240)
+        }
+        if start>=first {
+            let cy=y+13.0
+            if mine {symbol(mut sh,0xE77B,x+6.0,cy,11.0,SOFT)}
+            else {let _=s.small_emblem.draw(mut sh,rr(x-3.0,cy-9.0,19.0,19.0))}
+            txt(mut sh,s.chat[i].who,x+22.0,cy,r.w-105.0,11.5,if mine {SOFT} else {INK},2)
+            if h>=24.0 {
+                let bx=r.x+r.w-21.0
+                let copy=hit(mut m,rr(bx-12.0,cy-11.0,24.0,22.0),"chat-copy",i,"Copy message")
+                symbol(mut sh,0xE8C8,bx,cy,11.5,if copy {INK} else {SUB})
+                if mine {
+                    let reuse=hit(mut m,rr(bx-40.0,cy-11.0,24.0,22.0),"chat-reuse",i,"Reuse this direction in the prompt")
+                    symbol(mut sh,0xE70F,bx-28.0,cy,11.5,if reuse {INK} else {SUB})
+                }
+            }
+        }
+        let from=first.saturating_sub(start+1)
+        let until=std.num.min(block.rows.len(),end.saturating_sub(start+1))
+        if from<until {
+            for j in from..until {
+                let row=block.rows[j]
+                let py=top+(start+j+1-first).to_f32()*18.0+14.0
+                txt(mut sh,block.text[row.first..row.end],x,py,r.w-23.0,13.0,if mine {0xD3D4DE} else {INK})
+            }
+        }
+        start=stop
+    }
+    chat_meter(mut sh,r.x+r.w+3.5,r.y,r.h,first,limit,visible)
+}
+
+priv fn prompt_text(s:Studio,mut sh:ui.Window,mut m:Mouse,box:ui.Rect,sel:ui.FieldSelection,shown:u64,media:bool=false) needs {ui.WindowHost} {
+    let d=m.director_view
+    let x=box.x+12.0
+    let active=if media {s.focus=="media-prompt"} else {s.focus=="prompt"}
+    if d.draft.text.is_empty() && !active {
+        let label=if media {"Ask about this cut or direct an edit…"} else if s.remote {"Ask, edit or /film a new idea…"} else if s.project.shots.is_empty() {"Describe your first shot…"} else {"Describe an edit…"}
+        txt(mut sh,label,x,box.y+19.0,box.w-22.0,13.0,SUB)
+        return
+    }
+    let line=director_row(d.draft.rows.view_of(),sel.caret)
+    for j in 0..shown {
+        let i=d.first+j
+        if i>=d.draft.rows.len() {break}
+        let y=box.y+18.0+18.0*j.to_f32()
+        let row=d.draft.rows[i]
+        let body=d.draft.text
+        if active && !sel.empty() && row.first<sel.end() && row.end>sel.start() {
+            let a=director_width(sh,body[row.first..std.num.max(row.first,sel.start())])
+            let b=director_width(sh,body[row.first..std.num.min(row.end,sel.end())])
+            bar(mut sh,x+a,y-8.0,b-a,17.0,0x64353F,2.0)
+        }
+        txt(mut sh,body[row.first..row.end],x,y,box.w-21.0,13.0,INK)
+        if active && i==line {
+            let left=director_width(sh,body[row.first..sel.caret])
+            bar(mut sh,x+left,y-7.0,1.4,15.0,0xFF8578,0.7)
+        }
+    }
+    chat_meter(mut sh,box.x+box.w-7.0,box.y+11.0,shown.to_f32()*18.0-3.0,d.first,d.max_first,shown)
+}
+
+priv fn director_composer(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) -> ui.Rect needs {ui.WindowHost} {
+    let w=r.w-28.0
+    let active=s.focus=="prompt"
+    let body=s.prompt.clone()
+    let sel=ui.FieldSelection {anchor:body.len(),caret:body.len()}
+    if active && s.cursor.field=="prompt" && s.cursor.editor.value==body {
+        if s.cursor.editor.marked_line.is_empty() {sel=s.cursor.editor.selection}
+        else {body=s.cursor.editor.marked_line.clone();sel=s.cursor.editor.clause}
+    }
+    if m.director_view.width!=w-27.0 {
+        m.director_view=DirectorView {width:w-27.0}
+    }
+    if m.director_view.draft.text!=body || m.director_view.draft.rows.is_empty() {
+        let rows=director_wrap(sh,body,w-27.0)
+        m.director_view.draft=DirectorBlock {text:move body,rows:move rows}
+    }
+    let n=m.director_view.draft.rows.len()
+    let shown=std.num.clamp(n,2,if r.h<350.0 {4} else if r.h<450.0 {6} else {8})
+    let line=director_row(m.director_view.draft.rows.view_of(),sel.caret)
+    let manual=s.prompt_scroll.saturating_sub(1)
+    m.director_view.max_first=n.saturating_sub(shown)
+    m.director_view.first=std.num.min(m.director_view.max_first,if s.prompt_scroll>0 {manual} else {line.saturating_sub(shown-1)})
+    let height=64.0+shown.to_f32()*18.0+4.0*m.motion.focus.pos
+    let box=rr(r.x+14.0,r.y+r.h-height-13.0,w,height)
+    // Keep typing and text scrolling out of the attachment, model and send row.
+    m.director_view.box=rr(box.x,box.y,box.w,shown.to_f32()*18.0+18.0)
+    let hover=hit(mut m,m.director_view.box,"prompt",0,"/film for a new film  ·  /revise for the selected film  ·  /bs help for Bloodshot")
+    surface(mut sh,box,0x20212A,13.0,blend(if hover {0x646575} else {0x434550},ACCENT,m.motion.focus.pos))
+    prompt_text(s,mut sh,mut m,box,sel,shown)
+    let cy=box.y+box.h-23.0
+    let left=box.x+8.0
+    if s.remote {
+        let ready=s.shown_frame==s.frame && s.shown_rev==s.revision && !s.poster.id.is_none() && !s.project.shots.is_empty()
+        let attach=rr(left,cy-14.0,28.0,28.0)
+        let hint=if s.attach_frame {"Remove frame from the next request"} else {"Share the current frame with this provider once"}
+        let over=(ready || s.attach_frame) && hit(mut m,attach,"attach-frame",0,hint)
+        if s.attach_frame || over {fill(mut sh,attach,if s.attach_frame {0x244267} else {HOVER},7.0)}
+        symbol(mut sh,0xEB9F,left+14.0,cy,14.0,if !ready {FAINT} else if s.attach_frame {0xBBD9FF} else {SOFT})
+        if s.attach_frame {bar(mut sh,left+20.0,cy-10.0,6.0,6.0,SKY,3.0)}
+        left+=32.0
+    }
+    let bx=box.x+w-24.0
+    let mode_size=bx-left-23.0
+    let mode=hit(mut m,rr(left,cy-14.0,mode_size,28.0),"mode",0,"${provider_name(s.provider)}   /   Change director")
+    if mode {fill(mut sh,rr(left,cy-14.0,mode_size,28.0),HOVER,7.0)}
+    let label=provider_name(s.provider)
+    let pad=if s.remote {6.0} else {25.0}
+    if !s.remote {symbol(mut sh,0xE977,left+12.0,cy,12.0,OKAY)}
+    txt(mut sh,label,left+pad,cy,mode_size-pad-17.0,12.0,if mode {INK} else {SOFT},2)
+    let measured=sh.measure_text(label,12.0,2,"")
+    symbol(mut sh,0xE70D,left+std.num.min(mode_size-8.0,pad+measured+12.0),cy,9.0,SUB)
+    let busy=s.ai.id>0
+    let send=hit(mut m,rr(bx-16.0,cy-16.0,32.0,32.0),"send",0,if busy {"Wait for the active response"} else {"Send direction   Enter"})
+    let on=!busy && !s.prompt.trim().is_empty()
+    let tint=if on {if send {0xFF877D} else {ACCENT}} else if send {0x525461} else {0x393B47}
+    fill(mut sh,rr(bx-16.0,cy-16.0,32.0,32.0),tint,16.0)
+    symbol(mut sh,0xE74A,bx,cy,15.0,if on {0x190E12} else {SOFT})
+    box
+}
+
+priv fn chat_card(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) needs {ui.WindowHost} {
+    let box=director_composer(s,mut sh,mut m,r)
+    let x=box.x
+    let w=box.w
+    let head=r.y+20.0
+    let scrolled=s.chat_offset>0 && !s.chat.is_empty()
+    let draft= !scrolled && s.ai.id==0 && s.prompt=="" && (s.project.shots.is_empty() || s.remote)
+    let reserve=if scrolled {61.0} else if draft {90.0} else {0.0}
+    if draft {
+        let empty=s.project.shots.is_empty()
+        button(mut sh,mut m,rr(x+w-86.0,head-11.0,86.0,23.0),if empty {"Start film"} else {"Review"},"director-brief",0,false,
+            if empty {"Prepare an editable multi-shot direction"} else {"Draft a read-only critique. Attach a paused frame separately."})
+    }
+    if s.project.shots.is_empty() {
+        symbol(mut sh,0xE8B9,x+7.0,head,12.0,SUB)
+        txt(mut sh,"NEW SEQUENCE",x+22.0,head,w-22.0-reserve,10.5,SUB,4)
+    } else {
+        let n=index_of(s)
+        let shot=s.project.shots[n]
+        bar(mut sh,x,head-10.0,32.0,20.0,0x323442,5.0)
+        txt(mut sh,pair(n+1),x,head,32.0,11.5,INK,4,1)
+        txt(mut sh,shot.name,x+42.0,head,w-42.0-reserve,12.0,SOFT,2)
+    }
+    if scrolled {button(mut sh,mut m,rr(x+w-57.0,head-11.0,57.0,23.0),"Latest","chat-bottom")}
+    let bottom=box.y-12.0
+    if s.ai.id>0 {
+        let cy=bottom-14.0
+        let elapsed=now_ms().saturating_sub(s.ai.started)/1000
+        txt(mut sh,"Thinking  ${elapsed/60}:${pair(elapsed%60)} / ${s.ai.wait_minutes}m",x,cy,w-64.0,12.0,SOFT,1)
+        button(mut sh,mut m,rr(x+w-58.0,cy-11.0,58.0,23.0),"Ignore","director-ignore",0,false,"Discard the reply. The provider may keep running.")
+        sweep(mut sh,x,bottom,w,ACCENT,m.motion.last)
+        bottom-=36.0
+    } else if s.attach_frame && s.remote {
+        let valid=s.shown_frame==s.frame && s.shown_rev==s.revision && !s.poster.id.is_none() && !s.project.shots.is_empty()
+        txt(mut sh,if valid {"Frame ${s.frame}  ·  next request only"} else {"Waiting for the current frame"},x,bottom-6.0,w,11.0,if valid {SKY} else {GOLD},1)
+        bottom-=22.0
+    } else if s.focus=="prompt" && (!s.prompt.is_empty() || !s.chat.is_empty()) {
+        let info=if s.prompt.len()>2500 {"${s.prompt.len()} / 3000 bytes"} else {"Shift + Enter for a new line"}
+        txt(mut sh,info,x,bottom-5.0,w,11.0,if s.prompt.len()>2850 {GOLD} else {SUB},0,2)
+        bottom-=19.0
+    }
+    let content=rr(x,head+20.0,w,bottom-head-20.0)
+    if s.chat.is_empty() {
+        m.director_view.limit=0
+        starter(s,mut sh,mut m,content)
+    } else if content.h>=18.0 {
+        chat_history(s,mut sh,mut m,content)
+    }
+}

@@ -1,0 +1,121 @@
+namespace mediakit
+
+// Only a full-frame direct picture has an unambiguous centered reframe.
+// Detached sound can inherit the same inert rect via a host duplicate.
+// Keep unknown scalar log extensions in the original JSON byte stream.
+priv fn canvas_source(raw:str) -> SavedCut fails {std.json.Bad,std.sys.IoError} {
+    if raw.len()>16_777_216 {fail std.sys.io(.Invalid,"Use a Media project up to 16 MiB")}
+    let cut=saved_cut(raw)?
+    let doc=std.json.Cursor.new(raw)
+    let _=read_ordered_bank(mut cut.time,doc.field("media")?)?
+    let rows=doc.field("clips")?
+    while rows.next_elem()? is .Some(row) {
+        let fields=row
+        cut_fields(mut fields,["id","src","track","at","in","duration","rect","video","audio","gain_db","fit"])?
+        let video=row.bool_or("video",true)?
+        let layer=row.field("track")?.as_u64()?
+        if video!=(layer==0) || row.field("id")?.as_str()?.starts_with("nest") ||
+            bank_key(row.field("src")?.as_str()?) {
+            fail std.sys.io(.Invalid,"Use direct base pictures and separate sound without overlays or nested clips")
+        }
+        if !canvas_fill(row,cut.time.width,cut.time.height)? {
+            fail std.sys.io(.Invalid,"Keep the original cut for custom picture placement")
+        }
+        if row.get_field("fit")? is .Some(field) {
+            let fit=field.as_str()?
+            if !video || (fit!="contain" && fit!="cover") {fail std.sys.io(.Invalid,"Choose centered Fit or Fill")}
+        }
+    }
+    move cut
+}
+
+// This reports document eligibility only. The command checks the live
+// revision, track locks, media links and destination again at publication.
+priv fn canvas_eligible(raw:str) -> bool {
+    let checked:Option<SavedCut>=try canvas_source(raw)
+    checked.is_some()
+}
+
+priv fn canvas_copy(v:Version,raw:str,width:u64,height:u64,mode:str) -> str
+    fails {std.json.Bad,std.sys.IoError} {
+    if width<16 || height<16 || width>7680 || height>7680 || width%2!=0 || height%2!=0 {
+        fail std.sys.io(.Invalid,"Choose even dimensions from 16 to 7680 pixels")
+    }
+    let fit=match mode {
+        "fit"=>"contain","fill"=>"cover"
+        _=>fail std.sys.io(.Invalid,"Choose Fit or Fill")
+    }
+    let c=v.info
+    if v.rev==0 || v.rev!=c.revision || !v.links.is_empty() {
+        fail std.sys.io(.Invalid,"Reopen a direct Media cut before resizing")
+    }
+    if c.full_locks.contains(0) || c.position_locks.contains(0) {
+        fail std.sys.io(.Invalid,"Unlock the base picture before resizing")
+    }
+    if width==c.width && height==c.height {fail std.sys.io(.Invalid,"Choose a different canvas size")}
+    let old=canvas_source(raw)?
+    let t=old.time
+    if t.width!=c.width || t.height!=c.height || t.frames!=c.frames || t.rate*c.scale!=c.rate*t.scale ||
+        t.clips.len()!=c.clips.len() || c.source_ids.len()!=c.clips.len() || c.banked!=t.banked ||
+        (c.banked && (c.cameras!=t.cameras || c.camera_offsets!=t.camera_offsets || c.primary!=t.primary)) {
+        fail std.sys.io(.Invalid,"Canvas or camera setup changed. Refresh the cut.")
+    }
+    let sources=Map.new<str,str>()
+    for i in 0..old.keys.len() {sources.insert(old.keys[i].clone(),old.paths[i].clone())}
+    let index=Map.new<str,u64>()
+    for i in 0..c.clips.len() {index.insert(c.clips[i].id.clone(),i)}
+    let list=log_member(std.json.Cursor.new(raw),"clips","")?
+    let rows=std.json.Cursor.new(list)
+    let copied=0u64
+    let out=""
+    while rows.next_elem()? is .Some(row) {
+        let .Some(k)=index.lookup(row.field("id")?.as_str()?) else {
+            fail std.sys.io(.Invalid,"Clip changed before resizing")
+        }
+        let clip=c.clips[k]
+        let key=row.field("src")?.as_str()?
+        if clip.nested || clip.video!=row.bool_or("video",true)? || clip.layer!=row.field("track")?.as_u64()? ||
+            clip.at!=row.field("at")?.as_u64()? || clip.offset!=row.field("in")?.as_u64()? ||
+            clip.frames!=row.field("duration")?.as_u64()? || c.source_ids[k]!=key || sources.lookup(key)!=.Some(clip.path.clone()) {
+            fail std.sys.io(.Invalid,"Clip timing or source changed before resizing")
+        }
+        let rect=row.get_field("rect")?.is_some()
+        if !clip.video && !rect {continue}
+        if c.full_locks.contains(clip.layer) {
+            fail std.sys.io(.Invalid,"Unlock the track with an inherited picture rectangle before resizing")
+        }
+        let length=row.raw()?.len()
+        let end=rows.offset()
+        let start=end-length
+        let text=list[start..end].clone()
+        if rect {text=log_set(text,"rect","[0,0,$width,$height]")?}
+        if clip.video {text=log_set(text,"fit",std.json.encode(fit))?}
+        out.push(list[copied..start])
+        out.push(text)
+        copied=end
+        if out.len()>16_777_216 {fail std.sys.io(.Invalid,"Resized cut exceeds 16 MiB")}
+    }
+    out.push(list[copied..list.len()])
+    let next=log_set(log_set(raw,"size","[$width,$height]")?,"clips",out)?
+    if next.len()>16_777_216 {fail std.sys.io(.Invalid,"Resized cut exceeds 16 MiB")}
+    move next
+}
+
+// Verify after reopening the actual staged file relative to its final
+// destination. Portable path rewriting may normalize JSON string escapes.
+// Compare every absolute ID and path, then every byte outside that table.
+priv fn verify_canvas_copy(v:Version,raw:str,next:str,width:u64,height:u64,mode:str)
+    fails {std.json.Bad,std.sys.IoError} {
+    let expected=canvas_copy(v,raw,width,height,mode)?
+    let actual=canvas_source(next)?
+    let old=saved_cut(raw)?
+    if actual.keys!=old.keys || actual.paths!=old.paths || actual.time.width!=width ||
+        actual.time.height!=height || actual.time.frames!=old.time.frames ||
+        actual.time.rate!=old.time.rate || actual.time.scale!=old.time.scale {
+        fail std.sys.io(.Invalid,"Resized project changed media, dimensions or timing")
+    }
+    let media=log_member(std.json.Cursor.new(raw),"media","")?
+    if log_set(next,"media",media)?!=expected {
+        fail std.sys.io(.Invalid,"Resized project readback changed framing, edits or metadata")
+    }
+}

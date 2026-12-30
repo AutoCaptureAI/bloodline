@@ -1,0 +1,944 @@
+namespace studio
+
+/// The local director is a deterministic editor. Parse into a copy and commit once
+/// so compound requests either succeed together or leave the entire project alone.
+priv struct DirectionError { message: str }
+priv struct Direction {
+    words: Vec<str>
+    quoted: Option<str>
+}
+
+priv fn Direction.has(d: Direction, choices: str) -> bool {
+    for word in choices.split(" ") {
+        if d.words.contains(word) { return true }
+    }
+    false
+}
+
+priv fn Direction.at(d: Direction, i: u64) -> str {
+    d.words.get_cloned(i) ?? ""
+}
+
+priv fn Direction.before(d: Direction, i: u64) -> str {
+    if i > 0 { d.at(i - 1) } else { "" }
+}
+
+priv fn Direction.sequence(d: Direction, a: str, b: str) -> bool {
+    for i in 0..d.words.len() {
+        if d.words[i] == a && d.at(i + 1) == b { return true }
+    }
+    false
+}
+
+priv fn parse_direction(source: str) -> Direction fails { DirectionError } {
+    let parts = source.split("\"")
+    if parts.len() != 1 && parts.len() != 3 {
+        fail DirectionError { message: "Use one pair of quotes per edit for the title or name." }
+    }
+    let text = parts[0].clone()
+    let quoted: Option<str> = .None
+    if parts.len() == 3 {
+        let content = parts[1].trim()
+        if content.len() > 80 || content.contains("\n") || content.contains("\r") {
+            fail DirectionError { message: "Use a single line of up to 80 bytes for the title or name." }
+        }
+        quoted = .Some(content)
+        text.push(" ")
+        text.push(parts[2])
+    }
+    let line = text.lower().replace("-second", " second").replace("-frame", " frame").replace("%"," percent ")
+    line = line.replace("ray traced","ray-traced").replace("ray tracing","ray-tracing").replace("ray trace","ray-trace")
+    for mark in [",", "!", "?", "=", ":", "#", "%", "(", ")", "/", "…"] {
+        line = line.replace(mark, " ")
+    }
+    let words: Vec<str> = []
+    for raw in line.split_whitespace() {
+        let word = if raw.ends_with(".") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if word.len() > 0 { words.push(move word) }
+    }
+    Direction { words, quoted }
+}
+
+priv fn direction_number(word: str) -> Option<f64> {
+    match word {
+        "zero" => .Some(0.0), "one" => .Some(1.0), "two" => .Some(2.0),
+        "three" => .Some(3.0), "four" => .Some(4.0), "five" => .Some(5.0),
+        "six" => .Some(6.0), "seven" => .Some(7.0), "eight" => .Some(8.0),
+        "nine" => .Some(9.0), "ten" => .Some(10.0), "twelve" => .Some(12.0),
+        "half" => .Some(0.5),
+        _ => {
+            if word.len() == 0 || word.len() > 15 { return .None }
+            let start: u64 = if word.starts_with("+") { 1 } else { 0 }
+            let v = std.num.parse_f64(word[start..word.len()]) ?? 999999.0
+            if v >= -100000.0 && v <= 100000.0 { .Some(v) } else { .None }
+        }
+    }
+}
+
+priv fn time_length(d: Direction) -> Option<u64> fails { DirectionError } {
+    for i in 0..d.words.len() {
+        let word = d.at(i)
+        let unit = d.at(i + 1)
+        let suffix: u64 = if word.ends_with("ms") { 2 } else if word.ends_with("s") || word.ends_with("f") { 1 } else { 0 }
+        if suffix > 0 {
+            unit = word[word.len() - suffix..word.len()].clone()
+            word = word[0..word.len() - suffix].clone()
+        }
+        let scale: f64 = match unit {
+            "frame" | "frames" | "f" => 1.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 24.0,
+            "ms" | "milliseconds" => 0.024,
+            _ => if d.before(i) == "duration" { 24.0 } else { 0.0 },
+        }
+        if scale > 0.0 && direction_number(word) is .Some(n) {
+            let frames = n * scale
+            if frames < 0.5 || frames > 1440.0 {
+                fail DirectionError { message: "Shot duration must be between 0.5 and 60 seconds." }
+            }
+            return .Some((frames + 0.5).to_u64())
+        }
+    }
+    .None
+}
+
+priv fn stage_shape(d:Direction) -> str {
+    for word in d.words {
+        match word {
+            "cube"=>return "box"
+            "ball"=>return "sphere"
+            "box"|"sphere"|"cylinder"|"cone"|"crystal"|"torus"|"ring"=>return word.clone()
+            _=>continue
+        }
+    }
+    ""
+}
+
+priv fn stage_tint(d:Direction) -> str {
+    for token in d.words {
+        if plan_color(token) {return std.text.ascii_upper_str(token)}
+        match token {
+            "jade"|"green"|"emerald"=>return "29B58A"
+            "cyan"|"aqua"=>return "40D7E7"
+            "silver"=>return "C6CEDA"
+            "gold"|"golden"=>return "D5AD62"
+            "copper"=>return "BE7548"
+            "blue"=>return "408AEA"
+            "white"=>return "FFFFFF"
+            "black"=>return "14151A"
+            "red"|"crimson"=>return "D5383D"
+            "rose"|"pink"=>return "E97A9D"
+            "purple"|"violet"=>return "8E64EC"
+            "amber"|"orange"=>return "F49842"
+            "yellow"=>return "F8DA57"
+            _=>{}
+        }
+    }
+    ""
+}
+
+priv fn stage_finish(d:Direction) -> str {
+    for token in d.words {
+        match token {
+            "metal"|"matte"|"ceramic"|"glass"=>return token.clone()
+            "metallic"|"chrome"|"polished"=>return "metal"
+            _=>{}
+        }
+    }
+    ""
+}
+
+priv fn stage_number(d:Direction,i:u64) -> Option<f64> {
+    let step=if d.at(i+1)=="to" || d.at(i+1)=="at" {2u64} else {1u64}
+    direction_number(d.at(i+step))
+}
+
+priv fn stage_target(d:Direction,noun:str,count:u64) -> u64 fails {DirectionError} {
+    for i in 0..d.words.len() {
+        if d.at(i)!=noun {continue}
+        let number=std.num.parse_u64(d.at(i+1)) ?? 1
+        if number==0 || number>count {fail DirectionError {message:"Choose a $noun from 1 to $count."}}
+        return number-1
+    }
+    0
+}
+
+/// Work on one object per clause. Position, material and object motion are
+/// independent of the shot-level controls and their keyframes.
+priv fn stage_objects(mut plan:StagePlan,d:Direction,shape:str) fails {DirectionError} {
+    let tint=stage_tint(d)
+    let finish=stage_finish(d)
+    let lamp=d.has("lamp")
+    let adding=d.has("add insert append another")
+    let camera=d.has("camera")
+    if lamp {
+        if adding || plan.lamps.is_empty() {
+            if d.has("remove delete") || plan.lamps.len()>=6 {fail DirectionError {message:"The stage supports up to six lamps."}}
+            plan.lamps.push(Lamp {})
+        }
+        let j=if adding {plan.lamps.len()-1} else {stage_target(d,"lamp",plan.lamps.len())?}
+        if d.has("remove delete") {let _=plan.lamps.try_remove(j);return}
+        if tint!="" {plan.lamps[j].color=tint.clone()}
+        for i in 0..d.words.len() {
+            let .Some(n)=stage_number(d,i) else {continue}
+            match d.words[i] {
+                "x"=>plan.lamps[j].x=n
+                "y"=>plan.lamps[j].y=n
+                "z"=>plan.lamps[j].z=n
+                "power"=>plan.lamps[j].power=n
+                "width"=>plan.lamps[j].width=n
+                "height"=>plan.lamps[j].height=n
+                _=>{}
+            }
+        }
+        return
+    }
+    if shape!="" && (adding || plan.parts.is_empty()) {
+        if plan.parts.len()>=48 {fail DirectionError {message:"A stage supports up to 48 parts."}}
+        let count=plan.parts.len()
+        let pos=if count==0 {0.0} else if count%2==1 {-1.8} else {1.8}
+        plan.parts.push(Part {shape:shape.clone(),x:pos})
+    }
+    if plan.parts.is_empty() {fail DirectionError {message:"Describe a shape, like a jade glass sphere."}}
+    let idx=if shape!="" && adding {plan.parts.len()-1} else {stage_target(d,"part",plan.parts.len())?}
+    if d.has("remove delete") && d.has("part") {
+        if plan.parts.len()<=1 {fail DirectionError {message:"Keep one shape or remove the shot."}}
+        let _=plan.parts.try_remove(idx)
+        return
+    }
+    let part=plan.parts[idx].clone()
+    if shape!="" {part.shape=shape.clone()}
+    if finish!="" {part.finish=finish.clone()}
+    if tint!="" {part.color=tint.clone()}
+    if d.has("vertical upright") {part.pitch=90.0}
+    if d.has("left") {part.x-=0.5}
+    if d.has("right") {part.x+=0.5}
+    if d.has("up") {part.y+=0.5}
+    if d.has("down") {part.y-=0.5}
+    for i in 0..d.words.len() {
+        let .Some(n)=stage_number(d,i) else {continue}
+        match d.words[i] {
+            "x"=>part.x=n
+            "y"=>part.y=n
+            "z"=>part.z=n
+            "w"|"width"=>part.w=n
+            "h"|"height"=>part.h=n
+            "d"|"depth"=>part.d=n
+            "size"|"diameter"=>{part.w=n;part.h=n;part.d=n}
+            "pitch"=>part.pitch=n
+            "roll"=>part.roll=n
+            "yaw"=>if camera {plan.yaw=n} else {part.yaw=n}
+            "spin"|"rotation"=>part.spin=n
+            "rise"=>part.rise=n
+            "roughness"=>part.roughness=n
+            "glow"=>part.glow=n
+            "orbit"=>plan.orbit=n
+            "elevation"=>plan.elevation=n
+            _=>{}
+        }
+    }
+    plan.parts[idx]=move part
+}
+
+priv fn stage_edit(mut shot:Shot,d:Direction,scene:str) -> bool fails {DirectionError} {
+    let shape=stage_shape(d)
+    let on_stage=shot.scene=="stage"
+    let local=d.has("part lamp backdrop world background roughness spin rise glow elevation material finish color colour")
+        || stage_finish(d)!="" || d.sequence("orbit","to") || d.has("camera") && d.has("yaw orbit")
+    if scene!="stage" && !(on_stage && local) {return false}
+    if !on_stage {
+        if scene!="stage" {return false}
+        shot.scene="stage"
+        shot.sun_x=50.0
+        shot.sun_y=50.0
+        shot.drift=50.0
+        if shape!="" {shot.stage=StagePlan {}}
+        else if shot.stage.parts.is_empty() {shot.stage=default_stage()}
+    }
+    let stage=shot.stage.clone()
+    if d.has("world backdrop background studio void dusk") {
+        if d.has("void") {stage.world="void"}
+        else if d.has("studio") {stage.world="studio"}
+        else if d.has("dusk") {stage.world="dusk"}
+        else if d.has("ice") {stage.world="ice"}
+        else {fail DirectionError {message:"Choose a studio, void, dusk or ice backdrop."}}
+    }
+    stage_objects(mut stage,d,shape)?
+    if !valid_stage_plan(stage) {fail DirectionError {message:"Stage settings exceed their limits. Check position, size, light power and angles."}}
+    shot.stage=move stage
+    direction_retime(mut shot,d)?
+    true
+}
+
+priv fn ray_term(word:str) -> bool {
+    match word {
+        "3d" | "3-d" | "raytraced" | "ray-traced" | "raytrace" | "ray-trace" | "raytracing" | "ray-tracing" => true
+        _ => false
+    }
+}
+
+priv fn names_relic(d:Direction) -> bool {
+    d.has("relic") || d.sequence("metallic","rings") || d.sequence("gyroscope","rings")
+        || d.sequence("golden","rings") || d.sequence("faceted","jewel")
+}
+
+// Resolve named presets before general terms such as 3D, light and orbit.
+priv fn motion_scene(d:Direction) -> str {
+    if d.has("emo emonad") || d.sequence("foundation","logo") || d.sequence("foundation","mark") {return "emo"}
+    if d.has("optic optics") {return "optic"}
+    if d.has("pulse") || d.sequence("light","trails") {return "pulse"}
+    if d.has("interface ui") || d.sequence("product","close-up") || d.sequence("product","closeup") {return "interface"}
+    if d.has("signature") || d.sequence("brand","reveal") || d.sequence("logo","reveal") {return "signature"}
+    if d.has("type typography") || d.sequence("kinetic","title") {return "type"}
+    ""
+}
+
+/// Reject unsupported subjects before creating a shot or editing an existing one.
+priv fn check_relic_request(d:Direction) fails {DirectionError} {
+    if d.has("dragon dragons mesh meshes obj gltf glb fbx") || d.has("import") && d.has("3d model models") {
+        fail DirectionError {message:"Use a Stage of simple shapes or the Relic preset. Mesh imports and dragons are unsupported."}
+    }
+    if names_relic(d) || d.has("stage") || stage_shape(d)!="" || motion_scene(d)!="" {return}
+    for i in 0..d.words.len() {
+        if !ray_term(d.words[i]) {continue}
+        if d.has("jewel gem gemstone centerpiece centrepiece gyroscope rings") {return}
+        let next=d.at(i+1)
+        if ray_term(next) {continue}
+        let generic=match next {
+            "" | "shot" | "clip" | "scene" | "preset" | "render" | "for" | "with" | "and" | "please" | "on" | "in" => true
+            _=>false
+        }
+        if !generic || d.has("mesh meshes import models model obj gltf glb") || d.at(i+2)=="of" {
+            fail DirectionError {message:"3D uses the Relic preset with a jewel and rings. Try “switch to Relic 3D”."}
+        }
+    }
+}
+
+priv fn scene_word(d: Direction) -> str {
+    if d.has("stage") {return "stage"}
+    let motion=motion_scene(d)
+    if motion!="" {return motion}
+    if names_relic(d) {return "relic"}
+    if stage_shape(d)!="" {return "stage"}
+    for word in d.words {if ray_term(word) {return "relic"}}
+    if d.has("relay socket impact click") { return "relay" }
+    if d.has("orbit orbital space satellite planet lunar galaxy cosmos eclipse") { return "orbit" }
+    if d.has("abstract geometric geometry shapes core") { return "abstract" }
+    if d.has("summit peak mountain mountains alpine landscape ridge valley horizon") { return "summit" }
+    ""
+}
+
+priv fn palette_word(d: Direction) -> str {
+    if d.has("ember warm warmer amber orange bronze copper golden sunset sunrise") { return "ember" }
+    if d.has("ice cool cooler cold colder blue icy arctic winter moonlight") { return "ice" }
+    if d.has("rose crimson red pink blush magenta") { return "rose" }
+    if d.has("mono monochrome grayscale greyscale desaturate noir") || d.sequence("black", "and") && d.has("white") { return "mono" }
+    if d.has("jade green emerald mint teal verdant") { return "jade" }
+    ""
+}
+
+priv fn direction_control(w: str) -> str {
+    match w {
+        "light" | "lighting" | "brightness" | "exposure" | "glow" | "intensity" => "light",
+        "fog" | "mist" | "haze" | "foggy" | "misty" | "hazy" | "atmosphere" => "haze",
+        "zoom" | "magnification" => "zoom",
+        "drift" | "movement" | "speed" | "motion" | "parallax" | "spin" | "rotation" => "drift",
+        "volume" | "loudness" | "gain" | "audio" | "sound" => "volume",
+        "size" | "scale" | "radius" => "size",
+        "sun_x" | "x" => "sun_x",
+        "sun_y" | "y" => "sun_y",
+        _ => "",
+    }
+}
+
+priv fn control_value(s: Shot, key: str) -> f64 {
+    match key {
+        "light" => s.light, "haze" => s.haze, "drift" => s.drift,
+        "volume" => s.volume, "zoom" => s.zoom, "sun_x" => s.sun_x,
+        "sun_y" => s.sun_y, _ => s.size,
+    }
+}
+
+priv fn apply_value(mut s: Shot, key: str, n: f64) {
+    let limit = std.num.clamp(n, 0.0, 100.0)
+    match key {
+        "light" => s.light = limit, "haze" => s.haze = limit,
+        "drift" => s.drift = limit, "sun_x" => s.sun_x = limit,
+        "sun_y" => s.sun_y = limit,
+        "volume" => s.volume = limit,
+        "zoom" => s.zoom = std.num.clamp(n, 50.0, 200.0),
+        "size" => s.size = std.num.clamp(n, 20.0, 200.0),
+        _ => {},
+    }
+}
+
+priv fn direction_sign(word: str) -> f64 {
+    match word {
+        "less" | "lower" | "decrease" | "reduce" | "remove" | "out" | "down" | "slower" | "soften" => -1.0,
+        "more" | "higher" | "increase" | "raise" | "boost" | "add" | "in" | "up" | "faster" => 1.0,
+        _ => 0.0,
+    }
+}
+
+priv fn apply_controls(mut s: Shot, d: Direction) {
+    // Small motion words are useful when an exact number is not supplied.
+    let step: f64 = if d.has("slight slightly little subtle bit") { 5.0 } else if d.has("very much dramatic") { 30.0 } else { 15.0 }
+    if d.has("brighter brighten lighter luminous") || (s.palette == "ember" && d.has("warmer")) { apply_value(mut s, "light", s.light + step) }
+    if d.has("darker darken dim dimmer softer moodier") && !d.has("audio sound") { apply_value(mut s, "light", s.light - step) }
+    if d.has("foggier hazier") { apply_value(mut s, "haze", s.haze + step) }
+    if d.has("clear clearer sharp crisp") && !d.has("title text") { s.haze = 0.0 }
+    if d.has("slower slow calmer") { apply_value(mut s, "drift", s.drift - step) }
+    if d.has("faster fast") { apply_value(mut s, "drift", s.drift + step) }
+    if d.has("still static freeze stationary locked") { s.drift = 0.0 }
+    if d.has("louder") { apply_value(mut s, "volume", s.volume + step) }
+    if d.has("quieter softer-audio") || d.sequence("softer", "audio") || d.sequence("softer", "sound") { apply_value(mut s, "volume", s.volume - step) }
+    if d.has("bigger larger enlarge") { apply_value(mut s, "size", s.size + step) }
+    if d.has("smaller shrink") { apply_value(mut s, "size", s.size - step) }
+    if d.has("closer tighter") || d.sequence("push", "in") { apply_value(mut s, "zoom", s.zoom + step) }
+    if d.has("wider wider-angle") || d.sequence("pull", "back") { apply_value(mut s, "zoom", s.zoom - step) }
+    if d.has("sun moon disk disc orb planet") || s.scene=="emo" && d.has("emo emonad logo mark") ||
+        (s.scene=="relic" || s.scene=="optic") && d.has("optic lens relic assembly jewel gem rings gimbal centerpiece centrepiece") {
+        if d.has("left") { apply_value(mut s, "sun_x", s.sun_x - step) }
+        if d.has("right") { apply_value(mut s, "sun_x", s.sun_x + step) }
+        if d.has("up higher raise") { apply_value(mut s, "sun_y", s.sun_y - step) }
+        if d.has("down lower") { apply_value(mut s, "sun_y", s.sun_y + step) }
+        if d.has("center centre centered centred") {
+            s.sun_x = 50.0
+            if s.scene=="relic" || s.scene=="optic" || s.scene=="emo" {s.sun_y=50.0}
+        }
+    }
+    for i in 0..d.words.len() {
+        let key = direction_control(d.words[i])
+        if key == "" { continue }
+        let prior = d.before(i)
+        let sign = direction_sign(prior)
+        let remove = prior == "the" && i > 1 && (d.at(i - 2) == "remove" || d.at(i - 2) == "clear")
+        if i > 1 && (prior == "the" || prior == "a") { sign = direction_sign(d.at(i - 2)) }
+        let next = d.at(i + 1)
+        if key=="drift" && (next=="slower" || next=="faster" || prior=="slower" || prior=="faster") {continue}
+        if sign == 0.0 { sign = direction_sign(next) }
+        if key == "volume" && (d.words[i] == "sound" || d.words[i] == "audio") && (prior == "no" || prior == "without" || next == "off") { continue }
+        if remove || prior == "no" || prior == "without" || prior == "remove" || prior == "clear" || next == "off" {
+            apply_value(mut s, key, 0.0)
+            continue
+        }
+        let j = i + 1
+        if next == "to" || next == "at" || next == "by" || direction_sign(next) != 0.0 || next == "is" {
+            if next == "to" || next == "at" { sign = 0.0 }
+            j += 1
+        }
+        if d.at(j) == "by" { j += 1 }
+        if d.at(j) == "to" {
+            sign = 0.0
+            j += 1
+        }
+        let numeric = d.at(j)
+        let value = direction_number(numeric)
+        if numeric.ends_with("x") && (key == "zoom" || key == "size") {
+            if direction_number(numeric[0..numeric.len() - 1]) is .Some(factor) { value = .Some(100.0 * factor) }
+        }
+        let current = control_value(s, key)
+        if value is .Some(n) {
+            let relative = numeric.starts_with("+") || numeric.starts_with("-")
+            let result = if relative { current + n } else if sign != 0.0 { current + n * sign } else { n }
+            apply_value(mut s, key, result)
+        } else if sign != 0.0 {
+            apply_value(mut s, key, current + sign * step)
+        } else if prior != "less" && prior != "more" && (d.words[i] == "fog" || d.words[i] == "mist" || d.words[i] == "foggy" || d.words[i] == "hazy" || d.words[i] == "misty") {
+            apply_value(mut s, key, current + step)
+        }
+    }
+}
+
+priv fn direction_target(d: Direction, selected: u64, length: u64) -> u64 fails { DirectionError } {
+    let n = selected
+    for i in 0..d.words.len() {
+        if d.words[i] != "shot" && d.words[i] != "clip" { continue }
+        let prior = d.before(i)
+        if prior == "last" && length > 0 { n = length - 1 }
+        if prior == "first" { n = 0 }
+        if prior == "second" && (i < 2 || direction_number(d.at(i - 2)).is_none()) { n = 1 }
+        if prior == "third" { n = 2 }
+        if prior == "next" { n += 1 }
+        if prior == "previous" || prior == "prev" {
+            if n == 0 { fail DirectionError { message: "There is no earlier shot." } }
+            n -= 1
+        }
+        let next = std.num.parse_u64(d.at(i + 1)) ?? std.u64.MAX
+        if next != std.u64.MAX {
+            if next == 0 || next > length { fail DirectionError { message: "Pick a shot from 1 to $length." } }
+            n = next - 1
+        }
+    }
+    if n >= length { fail DirectionError { message: "Select a shot first, or ask to add a new one." } }
+    n
+}
+
+priv fn direction_retime(mut s: Shot, d: Direction) fails { DirectionError } {
+    let length = time_length(d)?
+    let frames = s.frames
+    if d.has("longer extend") {
+        frames += length ?? 24
+    } else if d.has("shorter shorten") {
+        let delta = length ?? 24
+        frames = if frames > delta { frames - delta } else { 0 }
+    } else if d.has("later earlier") && d.has("relay click impact contact landing") {
+        let delta = length ?? 6
+        let contact = s.span * 3 / 5
+        let target = if d.has("later") { contact + delta } else if contact > delta { contact - delta } else { 0 }
+        if s.scene != "relay" || target < s.offset || target > 864 || s.offset + s.frames > s.span {
+            fail DirectionError { message: "That contact falls outside an editable relay shot." }
+        }
+        let span = (target * 5 + 2) / 3
+        let end_trim = s.span - s.offset - s.frames
+        if span < s.offset + end_trim + 12 || target >= span - end_trim {
+            fail DirectionError { message: "The relay needs room after contact. Try a smaller shift." }
+        }
+        retime_keys(mut s, span)
+        s.frames = span - s.offset - end_trim
+        return
+    } else if length is .Some(count) {
+        frames = count
+    }
+    if frames == s.frames { return }
+    if frames < 12 || frames > 1440 || s.offset > 1440 - frames {
+        fail DirectionError { message: "Choose a duration between 0.5 and 60 seconds." }
+    }
+    if s.span == s.frames || s.offset + frames > s.span { retime_keys(mut s, s.offset + frames) }
+    s.frames = frames
+}
+
+priv fn targets_voice(d: Direction) -> bool {
+    d.has("narration voice voiceover voice-over vo")
+}
+
+priv fn direction_flags(mut s: Shot, d: Direction) {
+    if targets_voice(d) {
+        if s.narration > 0 {
+            if d.has("mute silent silence muted disable remove delete off without no") { s.voice_off = true }
+            if d.has("unmute unmuted restore enable") || d.sequence("turn", "on") ||
+                d.at(d.words.len() - 1) == "on" { s.voice_off = false }
+        }
+    } else {
+        if d.has("mute silent silence muted") || d.sequence("no", "audio") || d.sequence("without", "sound") || d.sequence("no", "sound") || d.sequence("audio", "off") || d.sequence("sound", "off") { s.muted = true }
+        if d.has("unmute unmuted") || d.sequence("sound", "on") || d.sequence("audio", "on") { s.muted = false }
+    }
+    if (s.scene=="relic" || s.scene=="optic") && (d.has("jewel gem gemstone centerpiece centrepiece lens") ||
+        d.has("relic optic") && !d.has("actor shot scene clip sound audio haze fog mist title text")) {
+        if d.has("hide remove disable invisible") {s.actor=false}
+        else if d.has("show reveal enable visible unhide") {s.actor=true}
+        for i in 0..d.words.len() {
+            let noun=d.at(i)
+            if noun!="jewel" && noun!="gem" && noun!="gemstone" && noun!="centerpiece" && noun!="centrepiece" && noun!="lens" {continue}
+            let prior=if i>1 && d.before(i)=="the" {d.at(i-2)} else {d.before(i)}
+            if prior=="no" || prior=="without" || d.at(i+1)=="off" {s.actor=false}
+            if d.at(i+1)=="on" && i+2==d.words.len() {s.actor=true}
+        }
+    } else if d.has("actor hiker traveler traveller person character satellite particle core figure silhouette") {
+        if d.has("hide remove no without disable invisible") { s.actor = false }
+        else { s.actor = true }
+    } else if d.has("hide hidden blackout") { s.hidden = true }
+    else if d.has("show unhide reveal visible") { s.hidden = false }
+}
+
+/// Frame references are local to the selected visible shot. Times use 24 fps.
+priv fn direction_frame(d: Direction, length: u64) -> Option<u64> fails { DirectionError } {
+    if d.has("halfway middle midpoint half") { return .Some(length / 2) }
+    for i in 0..d.words.len() {
+        let w = d.at(i)
+        let prev = d.before(i)
+        let next = d.at(i + 1)
+        if w.starts_with("f") && w.len() > 1 {
+            let n = std.num.parse_u64(w[1..w.len()]) ?? std.u64.MAX
+            if n < std.u64.MAX { return .Some(n) }
+        }
+        if prev == "frame" || prev == "at" || prev == "f" || next == "percent" || prev == "over" {
+            if next == "percent" && direction_number(w) is .Some(percent) {
+                if percent >= 0.0 && percent < 100.0 { return .Some((length.to_f64() * percent / 100.0).to_u64()) }
+                fail DirectionError { message: "Use a percentage from 0 up to, but not including, 100." }
+            }
+            let value = std.num.parse_u64(w) ?? std.u64.MAX
+            if value < std.u64.MAX && next != "sec" && next != "s" && next != "seconds" && next != "second" { return .Some(value) }
+        }
+    }
+    time_length(d)?
+}
+
+priv fn direction_cut(mut p: Project, d: Direction, index: u64) -> (u64, str) fails { DirectionError } {
+    let n = p.shots[index].frames
+    let .Some(at) = direction_frame(d, n)? else {
+        fail DirectionError { message: "Try split at f24, trim in at 1s or trim 6 frames off the end." }
+    }
+    if at >= n { fail DirectionError { message: "Choose a local frame between 0 and ${n - 1}." } }
+    let op = if d.has("split divide") { "split" }
+        else if d.has("in start beginning head first front") { "trim_in" }
+        else if d.has("out end tail last back") { "trim_out" }
+        else { fail DirectionError { message: "Choose which side to trim. Try trim in at f12 or trim out at f60." } }
+    if op == "split" && p.shots.len() >= 24 {
+        fail DirectionError { message: "Remove a shot before splitting. This sequence has 24 shots." }
+    }
+    let by_amount = d.has("off from by") || d.has("last") && !d.has("at")
+    let point = if op == "trim_out" && by_amount { n - 1 - at } else { at }
+    if point == 0 && op != "trim_out" || op == "trim_out" && point + 1 == n {
+        fail DirectionError { message: "That edit would leave an empty or unchanged shot." }
+    }
+    let target = start_frame(p, index) + point
+    let pos = edit(mut p, index, target, op)
+    let reply = match op {
+        "split" => "Split shot ${index + 1} at f$point. The right side is shot ${pos + 1}.",
+        "trim_in" => "Trimmed shot ${index + 1} to start at f$point.",
+        _ => "Trimmed shot ${index + 1} to end on f$point.",
+    }
+    (pos, move reply)
+}
+
+priv fn direction_move(mut p: Project, d: Direction, selected: u64) -> (u64, str) fails { DirectionError } {
+    let positions: Vec<u64> = []
+    for word in d.words {
+        let n = std.num.parse_u64(word) ?? std.u64.MAX
+        if n == std.u64.MAX { continue }
+        if n == 0 || n > p.shots.len() { fail DirectionError { message: "Choose a shot number in this sequence." } }
+        positions.push(n - 1)
+    }
+    let pos = if positions.len() > 0 { positions[0] } else { selected }
+    if pos >= p.shots.len() || positions.len() > 2 { fail DirectionError { message: "Try move shot 2 left or swap shots 1 and 2." } }
+    let dest = pos
+    if positions.len() == 2 {
+        dest = positions[1]
+        if d.has("before") && dest > pos { dest -= 1 }
+        else if d.has("after") && dest < pos { dest += 1 }
+    } else if d.has("left earlier previous") && pos > 0 { dest -= 1 }
+    else if d.has("right later next") && pos + 1 < p.shots.len() { dest += 1 }
+    else if d.has("start first beginning front") { dest = 0 }
+    else if d.has("end last back") { dest = p.shots.len() - 1 }
+    if dest == pos { fail DirectionError { message: "Choose a different position, like move shot 1 to 2." } }
+    if d.has("swap exchange") {
+        p.shots.swap(pos, dest)
+        return (dest, "Swapped shots ${pos + 1} and ${dest + 1}.")
+    }
+    let i = pos
+    let action = if pos < dest { "right" } else { "left" }
+    while i != dest { i = edit(mut p, i, 0, action) }
+    (dest, "Moved shot ${pos + 1} to position ${dest + 1}.")
+}
+
+priv fn direction_curve(mut s: Shot, d: Direction) fails { DirectionError } {
+    let fields: Vec<str> = ["light","haze","zoom","drift","sun_x","sun_y","size","volume"]
+    let param: u64 = 8
+    let start: u64 = 0
+    for i in 0..d.words.len() {
+        let key = direction_control(d.words[i])
+        if key == "" { continue }
+        for j in 0..8 {
+            if fields[j] == key {
+                param = j
+                start = i + 1
+            }
+        }
+        break
+    }
+    if param >= 8 {
+        fail DirectionError { message: "Choose a channel, like animate zoom from 90 to 120." }
+    }
+    let frame = direction_frame(d, s.frames)?
+    let values: Vec<f64> = []
+    for i in 0..d.words.len() {
+        let word = d.at(i)
+        let at = d.before(i)
+        if word == "frame" || word == "at" || word == "f" { continue }
+        if at == "over" || at == "frame" || at == "at" || at == "f" || word.starts_with("f") { continue }
+        if i >= start && at != "shot" && at != "clip" {
+            if direction_number(word) is .Some(n) { values.push(n) }
+        }
+    }
+    if frame is .Some(i) && i >= s.frames {
+        fail DirectionError { message: "Choose a frame inside that shot, starting at zero." }
+    }
+    if d.has("clear delete remove") {
+        if frame is .Some(i) {
+            if has_key(s, s.offset + i, param) { toggle_key(mut s, s.offset + i, param, 0.0) }
+        } else {
+            s.keys.retain { k => k.param != param }
+        }
+        return
+    }
+    if values.len() == 0 || values.len() > 2 {
+        fail DirectionError { message: "Try key light 40 at f12 or animate haze from 10 to 80." }
+    }
+    let lo = if param == 2 { 50.0 } else if param == 6 { 20.0 } else { 0.0 }
+    let hi = if param == 2 || param == 6 { 200.0 } else { 100.0 }
+    for v in values {
+        if v < lo || v > hi {
+            fail DirectionError { message: "Choose a value from $lo to $hi for this key." }
+        }
+    }
+    if values.len() == 2 || d.has("animate ramp") {
+        let first = if values.len() == 2 { values[0] } else { evaluated(s, s.offset, param) }
+        let end = frame ?? (s.frames - 1)
+        if end == 0 { fail DirectionError { message: "An animated range needs at least two frames." } }
+        let begin = s.offset
+        s.keys.retain { k => k.param != param || k.frame < begin || k.frame > begin + end }
+        set_key(mut s, s.offset, param, first)
+        set_key(mut s, s.offset + end, param, values[values.len() - 1])
+    } else {
+        let .Some(i) = frame else { fail DirectionError { message: "Specify a frame, like key light 40 at f12." } }
+        set_key(mut s, s.offset + i, param, values[0])
+    }
+}
+
+/// Moving an animated parameter translates its curve as well as the baseline.
+/// End stops clear the channel to its minimum or maximum without deleting keys.
+pub fn shift_directed_curves(mut s: Shot, before: Shot) {
+    for i in 0..8 {
+        let prior = param_value(before, i)
+        let now = param_value(s, i)
+        if prior == now { continue }
+        let (low, high) = limits(i)
+        for key in mut s.keys {
+            if key.param == i {
+                key.value = if now <= low || now >= high { now }
+                    else { std.num.clamp(key.value + (now - prior), low, high) }
+            }
+        }
+    }
+}
+
+priv fn edit_direction(mut shot: Shot, d: Direction) fails { DirectionError } {
+    if d.has("animate ramp key keyframe keys keyframes") || d.sequence("at", "frame") && !d.has("later earlier") {
+        direction_curve(mut shot, d)?
+        return
+    }
+    let scene = scene_word(d)
+    if motion_scene(d)=="" && (stage_edit(mut shot,d,scene)?) {return}
+    let camera_orbit=(shot.scene=="relic" || shot.scene=="optic" || shot.scene=="emo") && scene=="orbit" && d.has("camera rings gimbal jewel lens logo")
+    if scene != "" && !camera_orbit && !(scene!="relic" && d.has("hide show remove without no") && d.has("actor satellite core particle")) {
+        // Seed the credit once. Quoted titles and explicit clears below take precedence.
+        if scene=="emo" && shot.scene!="emo" && shot.title.is_empty() {shot.title="Built by The Emonad Foundation"}
+        if scene!=shot.scene {frame_new_subject(mut shot,scene)}
+        shot.scene = scene.clone()
+    }
+    if shot.scene!="relic" && shot.scene!="optic" && d.has("jewel gem gemstone centerpiece centrepiece gimbal") {
+        fail DirectionError {message:"Select the Relic 3D preset before editing its jewel or gimbal."}
+    }
+    if shot.scene=="relic" && d.has("ring rings gimbal gyroscope") && d.has("remove hide disable invisible") && !d.has("actor jewel gem centerpiece centrepiece") {
+        fail DirectionError {message:"The rings stay visible in Relic. Hide the jewel or adjust the assembly size."}
+    }
+    let palette = palette_word(d)
+    if palette != "" { shot.palette = palette.clone() }
+    if d.quoted is .Some(label) {
+        if d.has("rename named name") && !d.has("title text") {
+            if label.len() == 0 { fail DirectionError { message: "Give this shot a name inside the quotes." } }
+            shot.name = label.clone()
+        } else { shot.title = label.clone() }
+    } else if d.has("title titles caption text") && d.has("no remove clear delete hide without") {
+        shot.title = ""
+    } else if d.has("title titles caption text name rename") && !(scene=="type" && d.sequence("kinetic","title")) {
+        fail DirectionError { message: "Wrap the text in quotes, like title \"THE CROSSING\"." }
+    }
+    let before = shot.clone()
+    apply_controls(mut shot, d)
+    shift_directed_curves(mut shot, before)
+    direction_flags(mut shot, d)
+    direction_retime(mut shot, d)?
+}
+
+priv fn direction_summary(before: Shot, after: Shot) -> str {
+    let changes: Vec<str> = []
+    if before.name != after.name { changes.push("renamed") }
+    if before.scene != after.scene { changes.push(if after.scene=="relic" {"Relic 3D preset"} else {after.scene.clone()}) }
+    if after.scene=="stage" && std.json.encode(before.stage)!=std.json.encode(after.stage) {changes.push("3D · ${after.stage.parts.len()} parts, ${after.stage.world}")}
+    if before.palette != after.palette { changes.push(after.palette.clone()) }
+    if before.frames != after.frames { changes.push("${after.frames} frames") }
+    if std.json.encode(before.keys) != std.json.encode(after.keys) { changes.push("keyframes updated") }
+    if before.title != after.title { changes.push(if after.title == "" { "title cleared" } else { "title set" }) }
+    for field in ["light","haze","drift","zoom","sun_x","sun_y","size","volume"] {
+        let value = control_value(after, field)
+        if value != control_value(before, field) {
+            let v = ""
+            std.text.push_f64_trimmed(mut v, value, 1)
+            changes.push("${field.replace("_", " ")} $v%")
+        }
+    }
+    if before.actor != after.actor {
+        let subject=if after.scene=="relic" {"jewel"} else if after.scene=="optic" {"centerpiece"} else {"actor"}
+        changes.push(if after.actor { "$subject on" } else { "$subject off" })
+    }
+    if before.muted != after.muted { changes.push(if after.muted { "muted" } else { "sound on" }) }
+    if before.voice_off != after.voice_off { changes.push(if after.voice_off { "narration muted" } else { "narration restored" }) }
+    if before.hidden != after.hidden { changes.push(if after.hidden { "hidden" } else { "visible" }) }
+    std.text.join(changes, ", ")
+}
+
+priv fn add_direction(mut p: Project, d: Direction, selected: u64) -> (u64, str) fails { DirectionError } {
+    if p.shots.len() >= 24 { fail DirectionError { message: "This sequence has reached 24 shots." } }
+    let shot = Shot {}
+    let duplicate = d.has("duplicate copy clone")
+    let pos = p.shots.len()
+    if duplicate {
+        pos = direction_target(d, selected, p.shots.len())? + 1
+        shot = p.shots[pos - 1].clone()
+        if shot.name.len() <= 75 { shot.name.push(" copy") }
+    } else {
+        shot.name = match scene_word(d) {
+            "orbit" => "Orbital Drift", "relay" => "Contact", "abstract" => "Afterglow", "relic" => "Relic", "stage"=>"3D Stage"
+            "optic"=>"Optic","pulse"=>"Pulse","interface"=>"Interface","type"=>"Type","signature"=>"Signature","emo"=>"Emo", _ => "The Crossing",
+        }
+    }
+    edit_direction(mut shot, d)?
+    let label=if shot.scene=="relic" {"Relic 3D preset"} else {shot.scene.clone()}
+    let detail = if shot.scene=="stage" {"Added shot ${pos+1} · 3D stage, ${shot.stage.world}, ${shot.frames} frames."}
+        else {"Added shot ${pos + 1}, ${shot.palette} $label for ${shot.frames} frames."}
+    try { p.shots.insert(pos, move shot)? } catch {
+        NotFound { .. } => fail DirectionError { message: "Cannot insert the shot here." }
+    }
+    (pos, move detail)
+}
+
+/// Materialize a first shot only after the request has resolved. Timeline
+/// operations never create a placeholder to operate on.
+priv fn first_direction(mut p:Project,d:Direction,adding:bool) -> (u64,str) fails {DirectionError} {
+    let hint="No shots yet. Try “make it colder and add fog” or “switch to Relic 3D”."
+    if d.has("duplicate clone copy swap reorder exchange split divide trim delete previous next last all every") ||
+        d.has("remove") && d.has("shot clip scene") ||
+        d.has("move") && d.has("shot clip") && !d.has("sun moon camera") {
+        fail DirectionError {message:hint}
+    }
+    let _=direction_target(d,0,1)?
+    let scene=scene_word(d)
+    let specific=scene!=""
+    let explicit=(adding || d.has("make create start")) && d.has("shot scene clip")
+    for word in d.words {
+        match word {
+            "add"|"new"|"insert"|"make"|"create"|"start"|"append"|"a"|"an"|"the"|"first"|"shot"|"scene"|"clip"|"please"=>{}
+            _=>explicit=false
+        }
+    }
+    if !adding && d.has("hide remove clear disable mute unmute unhide rename") {
+        fail DirectionError {message:hint}
+    }
+    let shot=Shot {name:if scene=="emo" {"Emo"} else {"Shot 1"}}
+    let before=shot.clone()
+    edit_direction(mut shot,d)?
+    if !specific && !explicit && direction_summary(before,shot)=="" {
+        fail DirectionError {message:hint}
+    }
+    let label=if shot.scene=="relic" {"Relic 3D preset"} else {shot.scene.clone()}
+    let response=if shot.scene=="stage" {"Created shot 1 · 3D stage, ${shot.stage.parts[0].shape}, ${shot.frames} frames."}
+        else {"Created shot 1 · ${shot.palette} $label, ${shot.frames} frames."}
+    p.shots.push(move shot)
+    (0,move response)
+}
+
+priv fn apply_direction(mut p: Project, d: Direction, selected: u64) -> (u64, str) fails { DirectionError } {
+    check_relic_request(d)?
+    if d.has("don't dont not never") || d.sequence("do", "not") {
+        fail DirectionError { message: "Use a positive direction such as lower haze or hide the hiker." }
+    }
+    let clips = d.has("shot clip scene")
+    let all = d.has("all every entire whole everything")
+    let adding = d.has("new another insert") && (clips || scene_word(d) != "")
+    let add_clip = d.has("add") && !d.has("to") && (clips || scene_word(d) != "")
+    if d.has("project film") && d.has("name rename") {
+        let .Some(name) = d.quoted else { fail DirectionError { message: "Use quotes around the new film name." } }
+        if name.len() == 0 { fail DirectionError { message: "Use a nonempty film name." } }
+        p.name = name.clone()
+        return (selected, "Renamed the film.")
+    }
+    let append=adding || add_clip || d.has("duplicate clone copy append") || d.sequence("cut", "to")
+    if p.shots.is_empty() {return first_direction(mut p,d,append)?}
+    if !clips && selected<p.shots.len() && p.shots[selected].scene=="stage" && (stage_shape(d)!="" || d.has("lamp")) {append=false}
+    if append {return add_direction(mut p,d,selected)?}
+    if d.has("swap exchange reorder") || d.has("move") && d.has("shot shots clip clips") && !d.has("sun moon disc actor orb hiker contact click camera rings assembly jewel centerpiece centrepiece") {
+        return direction_move(mut p, d, selected)?
+    }
+    let pos = direction_target(d, selected, p.shots.len())?
+    if d.has("split divide trim") { return direction_cut(mut p, d, pos)? }
+    let erase = d.sequence("remove", "shot") || d.sequence("delete", "shot") || d.sequence("delete", "clip") || d.sequence("remove", "clip") ||
+        d.has("delete remove") && d.has("this last first selected current") && d.has("shot clip")
+    if erase && !targets_voice(d) && !d.has("actor hiker person jewel gem centerpiece centrepiece rings text title caption fog mist haze sound audio keys keyframes key keyframe") {
+        if all {fail DirectionError {message:"Remove one shot at a time."}}
+        let _ = p.shots.try_remove(pos)
+        if p.shots.is_empty() {return (0,"Removed the last shot. The timeline is empty.")}
+        return (std.num.min(pos, p.shots.len() - 1), "Removed shot ${pos + 1}.")
+    }
+    let start: u64 = if all { 0 } else { pos }
+    let end = if all { p.shots.len() } else { pos + 1 }
+    let summary = ""
+    let count: u64 = 0
+    for i in start..end {
+        let before = p.shots[i].clone()
+        edit_direction(mut p.shots[i], d)?
+        let delta = direction_summary(before, p.shots[i])
+        if delta != "" {
+            count += 1
+            summary = "Shot ${i + 1} · $delta."
+        }
+    }
+    if count == 0 && targets_voice(d) {
+        fail DirectionError { message: "No narration changed. Select a narrated shot and ask to mute or restore narration." }
+    }
+    // A centered subject already meets the request. Keep subsequent edits in the transaction.
+    if count==0 && d.has("center centre centered centred") && d.has("logo mark emo emonad lens optic jewel assembly") &&
+        (p.shots[pos].scene=="emo" || p.shots[pos].scene=="optic" || p.shots[pos].scene=="relic") &&
+        p.shots[pos].sun_x==50.0 && p.shots[pos].sun_y==50.0 {
+        return (pos,"Subject already centered.")
+    }
+    if count == 0 { fail DirectionError { message: "No change. Try colder, zoom in, haze 20, or add an orbit shot." } }
+    if count > 1 { summary = "Updated $count shots in one edit." }
+    (pos, move summary)
+}
+
+priv fn direction_clauses(prompt: str) -> Vec<str> {
+    let source = prompt.replace("“", "\"").replace("”", "\"")
+    let clauses: Vec<str> = []
+    let start: u64 = 0
+    let in_quotes = false
+    for i in 0..source.len() {
+        if source.byte(i) == '"' { in_quotes = !in_quotes }
+        if in_quotes || i < start { continue }
+        if i + 6 <= source.len() && source.byte(i) == ' ' && source.byte(i+5) == ' ' && source[i..i+6].lower() == " then " {
+            let phrase = source[start..i].trim()
+            if phrase != "" { clauses.push(move phrase) }
+            start = i + 6
+        }
+        if source.byte(i) == ';' || source.byte(i) == '\n' {
+            let phrase = source[start..i].trim()
+            if phrase != "" { clauses.push(move phrase) }
+            start = i + 1
+        }
+    }
+    let tail = source[start..source.len()].trim()
+    if tail != "" { clauses.push(move tail) }
+    clauses
+}
+
+/// A shot index is zero-based internally and one-based in director prompts.
+pub fn direct_at(mut p: Project, selection: u64, prompt: str) -> (u64, str) {
+    let selected=if p.shots.is_empty() {0u64} else {selection}
+    if prompt.len() > 4096 { return (selected,"Shorten this direction to 4096 bytes.") }
+    if prompt.trim().lower() == "help" {
+        return (selected,"Try a jade glass sphere, add a gold torus, part 1 spin 90, switch to Relic 3D, haze 30, or zoom in.")
+    }
+    let clauses = direction_clauses(prompt)
+    if clauses.len() == 0 { return (selected,"Describe a shot or ask for help.") }
+    if clauses.len() > 24 { return (selected,"Make up to 24 edits at once.") }
+    let candidate = p.clone()
+    let current = selected
+    let answer = ""
+    for clause in clauses {
+        let (pos, reply) = try {
+            let d = parse_direction(clause)?
+            apply_direction(mut candidate, d, current)?
+        } catch { DirectionError { message } => return (selected,message.clone()) }
+        current = pos
+        answer = reply.clone()
+    }
+    if !valid_project(candidate) { return (selected,"No changes made. Check the name, timing and project limits.") }
+    p = move candidate
+    let result = if clauses.len() == 1 { answer }
+    else { "Applied ${clauses.len()} edits. $answer" }
+    (current, move result)
+}
+
+priv fn direct(mut p: Project, selected: u64, prompt: str) -> str {
+    direct_at(mut p, selected, prompt).1
+}

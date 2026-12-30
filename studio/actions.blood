@@ -1,0 +1,522 @@
+namespace studio
+
+pub fn persist(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if save_project(s.project) {
+        s.saved=true
+        s.projects=list_projects()
+        let _=put_local(".runtime/current",s.project.name)
+        notify(mut s,"Saved · projects/${s.project.name}/project.blood")
+        return true
+    }
+    notify(mut s,"Save failed. Check the name, folder access and project.previous.")
+    false
+}
+priv fn copy_name(names:Vec<str>,name:str,suffix:str) -> str {
+    let n:u64=1
+    while true {
+        let tag=if n==1 {" $suffix"} else {" $suffix $n"}
+        let cut=name.floor_char_boundary(std.num.min(name.len(),80-tag.len()))
+        let proposed="${name[0..cut].trim()}$tag"
+        if !project_name_taken(names,proposed) && valid_project_name(proposed) {return proposed}
+        if !valid_project_name(proposed) {return copy_name(names,"Untitled",suffix)}
+        n+=1
+    }
+    "Untitled"
+}
+priv fn switch_project(mut s:Studio, move p:Project) {
+    s.project=move p
+    s.render_fps=default_render_fps(s.project)
+    s.frame=0
+    s.pan=0
+    s.scale=1
+    s.chat.clear()
+    s.history_start=0
+    s.prompt_scroll=0
+    s.attach_frame=false
+    s.ease_open=false
+    s.ease_param=2
+    s.prompt=""
+    s.pending_prompt=""
+    s.chat_offset=0
+    s.undo.clear()
+    s.redo.clear()
+    s.list_offset=0
+    s.ai=TaskInfo {}
+    s.panel=if s.project.shots.is_empty() {"director"} else {"shots"}
+    s.focus=""
+    s.input=""
+    s.cursor=TextCursor {}
+    s.replace=false
+    s.show_media=false
+    s.media.playing=false
+    s.library=false
+    s.wide=false
+    s.picker=false
+    s.color=""
+    s.shown_rev=0
+    s.still=TaskInfo {}
+    s.wave_job=TaskInfo {}
+    s.render_path=""
+    s.last_movie=""
+    s.bank.active=false
+    s.stage_open=false
+    s.stage_page=0
+    s.part_index=0
+    s.lamp_index=0
+    s.right="inspector"
+    modified(mut s)
+}
+priv fn open_project(mut s:Studio, move p:Project) -> bool needs {std.sys.Fs} {
+    if !valid_project(p) {notify(mut s,"Invalid project"); return false}
+    if !s.saved && !persist(mut s) {return false}
+    switch_project(mut s,move p)
+    resume_preview(mut s)
+    persist(mut s)
+}
+priv fn number_text(s:Studio,param:u64) -> str {
+    let ix=index_of(s)
+    let text=""
+    std.text.push_f64_trimmed(mut text,evaluated(s.project.shots[ix],source_frame(s,ix),param),3)
+    move text
+}
+pub fn finish_field(mut s:Studio, param:u64) needs {std.sys.Fs} {
+    let focus=s.focus.clone()
+    s.focus=""
+    s.replace=false
+    if focus=="native-range-field" {return}
+    if focus=="source-log-input" {finish_source_log(mut s);return}
+    if plate_field(focus) {let _=plate_finish(mut s,focus);return}
+    if focus.starts_with("select-") {selects_finish(mut s,focus);return}
+    if focus=="" || focus=="native-prompt" || focus=="media-prompt" || focus=="prompt" || focus=="library" || focus=="model-id" || focus=="media-path" {return}
+    if s.project.shots.is_empty() && focus!="project-name" {return}
+    if focus.starts_with("stage-light-") {lights_finish(mut s,focus);return}
+    let input=s.input.trim()
+    let old=snapshot(s)
+    let ix=index_of(s)
+    if focus=="title" {s.project.shots[ix].title=input.clone()}
+    else if focus=="name" {s.project.shots[ix].name=input.clone()}
+    else if focus=="number" {
+        if input==number_text(s,param) {return}
+        let .Some(value)=(try std.num.parse_f64(input)).ok() else {notify(mut s,"Enter a number");return}
+        let sf=source_frame(s,ix)
+        if animated(s.project.shots[ix],param) {
+            let lim=limits(param)
+            set_key(mut s.project.shots[ix],sf,param,std.num.clamp(value,lim.0,lim.1))
+        } else {set_field(mut s.project.shots[ix],param,value)}
+    } else if focus=="project-name" {
+        if !valid_project_name(input) {notify(mut s,"Choose a portable project name");return}
+        if input!=s.project.name && project_name_taken(list_projects(),input) {notify(mut s,"Project already exists");return}
+        s.project.name=input.clone()
+    }
+    commit(mut s,move old)
+}
+priv fn select_render_fps(mut s:Studio,fps:u64) {
+    if s.render_fps==fps || (fps!=24 && fps!=60) {return}
+    if s.batch.id>0 || s.queued_export {notify(mut s,"Finish the active job before changing frame rate");return}
+    s.render_fps=fps
+    s.progress=""
+    recheck(mut s)
+    s.changed=0
+}
+priv fn shot_action(mut s:Studio,action:str,arg:u64) {
+    if s.project.shots.is_empty() && action!="add" {return}
+    let ix=index_of(s)
+    let old=snapshot(s)
+    if action=="key" {
+        let sf=source_frame(s,ix)
+        let value=evaluated(s.project.shots[ix],sf,arg)
+        toggle_key(mut s.project.shots[ix],sf,arg,value)
+    } else if action=="palette" {s.project.shots[ix].palette=palette_at(arg)}
+    else if action=="scene" {set_scene(mut s.project.shots[ix],scene_at(arg))}
+    else if action=="mute" {s.project.shots[ix].muted = !old.project.shots[ix].muted}
+    else if action=="voice" {
+        if old.project.shots[ix].narration==0 {return}
+        s.project.shots[ix].voice_off = !old.project.shots[ix].voice_off
+    }
+    else if action=="hide" {s.project.shots[ix].hidden = !old.project.shots[ix].hidden}
+    else if action=="actor" {s.project.shots[ix].actor = !old.project.shots[ix].actor}
+    else if action=="reset" {
+        let v=old.project.shots[ix]
+        s.project.shots[ix]=Shot {name:v.name.clone(),scene:v.scene.clone(),offset:v.offset,frames:v.frames,span:v.span,
+            title:v.title.clone(),stage:v.stage.clone(),narration:v.narration,voice_off:v.voice_off,premiere:v.premiere}
+        frame_new_subject(mut s.project.shots[ix],v.scene)
+        if v.scene=="stage" {s.project.shots[ix].sun_x=50.0;s.project.shots[ix].sun_y=50.0;s.project.shots[ix].drift=50.0}
+    } else {
+        let target=edit(mut s.project,ix,s.frame,action)
+        if action!="trim_out" {s.frame=start_frame(s.project,target)}
+        if action=="add" {s.right="inspector"}
+    }
+    commit(mut s,move old)
+}
+pub fn zoom_time(mut s:Studio,up:bool) {
+    if up && view_range(s)>12 {s.scale*=2}
+    else if !up {s.scale=std.num.max(1,s.scale/2)}
+    s.pan=s.frame.saturating_sub(view_range(s)/2)
+    align_time(mut s)
+}
+pub fn drag_to(mut s:Studio,m:Mouse) {
+    if m.drag=="move-shot" {update_reorder(mut s,m);return}
+    if m.drag=="native-slide" {native_drag(mut s,m);return}
+    if s.project.shots.is_empty() {return}
+    if m.drag=="edge-in" || m.drag=="edge-out" || m.drag=="drag-key" {timeline_gesture(mut s,m)}
+    else if m.drag=="scrub" {
+        let part=std.num.clamp((m.x-m.area.x)/m.area.w,0.0,1.0)
+        let count=view_range(s)
+        let frame=s.pan+std.num.min(count-1,(count.to_f32()*part).to_u64())
+        s.snap_label=""
+        if s.snapping && !m.free_drag && count>0 {
+            let point=ruler_magnet(s.project,frame,m.area.w/count.to_f32(),s.pan,count)
+            frame=point.frame
+            s.snap_label=point.label.clone()
+        }
+        if frame!=s.frame {seek(mut s,frame)}
+    } else if m.drag=="slider" {move_slider(mut s,m.arg,m.x,m.area)}
+    else if m.drag=="stage-light-slider" {lights_drag(mut s,m)}
+    else if m.drag=="canvas" {
+        let dx=m.x-m.origin_x
+        let dy=m.y-m.origin_y
+        if dx*dx+dy*dy<9.0 && s.revision==m.arg {return}
+        move_slider(mut s,4,m.x,m.area)
+        move_slider(mut s,5,m.y,rr(m.area.y,0.0,m.area.h,1.0))
+    }
+}
+pub fn cancel_drag(mut s:Studio,mut m:Mouse) {
+    if m.drag=="native-slide" {native_cancel_slider(mut s);m.drag="";return}
+    if m.drag=="move-shot" {finish_reorder(mut s,mut m,false);return}
+    if m.before is .Some(old) {
+        s.frame=old.frame
+        if std.json.encode(old.project)!=std.json.encode(s.project) {
+            s.project=old.project.clone()
+            modified(mut s)
+            s.saved=m.was_saved
+        }
+        align_time(mut s)
+        s.need_frame=true
+        notify(mut s,"Edit cancelled")
+    }
+    m.before=.None
+    release_drag(mut s,mut m)
+}
+pub fn release_drag(mut s:Studio,mut m:Mouse) {
+    s.snap_label=""
+    if m.drag=="native-slide" {m.drag="";s.dirty=true;return}
+    if m.drag=="move-shot" {finish_reorder(mut s,mut m,true);return}
+    if m.drag!="" {
+        s.refine_at=now_ms()+225
+        if (s.fine_cache.get(s.frame) ?? "")!="" || (!preview_covers(s,s.frame) &&
+            (s.poster.path.ends_with(".bgra") || s.shown_rev!=s.revision)) {s.need_frame=true}
+    }
+    if m.drag=="scrub" {
+        s.scrub_until=now_ms()+165
+        if draft_active(s) || !preview_covers(s,s.frame) || s.poster.path.ends_with(".jpg") {s.need_frame=true}
+    }
+    if m.before is .Some(old) && std.json.encode(old.project)!=std.json.encode(s.project) {
+        remember(mut s,old.clone())
+    }
+    m.before=.None
+    m.drag=""
+    s.dirty=true
+}
+pub fn act(mut s:Studio,mut sh:ui.Window,mut m:Mouse,action:str,arg:u64,box:ui.Rect)
+    needs {std.sys.Fs,std.sys.Process,ui.WindowHost,SoundHost} {
+    s.dirty=true
+    if action=="toggle-snap" {
+        s.snapping= !s.snapping
+        s.snap_label=""
+        notify(mut s,if s.snapping {"Snapping on  ·  Hold Shift to bypass"} else {"Snapping off"})
+        return
+    }
+    if action!="play" && action!="loop" && action!="wide" && action!="picker" && action!="guides" {pause(mut s)}
+    if action=="media-prompt" {media_prompt_click(mut s,mut sh,m,box);return}
+    if action.starts_with("media-") {media_action(mut s,mut sh,action,arg);return}
+    if action=="settings" {
+        s.shared.page=false
+        finish_field(mut s,m.arg)
+        s.settings_open= !s.settings_open
+        s.model_open=false
+        s.native.armed=false
+        s.media.playing=false
+        return
+    }
+    if action.starts_with("shared-") && s.settings_open {
+        if action=="shared-prepare" {preparation_action(mut s,arg);return}
+        if preparation_busy(s.preparation) && (action=="shared-compute" || action=="shared-direct" ||
+            action=="shared-queue") {return}
+        if action=="shared-section" && s.shared.page && arg<=2 {s.compute_page=arg;s.dirty=true;return}
+        if action=="shared-queue" && (s.compute_page==2 || arg==3) {s.exchange.dialog=arg;return}
+        if action=="shared-compute" && s.compute_page==2 && arg<=2 {exchange_submit(mut s,arg==1,arg==2);return}
+        if action=="shared-direct" && s.compute_page==1 && arg<=2 {exchange_submit(mut s,arg==1,arg==2,true);return}
+        if action=="shared-cancel" || action=="shared-purge" {quiet_stop(mut s,"Background stopped")}
+        if action=="shared-purge" && s.shared.enabled {quiet_clear(mut s)}
+        pc_action(mut s,action,arg)
+        if !action.starts_with("shared-pc-") {shared_control(mut s,action,arg)}
+        sync_review_gate(mut s)
+        return
+    }
+    if action=="native-open" {
+        finish_field(mut s,m.arg)
+        s.settings_open=false
+        s.model_open=false
+        s.show_native=true
+        s.focus=""
+        s.media.playing=false
+        native_refresh(mut s)
+        return
+    }
+    if action=="capture-run" && s.show_native && s.native.tab=="capture" {mocap_start(mut s,arg);return}
+    if action=="tool-open" && s.show_native && s.native.job.id==0 {tool_open(mut s);return}
+    if action=="tool-run" && s.show_native && s.native.tab=="tools" && arg<4 {tool_launch(mut s,arg,"");return}
+    if plate_field(s.focus) && !action.starts_with("plate-") {finish_field(mut s,0)}
+    if action.starts_with("plate-") {plate_action(mut s,action,arg);return}
+    if action=="native-target" {meter_target(mut s,m,box);return}
+    if action=="native-slide" {native_begin_slider(mut s,mut m,arg,box);return}
+    if action.starts_with("native-range-") {film_action(mut s,action);return}
+    if action.starts_with("native-") {
+        if !native_control(mut s,mut sh,action,arg) {native_dispatch(mut s,action)}
+        return
+    }
+    if action=="mode" {s.settings_open=false;finish_field(mut s,m.arg)}
+    if action=="mode" || action.starts_with("model-") {
+        let previous=s.provider.clone()
+        let count=s.chat.len()
+        model_action(mut s,action,arg)
+        if s.provider!=previous {s.history_start=count;s.attach_frame=false}
+        return
+    }
+    s.model_open=false
+    if s.show_media && (action=="undo" || action=="redo" || action=="save" || action=="export") {
+        media_action(mut s,mut sh,"media-$action",arg)
+        return
+    }
+    if action=="media" || action=="library" || action=="monitor" || action=="new" {s.media.playing=false}
+    if s.focus!=action || (action=="number" && m.arg!=arg) {finish_field(mut s,m.arg)}
+    if action.starts_with("module-") {module_action(mut s,action,arg);return}
+    if action.starts_with("stage-") && action!="stage-light-slider" {stage_action(mut s,action,arg);return}
+    if action=="lib-direct" && s.library {
+        let parts=std.text.splitn(s.prompt,"|",2)
+        let text=if parts.len()==2 && s.prompt.starts_with("/use ") {parts[1].trim().clone()} else {""}
+        feature_pick(mut s,text)
+        return
+    }
+    if action.starts_with("lib-") {library_action(mut s,sh,action,arg);return}
+
+    let ix=index_of(s)
+    if action=="project-name" {
+        s.input=s.project.name.clone()
+        s.replace=true
+        s.focus="project-name"
+        return
+    }
+    if action=="number" || action=="title" || action=="name" {
+        if s.project.shots.is_empty() {return}
+        let shot=s.project.shots[ix]
+        s.input=match action {
+            "number"=>number_text(s,arg)
+            "title"=>shot.title.clone()
+            _=>shot.name.clone()
+        }
+        m.arg=arg
+        s.replace=true
+        s.focus=action.clone()
+        return
+    }
+    if s.project.shots.is_empty() {
+        match action {
+            "retry-frame"|"verify"|"render"|"snapshot"|"strip"|"params"|"scout"|"layout"=>{
+                notify(mut s,"Add a shot first")
+                return
+            }
+            "play"|"prev"|"next"|"back"|"forward"|"seek"|"picker"|"scrub"|"slider"|"canvas"|"edge-in"|"edge-out"|"drag-key"=>return
+            _=>()
+        }
+    }
+    match action {
+        ""=>{}
+        "prompt"|"chat-copy"|"chat-reuse"|"chat-bottom"=>director_action(mut s,mut sh,m,action,arg,box)
+        "attach-frame"=>{s.attach_frame= !s.attach_frame}
+        "director-ignore"=>ignore_direction(mut s)
+        "direct-first"=>{
+            s.panel="director"
+            s.wide=false
+            s.library=false
+            s.focus="prompt"
+            s.replace=false
+        }
+        "director-brief"=>{prepare_brief(mut s)}
+        "suggest"=>{
+            s.prompt=direction_hint(s,arg)
+            if s.remote {s.focus="prompt";s.replace=false} else {director_send(mut s)}
+        }
+        "send"=>{
+            let prompt=s.prompt.clone()
+            if !studio_command(mut s,mut sh,mut m,prompt) {director_send(mut s)}
+        }
+        "ease-open"=>{
+            s.right="inspector"
+            s.stage_open=false
+            s.wide=false
+            s.ease_open= !s.ease_open
+            if s.ease_open && !can_ease(s,s.ease_param) {
+                for k in 0..8u64 {if can_ease(s,k) {s.ease_param=k;break}}
+            }
+        }
+        "ease-param"=>{if arg<8 {s.ease_param=arg}}
+        "ease-in"|"ease-out"|"ease-both"|"ease-linear"=>apply_ease(mut s,arg,action)
+        "preview-width"=>select_preview(mut s,arg)
+        "motion-setting"=>select_motion(mut s,arg==1)
+        "preview-schedule"=>schedule_previews(mut s,arg==1)
+        "director-wait"=>select_wait(mut s,arg)
+        "startup-setting"=>select_startup(mut s,arg)
+        "director" | "shots" | "projects"=>{
+            s.wide=false
+            s.show_media=false
+            s.media.playing=false
+            s.panel=action.clone()
+            s.list_offset=0
+            if action=="projects" {s.projects=list_projects()}
+            if action=="shots" {s.follow_shot=true}
+        }
+        "inspector" | "report" | "scopes" | "export"=>{s.ease_open=false;s.right=action.clone();s.show_media=false;s.media.playing=false;s.wide=false}
+        "monitor"=>{s.library=false;s.show_media=false;s.wide=false}
+        "library"=>{
+            s.library= !s.library
+            s.show_media=false
+            s.wide=false
+            if s.library {if s.lib.is_empty(){library_load(mut s)};s.focus="library"}
+        }
+        "media"=>{s.show_media= !s.show_media;s.library=false;s.wide=false}
+        "save"=>{let _=persist(mut s)}
+        "resume-last"=>toggle_resume_last(mut s)
+        "new"=>{
+            s.projects=list_projects()
+            let n=s.projects.len()+1
+            while project_name_taken(s.projects,"Untitled $n") {n+=1}
+            if !open_project(mut s,Project {name:"Untitled $n"}) {return}
+            notify(mut s,"New project · ${s.project.name}")
+        }
+        "save-as"=>{
+            s.projects=list_projects()
+            if s.projects.contains(s.project.name) {
+                s.input=copy_name(s.projects,s.project.name,"copy")
+                s.focus="project-name"
+                s.replace=true
+                notify(mut s,"Type a new project name and press Enter")
+            } else {let _=persist(mut s)}
+        }
+        "open"=>{
+            if arg<s.projects.len() {
+                if s.projects[arg]==s.project.name && !s.saved {let _=persist(mut s);return}
+                if load_project(s.projects[arg]) is .Some(p) {let _=open_project(mut s,p.clone())}
+                else {notify(mut s,"Project format is invalid or inaccessible")}
+            }
+        }
+        "recover"=>{
+            if parse_project(read_local(".runtime/recovery.blood")) is .Some(p) {
+                let old=snapshot(s)
+                s.project=p.clone()
+                if s.project.name!=old.project.name && project_name_taken(list_projects(),s.project.name) {
+                    s.project.name=copy_name(list_projects(),s.project.name,"recovered")
+                }
+                commit(mut s,move old)
+                notify(mut s,"Recovered autosave · Cmd+Z restores previous cut")
+            } else {notify(mut s,"No recovery file available")}
+        }
+        "folder" | "open-export"=>{
+            let path=if action=="folder" {"exports"} else {s.render_path.clone()}
+            if std.sys.Fs.exists(path) ?? false {
+                let abs=std.sys.Fs.resolve(path) ?? path.clone()
+                let _=spawn_local("/usr/bin/open",[abs.clone()],".runtime/explorer.log")
+            }
+        }
+        "undo"=>history(mut s,false)
+        "redo"=>history(mut s,true)
+        "play"=>toggle_play(mut s,mut sh,mut m)
+        "loop"=>s.looped= !s.looped
+        "wide"=>{s.wide= !s.wide;s.library=false}
+        "picker"=>{
+            if s.shared.previewing && !s.picker {pause(mut s)}
+            s.picker= !s.picker
+            if s.picker && (s.poster.path.ends_with(".jpg") || s.poster.path.starts_with("verified/")) {
+                s.need_frame=true
+                s.color=""
+            }
+        }
+        "guides"=>s.guides= !s.guides
+        "prev"=>seek(mut s,start_frame(s.project,ix.saturating_sub(1)))
+        "next"=>seek(mut s,start_frame(s.project,ix+1))
+        "back"=>seek(mut s,s.frame.saturating_sub(1))
+        "forward"=>seek(mut s,s.frame+1)
+        "seek"=>seek(mut s,arg)
+        "zoom-fit"=>{s.scale=1;s.pan=0}
+        "zoom-in" | "zoom-out"=>zoom_time(mut s,action=="zoom-in")
+        "move-shot"=>begin_reorder(mut s,mut m,arg,box)
+        "edge-in" | "edge-out" | "drag-key"=>{
+            if action=="drag-key" {s.ease_param=arg%8}
+            begin_gesture(mut s,mut m,action,arg)
+        }
+        "scrub" | "slider" | "canvas" | "stage-light-slider"=>{
+            if action=="canvas" && (s.shown_rev!=s.revision || s.shown_frame!=s.frame) {return}
+            if action=="canvas" && s.picker {
+                if s.poster.path.starts_with("verified/") {s.need_frame=true;return}
+                s.color=s.poster.sample(box,m.x,m.y)
+                if !s.color.is_empty() {
+                    let _=sh.clipboard_write(s.color)
+                    notify(mut s,"Copied ${s.color}")
+                }
+            } else {
+                m.drag=action.clone()
+                m.area=box
+                m.arg=arg
+                if action=="canvas" {m.origin_x=m.x;m.origin_y=m.y;m.arg=s.revision}
+                if action=="slider" {s.ease_param=arg}
+                if action!="scrub" {m.before=.Some(snapshot(s));m.was_saved=s.saved}
+                drag_to(mut s,m)
+            }
+        }
+        "width"=>{
+            if arg!=s.render_width {
+                if s.queued_export {notify(mut s,"Size changed. Start the export again.")}
+                s.queued_export=false
+                s.render_width=arg
+                recheck(mut s)
+            }
+        }
+        "render-fps"=>select_render_fps(mut s,arg)
+        "trace-mode"=>select_trace_mode(mut s,arg)
+        "quality"=>{
+            if s.batch.id>0 || s.queued_export {notify(mut s,"Finish the active job before changing quality");return}
+            if arg<=2 {s.quality=arg;s.progress=""}
+        }
+        "retry-frame"=>{
+            if !s.worker {launch(mut s)}
+            s.frame_error=""
+            s.need_frame=true
+            s.refine_at=now_ms()+200
+        }
+        "verify"=>{if !s.worker {launch(mut s)};if s.worker {recheck(mut s);s.changed=0;s.need_frame=true}}
+        "snapshot"=>batch_job(mut s,"save")
+        "strip" | "params" | "scout" | "layout"=>batch_job(mut s,action)
+        "copy-report"=>{let _=sh.clipboard_write(s.report);notify(mut s,"Report copied")}
+        "render"=>{
+            if !s.worker {launch(mut s)}
+            if !s.worker {return}
+            if s.checked==s.revision && s.verdict=="CLEAN" {batch_job(mut s,"render")}
+            else {
+                s.queued_export=true
+                if s.check_job.id==0 {recheck(mut s);s.changed=0}
+                notify(mut s,"Checking cut before export…")
+            }
+        }
+        "cancel"=>{
+            if s.stream.live {pause(mut s)}
+            s.auto_play=false
+            s.stream=PreviewStream {}
+            s.queued_export=false
+            if s.batch.id>0 {
+                if put_local(".runtime/${s.batch.id}.cancel","cancel") {s.progress="Cancelling…"}
+                else {s.progress="Could not cancel. Check .runtime permissions."}
+            } else {notify(mut s,"Queued export cancelled")}
+        }
+        _=>shot_action(mut s,action,arg)
+    }
+}

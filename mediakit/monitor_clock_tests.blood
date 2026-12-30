@@ -1,0 +1,146 @@
+namespace mediakit
+
+test "monitor windows preserve every record sample phase and tie parity" {
+    let nt=monitor_phase(30000,1001,479,538)?
+    assert nt.lead==4 && nt.skip==6406 && nt.program==861661
+    let later=monitor_phase(30000,1001,1916,538)?
+    assert later.lead==1 && later.program==861660 && later.stored==861661
+    for rate in [30000u64,60000,120000,128000] {
+        for first in 1..17u64 {
+            let phase=monitor_phase(rate,1001,first,100)?
+            for i in 0..101u64 {
+                let absolute=monitor_sample(rate,1001,first+i)-monitor_sample(rate,1001,first)
+                assert absolute==monitor_sample(rate,1001,phase.lead+i)-phase.skip
+            }
+        }
+    }
+    let fixed=monitor_phase(24000,1001,383,430)?
+    assert fixed.program==0 && fixed.lead==0
+    let short=monitor_phase(30000,1001,0,0)?
+    assert short.program==0 && short.lead==0
+    let long=monitor_phase(30000,1001,999_999_440,538)?
+    assert long.program>0 && long.lead==0
+    let unusual=monitor_phase(24001,1001,500,100)?
+    assert unusual.program==0
+    for values in [[0u64,1,4,2],[24u64,0,4,2],[241u64,1,4,2],[24u64,1,1_000_000_000,1],[24u64,1,1,769]] {
+        let bad:Option<MonitorClock>=try monitor_phase(values[0],values[1],values[2],values[3])
+        assert bad.is_none()
+    }
+}
+
+test "window source carry crosses a continuous split and excludes silent and unrelated rows" {
+    let raw=r#"{"version":1,"size":[32,32],"rate":"30000/1001","media":{"src1":"/films/a.mov","voice":"/films/b.wav"},"clips":[{"id":"a","src":"src1","track":0,"at":0,"in":2,"duration":479},{"id":"b","src":"src1","track":0,"at":479,"in":481,"duration":20},{"id":"c","src":"src1","track":0,"at":499,"in":501,"duration":40,"gain_db":-3.25},{"id":"d","src":"voice","track":1,"at":0,"in":2,"duration":539,"audio":false,"video":false}]}"#
+    let info=MediaCut {frames:539,rate:30000,scale:1001,source_ids:["src1","src1","src1","voice"],clips:[
+        MediaClip {id:"a",at:0,offset:2,frames:479,audio:true}
+        MediaClip {id:"b",at:479,offset:481,frames:20,audio:true}
+        MediaClip {id:"c",at:499,offset:501,frames:40,audio:true}
+        MediaClip {id:"d",at:0,offset:2,frames:539,audio:true,layer:1,video:false}
+    ]}
+    let clock=monitor_phase(30000,1001,479,60)?
+    monitor_offsets(mut clock,info,raw,479,60)?
+    assert clock.adjustments.len()==1 && clock.adjustments.lookup("b")==.Some(-1)
+    let copy=monitor_slice(raw,479,60,clock)?
+    let rows=std.json.Cursor.new(copy).field("clips")?
+    let .Some(first)=rows.next_elem()? else {assert false;return}
+    assert first.field("at")?.as_u64()?==4 && first.field("in")?.as_u64()?==481
+    assert first.field("audio_offset_samples")?.as_i64()?== -1
+    let .Some(next)=rows.next_elem()? else {assert false;return}
+    assert next.field("at")?.as_u64()?==24 && next.get_field("audio_offset_samples")?.is_none()
+    info.clips[0].audio=false
+    let video=monitor_phase(30000,1001,479,60)?
+    monitor_offsets(mut video,info,raw,479,60)?
+    assert video.adjustments.is_empty()
+}
+
+test "WAV trim strips a padded metadata chunk and refuses missing, malformed or wrong-size PCM" {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str("RIFF")
+    bytes.push_u32_le(72)
+    bytes.push_str("WAVEJUNK")
+    bytes.push_u32_le(3)
+    bytes.push_u32_le(123)
+    bytes.push_str("fmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(2)
+    bytes.push_u32_le(48000)
+    bytes.push_u32_le(288000)
+    bytes.push_u16_le(6)
+    bytes.push_u16_le(24)
+    bytes.push_str("data")
+    bytes.push_u32_le(24)
+    for i in 0..24u64 {bytes.push_byte((i+1).to_u8())}
+    let c=MonitorClock {skip:1,program:2,stored:3,master:4}
+    let result=monitor_trim(bytes.view_of(),c)?
+    assert result.len()==62 && mix_header(result.view_of(),62,3)
+    assert std.bytes.eq(result.view_of()[44..56],bytes.view_of()[62..74])
+    assert std.bytes.eq(result.view_of()[56..62],b"\0\0\0\0\0\0")
+    for i in 0..bytes.len() {
+        let bad:Option<std.bytes.Bytes>=try monitor_trim(bytes.view_of()[0..i],c)
+        assert bad.is_none()
+    }
+    c.skip=3
+    let overflow:Option<std.bytes.Bytes>=try monitor_trim(bytes.view_of(),c)
+    assert overflow.is_none()
+    c.skip=1
+    c.master=5
+    let mismatch:Option<std.bytes.Bytes>=try monitor_trim(bytes.view_of(),c)
+    assert mismatch.is_none()
+}
+
+test "zero-count monitor requests mean whole cut only at zero and malformed windows are refused" {
+    let raw=r#"{"version":1,"size":[32,32],"rate":"30000/1001","media":{"src1":"/films/a.mov"},"clips":[{"id":"a","src":"src1","track":0,"at":0,"in":2,"duration":500}]}"#
+    assert monitor_range_ok(0,0) && !monitor_range_ok(479,0)
+    assert !monitor_range_ok(std.u64.MAX,0) && !monitor_range_ok(1,std.u64.MAX)
+    assert !monitor_clock_ok(30000,1001,479,0) && monitor_slice(raw,0,0)?==""
+    let zero:Option<MonitorClock>=try monitor_phase(30000,1001,479,0)
+    assert zero.is_none()
+    assert refused_monitor(raw,1,0)
+    assert refused_monitor(raw.replace("500}","0}"),0,0)
+    assert refused_monitor(raw.replace("30000/1001","30000/1001/2"),0,1)
+    assert refused_monitor(raw.replace("30000/1001","30000/0"),0,1)
+    assert refused_monitor(raw.replace("30000/1001","241"),0,1)
+    assert refused_monitor(raw.replace("30000/1001","1/2"),0,1)
+    assert refused_monitor(raw.replace("\"in\":2","\"in\":1000000000"),1,1)
+    let empty=r#"{"rate":"24","media":{},"clips":[]}"#
+    assert refused_monitor(empty,0,0)
+    let wrong:Option<str>=try monitor_slice(raw,100,50,MonitorClock {lead:std.u64.MAX})
+    assert wrong.is_none()
+}
+
+test "source carry stops at a gap, muted row, different offset, lane, source or exact gain" {
+    for case_ in ["continuous","gap","mute","offset","lane","source","gain"] {
+        let duration=if case_=="gap" {478u64} else {479u64}
+        let audible=case_!="mute"
+        let cin=if case_=="offset" {482u64} else {481u64}
+        let layer=if case_=="lane" {2u64} else {1u64}
+        let source=if case_=="source" {"other"} else {"recorder"}
+        let gain=if case_=="gain" {"-0.001"} else {"0.0"}
+        let left="{\"id\":\"a\",\"src\":\"recorder\",\"track\":1,\"at\":0,\"in\":2,\"duration\":$duration,\"audio\":$audible}"
+        let right="{\"id\":\"b\",\"src\":\"$source\",\"track\":$layer,\"at\":479,\"in\":$cin,\"duration\":21,\"gain_db\":$gain}"
+        let raw="{\"clips\":[$right,$left]}"
+        let info=MediaCut {rate:30000,scale:1001,frames:500,source_ids:["recorder",source.clone()],clips:[
+            MediaClip {id:"a",at:0,offset:2,frames:duration,audio:true,video:false,layer:1}
+            MediaClip {id:"b",at:479,offset:cin,frames:21,audio:true,video:false,layer}
+        ]}
+        let clock=monitor_phase(30000,1001,479,21)?
+        monitor_offsets(mut clock,info,raw,479,21)?
+        if case_=="continuous" {assert clock.adjustments.lookup("b")==.Some(-1)}
+        else {assert clock.adjustments.is_empty()}
+    }
+}
+
+test "a stale monitor receipt never lends another clip its source offset" {
+    let info=MediaCut {rate:30000,scale:1001,frames:500,source_ids:["src1"],clips:[
+        MediaClip {id:"a",at:0,offset:2,frames:500,audio:true}
+    ]}
+    let row=r#"{"id":"a","src":"src1","track":0,"at":0,"in":2,"duration":500}"#
+    let raw="{\"clips\":[$row]}"
+    for invalid in ["{\"clips\":[]}","{\"clips\":[$row,$row]}",raw.replace("src1","other"),
+        raw.replace("500","499"),raw.replace("\"a\"","\"unknown\""),raw.replace("\"in\":2","\"in\":3"),
+        raw.replace("\"track\":0","\"track\":1"),raw.replace("\"at\":0","\"at\":1")] {
+        let clock=monitor_phase(30000,1001,479,21)?
+        let result:Option<()>=try monitor_offsets(mut clock,info,invalid,479,21)
+        assert result.is_none() && clock.adjustments.is_empty()
+    }
+}

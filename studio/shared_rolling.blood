@@ -1,0 +1,97 @@
+namespace studio
+
+// Spend only spare worker capacity. A foreground seek always has priority.
+// Refill after consuming a batch, never waiting for a packet to advance time.
+priv fn rolling_ready(s:Studio,m:Mouse,t:u64) -> bool {
+    let c=s.shared.footage
+    let v=s.media
+    v.playing && !s.playing && !s.scenes.open && !s.settings_open && !s.show_native &&
+        !s.queued_export && s.batch.id==0 && !v.need && !v.busy && v.seen==v.frame &&
+        !v.prime_record && !v.selects.open && !v.log_open && !v.browse && !v.shuttle.active &&
+        v.started!=0 && v.base<=v.frame && t>=v.started && m.drag=="" && t>=m.motion.until &&
+        (v.sound.muted || v.sound.mix=="ready" || v.sound.mix=="quiet" || v.sound.mix=="silent") &&
+        c.request==0 && !c.blocked && c.id==v.id && c.rev==v.cut.revision &&
+        c.session==s.shared.session && play_extent(c)==v.frames && v.frames==v.cut.frames &&
+        footage_allowed(s) && ((c.verified && c.edit.is_some() && clarity_saved(v)) || import_current(c,v)) &&
+        forecast_slots(s.shared,play_charge(c),t)>=192
+}
+
+// Only the playback cursor can move while a packet is in flight. A new seek,
+// playback start, owner or cut revision invalidates the entire request.
+priv fn rolling_matches(a:Forecast,v:Media,session:u64) -> bool {
+    a.rolling_start!=0 && a.rolling_start==v.started && a.rolling_base==v.base &&
+        a.media==v.id && a.revision==v.cut.revision && a.session==session &&
+        a.sequence==v.seq && v.frame>=a.origin && a.plan.runway && !a.plan.positions.is_empty() &&
+        a.plan.positions[0]>v.frame
+}
+
+// Recycle at most one packet of old playback images. Retain shot heads,
+// repeated visits and the most recent second of ordinary reverse scrubbing.
+priv fn rolling_room(mut c:FootageCache,frame:u64,slots:u64) {
+    let charge=play_charge(c)
+    if slots<192 || c.items.len()>slots || charge==0 || c.bytes!=c.items.len()*charge {return}
+    let need=(c.items.len()+PLAY_BATCH+8).saturating_sub(slots)
+    if need==0 {return}
+    let cuts=if c.verified {scene_starts()} else {c.direct.starts.clone()}
+    let n=c.items.len()
+    let keep=0u64
+    for i in 0..n {
+        let p=c.items[i]
+        if i-keep<std.num.min(need,PLAY_BATCH) && !p.frequent &&
+            p.at.saturating_add(60)<frame && !cuts.contains(p.at) {continue}
+        if keep!=i {c.items.swap(keep,i)}
+        keep+=1
+    }
+    for i in keep..n {let _=c.items.try_remove(n-1-(i-keep))}
+    c.bytes=keep*charge
+}
+
+priv fn rolling_tick(mut s:Studio,m:Mouse,jobs:std.sync.Channel<RangeTask>) needs {std.sys.Fs} {
+    let t=now_ms()
+    if !rolling_ready(s,m,t) || jobs.is_closed() {
+        if s.shared.forecast.media!=0 {forecast_cancel(mut s.shared)}
+        return
+    }
+    let a=s.shared.forecast
+    if a.token!=0 {
+        if !rolling_matches(a,s.media,s.shared.session) || !forecast_in_time(a.after,t,2400) {
+            forecast_cancel(mut s.shared)
+            return
+        }
+        if a.received {
+            let room=play_capacity(s.shared,t)
+            forecast_install(mut s,room)
+            s.shared.forecast.token=0
+            s.shared.forecast.pictures.clear()
+            s.shared.forecast.more_at=t+32
+        }
+        return
+    }
+    if jobs.len()!=0 || a.more_at>t || s.shared.pilot.ticket!=0 {return}
+    let at=s.media.frame
+    let span=play_span(s.shared.footage,at)
+    let depth=buffer_depth(s.shared.footage,at)
+    // Only extend a warm runway. Do not compete with cold foreground reads.
+    if depth<12 || span-depth<PLAY_BATCH {return}
+    let slots=forecast_slots(s.shared,play_charge(s.shared.footage),t)
+    if !footage_matches(s.shared.footage,s.media) {block_footage(mut s);return}
+    rolling_room(mut s.shared.footage,at,slots)
+    let count=play_capacity(s.shared,t)
+    if count!=PLAY_BATCH {return}
+    let c=s.shared.footage
+    let positions=play_buffer(c,at,count,slots,true)
+    if positions.len()!=count {return}
+    let v=s.media
+    let q=ForecastJob {media:v.id,revision:v.cut.revision,sequence:v.seq,origin:at,
+        length:v.frames,w:v.cut.pixels_w,h:v.cut.pixels_h,path:c.path.clone(),
+        document:c.document.clone(),edit:c.edit.clone(),verified:c.verified,
+        direct:c.direct.clone(),stamps:c.stamps.clone(),positions:move positions,runway:true}
+    let id=s.serial+1
+    let session=s.shared.session
+    let task=RangeTask {id,session,rev:q.revision,first:at,count,width:q.w,queued:t,forecast:.Some(q.clone())}
+    if jobs.try_send(move task) is .Err {return}
+    s.serial=id
+    s.shared.forecast=Forecast {media:v.id,revision:v.cut.revision,session,
+        origin:at,sequence:v.seq,after:t,asked:true,token:id,plan:move q,
+        rolling_start:v.started,rolling_base:v.base,loaded:a.loaded}
+}

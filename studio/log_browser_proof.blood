@@ -1,0 +1,105 @@
+namespace studio
+
+// Invoked only by the marker-guarded precision proof in a disposable
+// checkout. Two real files share both a name and bytes, but not an ID.
+priv fn stage_log_browser() -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let movie="exports/Clock media/Reference.mov"
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" ||
+        std.sys.Fs.lstat("exports")?.kind!=.Dir || std.sys.Fs.lstat("exports/Clock media")?.kind!=.Dir ||
+        std.sys.Fs.lstat(movie)?.kind!=.File || std.sys.Fs.lstat(movie)?.len>2_000_000 {
+        fail std.sys.io(.Invalid,"Missing Clock proof fixture")
+    }
+    let root="exports/log-browser-${now_ms()}"
+    std.sys.Fs.create_dir(root)?
+    for card in ["A","B"] {
+        std.sys.Fs.create_dir("$root/$card")?
+        let _=std.sys.Fs.copy_file(movie,"$root/$card/Reference.mov")?
+    }
+    let body=r#"{"version":1,"size":[256,144],"rate":"24/1",
+        "media":{"src1":"A/Reference.mov","cardB":"B/Reference.mov"},
+        "clips":[{"id":"outro","src":"src1","track":0,"at":48,"in":48,"duration":24},
+                 {"id":"intro","src":"src1","track":0,"at":0,"in":0,"duration":24},
+                 {"id":"other","src":"cardB","track":0,"at":24,"in":24,"duration":24}]}"#
+    std.sys.Fs.write_atomic("$root/source.json",body)?
+    std.sys.Fs.resolve("$root/source.json")?
+}
+
+priv fn log_browser_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Source log",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.project.name!="Bloodline Premiere" || s.remote || s.provider!="offline" {return 3}
+    let input=stage_log_browser() ?? ""
+    if input=="" {return 4}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=input.clone()
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 ||
+        s.media.cut.source_ids!=["src1","cardB","src1"] {return 5}
+    let clips=std.json.encode(s.media.cut.clips)
+    media_action(mut s,mut sh,"media-log",0)
+    if !s.media.log_open {return 6}
+    let labels=["001","Wide","007","A01","Cam A","Été à Lyon"]
+    for i in 0..labels.len() {
+        if i==5 {media_action(mut s,mut sh,"media-log-page",1)}
+        media_action(mut s,mut sh,"media-log-field",11+i)
+        if s.focus!="source-log-input" {return 7}
+        insert_text(mut s,labels[i],now_ms()*1_000_000,true,false)
+        if s.input!=labels[i] || !proof_step(mut s,mut sh,"media-log-apply") {return 8}
+    }
+    media_action(mut s,mut sh,"media-log-page",0)
+    if !proof_step(mut s,mut sh,"media-log-set",6) || !proof_step(mut s,mut sh,"media-log-set",7) ||
+        source_log_at(s.media.cut,2).take!="007" || source_log_at(s.media.cut,1).take!="" {return 9}
+    let first=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    if !proof_step(mut s,mut sh,"media-scrub",24) {return 10}
+    let second=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    if first==second {return 11}
+    for phrase in ["Scene 001","Shot wide","Take 008","Reel B02","Camera cam a","Keyword Été à Lyon","Rate 0"] {
+        if !select_command(mut s,mut sh,phrase,true) {return 12}
+    }
+    let logs=std.json.encode(s.media.cut.logs)
+    if s.media.cut.logs.len()!=2 || source_log_at(s.media.cut,1).take!="008" ||
+        source_log_at(s.media.cut,1).stars!=0 || std.json.encode(s.media.cut.clips)!=clips {return 13}
+    if !select_command(mut s,mut sh,"Next keyword été à lyon",false) || s.media.frame!=48 ||
+        !select_command(mut s,mut sh,"Next camera match",false) || s.media.frame!=24 ||
+        !select_command(mut s,mut sh,"Previous take",false) || s.media.frame!=0 ||
+        first!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 14}
+    media_action(mut s,mut sh,"media-director",0)
+    if !s.media.log_open {media_action(mut s,mut sh,"media-log",0)}
+    media_action(mut s,mut sh,"media-log-page",1)
+    if !proof_step(mut s,mut sh,"media-log-tag",0) || s.media.frame!=24 ||
+        second!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 15}
+    media_action(mut s,mut sh,"media-log-page",0)
+    if !proof_step(mut s,mut sh,"media-log-next",12) || s.media.frame!=0 ||
+        !proof_step(mut s,mut sh,"media-log-next",13) || s.media.frame!=24 ||
+        second!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 16}
+    if !select_command(mut s,mut sh,"Previous camera match",false) || s.media.frame!=0 ||
+        !select_command(mut s,mut sh,"Next take",false) || s.media.frame!=24 ||
+        second!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 17}
+    std.sys.Stdio.eprintln("PASS same filename in A and B · keyword, camera and take · manual and Local agree at f24 · $second")
+    if !select_command(mut s,mut sh,"Export metadata",true) || !s.media.saved.ends_with(".csv") {return 18}
+    let csv=read_local(s.media.saved)
+    if !csv.contains("nested,stars,favorite,flag,scene,shot,take,reel,camera,keywords_json\r\n") ||
+        !csv.contains(",5,true,false,\"001\",\"Wide\",\"007\",\"A01\",\"Cam A\",\"[\"\"Été à Lyon\"\"]\"\r\n") ||
+        !csv.contains(",0,false,false,\"001\",\"wide\",\"008\",\"B02\",\"cam a\",\"[\"\"Été à Lyon\"\"]\"\r\n") ||
+        csv.contains("/Users/") || !put_local(".runtime/log-browser-csv",s.media.saved) {return 19}
+    if !select_command(mut s,mut sh,"Save cut",true) || !put_local(".runtime/log-browser-cut",s.media.saved) {return 20}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frame!=24 || std.json.encode(s.media.cut.logs)!=logs ||
+        std.json.encode(s.media.cut.clips)!=clips || second!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 21}
+    if s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+    if !s.media.log_open {media_action(mut s,mut sh,"media-log",0)}
+    if !proof_step(mut s,mut sh,"media-log-next",14) || s.media.frame!=0 ||
+        first!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 22}
+    let mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/log-browser.png") {return 23}
+    std.sys.Stdio.eprintln("PASS metadata CSV, saved source logs, reopened geometry and inspector previous take at f0 · $first")
+    0
+}

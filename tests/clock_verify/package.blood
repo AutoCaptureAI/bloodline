@@ -1,0 +1,6 @@
+Package {
+    name: "clock_verify"
+    entry: "clock_verify.main"
+    toolchain: "0.0.23"
+    caps: [.Fs,.Stdio,.Env]
+}

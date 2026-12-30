@@ -1,0 +1,94 @@
+namespace setup
+
+// Windows x64. Integer resource IDs occupy pointer-sized registers.
+// All borrowed buffers remain live during the Windows calls.
+pub extern service ResourceHost {
+    priv fn begin(@ptr path: [u16], clear: i32) -> u64 = "BeginUpdateResourceW"
+    priv fn put(handle: u64, kind: u64, id: u64, lang: u16, @ptr bytes: [u8], size: u32) -> i32 = "UpdateResourceW"
+    priv fn finish(handle: u64, discard: i32) -> i32 = "EndUpdateResourceW"
+    priv fn last_error() -> u32 = "GetLastError"
+}
+
+priv const ICON_PATH: str = "assets/bloodline.ico"
+
+// Replace each directory entry's 32-bit file offset with a 16-bit RT_ICON
+// identifier. The ICO format encodes a 256-pixel side as zero.
+priv fn icon_group(ico: [u8]) -> Vec<u8> fails { Problem } {
+    let sizes: Vec<u64> = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
+    let header = 6 + 16 * sizes.len()
+    require(ico.len() >= header && std.bytes.load_u32_le(ico, 0) == 0x00010000
+        && std.bytes.load_u16_le(ico, 4).to_u64() == sizes.len(), "Invalid ICO header in $ICON_PATH")?
+    let group: Vec<u8> = [0, 0, 1, 0, 10, 0]
+    let found = Vec.filled<bool>(sizes.len(), false)
+    for i in 0..sizes.len() {
+        let entry = 6 + i * 16
+        let side = if ico[entry] == 0 { 256 } else { ico[entry].to_u64() }
+        require(ico[entry] == ico[entry+1], "Expected square image in $ICON_PATH")?
+        let accepted = false
+        for j in 0..sizes.len() {
+            if sizes[j] == side && !found[j] {
+                found[j] = true
+                accepted = true
+            }
+        }
+        require(accepted, "Duplicate or unsupported $side px image in $ICON_PATH")?
+        let size = std.bytes.load_u32_le(ico, entry+8).to_u64()
+        let start = std.bytes.load_u32_le(ico, entry+12).to_u64()
+        require(size >= 33 && start >= header && start + size <= ico.len(), "Invalid ICO image bounds")?
+        require(std.bytes.load_u32_be(ico, start) == 0x89504e47
+            && std.bytes.load_u32_be(ico, start+4) == 0x0d0a1a0a
+            && std.bytes.load_u32_be(ico, start+12) == 0x49484452
+            && std.bytes.load_u32_be(ico, start+16).to_u64() == side
+            && std.bytes.load_u32_be(ico, start+20).to_u64() == side,
+            "Expected a $side px PNG in $ICON_PATH")?
+        for j in 0..12 { group.push(ico[entry+j]) }
+        group.push((i+1).to_u8())
+        group.push(0)
+    }
+    move group
+}
+
+priv fn embed_icon(path: str, ico: [u8], group: [u8]) needs { ResourceHost } fails { Problem } {
+    let wide = std.sys.utf8_to_utf16_nul(path)
+    let handle = ResourceHost.begin(wide.view_of(), 0)
+    if handle == 0 { fail Problem { detail: "Cannot open editor resources" } }
+    let count = std.bytes.load_u16_le(ico, 4).to_u64()
+    for i in 0..count {
+        let entry = 6 + i * 16
+        let size = std.bytes.load_u32_le(ico, entry+8)
+        let start = std.bytes.load_u32_le(ico, entry+12).to_u64()
+        if ResourceHost.put(handle, 3, 1+i, 0, ico[start..start+size.to_u64()], size) == 0 {
+            let code = ResourceHost.last_error()
+            let _ = ResourceHost.finish(handle, 1)
+            fail Problem { detail: "Cannot embed icon image $i (Windows $code)" }
+        }
+    }
+    if ResourceHost.put(handle, 14, 1, 0, group, group.len().to_u32()) == 0 {
+        let code = ResourceHost.last_error()
+        let _ = ResourceHost.finish(handle, 1)
+        fail Problem { detail: "Cannot embed icon group (Windows $code)" }
+    }
+    if ResourceHost.finish(handle, 0) == 0 {
+        let code = ResourceHost.last_error()
+        fail Problem { detail: "Cannot finalize icon (Windows $code)" }
+    }
+}
+
+// Keep linker outputs and any existing editor intact until the resource
+// transaction has succeeded. The temporary PE lives on local NTFS.
+priv fn publish_editor(source: str, destination: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, ResourceHost } fails { Problem, std.sys.IoError } {
+    let name = std.text.ascii_lower_str(std.path.file_name_in(.Windows, source) ?? "")
+    require(name == "bloodline.exe" || name == "bloodline-rc.exe", "Expected Bloodline.exe or Bloodline-rc.exe")?
+    check_file(source)?
+    check_file(ICON_PATH)?
+    let ico = std.sys.Fs.read(ICON_PATH)?
+    let group = icon_group(ico.view_of())?
+    let temp = std.r#test.TempDir.new_in(local_build()?, "resources")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let copy = temp.join("Bloodline.exe")?
+    std.sys.Fs.write(copy, std.sys.Fs.read(source)?)?
+    embed_icon(copy, ico.view_of(), group.view_of())?
+    log("Embedded $ICON_PATH")
+    publish(copy, destination)?
+}

@@ -1,0 +1,275 @@
+namespace studio
+
+// Two separate process invocations exercise the native inspector, offline
+// Director and Media mailbox. Require a disposable checkout with the test
+// marker. The input, saved cut and receipt files stay within that checkout.
+pub fn precision_proof(mode:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    if mode=="switch-trim" || mode=="switch-trim-reopen" {return switch_trim_proof(mode)}
+    if mode=="canvas" || mode=="canvas-reopen" {return canvas_proof(mode)}
+    if mode=="swap" || mode=="swap-reopen" {return swap_proof(mode)}
+    if mode=="join-before" || mode=="join" || mode=="join-reopen" {return join_proof(mode)}
+    if mode=="skyline" {return skyline_demo()}
+    if mode=="grid" {return grid_proof()}
+    if mode=="stage-audio" {return stage_audio_proof()}
+    if mode=="stage-cut" || mode=="stage-cut-reopen" || mode=="stage-lag" || mode=="stage-lag-small" {
+        return stage_cut_proof(mode)
+    }
+    if mode=="sound" || mode=="sound-reopen" {return sound_proof(mode=="sound-reopen")}
+    if mode=="bank" || mode=="bank-reopen" {return bank_proof(mode=="bank-reopen")}
+    if mode=="routed" {return routed_proof()}
+    if mode=="source-compare" {return source_compare_proof()}
+    if mode=="source-compare-reopen" {return source_compare_reopen()}
+    if mode=="routed-reopen" {return routed_proof(true)}
+    if mode=="track-lock" {return track_lock_proof()}
+    if mode=="group-slide" {return group_slide_proof()}
+    if mode=="shuttle" {return shuttle_proof()}
+    if mode=="selects" {return selects_demo()}
+    if mode=="solo" {return solo_proof()}
+    if mode=="marked" {return marked_proof()}
+    if mode=="browse" {return log_browser_proof()}
+    if mode=="commands" {return catalog_receipt()}
+    if mode!="save" && mode!="reopen" {return 2}
+    let sh=ui.Window.open(1360.0,846.0,"Bloodline Dev · Media check",.Dark,.Headless {})
+    defer sh.close()
+    if !sh.is_open() {return 3}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.project.name!="Bloodline Premiere" || total(s.project)!=1776 {return 4}
+    let .Some(launch_project)=load_project("Bloodline Launch") else {return 5}
+    std.sys.Stdio.eprintln("Default · ${s.project.name} · ${total(s.project)} frames. Also read ${launch_project.name}")
+    let original=std.json.encode(s.project)
+    s.show_media=true
+    let m=Mouse {}
+    let save=mode=="save"
+    let path=if save {"exports/Clock media/Reference.mov"} else {read_local(".runtime/precision-cut").trim()}
+    if !path.starts_with("exports/") || path.contains("..") {return 6}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(path) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") {return 7}
+    if save {
+        if s.media.frames!=72 || s.media.cut.clips[0].source_frames!=72 || !s.media.cut.audio {return 8}
+        for frame in [24u64,48] {
+            if !proof_step(mut s,mut sh,"media-scrub",frame) || !proof_step(mut s,mut sh,"media-split") {return 9}
+        }
+        if !proof_step(mut s,mut sh,"media-scrub",24) {return 10}
+        let green=s.media.monitor.pixels.clone()
+        media_action(mut s,mut sh,"media-precision",0)
+        if !s.media.precision || !proof_step(mut s,mut sh,"media-precision-slip",0) ||
+            s.media.cut.clips[1].offset!=23 || std.bytes.eq(green,s.media.monitor.pixels) {return 11}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision.png") {return 12}
+        media_action(mut s,mut sh,"media-director",0)
+        if s.remote || s.provider!="offline" {return 13}
+        for _ in 0..4 {media_action(mut s,mut sh,"media-director-category",0)}
+        media_action(mut s,mut sh,"media-director-sample",16)
+        if s.media.director.prompt!="Export ProRes" || s.media.director.review || s.media.director.pending {return 79}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-examples.png") {return 80}
+        s.media.director.prompt="Slip 2 frames earlier"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || s.media.cut.clips[1].offset!=23 {return 14}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-review.png") {return 15}
+        if !proof_step(mut s,mut sh,"media-director-apply") || s.media.cut.clips[1].offset!=21 {return 16}
+        media_action(mut s,mut sh,"media-director",0)
+        if !proof_step(mut s,mut sh,"media-precision-roll",1) || s.media.frame!=48 ||
+            !proof_step(mut s,mut sh,"media-precision-slide",0) || s.media.frame!=47 {return 17}
+        if !proof_step(mut s,mut sh,"media-scrub",25) || !proof_step(mut s,mut sh,"media-precision-in") ||
+            s.media.frame!=23 || s.media.frames!=70 {return 18}
+        if !proof_step(mut s,mut sh,"media-scrub",46) || !proof_step(mut s,mut sh,"media-save") {return 19}
+        if !drop_can_replace(s.media) {return 39}
+        let json=read_local(s.media.saved)
+        if !json.contains("Clock media/Reference.mov") || json.contains("/Users/") {return 20}
+        if !put_local(".runtime/precision-cut",s.media.saved) ||
+            !put_local(".runtime/precision-pixels",std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))) ||
+            !put_local(".runtime/precision-geometry",std.json.encode(s.media.cut.clips)) {return 21}
+    } else {
+        let pixels=read_local(".runtime/precision-pixels")
+        let geometry=read_local(".runtime/precision-geometry")
+        if s.media.frames!=70 || !s.media.cut.undo || s.media.frame!=46 ||
+            pixels!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) ||
+            geometry!=std.json.encode(s.media.cut.clips) {return 22}
+        let old=s.media.cut.revision
+        if !proof_step(mut s,mut sh,"media-undo") || s.media.frames!=72 || !s.media.cut.redo {return 23}
+        if !proof_step(mut s,mut sh,"media-redo") || s.media.frames!=70 || s.media.cut.revision<=old ||
+            geometry!=std.json.encode(s.media.cut.clips) {return 24}
+        if !proof_step(mut s,mut sh,"media-scrub",46) ||
+            pixels!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 25}
+        if !proof_step(mut s,mut sh,"media-still") || !put_local(".runtime/precision-still",s.media.saved) {return 26}
+        media_action(mut s,mut sh,"media-director",0)
+        s.media.director.prompt="Export MP4"
+        let before=s.media.saved.clone()
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || s.media.saved!=before || s.media.busy {return 52}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-delivery.png") {return 53}
+        if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.pending ||
+            s.media.director.error || !s.media.saved.ends_with(".mp4") ||
+            !put_local(".runtime/precision-movie",s.media.saved) {return 27}
+        std.sys.Stdio.eprintln("Reviewed Director MP4 · ${s.media.saved}")
+        media_action(mut s,mut sh,"media-director",0)
+        media_action(mut s,mut sh,"media-deliver",0)
+        if !s.media.deliver_open {return 70}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-deliver.png") {return 71}
+        if !proof_step(mut s,mut sh,"media-deliver-format",6) || !s.media.saved.ends_with(".mov") ||
+            !put_local(".runtime/precision-master",s.media.saved) {return 69}
+        if !proof_step(mut s,mut sh,"media-deliver-format",9) || !s.media.saved.ends_with(".mp4") ||
+            !put_local(".runtime/precision-crf0",s.media.saved) {return 102}
+        if !proof_step(mut s,mut sh,"media-deliver-format",8) || !s.media.saved.ends_with(".wav") ||
+            !put_local(".runtime/precision-audio",s.media.saved) {return 72}
+        media_action(mut s,mut sh,"media-director",0)
+        s.media.director.prompt="Export metadata"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || !s.media.director.output ||
+            !proof_step(mut s,mut sh,"media-director-apply") || !s.media.saved.ends_with(".csv") ||
+            !put_local(".runtime/precision-metadata",s.media.saved) {return 73}
+        let csv=read_local(s.media.saved)
+        if !csv.contains("Reference.mov") || csv.contains("/Users/") || csv.trim().lines().len()!=4 {return 74}
+        std.sys.Stdio.eprintln("Deliver · ProRes, WAV and reviewed CSV · three edit rows")
+        media_action(mut s,mut sh,"media-director",0)
+        if !proof_step(mut s,mut sh,"media-recover") || geometry!=std.json.encode(s.media.cut.clips) {return 28}
+        std.sys.Stdio.eprintln("Matched clip IDs, in/out geometry and preview at f46 · $pixels")
+        if !proof_step(mut s,mut sh,"media-edl") || !put_local(".runtime/precision-edl",s.media.saved) {return 30}
+        media_action(mut s,mut sh,"media-clock",0)
+        if edit_clock(s.media.cut,46,s.media.clock_mode)!="00:00:01:22" {return 40}
+        media_action(mut s,mut sh,"media-index",0)
+        if !s.media.index_open || next_event(s.media,3)!=.Some(46) {return 31}
+        if !proof_step(mut s,mut sh,"media-index-event",1) || s.media.frame!=23 {return 32}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-index.png") {return 33}
+        media_action(mut s,mut sh,"media-precision",0)
+        if !proof_step(mut s,mut sh,"media-precision-detach") || s.media.layer!=1 ||
+            s.media.cut.clips.len()!=6 || audio_correction(s.media,23,1)!=.Some(0) {return 34}
+        if !proof_step(mut s,mut sh,"media-precision-slip",1) ||
+            audio_correction(s.media,23,1)!=.Some(-1) {return 35}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-sync.png") {return 36}
+        if !proof_step(mut s,mut sh,"media-precision-sync") ||
+            audio_correction(s.media,23,1)!=.Some(0) {return 37}
+        if !proof_step(mut s,mut sh,"media-save") || !put_local(".runtime/precision-split",s.media.saved) {return 38}
+        if !proof_step(mut s,mut sh,"media-scrub",44) || !proof_step(mut s,mut sh,"media-trim-out") ||
+            !proof_step(mut s,mut sh,"media-scrub",28) || !proof_step(mut s,mut sh,"media-later") ||
+            audio_correction(s.media,28,1)!=.Some(1) {return 75}
+        if !proof_step(mut s,mut sh,"media-precision-align") || audio_correction(s.media,28,1)!=.Some(0) {return 76}
+        let aligned=std.json.encode(s.media.cut.clips)
+        if !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-scrub",28) {return 77}
+        media_action(mut s,mut sh,"media-director",0)
+        s.media.director.prompt="Move audio to sync"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || !proof_step(mut s,mut sh,"media-director-apply") ||
+            aligned!=std.json.encode(s.media.cut.clips) {return 78}
+        std.sys.Stdio.eprintln("Separated sound moved into sync by both controls · picture unchanged")
+        media_action(mut s,mut sh,"media-director",0)
+        let edl=std.sys.Fs.resolve(read_local(".runtime/precision-edl")) ?? ""
+        let root=std.sys.Fs.resolve("exports/Clock media") ?? ""
+        media_import(mut s,edl,root)
+        if !proof_step(mut s,mut sh,"media-head") || geometry!=std.json.encode(s.media.cut.clips) {return 41}
+        if !proof_step(mut s,mut sh,"media-scrub",46) ||
+            pixels!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 42}
+        std.sys.Stdio.eprintln("EDL conform restored exact IDs, clip geometry and preview at f46")
+        for n in [0u64,22,23,24,45,46,47,69] {
+            if !proof_step(mut s,mut sh,"media-scrub",n) {return 43}
+            let src=if n<46 {n} else {n+2}
+            let left=16+src*3
+            for x in 0..256u64 {
+                let pixel=(72*256+x)*4
+                let bytes=s.media.monitor.pixels.view_of()
+                let white=bytes[pixel]>195 && bytes[pixel+1]>195 && bytes[pixel+2]>195
+                if white!=(x>=left && x<left+5) {return 44}
+            }
+        }
+        std.sys.Stdio.eprintln("Eight preview scanlines matched across edits")
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-export.png") {return 45}
+        media_action(mut s,mut sh,"media-scopes",0)
+        if !s.media.scopes.open || !proof_step(mut s,mut sh,"media-scrub",24) {return 46}
+        for i in 0..8u64 {
+            media_action(mut s,mut sh,"media-scopes-mode",i)
+            if s.media.scopes.sampled==0 || s.media.scopes.frame!=24 || s.media.scopes.mode!=i ||
+                s.media.scopes.revision!=s.media.cut.revision {return 47}
+            draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+            if !sh.screenshot(".runtime/precision-scopes-$i.png") {return 48}
+        }
+        std.sys.Stdio.eprintln("All eight scope views followed f24 · ${s.media.scopes.sampled} pixels")
+        media_action(mut s,mut sh,"media-scopes",0)
+        if !proof_step(mut s,mut sh,"media-collect") || !put_local(".runtime/precision-collection",s.media.saved) {return 49}
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+        if !proof_step(mut s,mut sh,"media-open") || s.media.cut.clips.len()!=3 ||
+            !s.media.cut.clips[0].path.contains("/assets/") || geometry!=std.json.encode(s.media.cut.clips).replace(
+            std.json.encode(s.media.cut.clips[0].path),std.json.encode(std.path.join(root,"Reference.mov"))) {return 50}
+        if !proof_step(mut s,mut sh,"media-scrub",46) ||
+            pixels!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 51}
+        std.sys.Stdio.eprintln("Collected cut reopened on the packaged source, matched f46")
+        if !proof_step(mut s,mut sh,"media-scrub",24) {return 54}
+        media_action(mut s,mut sh,"media-precision",0)
+        if !proof_step(mut s,mut sh,"media-precision-near",0) || s.media.cut.clips[1].at!=24 ||
+            !proof_step(mut s,mut sh,"media-undo") || s.media.cut.clips[1].at!=23 {return 55}
+        if !proof_step(mut s,mut sh,"media-scrub",24) {return 56}
+        media_action(mut s,mut sh,"media-precision-clock",0)
+        media_action(mut s,mut sh,"media-precision-clock-mode",1)
+        media_action(mut s,mut sh,"media-precision-clock-sign",1)
+        media_action(mut s,mut sh,"media-precision-clock-key",1)
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-keypad.png") {return 57}
+        if !proof_step(mut s,mut sh,"media-precision-clock-apply") || s.media.cut.clips[1].offset!=22 {return 58}
+        let manual=std.json.encode(s.media.cut.clips)
+        let image=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-scrub",24) {return 59}
+        media_action(mut s,mut sh,"media-director",0)
+        s.media.director.prompt="Slip -00:00:00:01"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || !proof_step(mut s,mut sh,"media-director-apply") ||
+            manual!=std.json.encode(s.media.cut.clips) || !s.media.cut.undo || s.media.cut.redo ||
+            image!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return 60}
+        s.media.director.prompt="Show duplicates"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !index_current(s.media) || s.media.index_filter!=6 || s.media.index_cache.rows.len()!=2 ||
+            s.media.index_cache.rows[0].at!=22 || s.media.index_cache.rows[1].at!=23 {return 61}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-duplicates.png") {return 62}
+        std.sys.Stdio.eprintln("Nearest edit, keypad and Director slip matched · repeated ranges at f22 and f23")
+        let match_rev=s.media.cut.revision
+        if !proof_step(mut s,mut sh,"media-scrub",22) {return 90}
+        let repeated=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if !proof_step(mut s,mut sh,"media-index-next-use") || s.media.frame!=23 ||
+            std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=repeated {return 91}
+        media_action(mut s,mut sh,"media-director",0)
+        s.media.director.prompt="Previous use"
+        if !proof_step(mut s,mut sh,"media-director-send") || s.media.frame!=22 ||
+            std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=repeated ||
+            match_rev!=s.media.cut.revision || manual!=std.json.encode(s.media.cut.clips) {return 92}
+        std.sys.Stdio.eprintln("Manual Next use and Director Previous use · f22 to f23 to f22 · $repeated")
+        s.media.director.prompt="Show vectorscope"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.scopes.open || s.media.scopes.mode!=3 || s.media.scopes.sampled==0 {return 63}
+        let original_cut=read_local(path)
+        let with_unused=original_cut.replace(r#""src1":"#,r#""extra":"Clock media/Cues.wav","src1":"#)
+        let extra="exports/clock-prune-${s.media.id}.json"
+        if with_unused==original_cut || (std.sys.Fs.exists(extra) ?? true) || !put_local(extra,with_unused) {return 64}
+        media_import(mut s,std.sys.Fs.resolve(extra) ?? "")
+        if !proof_step(mut s,mut sh,"media-head") || s.media.cut.unused!=1 {return 65}
+        draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        if !sh.screenshot(".runtime/precision-clean.png") {return 66}
+        if !proof_step(mut s,mut sh,"media-prune") || s.media.cut.unused!=0 ||
+            !proof_step(mut s,mut sh,"media-undo") || s.media.cut.unused!=1 {return 67}
+        media_action(mut s,mut sh,"media-director",0)
+        s.media.director.prompt="Remove unused sources"
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || !proof_step(mut s,mut sh,"media-director-apply") ||
+            s.media.cut.unused!=0 || geometry!=std.json.encode(s.media.cut.clips) ||
+            read_local(extra)!=with_unused || !(std.sys.Fs.exists("exports/Clock media/Cues.wav") ?? false) {return 68}
+        std.sys.Stdio.eprintln("Clean refs via inspector and reviewed Director retained the WAV, original cut and geometry")
+        if !s.media.prior_available || !proof_step(mut s,mut sh,"media-previous") ||
+            manual!=std.json.encode(s.media.cut.clips) {return 81}
+        std.sys.Stdio.eprintln("Reopened prior session’s edited collection after cleanup in another project")
+    }
+    if std.json.encode(s.project)!=original {return 29}
+    std.sys.Stdio.eprintln("Passed · $mode")
+    0
+}

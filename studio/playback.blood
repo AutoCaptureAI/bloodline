@@ -1,0 +1,36 @@
+namespace studio
+
+// Full-resolution JPEGs are disposable proxies for transport only. Rendering,
+// the still frame at rest, and the picker use the original worker output.
+pub fn playback_plate(mut d:Display,mut sh:ui.Window,raw:str,width:u64,compact:bool=false) -> bool
+    needs {ui.WindowHost,std.sys.Fs} {
+    if width==1280 && raw.ends_with(".bgra") && raw.starts_with(".runtime/") {
+        let parts=raw.split("/")
+        if parts.len()==3 {
+            let parent=".runtime/${parts[1]}/transport"
+            let name=parts[2].split(".")[0]
+            let file="$parent/$name.jpg"
+            if (try std.sys.Fs.lstat(file)) is .Ok(proxy) && proxy.kind==.File &&
+                (try std.sys.Fs.lstat(raw)) is .Ok(origin) && origin.kind==.File &&
+                origin.len==3686400 && origin.modified.ns<=proxy.modified.ns && project_directory(parent) &&
+                display_load(mut d,mut sh,file,width,compact) {return true}
+        }
+    }
+    display_load(mut d,mut sh,raw,width,compact)
+}
+
+priv fn prepare_transport(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if loaded_width(s)!=1280 || s.preview_count!=0 || s.preview_id==0 || s.preview_id==s.transport_id {return}
+    let id=s.preview_id
+    let count=total(s.project)
+    s.transport_id=id
+    if count==0 || count>FULL_TAKE {return}
+    let warm=std.sys.Fs.exists(".runtime/$id/transport/${count-1}.jpg") ?? false
+    // The editor's bounded transport reader warms a finished pack in RAM.
+    if warm {return}
+    let program=std.sys.Process.self_path() ?? ""
+    if !program.is_empty() {
+        let args:Vec<str>=["--prepare-playback","$id","$count"]
+        let _=spawn_local(program,move args,".runtime/$id.transport.log")
+    }
+}

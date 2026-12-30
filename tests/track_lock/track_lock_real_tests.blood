@@ -1,0 +1,105 @@
+namespace mediakit
+
+priv fn lock_rejected(rt:Runtime,mut cut:Cut,j:Job)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let before=std.json.encode(cut.current.info)
+    let n=cut.past.len()
+    let m=cut.future.len()
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let blocked=try {
+        change(rt,mut cut,j,false)?
+        false
+    } catch {
+        std.sys.IoError {path,..} => {
+            std.sys.Stdio.eprintln("Refused ${j.op} · $path")
+            path.contains("locked") || path.contains("locks changed")
+        }
+        _=>?
+    }
+    assert blocked && !std.sys.Fs.exists(project(rt,j.seq))?
+    assert !std.sys.Fs.exists(std.path.join(rt.dir,"current-${j.seq}"))?
+    assert before==std.json.encode(cut.current.info) && n==cut.past.len() && m==cut.future.len()
+    assert recovery==portable_read(".runtime/media-proof-last.json")?
+}
+
+test "track locks guard candidate changes and survive undo, redo, refresh and local Save" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_LOCK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("track-lock.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.make_dir_all(".runtime/media-981")?
+        std.sys.Fs.create_dir("exports")?
+        let rt=runtime(981)?
+        let raw=precision_fixture().replace("Clock media/","")
+        std.sys.Fs.write_atomic("clock.json",raw)?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"track-lock")?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        let original=cut.current.hash.clone()
+        let raw_wav=std.path.join(rt.dir,"unlocked.wav")
+        let protected_wav=std.path.join(rt.dir,"locked.wav")
+        write_mix(rt,cut.current,raw_wav)?
+        let lock=Job {frame:19,op:"track-lock",layer:4,value:1}
+        change(rt,mut cut,Job {seq:2,revision:1,..lock.clone()},false)?
+        assert cut.current.hash==original && cut.past.len()==1 && cut.current.info.position_locks.contains(4)
+        write_mix(rt,cut.current,protected_wav)?
+        let a=std.sys.Fs.read_regular_bounded_nofollow(raw_wav,900_000)?
+        let b=std.sys.Fs.read_regular_bounded_nofollow(protected_wav,900_000)?
+        assert a.len()>576_000 && std.bytes.eq(a.view_of(),b.view_of())
+        let digest=std.enc.hex_32(std.crypto.sha256(a.view_of()))
+        std.sys.Stdio.eprintln("PASS · WAV unchanged across lock · ${a.len()} bytes · SHA-256 $digest")
+        let edit=Job {frame:19,clip_id:"B",rate:24,scale:1,revision:2}
+        lock_rejected(rt,mut cut,Job {op:"split",seq:3,layer:4,..edit.clone()})?
+        lock_rejected(rt,mut cut,Job {op:"trim-in",seq:4,..edit.clone()})?
+        lock_rejected(rt,mut cut,Job {op:"ripple-in",seq:5,..edit.clone()})?
+        lock_rejected(rt,mut cut,Job {op:"roll",seq:6,value:4,delta:1,..edit.clone()})?
+        change(rt,mut cut,Job {op:"slip",seq:7,value:4,delta:1,..edit.clone()},false)?
+        confirm_sync(cut.current.info,16,21,16,48)?
+        change(rt,mut cut,Job {op:"gain",seq:8,layer:4,value:60,revision:7,..edit.clone()},false)?
+        assert cut.current.info.clips[4].gain==60
+        std.sys.Stdio.eprintln("PASS · position lock allows linked slip + gain, protects indirect trims and split")
+        change(rt,mut cut,Job {seq:9,revision:8,value:2,..lock.clone()},false)?
+        assert cut.current.info.position_locks.is_empty() && cut.current.info.full_locks.contains(4)
+        lock_rejected(rt,mut cut,Job {op:"slip",seq:10,value:4,delta:1,revision:9,..edit.clone()})?
+        lock_rejected(rt,mut cut,Job {op:"gain",seq:11,value:70,layer:4,revision:9,..edit.clone()})?
+        lock_rejected(rt,mut cut,Job {op:"remove",seq:12,layer:4,revision:9,..edit.clone()})?
+        lock_rejected(rt,mut cut,Job {op:"split",seq:13,..edit.clone()})?
+        change(rt,mut cut,Job {op:"slip",seq:14,revision:9,delta:1,..edit.clone()},false)?
+        assert cut.current.info.clips[1].offset==22 && cut.current.info.clips[4].offset==21
+        change(rt,mut cut,Job {op:"source-log",seq:15,layer:4,clip_id:"E",revision:14,frame:19,value:6},false)?
+        assert cut.current.info.logs.len()==1 && cut.current.info.logs[0].stars==5
+        change(rt,mut cut,Job {seq:16,revision:15,layer:0,..lock.clone()},false)?
+        change(rt,mut cut,Job {seq:17,revision:16,frame:19,op:"refresh"},false)?
+        assert cut.current.info.full_locks.contains(4) && cut.current.info.position_locks.contains(0)
+        std.sys.Stdio.eprintln("PASS · full lock allows independent picture slip + source logging, blocks linked slip, remove + gain")
+        let saved=export_cut(rt,cut,Job {seq:18,op:"save",revision:17,frame:19},false)?
+        let body=portable_read(saved)?
+        let _=saved_cut(body,true)?
+        assert !body.contains("\"locks\"") && !body.contains("\"track-lock\"")
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+        let next=Cut {}
+        change(rt,mut next,Job {seq:19,op:"open"},false)?
+        assert next.current.info.full_locks.contains(4) && next.current.info.position_locks.contains(0)
+        lock_rejected(rt,mut next,Job {op:"split",seq:20,revision:19,..edit.clone()})?
+        lock_rejected(rt,mut next,Job {op:"slip",seq:21,revision:19,value:4,delta:1,..edit.clone()})?
+        change(rt,mut next,Job {seq:22,revision:19,op:"undo",frame:19},false)?
+        assert next.current.info.position_locks.is_empty() && next.current.info.full_locks.contains(4)
+        change(rt,mut next,Job {seq:23,revision:22,op:"redo",frame:19},false)?
+        assert next.current.info.position_locks.contains(0) && next.current.info.full_locks.contains(4)
+        change(rt,mut next,Job {seq:24,revision:23,value:0,..lock.clone()},false)?
+        assert next.current.info.position_locks.contains(0) && next.current.info.full_locks.is_empty()
+        change(rt,mut next,Job {seq:25,revision:24,op:"gain",layer:4,value:70,..edit.clone()},false)?
+        assert next.current.info.clips[4].gain==70 && portable_read("clock.json")?==raw
+        change(rt,mut next,Job {op:"slip",seq:26,revision:25,value:4,delta:1,..edit.clone()},false)?
+        assert next.current.info.clips[1].offset==23 && next.current.info.clips[4].offset==22
+        std.sys.Stdio.eprintln("PASS · Save, reopen, guarded split + linked slip, policy undo + redo, unlock, approved gain + linked slip · source unchanged")
+    }
+}

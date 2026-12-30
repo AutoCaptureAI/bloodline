@@ -1,0 +1,24 @@
+namespace setup
+
+// The Windows HLSL -> SPIR-V -> D3D12 path misaddresses the packed mip
+// chain when offset and dims both advance in this loop. Read each level's
+// extent independently, using the same size function as the texture reads.
+// This matches plane() in linux/stamp/record.c, including non-square levels.
+priv const STAMP_PRIOR_DIMS: str = "    uint2 dims=info.xy;
+    for(uint j=0u;j<lod;j++){
+        offset+=layers*dims.x*dims.y;
+        dims=max(1u,dims>>1u);
+    }"
+
+priv const STAMP_LEVEL_DIMS: str = "    for(uint j=0u;j<lod;j++){
+        uint2 prior=abiSize(id,j);
+        offset+=layers*prior.x*prior.y;
+    }
+    uint2 dims=abiSize(id,lod);"
+
+priv fn windows_stamp_fields(stage: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let file = "$stage/src/linux/stamp/abi.hlsl.inc"
+    let abi = read(file)?.replace("\r\n", "\n")
+    host_change(mut abi, STAMP_PRIOR_DIMS, STAMP_LEVEL_DIMS)?
+    std.sys.write_text(file, abi)?
+}

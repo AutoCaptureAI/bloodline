@@ -1,0 +1,84 @@
+/// CPU-only stereo harbour ambience for the four-second Skyline mixer demo.
+/// Rebuild inside a private clone of the pinned Bloodshot source.
+/// blood build bloodshot.skyline_foley.main -o target/skyline_foley
+/// target/skyline_foley writes target/Harbour.wav.
+namespace bloodshot.skyline_foley
+
+// A short crest and a longer retreat keep successive waves irregular.
+priv fn wash(t:f64,crest:f64) -> f64 {
+    let x=(t-crest)/if t<crest {0.14} else {0.41}
+    1.0/(1.0+x*x)
+}
+
+priv fn harbour(mut tr:audio.sfx.Track) {
+    let sr=tr.sample_rate.to_f64()
+    let air=audio.sfx.biquad_bandpass(sr,172.0,0.78)
+    let breeze=audio.sfx.biquad_bandpass(sr,415.0,0.9)
+    let wake_l=audio.sfx.biquad_bandpass(sr,530.0,1.1)
+    let wake_r=audio.sfx.biquad_bandpass(sr,640.0,1.15)
+    let spray_l=audio.sfx.biquad_bandpass(sr,2130.0,0.85)
+    let spray_r=audio.sfx.biquad_bandpass(sr,1900.0,0.85)
+    let motor=audio.sfx.biquad_bandpass(sr,116.0,3.6)
+    let tyres=audio.sfx.biquad_bandpass(sr,870.0,1.4)
+    let body=audio.sfx.biquad_bandpass(sr,258.0,2.1)
+    let n=tr.frames()
+    tr.add_room_tone(-55.0)
+    for i in 0..n {
+        let t=i.to_f64()/sr
+        let gust=0.78+0.22*wash(t,1.08)+0.17*wash(t,3.24)
+        let wind=gust*(0.52*air.step(tr.white_noise())+0.22*breeze.step(tr.white_noise()))
+        let left=tr.white_noise()
+        let right=tr.white_noise()
+        let surge_l=0.23+0.65*wash(t,0.57)+0.42*wash(t,1.86)+0.81*wash(t,3.34)
+        let surge_r=0.24+0.83*wash(t,0.39)+0.55*wash(t,1.73)+0.61*wash(t,3.15)
+        let quay_l=surge_l*(0.24*wake_l.step(left)+0.066*spray_l.step(left))
+        let quay_r=surge_r*(0.23*wake_r.step(right)+0.068*spray_r.step(right))
+
+        // A distant car crosses from left to right. The same trajectory
+        // controls distance, equal-power panning and the Doppler shift
+        // of its low mechanical rumble and broader road noise.
+        let x=(t-2.14)/0.57
+        let proximity=1.0/std.f64.sqrt(1.0+x*x)
+        let bearing=x*proximity
+        if i%64==0 {
+            let shift=343.0/(343.0+19.0*bearing)
+            motor.set_bandpass(sr,116.0*shift,3.6)
+            body.set_bandpass(sr,258.0*shift,2.1)
+            tyres.set_bandpass(sr,870.0*shift,1.4)
+        }
+        let engine=tr.white_noise()
+        let rumble=1.12*motor.step(engine)+0.49*body.step(engine)
+        let road=(0.13+0.16*proximity)*tyres.step(tr.white_noise())
+        let car=proximity*(rumble+road)
+        let pan=bearing*0.86
+        tr.samples[i*2]+=(wind+quay_l+car*std.f64.sqrt(0.5-0.5*pan)).to_f32()
+        tr.samples[i*2+1]+=(wind+quay_r+car*std.f64.sqrt(0.5+0.5*pan)).to_f32()
+    }
+
+    // Small splashes against the quay and diffuse reflections from stone.
+    tr.brush(bloodshot.ms(436),168.0,1520.0,0.59,0.037)
+    tr.brush(bloodshot.ms(611),114.0,2700.0,-0.39,0.021)
+    tr.brush(bloodshot.ms(1775),193.0,1320.0,0.48,0.026)
+    tr.brush(bloodshot.ms(3213),252.0,1800.0,0.53,0.033)
+    tr.add_early_reflections(0.075)
+    for i in 0..n {
+        let edge=std.num.min(i,n-1-i).to_f64()/sr
+        let u=std.num.min(1.0,edge/0.105)
+        let env=(u*u*(3.0-2.0*u)).to_f32()
+        tr.samples[i*2]*=env
+        tr.samples[i*2+1]*=env
+    }
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let track=audio.sfx.Track.new(bloodshot.ms(4000),48000u32)
+        harbour(mut track)
+        try {
+            bloodshot.write_wav_i16("target/Harbour.wav",track.master_clean(-23.0,-3.0))?
+            0u8
+        } catch {
+            bloodshot.Error {detail,..}=>{std.sys.Stdio.eprintln(detail);1u8}
+        }
+    }
+}

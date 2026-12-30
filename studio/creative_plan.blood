@@ -1,0 +1,146 @@
+namespace studio
+
+// A provider can propose one creative operation. The only path to execution
+// is the review button below. No shell text, arbitrary binaries or maintenance.
+pub fn creative_families()->str {
+    "list catalog probe project track performance build verify scout daylight flow strip beats proof inspect state-diff params frame render lab diff frames sheet image qa review"
+}
+
+priv fn creative_token(token:str)->bool {
+    if token.is_empty() || token.len()>240 || token.starts_with(".") || token.contains("..") ||
+        token.starts_with(" ") || token.ends_with(" ") || token.contains("//") || token.contains("/.") {return false}
+    for c in token.chars() {
+        if (c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) {continue}
+        match c {32|35|37|43|44|45|46|47|61|64|95=>(),_=>return false}
+    }
+    if token.contains("/") {
+        if !(token.starts_with("in/") || token.starts_with("out/")) || token.ends_with("/") {return false}
+        if token.starts_with("out/") && token[4..].contains("/") {return false}
+    }
+    true
+}
+
+pub fn creative_valid(args:Vec<str>)->bool {
+    let installed:Vec<str>=["celadon","copper_relay","bloodline"]
+    if args.is_empty() || args.len()>64 || !creative_families().split(" ").contains(args[0]) {return false}
+    if std.json.encode(args).len()>3072 {return false}
+    for a in args {if !creative_token(a) {return false}}
+    if args[0]=="project" && args.len()>1 && args[1]=="preview" {return false}
+    // A CLI film build must resolve to an installed example. Native films go
+    // through the separate source review and trust flow.
+    for kind in ["build","verify","scout","strip","beats","proof","inspect","params","frame","render"] {
+        if args[0]!=kind {continue}
+        if args.len()<2 {return false}
+        if args[1]=="--help" || args[1]=="-h" {return true}
+        if !installed.contains(args[1]) {return false}
+    }
+    for i in 1..args.len() {
+        if args[i]=="--film" && (i+1==args.len() || !installed.contains(args[i+1])) {return false}
+        if args[i].starts_with("--film=") {return false}
+    }
+    true
+}
+
+priv fn creative_tokens(body:str)->Vec<str> {
+    let text=body.trim()
+    if text.starts_with("[") {return std.json.decode<Vec<str>>(text) ?? []}
+    let args:Vec<str>=[]
+    for token in text.split(" ") {if token!="" {args.push(token.clone())}}
+    move args
+}
+
+priv fn creative_summary(args:Vec<str>)->str {
+    let body="Review Bloodshot operation\n\nOnly run this with trusted inputs.\nA private engine copy will process these arguments.\nInput files are copied from exports. Use out/ for results.\n\n"
+    for i in 0..args.len() {body.push("  $i   ${std.json.encode(args[i])}\n")}
+    body.push("\nRun locally starts this operation once.\nNo media is sent to the model.")
+    move body
+}
+
+priv fn creative_ready(n:NativeView)->bool {
+    n.tab=="report" && n.job.id==0 && !n.operation.is_empty() && n.report==creative_summary(n.operation)
+}
+
+priv fn creative_review(mut n:NativeView,args:Vec<str>) {
+    n.armed=false
+    n.report_scroll=0
+    n.column=0
+    n.tab="report"
+    n.operation=[]
+    n.repair=""
+    if !creative_valid(args) {
+        n.report="Unsupported Bloodshot operation. Use /bs cli for syntax.\nUse in/ for exports and out/ for new results.\nExample  /bs run frame celadon f24 out/still.png"
+        return
+    }
+    n.operation=args.clone()
+    n.report=creative_summary(n.operation)
+}
+
+priv fn creative_start(mut s:Studio,brief:str) needs {std.sys.Fs,std.sys.Process} {
+    let plan=brief!=""
+    if !plan && (!s.show_native || !creative_ready(s.native) || !creative_valid(s.native.operation)) {return}
+    if s.native.job.id!=0 || s.ai.id!=0 || s.media_job.id!=0 || s.media_job.submitting {return}
+    let task=next_task(mut s,if plan {"creative-plan"} else {"creative-run"})
+    let id=task.id
+    let path=".runtime/$id.creative"
+    let payload=if plan {brief.clone()} else {std.json.encode(s.native.operation)}
+    let args:Vec<str>=if plan {["--plan","$id",s.provider.clone(),wait_flag(task.wait_minutes)]}
+        else {["--creative","$id"]}
+    s.native.operation=[]
+    if !project_directory(".runtime") || (std.sys.Fs.exists("$path.reply") ?? true) ||
+        (std.sys.Fs.exists(path) ?? true) || !put_local(path,payload) {
+        native_status(mut s,"Could not create a fresh Bloodshot request.",true)
+        return
+    }
+    if !spawn_local(DIRECTOR_TOOL,move args,"$path.log") {
+        std.sys.Fs.remove(path) ?? ()
+        native_status(mut s,"Cannot start the Bloodshot helper.",true)
+        return
+    }
+    s.native.job=move task
+    s.native.tab="report"
+    native_status(mut s,if plan {"Preparing a Bloodshot proposal for your review…"} else {"Running Bloodshot locally…"})
+}
+
+priv fn creative_poll(mut s:Studio)->bool needs {std.sys.Fs} {
+    let plan=s.native.job.kind=="creative-plan"
+    if !plan && s.native.job.kind!="creative-run" {return false}
+    let id=s.native.job.id
+    let reply=preview_text(".runtime/$id.creative.reply",65536) ?? ""
+    let wait=if plan {director_wait_ms(s.native.job.wait_minutes)} else {43_320_000}
+    if reply=="" && now_ms().saturating_sub(s.native.job.started)<wait {return true}
+    s.native.job=TaskInfo {}
+    s.native.report_scroll=0
+    s.native.column=0
+    s.native.tab="report"
+    s.dirty=true
+    if plan && reply.starts_with("PLAN ") {
+        creative_review(mut s.native,std.json.decode<Vec<str>>(reply[5..]) ?? [])
+    } else {
+        s.native.report=if reply.is_empty() {"No reply. See .runtime/$id.creative.log."} else {reply.clone()}
+    }
+    notify(mut s,if creative_ready(s.native) {"Review the proposed arguments before running."}
+        else if reply.starts_with("OK ") {"Bloodshot finished. See Output."} else {"Check Bloodshot output."})
+    true
+}
+
+priv fn creative_direct(mut s:Studio,line:str)->bool needs {std.sys.Fs,std.sys.Process} {
+    let plan=line=="/bs plan" || line.starts_with("/bs plan ")
+    if !plan && line!="/bs run" && !line.starts_with("/bs run ") {return false}
+    if s.native.job.id!=0 || s.ai.id!=0 || s.media_job.id!=0 || s.media_job.submitting {
+        notify(mut s,"Wait for the current job.");return true
+    }
+    let prefix=if plan {8u64} else {7u64}
+    let brief=line[prefix..].trim().clone()
+    if brief.is_empty() || brief.len()>3000 {
+        notify(mut s,if plan {"Try /bs plan Make a contact sheet from in/demo.mp4"} else {"Try /bs run probe --json"})
+        return true
+    }
+    if plan && !s.remote {notify(mut s,"Choose a connected Director for /bs plan. /bs run works offline.");return true}
+    catalog_clear(mut s)
+    s.show_native=true
+    s.native.armed=false
+    s.native.operation=[]
+    if plan {creative_start(mut s,brief)}
+    else {creative_review(mut s.native,creative_tokens(brief))}
+    true
+}

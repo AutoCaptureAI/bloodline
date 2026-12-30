@@ -1,0 +1,90 @@
+namespace mediakit
+
+// CPU integration check using the same scratch layout as precision_proof.
+// Embedded sound includes a fractional gain so rounding is detectable.
+priv fn separate_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Clock media/Reference.mov"},"clips":[
+    {"id":"A","src":"src1","track":0,"at":0,"in":2,"duration":15},
+    {"id":"B","src":"src1","track":0,"at":15,"in":22,"duration":13,"gain_db":-3.875,"rect":[0,0,256,144]},
+    {"id":"C","src":"src1","track":0,"at":28,"in":43,"duration":15}
+    ]}"#
+}
+
+priv fn separation_exercise() needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let doc="exports/Embedded.json"
+    if std.sys.Fs.exists(".runtime")? || std.sys.Fs.exists(doc)? ||
+        !std.sys.Fs.exists("exports/Clock media/Reference.mov")? {
+        fail std.sys.io(.Invalid,"Use a fresh directory with the embedded clock fixture")
+    }
+    std.sys.Fs.make_dir_all(".runtime/media-19")?
+    let rt=runtime(19)?
+    std.sys.Fs.write_atomic(doc,separate_fixture())?
+    std.sys.Fs.write_atomic(".runtime/media-19/source",std.sys.Fs.resolve(doc)?)?
+    std.sys.Fs.write_atomic(".runtime/media-19/proof","separate")?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    let original=cut.current.hash.clone()
+    let base=std.path.join(rt.dir,"before.wav")
+    let separate=std.path.join(rt.dir,"after.wav")
+    let _=monitor_bounce(rt,project(rt,1),base)?
+    let job=Job {seq:2,op:"detach-audio",frame:16,revision:1,clip_id:"B"}
+    change(rt,mut cut,job,false)?
+    let _=monitor_bounce(rt,project(rt,2),separate)?
+    let before=std.sys.Fs.read_regular_bounded_nofollow(base,600_000)?
+    let after=std.sys.Fs.read_regular_bounded_nofollow(separate,600_000)?
+    if cut.current.info.layer!=1 || !std.bytes.eq(before.view_of(),after.view_of()) {
+        fail std.sys.io(.Invalid,"Separation changed the monitor mix")
+    }
+    std.sys.Stdio.eprintln("Embedded and detached 24-bit monitor WAVs match byte for byte · ${before.len()} bytes")
+    let edit=cut.current.hash.clone()
+    change(rt,mut cut,Job {op:"undo",seq:3,frame:16,revision:2,layer:1},false)?
+    if cut.current.hash!=original {fail std.sys.io(.Invalid,"Undo failed to restore the embedded mix")}
+    change(rt,mut cut,Job {op:"redo",seq:4,frame:16,revision:3},false)?
+    if cut.current.hash!=edit {fail std.sys.io(.Invalid,"Redo failed to restore the separate mix")}
+    let saved=export_cut(rt,cut,Job {seq:5,revision:4,op:"save",frame:16,layer:1},false)?
+    std.sys.Fs.make_dir_all(".runtime/media-20")?
+    let again=runtime(20)?
+    std.sys.Fs.write_atomic(".runtime/media-20/source",std.sys.Fs.resolve(saved)?)?
+    std.sys.Fs.write_atomic(".runtime/media-20/proof","separate")?
+    let reopened=Cut {}
+    change(again,mut reopened,Job {op:"open",seq:1},false)?
+    if reopened.current.hash!=edit || reopened.current.info.clips[1].audio ||
+        !reopened.current.info.clips[4].audio || reopened.current.info.clips[4].video {
+        fail std.sys.io(.Invalid,"Audio routing changed on reopen")
+    }
+    std.sys.Stdio.eprintln("Undo, redo and reopened hashes match · $saved")
+    change(again,mut reopened,Job {op:"slip",seq:2,frame:16,revision:1,clip_id:"B",delta:1,value:1,rate:24,scale:1},false)?
+    if reopened.current.info.clips[1].offset!=23 || reopened.current.info.clips[4].offset!=23 {
+        fail std.sys.io(.Invalid,"Coupled slip moved sound out of sync")
+    }
+    let final_cut=export_cut(again,reopened,Job {seq:3,revision:2,op:"save",frame:16},false)?
+    let movie=export_cut(again,reopened,Job {seq:4,revision:2,op:"export"},false)?
+    std.sys.Stdio.eprintln("Coupled slip +1 · $final_cut · $movie")
+    confirm_delivery(again.dir,movie)?
+    let still=export_cut(again,reopened,Job {seq:5,revision:2,op:"still",frame:16},false)?
+    std.sys.Stdio.eprintln("First cue frame · $still")
+    // Leave the picture alone. Trim one frame off each end of B's sound,
+    // keeping the first remaining sample at the same absolute source time.
+    let id=reopened.current.info.clips[4].id.clone()
+    change(again,mut reopened,Job {op:"trim-in",seq:6,revision:2,frame:16,layer:1,clip_id:id.clone()},false)?
+    change(again,mut reopened,Job {op:"trim-out",seq:7,revision:6,frame:26,layer:1,clip_id:id.clone()},false)?
+    let pic=reopened.current.info.clips[1]
+    let wav=reopened.current.info.clips[4]
+    if pic.id!="B" || pic.at!=15 || pic.offset!=23 || pic.frames!=13 || wav.id!=id ||
+        wav.at!=16 || wav.offset!=24 || wav.frames!=11 || reopened.current.info.frames!=43 {
+        fail std.sys.io(.Invalid,"Independent sound trims changed the picture or shifted source sync")
+    }
+    let trimmed=export_cut(again,reopened,Job {seq:8,revision:7,op:"save",layer:1,frame:16},false)?
+    std.sys.Stdio.eprintln("Independent trims · B [15,28) · sound [16,27) · $trimmed")
+}
+
+pub fn prove_separation() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    try {
+        separation_exercise()?
+        0u8
+    } catch {
+        std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1u8}
+        std.json.Bad {..}=>{std.sys.Stdio.eprintln("Invalid project or host JSON");2u8}
+    }
+}

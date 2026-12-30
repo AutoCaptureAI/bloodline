@@ -1,0 +1,186 @@
+namespace mediakit
+
+// This ordered directory is separate from camref_* clip sources. A slot
+// replacement never rewrites the picture or sound of an earlier switch.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct BankCamera {
+    path:str
+    shift:i64
+}
+
+priv fn bank_key(id:str) -> bool {id.starts_with("bl_cam_v1_")}
+
+priv fn check_bank(bank:Vec<BankCamera>,primary:str) fails {std.sys.IoError} {
+    if bank.is_empty() || bank.len()>8 {
+        fail std.sys.io(.Invalid,"Choose one to eight cameras")
+    }
+    let names:Vec<str>=[]
+    let anchored=primary==""
+    for c in bank {
+        if c.path.len()>4096 || !local_media(c.path,false) || c.path.lower().contains("/.runtime/") ||
+            names.contains(c.path.lower()) || c.shift< -1_000_000_000 || c.shift>1_000_000_000 {
+            fail std.sys.io(.Invalid,"Choose different local camera movies and valid sync frames")
+        }
+        names.push(c.path.lower())
+        if c.path==primary {anchored=true}
+    }
+    if !anchored {fail std.sys.io(.Invalid,"Keep the original movie in the camera bank")}
+}
+
+priv fn read_ordered_bank(mut info:MediaCut,source:std.json.Cursor) -> bool fails {std.json.Bad,std.sys.IoError} {
+    let refs=source
+    let bank:Vec<BankCamera>=[]
+    while refs.next_field()? is .Some(field) {
+        let id=field.key_str()?
+        if !bank_key(id) {continue}
+        let parts=id.split("_")
+        if parts.len()!=6 {fail std.sys.io(.Invalid,"Invalid saved camera slot")}
+        let size=number(parts[3])
+        let slot=number(parts[4])
+        let shift=std.num.parse_i64(parts[5]) ?? 2_000_000_001
+        if size==0 || size>8 || slot==0 || slot>size || "$shift"!=parts[5] {
+            fail std.sys.io(.Invalid,"Invalid saved camera order or sync")
+        }
+        if bank.is_empty() {
+            for _ in 0..size {bank.push(BankCamera {path:"",shift:0})}
+        }
+        if size!=bank.len() || bank[slot-1].path!="" {fail std.sys.io(.Invalid,"Conflicting camera slots")}
+        let path=field.value.as_str()?
+        if path=="" {fail std.sys.io(.Invalid,"Empty camera path")}
+        bank[slot-1]=BankCamera {path:move path,shift}
+    }
+    if bank.is_empty() {return false}
+    // Collect also reads this directory directly with a fresh receipt.
+    // The original movie is always src1, independent of keyboard order.
+    let primary=source.field("src1")?.as_str()?
+    if primary=="" || (info.primary!="" && info.primary!=primary) {
+        fail std.sys.io(.Invalid,"Missing or inconsistent original camera")
+    }
+    check_bank(bank,primary)?
+    info.banked=true
+    info.primary=move primary
+    for c in bank {
+        info.cameras.push(c.path.clone())
+        info.camera_offsets.push(c.shift)
+    }
+    true
+}
+
+priv fn validate_camera_payload(j:Job) fails {std.sys.IoError} {
+    if j.bank!="" && (j.bank.len()>65_536 || (j.op!="angle" && j.op!="switches" && j.op!="angle-sound" &&
+        j.op!="camera-swap" && j.op!="camera-roll" && j.op!="camera-roll-preview")) {
+        fail std.sys.io(.Invalid,"Expected camera slots on a camera edit only")
+    }
+}
+
+priv fn require_bank_source(bank:Vec<BankCamera>,path:str,shift:i64) fails {std.sys.IoError} {
+    for c in bank {if c.path==path && c.shift==shift {return}}
+    fail std.sys.io(.Invalid,"Camera choice or sync changed. Choose the camera again.")
+}
+
+priv fn bank_request(v:Version,j:Job) -> Vec<BankCamera> fails {std.sys.IoError} {
+    validate_camera_payload(j)?
+    if j.op=="camera-swap" {return swap_request(v,j)?}
+    if j.op!="angle" && j.op!="switches" && j.op!="angle-sound" {return []}
+    if j.bank=="" {
+        if j.op=="angle-sound" {fail std.sys.io(.Invalid,"Choose the saved camera bank to switch sound")}
+        for id in v.sources {
+            if bank_key(id) {fail std.sys.io(.Invalid,"Refresh the camera bank before switching")}
+        }
+        return []
+    }
+    if j.revision!=v.rev || v.rev==0 || j.rate!=v.info.rate || j.scale!=v.info.scale ||
+        j.duration!=0 || j.delta!=0 || j.log_text!="" || j.group_slide || !j.slip_ids.is_empty() ||
+        !j.ripple_hold.is_empty() || routed(j) {
+        fail std.sys.io(.Invalid,"Refresh the camera bank and choose the camera again")
+    }
+    let bank=std.json.decode<Vec<BankCamera>>(j.bank) ?? []
+    let primary=if v.info.primary!="" {v.info.primary.clone()} else {v.info.path.clone()}
+    check_bank(bank,primary)?
+    if bank.len()<v.info.cameras.len() {fail std.sys.io(.Invalid,"The camera list is incomplete")}
+    if v.info.banked {
+        for i in 0..v.info.cameras.len() {
+            if v.info.cameras[i]==primary && bank[i].path!=primary {
+                fail std.sys.io(.Invalid,"Swap the reference camera before changing its slot")
+            }
+        }
+        protect_camera_keys(v,bank)?
+    }
+    if j.op=="angle-sound" {
+        let _=sound_master(v,j)?
+        verify_bank_order(v.info,bank)?
+        require_bank_source(bank,j.path,j.value.to_i64()-j.frame.to_i64())?
+    } else if j.op=="angle" {
+        let c=angle_request(v,j)?
+        if j.clip_id!=c.id {fail std.sys.io(.Invalid,"Choose a current base picture")}
+        require_bank_source(bank,j.path,j.value.to_i64()-j.frame.to_i64())?
+    } else {
+        let pass=switch_request(v,j)?
+        for c in pass.sources {require_bank_source(bank,c.path,c.delta)?}
+    }
+    move bank
+}
+
+priv fn bank_files(paths:Vec<str>) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let seen:Vec<str>=[]
+    for path in paths {
+        let stamp=std.sys.Fs.lstat(path)?
+        let id="${stamp.dev}/${stamp.inode_hi}/${stamp.inode}"
+        if stamp.kind!=.File || stamp.len==0 || seen.contains(id) {
+            fail std.sys.io(.Invalid,"Choose separate regular camera files without aliases")
+        }
+        seen.push(move id)
+    }
+}
+
+priv fn bank_operations(rt:Runtime,v:Version,j:Job,bank:Vec<BankCamera>,ops:str) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let probed:Vec<str>=[]
+    if j.op=="angle" {probed.push(j.path.clone())}
+    else {
+        let pass=switch_request(v,j)?
+        for src in pass.sources {probed.push(src.path.clone())}
+    }
+    let body=ops[0..ops.len()-1].clone()
+    let keep:Vec<str>=[]
+    for i in 0..bank.len() {
+        let c=bank[i]
+        // The edit planner already checked every used source.
+        if !probed.contains(c.path) {let _=dimensions(rt,c.path)?}
+        let id="bl_cam_v1_${bank.len()}_${i+1}_${c.shift}"
+        let path=std.json.encode(c.path)
+        keep.push(id.clone())
+        body.push(",{\"op\":\"media\",\"id\":\"$id\",\"path\":$path}")
+    }
+    for id in v.sources {
+        if bank_key(id) && !keep.contains(id) {
+            body.push(",{\"op\":\"unmedia\",\"id\":\"$id\"}")
+        }
+    }
+    body.push("]")
+    move body
+}
+
+priv fn verify_bank(next:Version,bank:Vec<BankCamera>) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let explicit=for id in next.sources {if bank_key(id) {break true}} else {false}
+    if explicit {
+        for id in next.used {
+            if bank_key(id) {fail std.sys.io(.Invalid,"Camera slots cannot replace timeline source IDs")}
+        }
+        bank_files(next.info.cameras)?
+    }
+    if bank.is_empty() {return}
+    verify_bank_order(next.info,bank)?
+}
+
+priv fn verify_bank_order(info:MediaCut,bank:Vec<BankCamera>) fails {std.sys.IoError} {
+    if !info.banked || bank.len()!=info.cameras.len() || bank.len()!=info.camera_offsets.len() {
+        fail std.sys.io(.Invalid,"The complete camera bank was not saved")
+    }
+    for i in 0..bank.len() {
+        if info.cameras[i]!=bank[i].path || info.camera_offsets[i]!=bank[i].shift {
+            fail std.sys.io(.Invalid,"Camera order or alignment changed after switching")
+        }
+    }
+}

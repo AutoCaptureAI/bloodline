@@ -1,0 +1,178 @@
+namespace mediakit
+
+// One Bloodshot event on picture zero per source ID. This reservation is
+// narrow so incompatible event streams cannot pass through a partial editor.
+priv fn source_log_rows(doc:std.json.Cursor) -> Vec<SourceLog> fails {std.sys.IoError,std.json.Bad} {
+    let out:Vec<SourceLog>=[]
+    let .Some(events)=doc.opt_field("events")? else {return []}
+    let known:Set<str>=Set.new()
+    let media=doc.field("media")?
+    while events.next_field()? is .Some(entry) {
+        let key=entry.key_str()?
+        if !media_key(key) || !known.insert(key.clone()) || !(media.field(key)?.kind()? is .Str) {
+            fail std.sys.io(.Invalid,"Expected one log per direct source ID")
+        }
+        let rows=entry.value
+        let .Some(e)=rows.next_elem()? else {fail std.sys.io(.Invalid,"Missing source log")}
+        let fields=e
+        cut_fields(mut fields,["id","kind","picture","meta","tags"])?
+        if e.field("id")?.as_str()?!="bl_source_log_v1" ||
+            e.field("kind")?.as_str()?!="bloodline.source_log" || e.field("picture")?.as_u64()?!=0 {
+            fail std.sys.io(.Invalid,"Unsupported media events. Keep the original cut.")
+        }
+        let log=SourceLog {key:move key}
+        let meta=e.field("meta")?
+        let keys:Vec<str>=[]
+        while meta.next_field()? is .Some(field) {
+            let name=field.key_str()?
+            if name=="" || keys.contains(name) || keys.len()>=16 {
+                fail std.sys.io(.Invalid,"Missing, repeated or excess source log fields")
+            }
+            let value=field.value
+            match name {
+                "stars"=>log.stars=value.as_i64()?
+                "favorite"=>log.favorite=value.as_bool()?
+                "flag"=>log.flag=value.as_bool()?
+                "scene"=>log.scene=value.as_str()?
+                "shot"=>log.shot=value.as_str()?
+                "take"=>log.take=value.as_str()?
+                "reel"=>log.reel=value.as_str()?
+                "camera"=>log.camera=value.as_str()?
+                _=>{
+                    // Bloodshot accepts flat string, signed integer and boolean extensions.
+                    if !(value.kind()? is .Str) && (try value.as_i64()).is_err() && (try value.as_bool()).is_err() {
+                        fail std.sys.io(.Invalid,"Unsupported source log extension")
+                    }
+                }
+            }
+            keys.push(move name)
+        }
+        if log.stars< -1 || log.stars>5 || !log_text_ok(log.scene) || !log_text_ok(log.shot) ||
+            !log_text_ok(log.take) || !log_text_ok(log.reel) || !log_text_ok(log.camera) {
+            fail std.sys.io(.Invalid,"Invalid source log label or rating")
+        }
+        let tags=e.field("tags")?
+        while tags.next_elem()? is .Some(tag) {
+            let issue=log_change(mut log,16,tag.as_str()?)
+            if issue!="" {fail std.sys.io(.Invalid,issue)}
+        }
+        if rows.next_elem()?.is_some() {fail std.sys.io(.Invalid,"Unsupported additional source events")}
+        out.push(move log)
+    }
+    move out
+}
+
+// Native JSON follows insertion order. The receipt follows timeline order.
+// Preserve distinct IDs even when two entries reference the same path.
+priv fn read_source_logs(mut info:MediaCut,doc:std.json.Cursor,names:Vec<str>,used:Vec<str>)
+    fails {std.json.Bad,std.sys.IoError} {
+    if names.len()!=used.len() || names.len()!=info.clips.len() {
+        fail std.sys.io(.Invalid,"Incomplete source list")
+    }
+    let by_id:Map<str,u64>=Map.new()
+    for n in 0..names.len() {
+        if by_id.contains(names[n]) {fail std.sys.io(.Invalid,"Repeated clip ID")}
+        by_id.insert(names[n].clone(),n)
+    }
+    info.logs=source_log_rows(doc)?
+    info.source_ids.clear()
+    for c in info.clips {
+        let .Some(n)=by_id.lookup(c.id) else {fail std.sys.io(.Invalid,"Unknown source clip")}
+        info.source_ids.push(used[n].clone())
+    }
+}
+
+// Splice just one member of a previously validated object. Preserve unrelated
+// bytes including unknown scalar metadata, escaped keys and fractional gain.
+priv fn log_set(raw:str,key:str,value:str) -> str fails {std.json.Bad} {
+    let doc=std.json.Cursor.new(raw)
+    let any=false
+    while doc.next_field()? is .Some(field) {
+        any=true
+        if field.key_str()?!=key {continue}
+        let length=field.value.raw()?.len()
+        let end=doc.offset()
+        let start=end-length
+        let text=raw[0..start].clone()
+        text.push(value)
+        text.push(raw[end..raw.len()])
+        return move text
+    }
+    let trim=raw.trim()
+    let text=trim[0..trim.len()-1].clone()
+    if any {text.push(",")}
+    text.push(std.json.encode(key))
+    text.push(":")
+    text.push(value)
+    text.push("}")
+    move text
+}
+
+priv fn log_member(doc:std.json.Cursor,key:str,empty:str) -> str fails {std.json.Bad} {
+    let .Some(m)=doc.opt_field(key)? else {return empty.clone()}
+    std.text.from_utf8_slice(m.raw()?) ?? ""
+}
+
+priv fn log_document(raw:str,key:str,code:u64,text:str) -> str fails {std.json.Bad,std.sys.IoError} {
+    let cut=saved_cut(raw,true)?
+    if !cut.keys.contains(key) || cut.linked.contains(key) {fail std.sys.io(.Invalid,"Select a direct source")}
+    let log=SourceLog {key:key.clone()}
+    for original in cut.time.logs {if original.key==key {log=original.clone();break}}
+    let issue=log_change(mut log,code,text)
+    if issue!="" {fail std.sys.io(.Invalid,issue)}
+    let events=log_member(std.json.Cursor.new(raw),"events","{}")?
+    let list=log_member(std.json.Cursor.new(events),key,"[]")?
+    let items=std.json.Cursor.new(list)
+    let meta="{}"
+    if items.next_elem()? is .Some(event) {meta=log_member(event,"meta","{}")?}
+    if code<=6 {meta=log_set(meta,"stars",std.json.encode(log.stars))?}
+    else if code<=8 {meta=log_set(meta,"favorite",std.json.encode(log.favorite))?}
+    else if code<=10 {meta=log_set(meta,"flag",std.json.encode(log.flag))?}
+    else if code<=15 {
+        let fields=["scene","shot","take","reel","camera"]
+        meta=log_set(meta,fields[code-11],std.json.encode(text))?
+    }
+    let event="[{\"id\":\"bl_source_log_v1\",\"kind\":\"bloodline.source_log\",\"picture\":0,\"tags\":${std.json.encode(log.tags)},\"meta\":$meta}]"
+    let after=log_set(raw,"events",log_set(events,key,event)?)?
+    if after.len()>16_777_216 {fail std.sys.io(.Invalid,"Saved cut would exceed 16 MiB")}
+    let checked=saved_cut(after,true)?
+    for row in checked.time.logs {
+        if row.key==key && std.json.encode(row)==std.json.encode(log) {return move after}
+    }
+    fail std.sys.io(.Invalid,"Could not verify source log")
+}
+
+priv fn write_source_log(rt:Runtime,v:Version,j:Job,out:str) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    if j.op!="source-log" || j.revision==0 || v.rev!=j.revision || v.info.revision!=v.rev ||
+        j.seq<=v.rev || j.seq>=2_000_000_000 || j.frame>=v.info.frames || j.clip_id=="" ||
+        j.path!="" || j.delta!=0 || j.duration!=0 || !j.ripple_hold.is_empty() || !j.slip_ids.is_empty() ||
+        out!=project(rt,j.seq) || std.sys.Fs.exists(out)? {
+        fail std.sys.io(.Invalid,"Choose the current clip and retry the source log")
+    }
+    let i=precision_index(v.info,j.layer,j.frame)?
+    let clip=v.info.clips[i]
+    if clip.id!=j.clip_id || clip.nested || v.info.source_ids.len()!=v.info.clips.len() {
+        fail std.sys.io(.Invalid,"Select the current direct source")
+    }
+    let key=v.info.source_ids[i]
+    let source=project(rt,v.rev)
+    let raw=portable_read(source)?
+    let next=log_document(raw,key,j.value,j.log_text)?
+    // The host has no source metadata operation. Bind the exact bytes edited
+    // to the accepted base and verify the candidate again in change().
+    let temp=std.r#test.TempDir.new_in(rt.dir,"log")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base=temp.join("before.json")?
+    std.sys.Fs.write_atomic(base,raw)?
+    verify_links(v.links,true)?
+    let report=invoke(rt,["fingerprint",base])?
+    if std.json.Cursor.new(report).field("revision")?.as_str()?!=v.hash || portable_read(source)?!=raw {
+        fail std.sys.io(.Invalid,"The cut changed on disk. Reopen before logging.")
+    }
+    std.sys.Fs.write_atomic(out,next)?
+    let result=invoke(rt,["fingerprint",out.clone()])?
+    let hash=std.json.Cursor.new(result).field("revision")?.as_str()?
+    if hash==v.hash || portable_read(out)?!=next {fail std.sys.io(.Invalid,"Source log readback failed")}
+    move hash
+}

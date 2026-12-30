@@ -1,0 +1,61 @@
+namespace studio
+
+// Preserve the frame directly under the pointer, even when the playhead is
+// outside the new view. Navigation never creates an edit or moves a key.
+priv fn zoom_at_pointer(mut s:Studio,m:Mouse,up:bool) {
+    let rail=m.time_rail
+    let n=total(s.project)
+    if n==0 || rail.w<=0.0 || m.drag!="" {return}
+    let fraction=std.num.clamp((m.x-rail.x)/rail.w,0.0,1.0)
+    let span=view_range(s)
+    let anchor=s.pan+std.num.min(span-1,(span.to_f32()*fraction).to_u64())
+    if up {
+        if span<=12 {return}
+        s.scale*=2
+    } else {
+        if s.scale<=1 {return}
+        s.scale/=2
+    }
+    let next=view_range(s)
+    let offset=std.num.min(next-1,(next.to_f32()*fraction).to_u64())
+    s.pan=std.num.min(n-next,anchor.saturating_sub(offset))
+    s.dirty=true
+}
+
+priv fn rail_wheel(mut s:Studio,m:Mouse,ev:ui.engine.HostEvent) -> bool {
+    if s.show_media || s.model_open || s.show_native || s.settings_open || s.wide || m.drag!="" ||
+        !inside(m.time_rail,m.x,m.y) || s.project.shots.is_empty() {return false}
+    if (ev.mods & 1)!=0 && ev.b!=0 {
+        zoom_at_pointer(mut s,m,ev.b>0)
+        return true
+    }
+    if ev.a!=0 {
+        let span=view_range(s)
+        let step=std.num.max(1,span/12)
+        s.pan=if ev.a>0 {s.pan.saturating_sub(step)} else {std.num.min(total(s.project)-span,s.pan+step)}
+        s.dirty=true
+        return true
+    }
+    false
+}
+
+test "wheel zoom anchors to content without changing playback or editing" {
+    let s=Studio {project:Project {shots:[Shot {frames:240}]},frame:12,playing:true}
+    let m=Mouse {time_rail:rr(100.0,80.0,400.0,100.0),x:400.0,y:90.0}
+    let up=ui.engine.HostEvent {kind:ui.engine.EV_SCROLL,mods:1,a:0,b:384,t_ns:0}
+    assert rail_wheel(mut s,m,up)
+    assert s.pan==90 && view_range(s)==120 && s.frame==12 && s.playing
+    assert rail_wheel(mut s,m,up)
+    assert s.pan==135 && view_range(s)==60
+    zoom_at_pointer(mut s,m,false)
+    zoom_at_pointer(mut s,m,false)
+    assert s.scale==1 && s.pan==0 && s.undo.is_empty() && s.revision==1
+    m.drag="scrub"
+    assert !rail_wheel(mut s,m,up)
+    m.drag=""
+    m.x=99.0
+    assert !rail_wheel(mut s,m,up)
+    m.x=100.0
+    for _ in 0..15 {zoom_at_pointer(mut s,m,true)}
+    assert s.pan==0 && view_range(s)==12
+}

@@ -1,0 +1,170 @@
+namespace studio
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct QuietPlan {
+    stamp:str,binary:str,first:u64,count:u64
+    slug:str="FirstLight",frames:u64=240,take:u64=0
+}
+@derive(std.Json,Copy)
+@std.Json(deny_unknown_fields:true)
+priv struct QuietLease {serial:u64,mac:bool,pc:bool,pack:bool,rest:u64}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct QuietProgress {
+    beat:u64=0
+    phase:str="scan",hits:u64=0,mac:u64=0,pc:u64=0,round:u64=0,first:u64=0,count:u64=0
+    failed:bool=false,local_ms:u64=0,remote_ms:u64=0
+}
+
+priv struct QuietJob {
+    frames:u64=240
+    seen:u64=0
+    peer_failed:bool=false,checked_pc:u64=0
+    id:u64=0,session:u64=0,peer:u64=0,ticket:u64=0,round:u64=0,started:u64=0
+    first:u64=0,count:u64=0,stamp:str="",binary:Option<std.sys.Stat>=.None
+    paused:bool=false,next:u64=0,serial:u64=0,rest_until:u64=0
+    status:str="",progress:QuietProgress=QuietProgress {}
+    last_lease:str="",pulse:u64=0
+}
+
+priv fn quiet_current(s:Studio) -> bool needs {std.sys.Fs} {
+    let q=s.quiet
+    let n=s.native
+    let .Some(recipe)=selected_recipe(n) else {return false}
+    q.id!=0 && q.session==s.shared.session && s.shared.enabled && !s.shared.simulation &&
+        !s.shared.suspended && !s.shared.revoked && n.job.id==0 && s.trace_mode=="auto" &&
+        q.binary==n.trusted_binary && film_key(n,recipe)==.Some(q.stamp.clone())
+}
+
+// A reconnect has a different owner. It can take a new user request, but
+// cannot inherit the outstanding claim or any later round of this render.
+priv fn quiet_owns(q:QuietJob,x:Exchange) -> bool {
+    let r=q.progress
+    q.id!=0 && q.ticket!=0 && q.ticket==x.ticket && q.peer!=0 && q.peer==x.link &&
+        !q.peer_failed && !r.failed && q.round!=0 && q.round==r.round && r.count!=0 &&
+        q.session==x.film.session && q.binary==x.film.binary && q.stamp==x.stamp &&
+        r.first==x.film.first && r.count==x.film.count
+}
+
+priv fn quiet_can_send(s:Studio,t:u64) -> bool {
+    let p=s.pc
+    !s.quiet.peer_failed && !s.quiet.progress.failed && s.quiet.peer!=0 && s.quiet.peer==p.active &&
+        film_online(s) && p.job==0 && !p.busy &&
+        !p.checking && !p.check && p.measured>0 && p.measured<=t && t-p.measured<=5000 &&
+        p.cpu<=65 && p.gpu<=60 && p.ram>=4096 && p.total>=p.ram &&
+        !s.quiet.paused && !preparation_busy(s.preparation) && !s.queued_export && s.batch.id==0
+}
+
+// Keep movie playback and interactive work ahead of speculative rendering.
+// The PC may continue during local playback. Mac admission and final encode
+// resume after pressure clears, with a cooldown to avoid rapid oscillation.
+priv fn quiet_spare_gpu(a:PreviewLane) -> bool {
+    let l=a.load
+    !l.display_awake && a.preset=="Maximum" && l.cpu_percent>60 && l.cpu_percent<=75 &&
+        l.gpu_percent<=30 && l.ram_mib>=6144 && l.threads>=8
+}
+
+// Keeping the display awake is a hint, not proof of movie playback. Leave
+// more room on this Mac, but let a healthy PC continue independently.
+priv fn quiet_display_pressure(l:SharedLoad) -> bool {
+    l.display_awake && (l.cpu_percent>45 || l.gpu_percent>40 || l.ram_mib<5120)
+}
+
+priv fn quiet_budget(s:Studio,t:u64) -> QuietLease {
+    let a=s.shared
+    let l=a.load
+    let rest=if a.preset=="Quiet" {200u64} else if a.preset=="Balanced" {100u64} else {50u64}
+    let b=QuietLease {serial:s.quiet.serial,mac:false,pc:false,pack:false,rest}
+    if s.quiet.paused || !a.enabled || a.paused || a.suspended || a.revoked || a.simulation ||
+        a.sample_at==0 || l.sampled_ms==0 || t.saturating_sub(a.sample_at)>2300 ||
+        a.sample_at.saturating_sub(t)>700 || l.thermal>=2 || l.disk_mib<4096 || l.ram_mib<3072 ||
+        l.physical_mib<l.ram_mib || s.queued_export || s.batch.id!=0 {return b}
+    b.pc=s.exchange.ticket==0 && quiet_can_send(s,t)
+    let free= !s.playing && !s.media.playing && !(s.show_media && (s.media.busy || s.media.need)) &&
+        l.power_known && !l.battery && !l.low_power && l.thermal==0 && l.ram_mib>=4096 &&
+        l.gpu_percent<=65 && !quiet_display_pressure(l) && t>=s.quiet.rest_until && a.active.id==0
+    b.pack=free && l.cpu_percent<=60
+    b.mac=free && (b.pack || quiet_spare_gpu(a)) && a.mode!="Windows Only"
+    if l.cpu_percent>40 || l.gpu_percent>40 {b.rest=std.num.max(rest,150u64)}
+    if quiet_spare_gpu(a) || l.display_awake {b.rest=300}
+    b
+}
+
+priv fn quiet_pulse(mut s:Studio,t:u64) -> bool needs {std.sys.Fs} {
+    let l=s.shared.load
+    if s.playing || s.media.playing || (l.cpu_percent>60 && !quiet_spare_gpu(s.shared)) ||
+        l.gpu_percent>65 || l.thermal>0 || quiet_display_pressure(l) {
+        s.quiet.rest_until=t+if l.display_awake {3500u64} else {1500u64}
+    }
+    let b=quiet_budget(s,t)
+    let flags="${b.mac}|${b.pc}|${b.pack}|${b.rest}"
+    if flags==s.quiet.last_lease && t<s.quiet.pulse {return true}
+    s.quiet.pulse=t+800
+    s.quiet.serial+=1
+    b.serial=s.quiet.serial
+    s.quiet.last_lease=move flags
+    put_local(".runtime/quiet-${s.quiet.id}/lease",std.json.encode(b))
+}
+
+priv fn quiet_stop(mut s:Studio,reason:str) needs {std.sys.Fs} {
+    let id=s.quiet.id
+    if id==0 {return}
+    std.sys.Fs.remove(".runtime/quiet-$id/plan") ?? ()
+    s.quiet.id=0
+    if s.quiet.ticket!=0 && s.exchange.ticket==s.quiet.ticket {film_stop(mut s,reason)}
+    s.quiet.ticket=0
+    s.quiet.status=reason.clone()
+    if !reason.is_empty() {notify(mut s,reason)}
+    s.dirty=true
+}
+
+priv fn quiet_start(mut s:Studio) needs {std.sys.Process,std.sys.Fs} {
+    let n=s.native
+    let a=s.shared
+    if !n.range_open || !n.range_peer || n.job.id!=0 || s.quiet.id!=0 ||
+        s.exchange.ticket!=0 || preparation_busy(s.preparation) || s.trace_mode!="auto" {return}
+    if !a.enabled || a.revoked || a.simulation || a.suspended || a.paused ||
+        (a.mode=="Windows Only" && !film_online(s)) {
+        notify(mut s,"Resume Shared computing or choose Auto first.");return
+    }
+    let .Some(recipe)=selected_recipe(n) else {return}
+    let .Some(span)=film_span(n.range_text,recipe.frames) else {notify(mut s,"Check the frame range.");return}
+    let .Some(key)=film_key(n,recipe) else {
+        s.native.range_peer=false
+        notify(mut s,"Take changed · verify and prepare it again.")
+        return
+    }
+    let id=std.perf.now_ns()
+    let root=std.sys.Fs.resolve(".") ?? ""
+    let dir=".runtime/quiet-$id"
+    if root.is_empty() || !project_directory(".runtime") || !project_directory("dist") ||
+        !project_directory("exports") {notify(mut s,"Check the local workspace.");return}
+    let .Ok(helper)=try std.sys.Fs.read_regular_bounded_nofollow("dist/helios",4000000) else {return}
+    let .Ok(film)=try std.sys.Fs.read_regular_bounded_nofollow("native/${n.slug}/film",67108864) else {return}
+    if dispatch.digest(helper.view_of())!=COMPUTE_IMAGE || !trusted_film(n) ||
+        (try std.sys.Fs.create_dir_mode(dir,448)) is .Err {notify(mut s,"Helper or film changed.");return}
+    let t=now_ms()
+    let plan=QuietPlan {stamp:key.clone(),binary:dispatch.digest(film.view_of()),first:span.first,count:span.count,
+        slug:n.slug.clone(),frames:recipe.frames,take:recipe.take}
+    s.quiet=QuietJob {id,frames:recipe.frames,started:t,seen:t,session:a.session,first:span.first,count:span.count,
+        stamp:key.clone(),binary:n.trusted_binary,peer:if film_online(s) {s.pc.active} else {0u64},
+        status:"Checking saved frames…"}
+    let cmd=std.sys.command("/usr/bin/nice")
+    cmd.args=["-n","12","$root/dist/helios","quiet","$id"]
+    cmd.env=exchange_command(root,id).env
+    if !quiet_pulse(mut s,t) || !put_local("$dir/plan",std.json.encode(plan)) ||
+        !spawn_logged(move cmd,"$dir/render.log") {quiet_stop(mut s,"Could not start background rendering.")}
+    s.dirty=true
+}
+
+priv fn quiet_clear(mut s:Studio) needs {std.sys.Process,std.sys.Fs} {
+    let .Ok(image)=try std.sys.Fs.read_regular_bounded_nofollow("dist/helios",4000000) else {return}
+    let root=std.sys.Fs.resolve(".") ?? return
+    let cmd=exchange_command(root,0)
+    cmd.args=["clear-local-render-cache"]
+    if dispatch.digest(image.view_of())!=COMPUTE_IMAGE || !project_directory(".runtime") ||
+        !spawn_logged(move cmd,".runtime/render-cleanup.log") {
+        notify(mut s,"Could not start render cache cleanup")
+    }
+}

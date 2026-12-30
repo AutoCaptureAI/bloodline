@@ -1,0 +1,153 @@
+namespace setup
+
+test "Native tracer link is confined to the staged Windows host" {
+    let host = "windows: Link { libs: [\"delayimp\", \"wgpu_native\", \"zlib\", \"avcodec\"] }"
+    let before = "linux: Link { libs: [\"wgpu_native\"] }\n"
+    let result = trace_manifest("$before$host")?
+    assert result.starts_with(before)
+    assert result.contains("lib_dirs: [\"win\"]")
+    assert result.contains("libs: [\"bloodline_trace\", \"delayimp\", \"wgpu_native\", \"zlib\", \"avcodec\"]")
+    assert (try trace_manifest("$host\n$host")).is_err()
+    assert (try trace_manifest(before)).is_err()
+    assert (try trace_manifest(result)).is_err()
+}
+
+test "Native tracer collects CPU, fire and linear passes without GPU sources" {
+    provide { std.sys.MemFs } {
+        dir("linux/trace/gpu")?
+        dir("linux/trace/fire")?
+        std.sys.write_text("linux/trace/gpu/dispatch.c", "")?
+        std.sys.write_text("linux/trace/fire/bed.c", "")?
+        std.sys.write_text("linux/trace/world.h", "")?
+        std.sys.write_text("linux/trace/scene.c", "")?
+        let paths = trace_sources("linux")?
+        assert std.text.join(paths, " ") == "linux/aperture.c linux/negative.c linux/rows.c linux/trace/fire/bed.c linux/trace/scene.c"
+    }
+}
+
+test "Windows icon groups replace offsets with IDs and reject invalid image ranges" {
+    let ico: Vec<u8> = [0, 0, 1, 0, 10, 0]
+    assert (try icon_group(ico.view_of())).is_err()
+    let sizes: Vec<u64> = [256, 16, 20, 24, 32, 40, 48, 64, 96, 128]
+    for i in 0..sizes.len() {
+        let start = 166 + 33*i
+        let side = (sizes[i] % 256).to_u8()
+        let entry: Vec<u8> = [
+            side, side, 0, 0, 1, 0, 32, 0, 33, 0, 0, 0,
+            (start % 256).to_u8(), (start / 256).to_u8(), 0, 0
+        ]
+        for byte in entry { ico.push(byte) }
+    }
+    // Only the PNG header is needed to exercise the directory converter.
+    for side in sizes {
+        let hi = (side / 256).to_u8()
+        let lo = (side % 256).to_u8()
+        let png: Vec<u8> = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+            0, 0, hi, lo, 0, 0, hi, lo, 8, 6, 0, 0, 0, 0, 0, 0, 0
+        ]
+        for byte in png { ico.push(byte) }
+    }
+    let group = icon_group(ico.view_of())?
+    assert group.len() == 146 && group[6] == 0
+    for i in 0..10 { assert std.bytes.load_u16_le(group.view_of(), 18+i*14).to_u64() == 1+i }
+    ico[21] = 255
+    assert (try icon_group(ico.view_of())).is_err()
+    ico[21] = 0
+    ico[166] = 0
+    assert (try icon_group(ico.view_of())).is_err()
+}
+
+test "Portable files come from the fixed runtime list and preserve existing files" {
+    for path in runtime_files() {
+        assert !path.starts_with("projects/") && !path.starts_with("exports/")
+        assert !path.starts_with(".runtime/") && !path.starts_with(".tools/")
+        assert !path.contains("..") && !path.ends_with("bin/blood.exe")
+    }
+    provide { std.sys.MemFs } {
+        std.sys.write_text("source", "known")?
+        place("source", "copy/nested/file")?
+        assert read("copy/nested/file")? == "known"
+        std.sys.write_text("source", "changed")?
+        let refused = try {
+            place("source", "copy/nested/file")?
+            false
+        } catch {
+            Problem { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert read("copy/nested/file")? == "known"
+    }
+}
+
+test "Smoke check requires a clean, complete report" {
+    assert clean_report(r#"{"clean":true,"frames":144}"#)?
+    assert !clean_report(r#"{"clean":false,"frames":144}"#)?
+    assert !clean_report(r#"{"clean":true,"frames":12}"#)?
+    assert (try clean_report("{}")).is_err()
+}
+
+test "Windows host paths are interpreted as values" {
+    let conf = r#"$env:CC = 'C:\Program Files\LLVM\bin\clang.exe'
+$env:LIB = 'D:\Studio build\lib;C:\SDK\lib'"#
+    assert setting(conf, "CC")? == "C:\\Program Files\\LLVM\\bin\\clang.exe"
+    assert setting(conf, "LIB")? == "D:\\Studio build\\lib;C:\\SDK\\lib"
+    assert (try setting(conf, "CXX")).is_err()
+    assert (try setting("$$env:CC = Get-Command clang", "CC")).is_err()
+    assert reserved("Blood_Cache_Dir", false)
+    assert reserved("BLOODSHOT_PARAMS", true)
+    assert reserved("pAtH", true)
+    assert !reserved("PATH", false)
+}
+
+test "Runtime packages keep native headers, remove tests and drop editor-only UI" {
+    assert !include_engine("ui/web", "web")
+    assert !include_engine("ui/a_tests.blood", "a_tests.blood")
+    assert !include_engine("audio/tests", "tests")
+    assert include_engine("ui/win/ui_win.h", "ui_win.h")
+    let data = "test_deps: []\nBatch { name: \"tests\" }\nBatch { include: [\"pkg/ui/*.blood\"], exclude: [\"pkg/ui/*_tests.blood\"] }\n"
+    assert runtime_manifest(data, "ui").trim() == "Batch { include: [\"pkg/ui/*.blood\"] }"
+}
+
+test "Film updates never overwrite unrecorded edits" {
+    provide { std.sys.MemFs } {
+        let from = "film/bloodline.blood"
+        let to = ".engine/src/examples/flagship/bloodline.blood"
+        dir("film")?
+        dir(".engine/src/examples/flagship")?
+        dir(".tools")?
+        std.sys.write_text(from, "v1")?
+        stage_film()?
+        assert read(to)? == "v1"
+        std.sys.write_text(from, "v2")?
+        stage_film()?
+        assert read(to)? == "v2"
+        std.sys.write_text(to, "user edit")?
+        let refused = try {
+            stage_film()?
+            false
+        } catch {
+            Problem { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert read(to)? == "user edit"
+    }
+}
+
+test "Stage preserves the source and copies native files" {
+    provide { std.sys.MemFs } {
+        dir(".tools/src/pkg/ui/win")?
+        dir(".tools/src/pkg/ui/web")?
+        std.sys.write_text(".tools/src/pkg/ui/package.blood", "test_deps: [a]\nname: b")?
+        std.sys.write_text(".tools/src/pkg/ui/win/ui_win.h", "header")?
+        stage_tree("ui", "runtime", true)?
+        stage_tree("ui", "desktop", false)?
+        assert read("runtime/ui/win/ui_win.h")? == "header"
+        assert read("runtime/ui/package.blood")?.trim() == "name: b"
+        assert !std.sys.Fs.exists("runtime/ui/web")?
+        assert std.sys.Fs.exists("desktop/ui/web")?
+        assert read("desktop/ui/package.blood")? == "test_deps: [a]\nname: b"
+    }
+}

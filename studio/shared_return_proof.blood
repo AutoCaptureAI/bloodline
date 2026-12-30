@@ -1,0 +1,57 @@
+namespace studio
+
+// Exercise actual cut jumps and ordinary revisits under the same cache
+// pressure. Pixel comparison and writing the ledger are outside each timer.
+priv fn return_visit(mut s:Studio, mut sh:ui.Window, mut m:Mouse, n:u64, button:u64) -> u64
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if button>=2 {return visit_footage(mut s,mut sh,mut m,n)}
+    let start=std.perf.now_ns()
+    media_action(mut s,mut sh,"media-pilot-cut",button)
+    loop {
+        media_tick(mut s,mut sh)
+        if !s.media.err.is_empty() || std.perf.now_ns()-start>35000000000 {return 0}
+        if !s.media.busy && !s.media.need {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+    }
+    if s.media.seen!=n || s.media.monitor.id.is_none() {return 0}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    (std.perf.now_ns()-start)/1000
+}
+
+priv fn return_proof(mut s:Studio,mut sh:ui.Window,mut m:Mouse,path:str,tag:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,FolderHost} {
+    let rows="edit,round,phase,frame,us,hit,seek,slots,bytes,rgba_sha256\n"
+    s.shared.load=shared_local_load()
+    let rev=s.media.cut.revision
+    if !pilot_visible(s) || s.shared.preset!="Balanced" || s.shared.pilot.cuts.len()!=2 {return false}
+    let a=s.shared.pilot.cuts[0]
+    let b=s.shared.pilot.cuts[1]
+    for round in 1..3u64 {
+        s.shared.footage=FootageCache {}
+        let refs:Vec<str>=[]
+        for k in 0..64u64 {
+            // Two cut jumps, two normal scrubs visited twice, 54 intervening
+            // positions, then return to all four. Capacity is 48.
+            let button=if k<2 {k} else if k==60 || k==61 {k-60} else {2u64}
+            let n=if button==0 {a} else if button==1 {b} else if k>=6 && k<60 {k-5}
+                else if k%2==0 {206u64} else {213u64}
+            let phase=if k<6 {"seed"} else if k<60 {"scan"} else if k<62 {"cut"} else {"revisit"}
+            let hits=s.shared.footage.hits
+            let seq=s.media.seq
+            let elapsed=return_visit(mut s,mut sh,mut m,n,button)
+            if elapsed==0 || !pilot_visible(s) || rev!=s.media.cut.revision || s.media.seen!=n {return false}
+            let hit=s.shared.footage.hits-hits
+            let seek=s.media.seq-seq
+            let slots=s.shared.footage.items.len()
+            let bytes=s.shared.footage.bytes
+            if hit+seek!=1 || slots>48 || bytes!=slots*921600 {return false}
+            let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+            if k<4 {refs.push(hash.clone())}
+            if (k==4 || k==5) && hash!=refs[k-2] {return false}
+            if k>=60 && hash!=refs[k-60] {return false}
+            rows.push("$tag,$round,$phase,$n,$elapsed,$hit,$seek,$slots,$bytes,$hash\n")
+        }
+    }
+    s.shared.footage=FootageCache {}
+    put_local("$path/return-$tag.csv",rows)
+}

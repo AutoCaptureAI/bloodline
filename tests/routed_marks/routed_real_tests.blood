@@ -1,0 +1,156 @@
+namespace mediakit
+
+priv fn routed_clock() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","tone":"Cues.wav"},"clips":[
+        {"id":"A","src":"src1","track":0,"at":0,"in":0,"duration":20,"audio":false},
+        {"id":"B","src":"src1","track":0,"at":20,"in":20,"duration":24,"audio":true,"gain_db":-6.25},
+        {"id":"C","src":"src1","track":0,"at":44,"in":44,"duration":28,"audio":false},
+        {"id":"P","src":"src1","track":1,"at":4,"in":50,"duration":17,"audio":false},
+        {"id":"Q","src":"tone","track":2,"at":4,"in":50,"duration":17,"video":false,"gain_db":-120},
+        {"id":"E","src":"tone","track":4,"at":20,"in":15,"duration":24,"video":false,"gain_db":-9.625},
+        {"id":"bed","src":"tone","track":6,"at":0,"in":0,"duration":72,"video":false,"gain_db":-120}
+    ]}"#
+}
+
+priv fn route_decode(rt:Runtime,movie:str,insert:bool,picture:bool,record:bool,linked:bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let rgb=std.path.join(rt.dir,"clock.gray")
+    let wav=std.path.join(rt.dir,"clock.pcm")
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-filter_threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","gray","-threads","1","-fps_mode","passthrough","-f","rawvideo",rgb.clone(),
+        "-map","0:a:0","-acodec","pcm_s16le","-f","s16le",wav.clone()]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Decode failed · ${output.stderr}")
+        _=>?
+    }
+    let frames=72u64
+    let expected_cue=if linked {16u64} else {11u64}
+    let cues:Vec<u64>=[24,29]
+    if record {cues.push(expected_cue)}
+    let samples=frames*2000
+    let image=std.sys.Fs.read_regular_bounded_nofollow(rgb,frames*256*144)?
+    let sound=std.sys.Fs.read_regular_bounded_nofollow(wav,samples*4)?
+    if image.len()!=frames*256*144 || sound.len()!=samples*4 {fail std.sys.io(.Invalid,"Unexpected export length")}
+    for f in 0..frames {
+        let src=if picture && f>=9 && f<19 {22+f-9}
+            else if picture && insert && f>=19 && f<31 {50+f-4-10}
+            else if f>=4 && f<21 {50+f-4} else {f}
+        let left=16+3*src
+        for x in 0..256u64 {
+            let tick=image.view_of()[(f*144+72)*256+x]>165
+            if tick!=(x>=left && x<left+5) {std.sys.Stdio.eprintln("Marker f$f expected f$src x=$x");fail std.sys.io(.Invalid,"Wrong tick at f$f, expected f$src")}
+        }
+    }
+    // Verify there is no embedded leak into a picture-only copy, and
+    // that the recorder and camera never play together on the copied cue.
+    for quiet in [11u64,16] {
+        if record && quiet==expected_cue {continue}
+        for i in quiet*2000-128..quiet*2000+256 {
+            for channel in 0..2u64 {
+                let v=std.bytes.load_i16_le(sound.view_of(),i*4+channel*2)
+                if v>327 || v< -327 {fail std.sys.io(.Invalid,"Unexpected sound at f$quiet")}
+            }
+        }
+    }
+    for cue in cues {
+        let sample=cue*2000
+        for channel in 0..2u64 {
+            let faint=sample+2000
+            let hit=for i in sample-2000..sample+2000 {
+                let v=std.bytes.load_i16_le(sound.view_of(),i*4+channel*2)
+                if faint==sample+2000 && (v>327 || v< -327) {faint=i}
+                if v>1024 || v< -1024 {break i}
+            } else {sample+2000}
+            std.sys.Stdio.eprintln("Stereo cue f$cue channel=$channel sample=$hit expected=$sample faint=$faint")
+            if hit+32<sample || hit>sample+32 {fail std.sys.io(.Invalid,"Wrong audio cue at f$cue")}
+        }
+    }
+    std.sys.Stdio.eprintln("$movie · $frames source ticks · $samples stereo sample pairs")
+}
+
+test "routed marks on occupied upper layers preserve the locked base and independent edits through delivery" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_ROUTE_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("routed-marks.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir("exports")?
+        std.sys.Fs.write_atomic("clock.json",routed_clock())?
+        for index in 0..4u64 {
+            let insert=index==0 || index==2
+            let picture=index!=2
+            let sound=index!=1
+            let linked=index==0
+            let id=971+index
+            std.sys.Fs.create_dir(".runtime/media-$id")?
+            let rt=runtime(id)?
+            let source=std.path.join(rt.dir,"source")
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+            std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"routed")?
+            let cut=Cut {}
+            change(rt,mut cut,Job {seq:1,op:"open"},false)?
+            let original=cut.current.hash.clone()
+            change(rt,mut cut,Job {seq:2,revision:1,op:"track-lock",value:2},false)?
+            let prev=portable_read(".runtime/media-proof-last.json")?
+            let j=Job {seq:8,op:if insert {"mark-insert"} else {"mark-overwrite"},frame:9,undo_cursor:33,
+                revision:2,clip_id:"B",delta:22,duration:10,rate:24,scale:1,value:if linked {4} else {0},
+                route_picture:if picture {1} else {0},route_sound:if sound {2} else {0}}
+            for bad in [Job {seq:3,revision:1,..j.clone()},Job {seq:4,op:"mark-insert",route_sound:6,..j.clone()},
+                Job {seq:5,route_picture:2,..j.clone()},Job {seq:6,frame:63,..j.clone()},Job {seq:7,op:"mark-above",undo_cursor:0,..j.clone()}] {
+                let failed:Option<()>=try change(rt,mut cut,bad,false)
+                assert failed.is_none() && !std.sys.Fs.exists(project(rt,bad.seq))?
+                assert cut.current.hash==original && cut.past.len()==1 && cut.future.is_empty()
+                assert portable_read(".runtime/media-proof-last.json")?==prev
+            }
+            std.sys.Stdio.eprintln("${j.op} · picture=$picture sound=$sound linked=$linked · L0 full · five rejected jobs")
+            change(rt,mut cut,std.json.decode<Job>(std.json.encode(j))?,false)?
+            let revised=cut.current.hash.clone()
+            assert original!=revised && cut.past.len()==2 && cut.current.info.full_locks.contains(0)
+            assert cut.current.info.frames==72 && cut.current.info.frame==9 && cut.current.info.layer==0
+            for track in [1u64,2] {
+                let active=if track==1 {picture} else {sound}
+                let .Some(c)=selected(cut.current.info,track,9) else {assert false;return}
+                if !active {assert c.at==4 && c.frames==17 && c.offset==50;continue}
+                assert c.at==9 && c.frames==10
+                let .Some(tail)=selected(cut.current.info,track,19) else {assert false;return}
+                assert tail.at==19 && tail.frames==if insert {12} else {2}
+                assert tail.offset==if insert {55} else {65}
+                if track==1 {assert c.video && c.gain==0 && c.offset==22}
+                else {
+                    assert c.audio && !c.video && c.offset==if linked {17} else {22}
+                    let rows=std.json.Cursor.new(portable_read(project(rt,8))?).field("clips")?
+                    let exact=loop {
+                        let .Some(row)=rows.next_elem()? else {break false}
+                        if row.field("id")?.as_str()?==c.id {
+                            break row.field("gain_db")?.as_f64()?==if linked { -9.625} else { -6.25}
+                        }
+                    }
+                    assert exact
+                }
+            }
+            change(rt,mut cut,Job {seq:9,op:"undo",revision:8,frame:9},false)?
+            assert cut.current.hash==original && cut.current.info.frame==32 && cut.current.info.full_locks.contains(0)
+            change(rt,mut cut,Job {seq:10,op:"redo",revision:9,frame:32},false)?
+            assert cut.current.hash==revised && cut.current.info.frame==9
+            let saved=export_cut(rt,cut,Job {seq:11,op:"save",revision:10,frame:9},false)?
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+            let again=Cut {}
+            change(rt,mut again,Job {seq:12,op:"open"},false)?
+            assert again.current.hash==revised && again.current.info.full_locks.contains(0)
+            let movie=export_cut(rt,again,Job {seq:13,op:"export",revision:12},false)?
+            route_decode(rt,movie,insert,picture,sound,linked)?
+            change(rt,mut again,Job {seq:14,op:"undo",revision:12,frame:9},false)?
+            assert again.current.hash==original && again.current.info.frame==32
+            std.sys.Stdio.eprintln("PASS · occupied lane geometry, cue isolation, gain, undo/redo, save, reopen, export, recovered undo")
+        }
+        assert portable_read("clock.json")?==routed_clock()
+    }
+}

@@ -1,0 +1,109 @@
+namespace studio
+
+// Mirrors Bloodshot's project/render/scopes.blood display-domain counts.
+// Studio already swizzled its BGRA source to straight RGBA. Never count
+// a guide, overlay, stale revision, or lossy playback proxy.
+pub struct MonitorScopes {
+    generation:u64=0, opaque:u64=0, low:u64=0, high:u64=0
+    black:u64=0, white:u64=0, dark:u64=0, bright:u64=0
+    bins:Vec<u64>=[], totals:Vec<u64>=[]
+}
+
+priv fn scope_ready(s:Studio) -> bool {
+    !s.playing && !s.auto_play && s.shown_rev==s.revision && s.shown_frame==s.frame &&
+        !s.need_frame && s.poster.generation>0 && !s.poster.path.ends_with(".jpg") &&
+        !s.poster.path.starts_with("verified/") && s.frame_error.is_empty()
+}
+
+priv fn scope_read(d:Display) -> MonitorScopes {
+    let a=MonitorScopes {generation:d.generation,bins:Vec.filled<u64>(1024,0),totals:Vec.filled<u64>(4,0)}
+    if d.w==0 || d.h==0 || d.w>7680 || d.h>7680 || d.pixels.len()!=d.w*d.h*4 {return move a}
+    for i in 0..d.w*d.h {
+        let k=i*4
+        if d.pixels[k+3]!=255 {continue}
+        let r=d.pixels[k].to_u64()
+        let g=d.pixels[k+1].to_u64()
+        let b=d.pixels[k+2].to_u64()
+        let y=(2126*r+7152*g+722*b+5000)/10000
+        a.opaque+=1
+        a.bins[y]+=1
+        a.bins[256+r]+=1
+        a.bins[512+g]+=1
+        a.bins[768+b]+=1
+        a.totals[0]+=y
+        a.totals[1]+=r
+        a.totals[2]+=g
+        a.totals[3]+=b
+        if r==0 || g==0 || b==0 {a.low+=1}
+        if r==255 || g==255 || b==255 {a.high+=1}
+        if r+g+b==0 {a.black+=1}
+        if r+g+b==765 {a.white+=1}
+        if y<=2 {a.dark+=1}
+        if y>=253 {a.bright+=1}
+    }
+    move a
+}
+
+priv fn scope_rank(a:MonitorScopes,channel:u64,n:u64) -> u64 {
+    let count=0u64
+    for i in 0..256u64 {
+        count+=a.bins[channel*256+i]
+        if count>=n {return i}
+    }
+    255
+}
+
+priv fn scope_plot(mut sh:ui.Window,a:MonitorScopes,channel:u64,x:f32,y:f32,w:f32,h:f32) {
+    let name=match channel {0=>"Luma",1=>"Red",2=>"Green",_=>"Blue"}
+    let ink:u32=match channel {0=>0xE1E5F1,1=>0xFF796F,2=>0x63DAB5,_=>0x80B4FF}
+    let avg=stage_decimal(a.totals[channel].to_f64()/a.opaque.to_f64())
+    let lo=scope_rank(a,channel,1)
+    let hi=scope_rank(a,channel,a.opaque)
+    txt(mut sh,name,x,y+9.0,57.0,12.5,ink,2)
+    txt(mut sh,"$lo – $hi    ·    Mean $avg",x+56.0,y+9.0,w-56.0,11.0,SOFT,1,2)
+    let height=h-26.0
+    let top=y+21.0
+    bar(mut sh,x,top,w,height,BASE,3.0)
+    for j in 1..4u64 {bar(mut sh,x+w*j.to_f32()*0.25,top,1.0,height,LINE)}
+    let peak=1u64
+    for i in 0..256u64 {peak=std.num.max(peak,a.bins[channel*256+i])}
+    let step=w/256.0
+    for i in 0..256u64 {
+        let count=a.bins[channel*256+i]
+        if count==0 {continue}
+        let size=std.num.max(1.0,(height-1.0)*std.f32.sqrt(count.to_f32()/peak.to_f32()))
+        bar(mut sh,x+step*i.to_f32(),top+height-size,std.num.max(step,1.0),size,ink)
+    }
+}
+
+priv fn scope_panel(s:Studio,mut sh:ui.Window,r:ui.Rect) {
+    let x=r.x+14.0
+    let w=r.w-28.0
+    txt(mut sh,"Rec.709    /    8-bit",x,r.y+20.0,w,13.0,INK,2)
+    if !scope_ready(s) || s.scopes.generation!=s.poster.generation || s.scopes.opaque==0 {
+        let label=if s.playing || s.auto_play {"Pause to inspect the frame."}
+            else if scope_ready(s) && s.scopes.generation==s.poster.generation {"No opaque pixels."}
+            else {"Waiting for the current frame…"}
+        txt(mut sh,label,x,r.y+49.0,w,12.0,SUB)
+        return
+    }
+    let a=s.scopes
+    txt(mut sh,"f${s.frame}    ·    ${s.poster.w} × ${s.poster.h}",x,r.y+20.0,w,11.0,SUB,1,2)
+    let h=std.num.clamp((r.h-121.0)*0.25,42.0,116.0)
+    for i in 0..4u64 {scope_plot(mut sh,a,i,x,r.y+39.0+i.to_f32()*h,w,h)}
+    let base=r.y+45.0+4.0*h
+    let mid=scope_rank(a,0,(a.opaque+1)/2)
+    let p1=scope_rank(a,0,(a.opaque+99)/100)
+    let p99=scope_rank(a,0,(99*a.opaque+99)/100)
+    txt(mut sh,"Luma    P1  $p1     P50  $mid     P99  $p99",x,base,w,11.5,INK,1)
+    let k=100.0/a.opaque.to_f64()
+    let dark=meter_percentage(a.dark.to_f64()*k)
+    let bright=meter_percentage(a.bright.to_f64()*k)
+    let low=meter_percentage(a.low.to_f64()*k)
+    let high=meter_percentage(a.high.to_f64()*k)
+    txt(mut sh,"Y ≤ 2    $dark     ·     Y ≥ 253    $bright",x,base+22.0,w,11.5,SOFT,1)
+    txt(mut sh,"RGB at 0    $low     ·     at 255    $high",x,base+44.0,w,11.5,SOFT,1)
+    if base+78.0<r.y+r.h {
+        txt(mut sh,"Opaque pixels    ·    Square-root scale",x,base+69.0,w,11.0,SUB)
+    }
+}

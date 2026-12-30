@@ -1,0 +1,63 @@
+namespace mediakit
+
+// Two valid QuickTime files of the same size. Only the private padding
+// atom changes. All encoded video and audio in these fixtures are identical.
+priv fn padded_clock(path:str,pad:u8) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let movie=std.sys.Fs.read_regular_bounded_nofollow("Reference.mov",1_000_000)?
+    movie.push_bytes(b"\0\0\0\x0cfree")
+    for _ in 0..4 {movie.push_byte(pad)}
+    std.sys.Fs.write_atomic(path,movie.view_of())?
+}
+
+@timeout(ms:120000)
+test "Collect refuses identical camera payloads before publication and accepts equal-sized distinct slots" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_BANK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("camera-bank.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","A.mov","B.mov","C.mov","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.make_dir_all(".runtime/media-989")?
+        let rt=runtime(989)?
+        padded_clock("A.mov",0)?
+        padded_clock("B.mov",0)?
+        padded_clock("C.mov",1)?
+        let raw=r#"{"version":1,"size":[256,144],"rate":"24/1",
+            "media":{"src1":"A.mov","alias":"A.mov","spare":"B.mov","bl_cam_v1_2_2_-2":"B.mov","bl_cam_v1_2_1_0":"A.mov"},
+            "clips":[{"id":"A","src":"alias","track":0,"at":0,"in":0,"duration":48}]}"#
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic("clock.json",raw)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"collect")?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        assert cut.current.info.banked
+        let snapshot=portable_read(project(rt,1))?
+        let prior=portable_read(std.path.join(rt.dir,"current-1"))?
+        let job=Job {op:"collect",seq:2,revision:1}
+        let refused=try {let _=collect_cut(rt,cut,job)?;false} catch {
+            std.sys.IoError {path,..}=>path.contains("merge identical camera") && path.contains("Save")
+            std.json.Bad {..}=>false
+        }
+        assert refused && (try std.sys.Fs.lstat("exports")).is_err()
+        assert portable_read(project(rt,1))?==snapshot && portable_read(std.path.join(rt.dir,"current-1"))?==prior
+        assert (try std.sys.Fs.lstat(".runtime/media-proof-last.json")).is_err()
+        std.sys.Stdio.eprintln("PASS · identical unused camera refused before creating exports · cut and recovery unchanged")
+        std.sys.Fs.write_atomic("clock.json",raw.replace(r#""bl_cam_v1_2_2_-2":"B.mov""#,r#""bl_cam_v1_2_2_-2":"C.mov""#))?
+        let distinct=Cut {}
+        change(rt,mut distinct,Job {seq:3,op:"open"},false)?
+        let saved=collect_cut(rt,distinct,Job {seq:4,revision:3,..job})?
+        assert std.sys.Fs.list("exports/media-989-4/assets")?.len()==2
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+        let reopened=Cut {}
+        change(rt,mut reopened,Job {seq:5,op:"open"},false)?
+        let info=reopened.current.info
+        assert info.banked && info.cameras.len()==2 && info.cameras[0]!=info.cameras[1]
+        assert info.camera_offsets[0]==0 && info.camera_offsets[1]== -2 && info.source_ids[0]=="alias"
+        std.sys.Stdio.eprintln("PASS · same-length distinct cameras, shared alias and duplicate non-camera file collected · two assets verified and reopened")
+    }
+}

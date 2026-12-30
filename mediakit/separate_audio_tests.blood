@@ -1,0 +1,55 @@
+namespace mediakit
+
+priv fn sound_fixture() -> Version fails {std.sys.IoError} {
+    let path="/Volumes/Test/camera.mov"
+    let info=MediaCut {revision:3,frame:2,frames:40,rate:24,primary:path.clone(),cameras:[path.clone()],camera_offsets:[2],clips:[
+        MediaClip {id:"A",path:path.clone(),offset:2,frames:10,source_frames:60,audio:true,gain:64}
+        MediaClip {id:"B",path:path.clone(),at:10,offset:14,frames:10,source_frames:60,audio:true}
+        MediaClip {id:"muted",path:path.clone(),at:20,frames:10,source_frames:60,audio:true,gain:0}
+        MediaClip {id:"silent",path:path.clone(),at:30,frames:10,source_frames:60,audio:false}
+        MediaClip {id:"bl_sound_4_0",path:path.clone(),layer:2,at:4,frames:8,audio:true}
+    ]}
+    pack_timeline(mut info)?
+    Version {rev:3,sources:["src1","bl_picture_4_1"],info:move info}
+}
+
+test "detaching audible base clips preserves camera, muted clips and unrelated layers, and allocates fresh IDs" {
+    let v=sound_fixture()?
+    let j=Job {op:"detach-audio",seq:4,frame:2,clip_id:"A",revision:3}
+    let (ops,layer)=separate_audio(v,j)?
+    assert layer==3
+    let rows=std.json.Cursor.new(ops)
+    assert rows.index(0)?.field("id")?.as_str()?=="bl_picture_4_2"
+    assert rows.index(1)?.field("op")?.as_str()?=="duplicate"
+    assert rows.index(1)?.field("new_id")?.as_str()?=="bl_sound_4_0_1"
+    assert !rows.index(2)?.field("fields")?.field("video")?.as_bool()?
+    assert rows.index(3)?.field("fields")?.field("src")?.as_str()?=="bl_picture_4_2"
+    assert rows.index(4)?.field("op")?.as_str()?=="duplicate"
+    assert rows.index(6)?.field("fields")?.field("src")?.as_str()?=="bl_picture_4_2"
+    assert !ops.contains("gain_db") && !ops.contains("silent") && !ops.contains("muted")
+    let next=v.info.clone()
+    for i in 0..2u64 {
+        let id=if i==0 {"bl_sound_4_0_1"} else {"bl_sound_4_1"}
+        next.clips.push(MediaClip {id,layer,video:false,..v.info.clips[i].clone()})
+        next.clips[i].audio=false
+        next.clips[i].gain=0
+    }
+    verify_separation(v.info,next,j)?
+    next.clips[5].gain=100
+    assert (try verify_separation(v.info,next,j)).is_err()
+    next.clips[5].gain=64
+    next.camera_offsets[0]=3
+    assert (try verify_separation(v.info,next,j)).is_err()
+}
+
+test "audio extraction rejects a stale or silent target and a full track address space" {
+    let v=sound_fixture()?
+    let j=Job {op:"detach-audio",seq:4,frame:2,clip_id:"A",revision:3}
+    for bad in [
+        Job {revision:2,..j.clone()}, Job {layer:1,..j.clone()}, Job {clip_id:"B",..j.clone()},
+        Job {frame:25,clip_id:"muted",..j.clone()}, Job {frame:35,clip_id:"silent",..j.clone()},
+        Job {frame:40,..j.clone()}, Job {op:"gain",..j.clone()}
+    ] {assert (try separate_audio(v,bad)).is_err()}
+    v.info.clips[4].layer=65535
+    assert (try separate_audio(v,j)).is_err()
+}

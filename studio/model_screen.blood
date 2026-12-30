@@ -1,0 +1,239 @@
+namespace studio
+
+pub fn provider_name(name:str) -> str {
+    match name {
+        "offline"=>"Local commands"
+        "opencode"=>"OpenCode default"
+        "chatgpt"=>"ChatGPT"
+        "fortytwo"=>"Laser Blue"
+        "claude"=>"Claude"
+        _=>name.clone()
+    }
+}
+priv fn discover(mut s:Studio) needs {std.sys.Process} {
+    if s.discovery.id>0 {return}
+    let t=next_task(mut s,"models")
+    let id=t.id
+    if spawn_local(DIRECTOR_TOOL,["--models","$id"],".runtime/$id.discoverylog") {
+        s.discovery=move t
+        s.model_note="Reading the OpenCode catalog…"
+    } else {s.model_note="Could not start $DIRECTOR_TOOL. Check your installation."}
+}
+priv fn catalog_note(s:Studio) -> str {
+    if s.discovery.id>0 {return "Reading the OpenCode catalog…"}
+    if s.models.is_empty() {return "Refresh to list models or enter a full ID."}
+    "${s.models.len()} listed by OpenCode"
+}
+pub fn poll_models(mut s:Studio) needs {std.sys.Fs} {
+    if s.discovery.id==0 {return}
+    let path=".runtime/${s.discovery.id}.models"
+    let exists=std.sys.Fs.exists(path) ?? false
+    if !exists && now_ms()-s.discovery.started<35000 {return}
+    let list=preview_text(path,1048576) ?? ""
+    let rows:Vec<str>=[]
+    let seen:Set<str>=Set.new()
+    for item in list.lines() {
+        let id=item.trim()
+        if model_id_valid(id) && seen.insert(id.clone()) {rows.push(id.clone())}
+        if rows.len()==4096 {break}
+    }
+    s.discovery=TaskInfo {}
+    if rows.is_empty() {
+        s.model_note=if !exists {"Refresh timed out. Check OpenCode and retry."}
+            else if s.models.is_empty() {"No models returned. Check OpenCode or enter an ID."}
+            else {"Refresh returned no models. Showing the previous list."}
+    } else {
+        s.models=move rows
+        s.model_offset=0
+        s.model_note=catalog_note(s)
+    }
+    s.dirty=true
+}
+priv fn choose_model(mut s:Studio,name:str) {
+    if s.ai.id!=0 || s.media.director.pending {s.model_note="Wait for the active direction to finish.";return}
+    if !director_route(name) {s.model_note="Enter a valid provider/model ID.";return}
+    if name!=s.provider {s.media.director.attach=false}
+    s.provider=name.clone()
+    s.remote=name!="offline"
+    s.focus=""
+    s.cursor=TextCursor {}
+    s.input=""
+    s.replace=false
+    s.panel="director"
+    s.model_open=false
+    s.wide=false
+    if !s.media.director.open {s.show_media=false}
+    s.library=false
+    s.dirty=true
+    let label=provider_name(name)
+    if s.remote {say(mut s,"Director","$label selected. Send shares your prompt, recent chat, shot data and any attached viewer image with the provider. Usage charges may apply.")}
+    else {say(mut s,"Director","Local commands work offline. Try “Add a 4s orbit shot” or type Help.")}
+    notify(mut s,"Director  /  $label")
+}
+priv fn matching_models(s:Studio) -> Vec<u64> {
+    let query=s.input.trim().lower()
+    let rows:Vec<u64>=[]
+    for i in 0..s.models.len() {
+        if query.is_empty() || s.models[i].lower().contains(query) {rows.push(i)}
+    }
+    rows
+}
+pub fn choose_typed(mut s:Studio) {
+    let name=s.input.trim().clone()
+    if model_id_valid(name) {choose_model(mut s,name)}
+    else if !name.is_empty() && matching_models(s).len()==1 {
+        let id=s.models[matching_models(s)[0]].clone()
+        choose_model(mut s,id)
+    }
+    else if !name.is_empty() && matching_models(s).len()>1 {
+        s.model_note="Enter a more specific search or select a row."
+    }
+    else {s.model_note="Enter a full ID such as ollama/qwen3:8b."}
+    s.dirty=true
+}
+priv fn preset(index:u64) -> str {
+    match index {1=>"chatgpt",2=>"fortytwo",3=>"claude",4=>"opencode",_=>"offline"}
+}
+pub fn model_action(mut s:Studio,act:str,arg:u64) needs {std.sys.Fs,std.sys.Process} {
+    let selecting=act=="model-select" || act=="model-use" || act=="model-list" ||
+        act=="model-recent" || act=="model-reset"
+    if selecting && !s.model_open {return}
+    match act {
+        "mode"=>{
+            s.model_open=true
+            s.focus=""
+            s.cursor=TextCursor {}
+            s.replace=false
+            s.input=""
+            s.model_offset=0
+            s.model_note=catalog_note(s)
+        }
+        "model-back"=>{s.model_open=false;s.focus="";s.input="";s.cursor=TextCursor {};s.replace=false}
+        "model-id"=>{s.focus="model-id";s.replace=s.input!=""}
+        "model-clear"=>{s.focus="model-id";s.input="";s.replace=false;s.cursor=TextCursor {};s.model_offset=0;s.model_note=catalog_note(s)}
+        "model-use"=>choose_typed(mut s)
+        "model-select"=>{if arg<5 {choose_model(mut s,preset(arg))}}
+        "model-recent"=>{
+            let last=s.model_pref.recent.clone()
+            if model_id_valid(last) {choose_model(mut s,last)}
+        }
+        "model-reset"=>{
+            choose_model(mut s,"offline")
+            if !s.model_open {s.model_pref.recent=""}
+        }
+        "model-list"=>{if arg<s.models.len() {let id=s.models[arg].clone();choose_model(mut s,id)}}
+        "model-connect"=>{if arg>0 && arg<5 {s.focus="";connect_provider(mut s,preset(arg))}}
+        "model-refresh"=>discover(mut s)
+        _=>{}
+    }
+    if selecting && !s.model_open {remember_provider(mut s)}
+    s.dirty=true
+}
+pub fn model_screen(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    fill(mut sh,r,BASE)
+    let w=std.num.min(1060.0,r.w-68.0)
+    let x=(r.w-w)/2.0
+    let top=r.y+std.num.clamp((r.h-526.0)*0.27,22.0,70.0)
+    let h=std.num.min(r.y+r.h-top-110.0,530.0)
+    let _=s.emblem.draw(mut sh,rr(x-3.0,top-4.0,39.0,39.0))
+    txt(mut sh,"Director models",x+43.0,top+14.0,201.0,23.0,INK,3)
+    let current=provider_name(s.provider)
+    let current_box=rr(x+253.0,top+1.0,std.num.min(w-392.0,87.0+current.len().to_f32()*7.4),28.0)
+    fill(mut sh,current_box,FIELD,7.0,LINE)
+    txt(mut sh,"Selected",current_box.x+10.0,top+15.0,55.0,11.5,SUB,1)
+    txt(mut sh,short_end(current,((current_box.w-78.0)/7.2).to_u64()),current_box.x+68.0,top+15.0,current_box.w-75.0,12.0,INK,2)
+    button(mut sh,mut m,rr(x+w-114.0,top,114.0,32.0),"Back to studio","model-back")
+    txt(mut sh,"Send shares your prompt, recent chat, shot data and any attached viewer image with the provider. Local commands stay offline.",x,top+52.0,w,13.0,SOFT)
+    let left=w*0.48
+    let right=w-left-18.0
+    let y=top+86.0
+    fill(mut sh,rr(x,y,left,h),PANEL,14.0,LINE)
+    let rx=x+left+18.0
+    fill(mut sh,rr(rx,y,right,h),PANEL,14.0,LINE)
+    txt(mut sh,"Director presets",x+20.0,y+27.0,left-160.0,15.0,INK,3)
+    if s.remote || s.model_pref.recent!="" || s.model_pref.warning!="" {
+        button(mut sh,mut m,rr(x+left-143.0,y+12.0,124.0,30.0),"Reset to local","model-reset",0,false,"Use local commands and forget the last model ID")
+    }
+    let pitch=(h-64.0)/5.0
+    let notes=["Offline  ·  No account needed","ChatGPT plan  ·  OAuth sign-in","Fortytwo  ·  API key","Claude Agent  ·  Claude Code","Use your OpenCode configuration"]
+    for i in 0..5u64 {
+        let b=rr(x+10.0,y+51.0+pitch*i.to_f32(),left-20.0,pitch-3.0)
+        let active=preset(i)==s.provider
+        let select=rr(b.x,b.y,if i==0 {b.w} else {b.w-101.0},b.h)
+        let hot=hit(mut m,select,"model-select",i,"Select ${provider_name(preset(i))} for the next direction")
+        if active || hot {fill(mut sh,b,if active {0x312027} else {FIELD},9.0,if active {0x774043} else {LINE})}
+        let cy=b.y+b.h/2.0
+        fill(mut sh,rr(b.x+11.0,cy-7.5,15.0,15.0),BASE,7.5,if active {ACCENT} else {FAINT})
+        if active {bar(mut sh,b.x+15.0,cy-3.5,7.0,7.0,ACCENT,3.5)}
+        txt(mut sh,provider_name(preset(i)),b.x+42.0,cy-9.0,b.w-145.0,14.0,INK,2)
+        txt(mut sh,notes[i],b.x+42.0,cy+12.0,b.w-145.0,12.0,SOFT)
+        if i>0 {button(mut sh,mut m,rr(b.x+b.w-92.0,cy-15.0,82.0,30.0),"Connect","model-connect",i,false,"Open sign-in separately in Terminal")}
+    }
+    txt(mut sh,"OpenCode models",rx+20.0,y+27.0,right-142.0,15.0,INK,3)
+    button(mut sh,mut m,rr(rx+right-104.0,y+12.0,86.0,30.0),if s.discovery.id>0 {"Reading…"} else {"Refresh"},"model-refresh",0,false,"Read model IDs from OpenCode without sending your film")
+    let clear=if s.input=="" {0.0} else {58.0}
+    entry_box(s,mut sh,mut m,rr(rx+18.0,y+54.0,right-112.0-clear,35.0),"model-id",s.input,"Search or enter provider/model")
+    if clear>0.0 {button(mut sh,mut m,rr(rx+right-144.0,y+54.0,50.0,35.0),"Clear","model-clear")}
+    let rows=matching_models(s)
+    let valid=model_id_valid(s.input.trim()) || (s.input.trim()!="" && rows.len()==1)
+    button(mut sh,mut m,rr(rx+right-85.0,y+54.0,67.0,35.0),"Use","model-use",0,valid,"Select this ID or the only matching model")
+    if s.model_pref.recent!="" {
+        let last=s.model_pref.recent
+        let b=rr(rx+18.0,y+96.0,right-36.0,27.0)
+        let hot=hit(mut m,b,"model-recent",0,"Use $last")
+        txt(mut sh,"Last ID",b.x+2.0,y+109.0,60.0,11.5,SUB,1)
+        txt(mut sh,short_end(last,((b.w-85.0)/7.3).to_u64()),b.x+60.0,y+109.0,b.w-76.0,12.0,if hot {INK} else {SKY},4)
+        symbol(mut sh,0xE76C,b.x+b.w-7.0,y+109.0,10.0,SUB)
+    } else {
+        txt(mut sh,"Examples    ollama/qwen3:8b    ·    claude-agent/sonnet",rx+20.0,y+109.0,right-40.0,11.8,SUB,1)
+    }
+    let message=if s.model_note=="" {catalog_note(s)} else {s.model_note.clone()}
+    let warning=message.starts_with("Wait") || message.starts_with("Enter") || message.starts_with("Could") ||
+        message.starts_with("Refresh timed") || message.starts_with("Refresh returned") || message.starts_with("No models") ||
+        message.starts_with("Missing") || message.starts_with("Windows")
+    if s.discovery.id>0 {sweep(mut sh,rx+18.0,y+123.0,right-36.0,SKY,m.motion.last)}
+    else if !s.input.trim().is_empty() && !s.models.is_empty() && !warning {
+        message=if rows.is_empty() {"No matches. Use a full ID to select a custom model."}
+            else if rows.len()==1 {"1 match  ·  Click the row to select"}
+            else {"${rows.len()} matches  ·  Scroll to browse"}
+    }
+    txt(mut sh,message,rx+20.0,y+141.0,right-40.0,12.0,if warning {GOLD} else {SOFT},1)
+    let foot=if s.model_pref.warning!="" {s.model_pref.warning.clone()}
+        else {"Your choice is saved locally. Selecting a model does not sign you in. Use Connect to sign in separately. Provider charges may apply."}
+    txt(mut sh,foot,x+2.0,y+h+14.0,w-4.0,12.0,if s.model_pref.warning!="" {GOLD} else {SUB},1)
+    if rows.is_empty() && h>=337.0 {
+        let inset=rx+20.0
+        let width=right-40.0
+        let top=y+174.0
+        bar(mut sh,inset,top,width,1.0,LINE)
+        symbol(mut sh,0xE72E,inset+9.0,top+33.0,15.0,OKAY)
+        txt(mut sh,"Working offline",inset+29.0,top+33.0,width-30.0,13.0,INK,2)
+        let notes=["Select Local commands and try a direction.","“Add a 4s orbit shot”  ·  “Zoom in and add fog”","Type Help in Director for more examples."]
+        for i in 0..notes.len() {
+            txt(mut sh,notes[i],inset,top+61.0+i.to_f32()*24.0,width,12.2,SOFT)
+        }
+        if h>=430.0 {
+            bar(mut sh,inset,top+139.0,width,1.0,LINE)
+            symbol(mut sh,0xE71B,inset+9.0,top+168.0,15.0,SKY)
+            txt(mut sh,"Using a model",inset+29.0,top+168.0,width-30.0,13.0,INK,2)
+            txt(mut sh,"Configure local servers or API providers in OpenCode.",inset,top+196.0,width,12.2,SOFT)
+            txt(mut sh,"Refresh lists model IDs. It does not verify access.",inset,top+220.0,width,12.2,SOFT)
+        }
+    }
+    let shown=((h-173.0)/35.0).to_u64()
+    let start=std.num.min(s.model_offset,rows.len().saturating_sub(shown))
+    if rows.len()>shown {
+        let step=35.0*shown.to_f32()/rows.len().to_f32()
+        bar(mut sh,rx+right-8.0,y+163.0+step*start.to_f32(),2.0,std.num.max(2.0,step*shown.to_f32()),FAINT,1.0)
+    }
+    for k in start..rows.len() {
+        let i=rows[k]
+        let ty=y+163.0+(k-start).to_f32()*35.0
+        if ty+35.0>y+h-10.0 {break}
+        let b=rr(rx+13.0,ty,right-26.0,33.0)
+        let hot=hit(mut m,b,"model-list",i,s.models[i])
+        if hot || s.provider==s.models[i] {fill(mut sh,b,HOVER,5.0)}
+        txt(mut sh,s.models[i],b.x+8.0,ty+16.0,b.w-34.0,11.8,if s.provider==s.models[i] {ACCENT} else {SOFT},4)
+        symbol(mut sh,if s.provider==s.models[i] {0xE73E} else {0xE76C},b.x+b.w-12.0,ty+16.0,11.0,if s.provider==s.models[i] {ACCENT} else {SUB})
+    }
+}

@@ -1,0 +1,120 @@
+namespace helios
+
+test "portable key matches the independent Windows vector and changes with every render input" {
+    let m=TakeManifest {version:2,slug:"Shot",frames:360,source:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sets:["glow=0.75","sweep=2"],assets:[TakeAsset {name:"assets/light.png",hash:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],key:""}
+    let expected="b45a252140b5dbf1cd8d55946abe957e55ef89045618441ba91b5a0990a381b2"
+    assert take_key(m)?==expected
+    for i in 0..5u64 {
+        let t=m.clone()
+        if i==0 {t.source=fingerprint("changed")}
+        if i==1 {t.assets[0].name="assets/light2.png"}
+        if i==2 {t.assets[0].hash=fingerprint("changed")}
+        if i==3 {t.sets[0]="glow=0.5"}
+        if i==4 {t.frames=361}
+        assert take_key(t)?!=expected
+    }
+    m.assets.push(TakeAsset {name:"assets/light.PNG",hash:fingerprint("other")})
+    assert (try take_key(m)) is .Err
+    m.assets=[]
+    m.frames=90001
+    assert (try take_key(m)) is .Err
+}
+
+test "portable asset extraction deduplicates exact literals, scopes private assets and rejects escapes" {
+    let src="// bloodline-asset native/Shot/assets/Sky_1.png\n// bloodline-asset assets/a.png\nlet name=\"../assets/a.png\"\n"
+    let names=take_names("Shot",src)?
+    assert names.len()==2 && names[0]=="assets/a.png" && names[1]=="native/Shot/assets/Sky_1.png"
+    for name in ["assets/../a","assets/.cache","assets/CON.jpg","assets/dir /a","assets/a.","assets//a",
+        "assets/aux","assets/a\\b","assets/LpT2","native/Other/assets/a","assets/desk:stream","assets/",
+        "assets/Sky 1.png","assets/a..b","assets/com0.txt","assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"] {
+        assert !take_path("Shot",name)
+        assert (try take_names("Shot","// bloodline-asset $name")) is .Err
+    }
+    for text in ["\"/tmp/a\"","\"../film\"","\"../../assets/a\"","\"D:/assets/a\""] {
+        assert (try take_names("Shot",text)) is .Err
+    }
+    assert take_args(["alpha=-0.5","light=#ff0033","vec=1,2"])
+    assert !take_args(["Glow=1","glow=2"]) && !take_args(["aux=1"]) && !take_args(["k=--1"])
+    assert !take_args(["x=[1, 2]"]) && !take_args(["x=a..b"])
+    assert !take_args(["b=1","a=1"]) && !take_args(["a=1","a=2"])
+    for value in [" =x","=1","a= 1","a=2\n","a=","a=../x","--set=1","1a=1","a=1=b"] {
+        assert !take_args([value.clone()])
+    }
+}
+
+priv fn take_test_missing(m:TakeManifest) -> bool needs {std.sys.Fs} {
+    let checked:Option<Vec<str>>=try take_check(m,"bundle",true)
+    checked.is_none()
+}
+
+test "the package requires the declared live and copied files with matching bytes" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("bundle/engine")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.make_dir_all("bundle/assets")?
+        let source="let a=\"../assets/light.png\""
+        let m=TakeManifest {version:2,slug:"Shot",frames:360,source:fingerprint(source),sets:[],
+            assets:[TakeAsset {name:"assets/light.png",hash:fingerprint("png")}],key:""}
+        m.key=take_key(m)?
+        std.sys.Fs.write_atomic("bundle/film.blood",source)?
+        std.sys.Fs.write_atomic("assets/light.png","png")?
+        assert take_test_missing(m)
+        std.sys.Fs.write_atomic("bundle/assets/light.png","png")?
+        assert take_check(m,"bundle",true)?.len()==1
+        std.sys.Fs.write_atomic("bundle/assets/light.png","bad")?
+        assert take_test_missing(m)
+        std.sys.Fs.write_atomic("bundle/assets/light.png","png")?
+        std.sys.Fs.write_atomic("assets/light.png","bad")?
+        assert take_test_missing(m)
+        m.assets=[]
+        m.key=take_key(m)?
+        assert take_test_missing(m)
+    }
+}
+
+test "custom films account for the cost of starting Helios while preserving offload during playback" {
+    let p=QuietPlan {take:77,slug:"Shot",frames:360,stamp:fingerprint("id"),binary:fingerprint("x"),first:238,count:5}
+    let slots:[bool;240]=[false;240]
+    let r=QuietProgress {}
+    assert !quiet_claim(mut r,slots,p,true,50)
+    assert quiet_claim(mut r,slots,p,false,50) && r.first==240 && r.count==3
+    r=QuietProgress {mac:1,local_ms:2100}
+    slots[238]=true
+    p.count=30
+    assert !quiet_claim(mut r,slots,p,true,50)
+    r.mac=2
+    r.local_ms=12
+    slots[239]=true
+    assert !quiet_claim(mut r,slots,p,true,50)
+    r.local_ms=650
+    p.count=9
+    assert !quiet_claim(mut r,slots,p,true,50)
+    assert quiet_claim(mut r,slots,p,true,200) && r.count==3
+    p.count=30
+    r=QuietProgress {mac:2,local_ms:650}
+    assert quiet_claim(mut r,slots,p,true,50) && r.first==265 && r.count==3
+    r=QuietProgress {mac:2,local_ms:650,remote_ms:12000,round:1}
+    p.count=9
+    assert !quiet_claim(mut r,slots,p,true,50)
+    r.remote_ms=250
+    assert quiet_claim(mut r,slots,p,true,50)
+}
+
+test "a portable interval can end at frame 89999 and cached slots keep the absolute frame identity" {
+    let p=QuietPlan {take:77,slug:"Shot",frames:90000,stamp:fingerprint("id"),binary:fingerprint("x"),first:89760,count:240}
+    assert quiet_valid(p)
+    let slots:[bool;240]=[false;240]
+    slots[239]=true
+    slots[236]=true
+    let r=QuietProgress {}
+    assert quiet_claim(mut r,slots,p,false) && r.first==89997 && r.count==2
+    assert quiet_receipt(p.stamp,89999,"mac","x")!=quiet_receipt(p.stamp,239,"mac","x")
+    p.first=89999
+    p.count=2
+    assert !quiet_valid(p)
+    p.count=1
+    assert quiet_valid(p)
+    p.take=0
+    assert !quiet_valid(p)
+}

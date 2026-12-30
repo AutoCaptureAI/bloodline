@@ -1,0 +1,62 @@
+namespace studio
+
+priv fn reserve_fixture() -> FootageCache {
+    let s=play_buffer_fixture()
+    let c=move s.shared.footage
+    c.items.clear()
+    c.width=960
+    c.height=540
+    for n in 0..129u64 {c.items.push(FootageFrame {at:n,prefetched:true,rgba:[n.to_u8()]})}
+    c.bytes=129*PLAY_BYTES
+    move c
+}
+
+test "a new landing recycles predictions in batches without sacrificing a real frame or scene" {
+    let c=reserve_fixture()
+    assert play_room(c,258)==0
+    touch_footage(mut c.items[2])
+    c.items[4].prefetched=false
+    assert play_room(c,258)==2
+    for i in 0..4u64 {
+        assert play_reclaim(mut c,1380,258)==if i==0 {22u64} else {24u64}
+        let next=play_buffer(c,1380,24,258,true)
+        assert next.len()==24
+        for n in next {c.items.push(FootageFrame {at:n,prefetched:true,rgba:[1u8]})}
+        c.bytes+=PLAY_BYTES*24
+        assert c.items.len()==131 && buffer_depth(c,1380)==24*(1+i)
+    }
+    assert play_reclaim(mut c,1380,258)==0 && c.bytes==131*PLAY_BYTES
+    assert c.items[0].at==0 && c.items[1].at==2 && c.items[2].at==4 && c.items[3].at==78
+    assert c.items[1].rgba==[2u8] && c.items[3].rgba==[78u8]
+    for i in 1..c.items.len() {assert c.items[i-1].at<c.items[i].at}
+}
+
+test "two consecutive viewed windows leave all foreground pixels intact and never spend the reserve" {
+    let c=reserve_fixture()
+    for i in 0..129u64 {touch_footage(mut c.items[i])}
+    assert play_reclaim(mut c,1620,258)==0 && play_room(c,258)==121
+    for i in 0..5u64 {
+        for n in play_buffer(c,1620,24,258,true) {
+            c.items.push(FootageFrame {at:n,prefetched:true,rgba:[1u8]})
+            c.bytes+=PLAY_BYTES
+        }
+    }
+    assert c.items.len()==225 && buffer_depth(c,1620)==96 && play_room(c,258)==25
+    for i in 0..129u64 {assert c.items[i].at==i && !c.items[i].prefetched}
+    assert play_room(c,233)==0
+}
+
+test "reclamation respects the cursor, invalidation, pending work and pressure" {
+    let c=reserve_fixture()
+    assert play_reclaim(mut c,32,258)==0
+    assert play_reclaim(mut c,2255,258)==0
+    assert play_reclaim(mut c,500,132)==0
+    c.blocked=true
+    assert play_reclaim(mut c,500,258)==0
+    c.blocked=false
+    c.request=1
+    assert play_reclaim(mut c,500,258)==0
+    c.request=0
+    c.verified=false
+    assert play_reclaim(mut c,500,258)==0 && c.items.len()==129
+}

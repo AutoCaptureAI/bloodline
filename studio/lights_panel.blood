@@ -1,0 +1,148 @@
+namespace studio
+
+priv fn lights_rgb(text:str) -> u32 {
+    if !plan_color(text) {return SUB}
+    let n=0u32
+    for i in 0..6 {
+        let b=text.byte(i)
+        let digit=if b<='9' {b-'0'} else if b<='F' {b-'A'+10u8} else {b-'a'+10u8}
+        n=n*16u32+digit.to_u32()
+    }
+    n
+}
+
+priv fn lights_auto(mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x
+    let w=r.w
+    let step=std.num.min(r.h/8.0,50.0)
+    let h=std.num.min(34.0,step-3.0)
+    let y=r.y+step*0.54
+    bar(mut sh,x,y-4.0,8.0,8.0,OKAY,4.0)
+    txt(mut sh,"Automatic lighting",x+16.0,y,w-17.0,14.0,INK,2)
+    txt(mut sh,"Five lights follow the shot palette",x,y+step*0.76,w,12.0,SOFT)
+    txt(mut sh,"and haze. Add a custom light or",x,y+step*0.76+17.0,w,12.0,SOFT)
+    txt(mut sh,"choose a rig to replace them.",x,y+step*0.76+34.0,w,12.0,SOFT)
+    button(mut sh,mut m,rr(x,r.y+step*2.85,w,h),"+  Add area light","stage-light-add",0,true)
+    inspector_label(mut sh,x,r.y+step*4.35,w,"THREE-POINT RIGS")
+    for i in 0..2u64 {
+        let box=rr(x,r.y+step*(4.85+i.to_f32()*1.36),w,step*1.18)
+        let hot=hit(mut m,box,"stage-light-rig",i,"Replace automatic lighting with three editable lights")
+        fill(mut sh,box,if hot {HOVER} else {FIELD},6.0,if hot {FAINT} else {LINE})
+        let rig=lights_rig(i)
+        let cy=box.y+box.h*0.5
+        for j in 0..3u64 {
+            let a=x+12.0+j.to_f32()*13.0
+            bar(mut sh,a,cy-9.0,10.0,18.0,lights_rgb(rig[j].color),3.0)
+        }
+        txt(mut sh,if i==0 {"Soft studio"} else {"Neon split"},x+62.0,cy,w-92.0,13.0,INK,2)
+        symbol(mut sh,0xE76C,x+w-15.0,cy,11.0,if hot {INK} else {SOFT})
+    }
+}
+
+priv fn lights_row(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,lamp:Lamp,i:u64) {
+    let labels=["Power","X","Y","Z","Width","Height"]
+    let hints=["Power · 0 switches off this light","Position X · left / right","Position Y · height above the floor",
+        "Position Z · depth","Area light width","Area light height"]
+    let val=lights_value(lamp,i)
+    let (lo,hi)=lights_limits(i)
+    let y=r.y+r.h*0.5
+    let left=r.x+52.0
+    let right=r.x+r.w-107.0
+    let rail=rr(left,y-11.0,right-left,22.0)
+    let hot=hit(mut m,rail,"stage-light-slider",i,hints[i],5.0)
+    let active=hot || (m.drag=="stage-light-slider" && m.arg==i)
+    let tint=if active {ACCENT} else if i==0 {GOLD} else {0x9B9FB3}
+    let u=left+rail.w*((val-lo)/(hi-lo)).to_f32()
+    txt(mut sh,labels[i],r.x,y,46.0,12.0,if active {INK} else {SOFT},2)
+    bar(mut sh,left,y-1.5,rail.w,3.0,0x373944,1.5)
+    let origin=if lo<0.0 {left+rail.w*0.5} else {left}
+    if lo<0.0 {bar(mut sh,origin-0.5,y-4.0,1.0,8.0,FAINT)}
+    bar(mut sh,std.num.min(origin,u),y-1.5,std.f32.abs(u-origin),3.0,tint,1.5)
+    if active {bar(mut sh,u-7.5,y-7.5,15.0,15.0,0x653334,7.5)}
+    bar(mut sh,u-4.5,y-4.5,9.0,9.0,if active {ACCENT} else {INK},4.5)
+    let action="stage-light-value-$i"
+    let field=rr(right+32.0,y-11.0,53.0,22.0)
+    let focus=s.focus==action
+    let edit=hit(mut m,field,action,i,"Type an exact value · Enter applies, Esc cancels")
+    fill(mut sh,field,if focus {0x48252D} else if edit {HOVER} else {FIELD},4.0,if focus {ACCENT} else {0})
+    let text=if focus {caret_text(s,s.input,7)} else if i==0 && val==0.0 {"Off"} else {stage_decimal(val)}
+    txt(mut sh,text,field.x,y,field.w,11.5,if !focus && i==0 && val==0.0 {GOLD} else {INK},4,1)
+    for side in 0..2u64 {
+        let b=rr(right+10.0+75.0*side.to_f32(),y-11.0,22.0,22.0)
+        let over=hit(mut m,b,if side==0 {"stage-light-dec"} else {"stage-light-inc"},i,hints[i])
+        if over {fill(mut sh,b,HOVER,4.0)}
+        symbol(mut sh,if side==0 {0xE738} else {0xE710},b.x+11.0,y,10.0,if over {INK} else {SOFT})
+    }
+}
+
+priv fn lights_map(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,lamps:Vec<Lamp>,k:u64) {
+    fill(mut sh,r,BASE,6.0,LINE)
+    let cx=r.x+r.w*0.5
+    let cy=r.y+r.h*0.5
+    let range=5.0f32
+    for a in lamps {range=std.num.max(range,std.num.max(std.f32.abs(a.x.to_f32()),std.f32.abs(a.z.to_f32())))}
+    bar(mut sh,cx-0.5,r.y+5.0,1.0,r.h-10.0,LINE)
+    bar(mut sh,r.x+5.0,cy-0.5,r.w-10.0,1.0,LINE)
+    txt(mut sh,"TOP",r.x+9.0,r.y+12.0,42.0,10.0,FAINT,4)
+    txt(mut sh,"+Z",r.x+r.w-26.0,r.y+r.h-13.0,22.0,10.0,FAINT,4)
+    fill(mut sh,rr(cx-5.0,cy-5.0,10.0,10.0),FIELD,2.5,SUB)
+    for i in 0..lamps.len() {
+        let a=lamps[i]
+        let x=cx+(r.w*0.5-21.0)*a.x.to_f32()/range
+        let y=cy+(r.h*0.5-12.0)*a.z.to_f32()/range
+        let hot=hit(mut m,rr(x-10.0,y-10.0,20.0,20.0),"stage-light-select",i,"Select light ${i+1} · top view")
+        let color=lights_rgb(a.color)
+        tl_line(mut sh,x,y,cx,cy,1.0,blend(BASE,color,if i==k {0.5} else {0.22}))
+        let radius=if hot || k==i {9.0} else {7.5}
+        fill(mut sh,rr(x-radius,y-radius,radius*2.0,radius*2.0),BASE,radius,if k==i {ACCENT} else {color})
+        bar(mut sh,x-4.5,y-4.5,9.0,9.0,if a.power==0.0 {FIELD} else {color},4.5)
+    }
+}
+
+priv fn lights_inspector(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,lamps:Vec<Lamp>) {
+    let n=lamps.len()
+    if n==0 {lights_auto(mut sh,mut m,r);return}
+    let k=std.num.min(s.lamp_index,n-1)
+    let a=lamps[k]
+    let x=r.x
+    let w=r.w
+    let map_h=if r.h>=374.0 {std.num.min(118.0,r.h-308.0)} else {0.0}
+    let step=std.num.min(42.0,(r.h-map_h)/10.0)
+    let cy=r.y+step*0.5
+    txt(mut sh,"Lights  $n / 6",x,cy,w-112.0,12.5,INK,2)
+    button(mut sh,mut m,rr(x+w-110.0,cy-11.5,46.0,23.0),"Auto","stage-light-auto",0,false,"Restore automatic lighting · Undo restores your lights")
+    icon_btn(mut sh,mut m,x+w-44.0,cy,0xE710,"stage-light-add","Add an area light · up to six")
+    icon_btn(mut sh,mut m,x+w-14.0,cy,0xE74D,"stage-light-remove","Remove the selected light")
+    let spacing=(w+4.0)/n.to_f32()
+    for i in 0..n {
+        let box=rr(x+spacing*i.to_f32(),cy+step-11.0,spacing-4.0,22.0)
+        let hot=hit(mut m,box,"stage-light-select",i,"Select light ${i+1}")
+        let on=i==k
+        fill(mut sh,box,if on {0x48252D} else if hot {HOVER} else {FIELD},5.0,if on {ACCENT} else {LINE})
+        let center=box.x+box.w*0.5
+        let shade=lights_rgb(lamps[i].color)
+        fill(mut sh,rr(center-10.0,cy+step-4.5,9.0,9.0),if lamps[i].power>0.0 {shade} else {BASE},4.5,shade)
+        txt(mut sh,"${i+1}",center+2.0,cy+step,11.0,11.0,if on {INK} else {SOFT},4,1)
+    }
+    if map_h>0.0 {lights_map(mut sh,mut m,rr(x,r.y+step*2.0+3.0,w,map_h-6.0),lamps,k)}
+    let y=cy+map_h+step*2.0
+    txt(mut sh,"Light ${k+1}  ·  Color",x,y,w-103.0,12.0,SOFT,2)
+    let field=rr(x+w-94.0,y-11.0,94.0,22.0)
+    let editing=s.focus=="stage-light-color"
+    let hover=hit(mut m,field,"stage-light-color",0,"Type or paste a six-digit hex color")
+    fill(mut sh,field,if editing {0x48252D} else if hover {HOVER} else {FIELD},4.0,if editing {ACCENT} else {LINE})
+    bar(mut sh,field.x+6.0,y-5.5,11.0,11.0,lights_rgb(a.color),3.0)
+    txt(mut sh,if editing {caret_text(s,s.input,9)} else {"#${a.color}"},field.x+19.0,y,73.0,11.5,INK,4,1)
+    for i in 0..8u64 {
+        let color=lights_swatch(i)
+        let cx=x+12.0+(w-24.0)*i.to_f32()/7.0
+        let hot=hit(mut m,rr(cx-12.0,y+step-12.0,24.0,24.0),"stage-light-swatch",i,"#$color")
+        let on=std.text.ascii_upper_str(a.color)==color
+        fill(mut sh,rr(cx-11.0,y+step-11.0,22.0,22.0),BASE,11.0,if on {INK} else if hot {SUB} else {PANEL})
+        bar(mut sh,cx-8.5,y+step-8.5,17.0,17.0,lights_rgb(color),8.5)
+        if on {symbol(mut sh,0xE73E,cx,y+step,10.0,BASE)}
+    }
+    for i in 0..6u64 {
+        lights_row(s,mut sh,mut m,rr(x,y+step*(1.5+i.to_f32()),w,step),a,i)
+    }
+}

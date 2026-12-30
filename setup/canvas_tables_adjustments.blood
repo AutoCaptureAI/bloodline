@@ -1,0 +1,80 @@
+namespace setup
+
+// Use Bloodshot's FP32 canvas as the adjustment input. Reading back the
+// presented BGRA texture would clip HDR, flatten alpha and double the grade.
+// No masks or isolation buffers exist on Windows. Route zero only.
+// A painter light wrap samples earlier layers through the forward pose.
+// A full-frame adjustment mixes that same canvas with its filtered copy.
+// The exposed Scene3D or EXR negative remains separate until final resolve.
+priv fn adjustment_host(mut host:str,filters:str) fails {Problem} {
+    let header="#include \"../linux/effects.h\""
+    host_change(mut host,header,"$header\n#include \"../linux/compute.h\"")?
+    host_change(mut host,"WGPUBuffer sum, output, params","WGPUBuffer staging, sum, output, params")?
+    host_change(mut host,"const WGPUBuffer bufs[] = {gpu.canvas,","const WGPUBuffer bufs[] = {gpu.staging, gpu.canvas,")?
+    let alloc="gpu.canvas = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage"
+    host_change(mut host,"$alloc);","$alloc | WGPUBufferUsage_CopySrc);")?
+    host_change(mut host,"lens[16], stock[4];","lens[16], stock[4], clear[4];")?
+    host_change(mut host,"  Cubes cubes;","  FxPlan plan;\n  FxInputs inputs;\n  Cubes cubes;")?
+
+    // The Linux readback borrows the submitting queue, with no new device.
+    // Reuse its scratch plane for painter light wrap and release it on resize.
+    let buffers=host_section(filters,"static _Thread_local struct {\n  void *ink, *linear, *back;","static bool prefilter(WGPUTexture")?
+    let readback=host_section(filters,"static bool read_backdrop(","static bool read_ink(")?
+    let groups=host_section(readback,"  if (frame.params.flags & StartGroup)","  if (!gpu.staging)")?
+    host_change(mut readback,groups,"")?
+    host_change(mut readback,"(frame.params.flags & InGroup) ? gpu.routes.isolated : gpu.canvas","gpu.canvas")?
+    readback=readback.replace("Linux adjustment","Windows adjustment")
+    host_change(mut host,"static void reset(void) {","$buffers\n$readback\nstatic void reset(void) {\n  prefilter_release();")?
+
+    // Share a single validated effect packet for both adjustment and painter
+    // layers. A light wrap requires the painter's forward pose and alpha.
+    let old=host_section(host,"  FxPlan plan;\n  const char *error = bs_effects(","  if (!bs_canvas_set_stamps(")?
+    let gate="  if (plan.backdrop) return fail(\"light wrap requires a readable backdrop\");"
+    let bind=old.clone()
+    host_change(mut bind,gate,"  if (plan.backdrop && !pose) return fail(\"light wrap requires a painter layer\");")?
+    let signature=host_section(filters,"static bool set_effects(","  const char *e = bs_effects(")?
+    bind=bind.replace("effects_ptr","words").replace("effects_len","n")
+    let copy=host_section(filters,"  if (pose) memcpy(frame.inputs.forward","uint64_t bloodshot_canvas_arm_adjustment(")?
+    let helper="$signature$bind  frame.plan=plan;\n$copy"
+    host_change(mut host,old,"  if (!set_effects(effects_ptr,effects_len,layer_params_ptr)) return 0;\n")?
+    let repeated=host_section(host,"  frame.count = effects_len;","  memcpy(frame.params.layer, layer_params_ptr")?
+    host_change(mut host,repeated,"")?
+    host_change(mut host,"uint64_t bloodshot_canvas_arm_layer(","$helper\nuint64_t bloodshot_canvas_arm_layer(")?
+    host_change(mut host,"return frame.film.active;","return frame.film.active || ((frame.params.flags & 8u) && !frame.drawn);")?
+
+    let adjust=host_section(filters,"uint64_t bloodshot_canvas_arm_adjustment(","static bool read_backdrop(")?
+    host_change(mut adjust," || !end_group(false)","")?
+    host_change(mut adjust,"route < 0 || !route_valid(route)","route != 0")?
+    host_change(mut adjust,"  if (!coverage(route, &p[7])) return 0;\n","")?
+    host_change(mut adjust,"TapFlags) | Adjustment","(39u | BS_CANVAS_FILM)) | 4096u")?
+    adjust=adjust.replace("Linux adjustment","Windows adjustment")
+    host_change(mut host,"uint64_t bloodshot_canvas_arm_hud(","$adjust\nuint64_t bloodshot_canvas_arm_hud(")?
+
+    let back=host_section(filters,"  void *back = need_back ?","  if ((!adjust && !ink)")?
+    let take=host_section(filters,"  if ((adjust || back)","  if (filter) {")?
+    take=take.replace("read_backdrop(q, adjust ? linear","read_backdrop(win.queue, adjust ? win.linear")
+    let inputs=host_section(filters,"    FxInputs inputs = frame.inputs;","    inputs.cubes = &frame.cubes;")?
+    host_change(mut host,"    FxInputs inputs = {0};\n",
+        "    bool adjust = frame.params.flags & 4096u;\n    bool need_back = frame.plan.backdrop && frame.count;\n$back    if (need_back && !back) return fail(\"cannot allocate layer backdrop\");\n$take    if (adjust) ink = NULL;\n$inputs")?
+}
+
+priv fn adjustment_shader(mut shader:str,reference:str) fails {Problem} {
+    // The existing Windows pose.w stores layer opacity. Unmasked adjustments
+    // mix the original and filtered result in linear light, then apply clear.
+    host_change(mut shader,"stock:vec4f,","stock:vec4f, clear:vec4f,")?
+    let branch=host_section(reference,"if ((p.flags&4096u)!=0u){","if ((p.flags&8u)!=0u){")?
+    host_change(mut branch,"p.pose.w*coverage(id.xy)","p.pose.w")?
+    host_change(mut shader,"if ((p.flags&8u)!=0u){","${branch}if ((p.flags&8u)!=0u){")?
+}
+
+priv fn windows_adjustments(mut host:str,mut shader:str,src:str,dest:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let output=std.sys.Fs.resolve("$dest/linux")?
+    require(!std.text.eq_fold(output,std.sys.Fs.resolve(".engine/src/linux")?),"Use staging for Windows adjustments")?
+    adjustment_host(mut host,read("$src/linux/prefilter.h")?.replace("\r\n","\n"))?
+    adjustment_shader(mut shader,read("$src/linux/shutter.wgsl.inc")?.replace("\r\n","\n"))?
+    let path="$output/unsupported.c"
+    let fallback=read(path)?.replace("\r\n","\n")
+    let stub=host_section(fallback,"uint64_t bloodshot_canvas_arm_adjustment(","\n}")?
+    host_change(mut fallback,"$stub\n}\n","")?
+    std.sys.write_text(path,fallback)?
+}

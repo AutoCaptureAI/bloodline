@@ -1,0 +1,176 @@
+namespace studio
+
+priv fn lock_demo_hash(v:Media) -> str {
+    std.enc.hex_32(std.crypto.sha256(v.monitor.pixels))
+}
+
+priv fn lock_demo_state(v:Media,mode:u64,clips:str,pixels:str,at:u64=43) -> bool {
+    if v.frame!=at || v.seen!=at || v.layer!=0 || v.frames!=96 || v.cut.revision==0 ||
+        v.busy || v.need || v.queued.is_some() || v.err!="" || v.monitor.id.is_none() ||
+        lock_demo_hash(v)!=pixels || std.json.encode(v.cut.clips)!=clips {return false}
+    let pos=v.cut.position_locks
+    let full=v.cut.full_locks
+    match mode {
+        0=>pos.is_empty() && full.is_empty()
+        1=>pos==[0u64] && full.is_empty()
+        2=>pos.is_empty() && full==[0u64]
+        _=>false
+    }
+}
+
+priv fn lock_demo_cycle(mut s:Studio,mut sh:ui.Window,mode:u64,local:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let rev=s.media.cut.revision
+    let clips=std.json.encode(s.media.cut.clips)
+    let pixels=lock_demo_hash(s.media)
+    let label=match mode {1=>"Lock position",2=>"Lock track",_=>"Unlock track"}
+    if local {
+        if !select_command(mut s,mut sh,label,true) {return false}
+    } else if !proof_step(mut s,mut sh,"media-track-lock",0) {return false}
+    if s.media.cut.revision<=rev || !lock_demo_state(s.media,mode,clips,pixels) {return false}
+    std.sys.Stdio.eprintln("$label · revision $rev to ${s.media.cut.revision} · original clip geometry and monitor retained")
+    true
+}
+
+// Refused edits must not change the accepted receipt, current working
+// document, outstanding request, layer, playhead or displayed pixels.
+priv fn lock_demo_denials(mut s:Studio,mut sh:ui.Window,full:bool,local:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Fs,std.sys.Stdio} {
+    let seq=s.media.seq
+    let dir=media_dir(s.media.id)
+    let file="$dir/cut-${s.media.cut.revision}.json"
+    let raw=read_local(file)
+    let pending=read_local("$dir/request")
+    let receipt=std.json.encode(s.media.cut)
+    let pixels=lock_demo_hash(s.media)
+    if raw=="" || pending=="" || s.media.frame!=43 || s.media.layer!=0 {return false}
+    let actions=["media-earlier","media-later","media-precision-roll","media-precision-slide",
+        "media-trim-in","media-trim-out","media-split","media-remove","media-precision-slip"]
+    let phrases=["Reorder earlier","Reorder later","Roll +1","Slide +1","Trim in here","Trim out here",
+        "Split here","Remove clip","Slip +1"]
+    let n=if full {9u64} else {8u64}
+    if cut_parse(r#"{"op":"track-lock","value":0,"layer":0,"frame":43,"message":"Unlock this"}"#).is_some() {
+        return false
+    }
+    if local && !s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+    if !local && !s.media.precision {return false}
+    for i in 0..n {
+        let .Some(p)=cut_local(phrases[i],s.media) else {return false}
+        let why=cut_warning(s.media,p)
+        if !why.lower().contains("lock") {
+            std.sys.Stdio.eprintln("Missing lock rejection for ${phrases[i]}")
+            return false
+        }
+        if local {
+            command_draft(mut s,phrases[i])
+            media_action(mut s,mut sh,"media-director-send",0)
+            if !s.media.director.error || s.media.director.review || s.media.director.pending ||
+                s.media.director.answer!=why {return false}
+        } else {media_action(mut s,mut sh,actions[i],1)}
+        if s.media.seq!=seq || s.media.busy || s.media.pending!=0 || s.media.queued.is_some() ||
+            s.media.frame!=43 || s.media.seen!=43 || s.media.layer!=0 || s.media.need ||
+            std.json.encode(s.media.cut)!=receipt || read_local(file)!=raw ||
+            read_local("$dir/request")!=pending || lock_demo_hash(s.media)!=pixels {
+            std.sys.Stdio.eprintln("Unexpected mutation from ${phrases[i]}")
+            return false
+        }
+    }
+    let title=if full {"full"} else {"position"}
+    let route=if local {"Local"} else {"manual"}
+    std.sys.Stdio.eprintln("PASS · $route $title lock · $n edits refused · unchanged revision, file, request, L0, f43 and pixels")
+    true
+}
+
+pub fn track_lock_proof() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Track locks",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 3}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 4}
+    let path="exports/Clock media/Skyline.mov"
+    let .Ok(source)=try std.sys.Fs.read_regular_bounded_nofollow(path,8_000_000) else {return 5}
+    let mouse=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(path) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=96 || s.media.cut.audio ||
+        s.media.cut.rate!=24*s.media.cut.scale || s.media.cut.clips.len()!=1 {return 6}
+    if !proof_step(mut s,mut sh,"media-scrub",44) {return 7}
+    let at44=lock_demo_hash(s.media)
+    for f in [29u64,64] {
+        if !proof_step(mut s,mut sh,"media-scrub",f) || !proof_step(mut s,mut sh,"media-split") {return 8}
+    }
+    if !proof_step(mut s,mut sh,"media-scrub",43) || s.media.cut.clips.len()!=3 ||
+        s.media.cut.starts!=[0u64,29,64] || s.media.cut.offsets!=[0u64,29,64] {return 9}
+    let at43=lock_demo_hash(s.media)
+    let before=std.json.encode(s.media.cut.clips)
+    if at43==at44 || !lock_demo_state(s.media,0,before,at43) {return 10}
+    // All negative controls are legal on the original unlocked timeline.
+    for phrase in ["Reorder earlier","Reorder later","Roll +1","Slide +1","Trim in here","Trim out here",
+        "Split here","Remove clip","Slip +1"] {
+        let .Some(p)=cut_local(phrase,s.media) else {return 11}
+        if cut_warning(s.media,p)!="" {return 12}
+    }
+    let expected=s.media.cut.clips.clone()
+    expected[1].offset=30
+    let slipped=std.json.encode(expected)
+    expected[0].frames=30
+    expected[1].at=30
+    expected[2].at=65
+    expected[2].offset=65
+    expected[2].frames=31
+    let slid=std.json.encode(expected)
+    if !s.media.precision {media_action(mut s,mut sh,"media-precision",0)}
+    if s.media.preview_trims {media_action(mut s,mut sh,"media-precision-preview",0)}
+    if !lock_demo_cycle(mut s,mut sh,1,false) {return 13}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/track-lock.png") || !lock_demo_denials(mut s,mut sh,false,false) {return 14}
+    if !proof_step(mut s,mut sh,"media-precision-slip",1) || !lock_demo_state(s.media,1,slipped,at44) {return 15}
+    if !lock_demo_cycle(mut s,mut sh,2,false) || !lock_demo_denials(mut s,mut sh,true,false) {return 16}
+    if !lock_demo_cycle(mut s,mut sh,0,false) || !proof_step(mut s,mut sh,"media-precision-slide",1) ||
+        !lock_demo_state(s.media,0,slid,at44,44) {return 17}
+    let modes=[0u64,2,1,1,0]
+    for i in 0..modes.len() {
+        if !proof_step(mut s,mut sh,"media-undo") {return 18}
+        if !lock_demo_state(s.media,modes[i],if i<3 {slipped} else {before},if i<3 {at44} else {at43}) {return 19}
+    }
+    std.sys.Stdio.eprintln("PASS · manual position, slip, full, unlock, slide · five separate undos restored the starting cut")
+
+    if !lock_demo_cycle(mut s,mut sh,1,true) || !lock_demo_denials(mut s,mut sh,false,true) {return 20}
+    command_draft(mut s,"Slip +1")
+    let rev=s.media.cut.revision
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        s.media.cut.revision!=rev || !lock_demo_state(s.media,1,before,at43) {return 21}
+    let held=s.media.seq
+    media_action(mut s,mut sh,"media-track-lock",0)
+    if s.media.seq!=held || !s.media.director.review || !direction_matches(s) ||
+        !lock_demo_state(s.media,1,before,at43) {return 31}
+    std.sys.Stdio.eprintln("PASS · open review prevented lock cycling · provider unlock payload rejected")
+    mouse=Mouse {}
+    draw_studio(mut s,mut sh,mut mouse,1440.0,900.0)
+    if !sh.screenshot(".runtime/track-lock-review.png") || !proof_step(mut s,mut sh,"media-director-apply") ||
+        !lock_demo_state(s.media,1,slipped,at44) {return 22}
+    if !lock_demo_cycle(mut s,mut sh,2,true) || !lock_demo_denials(mut s,mut sh,true,true) {return 23}
+    if !select_command(mut s,mut sh,"Save cut",true) || !s.media.saved.ends_with(".json") ||
+        !put_local(".runtime/track-lock-cut",s.media.saved) {return 24}
+    let raw=read_local(s.media.saved)
+    if !raw.contains("Clock media/Skyline.mov") || raw.contains("/Users/") ||
+        raw.contains("position_locks") || raw.contains("full_locks") {return 25}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(s.media.saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || !lock_demo_state(s.media,2,slipped,at44) {return 26}
+    if !select_command(mut s,mut sh,"Undo",true) || !lock_demo_state(s.media,1,slipped,at44) ||
+        !select_command(mut s,mut sh,"Redo",true) || !lock_demo_state(s.media,2,slipped,at44) {return 27}
+    if !lock_demo_cycle(mut s,mut sh,0,true) || !select_command(mut s,mut sh,"Slide +1",true) ||
+        !lock_demo_state(s.media,0,slid,at44,44) {return 28}
+    let .Ok(final)=try std.sys.Fs.read_regular_bounded_nofollow(path,8_000_000) else {return 29}
+    if source.view_of()!=final.view_of() {return 30}
+    std.sys.Stdio.eprintln("PASS · position slip f43→source f44 · $at44 · manual and Local geometry agree")
+    std.sys.Stdio.eprintln("PASS · private saved full lock · undo to position · redo to full · unlock and slide · source bytes unchanged")
+    0
+}

@@ -1,0 +1,119 @@
+namespace studio
+
+pub fn canvas_op(op:str) -> bool {op=="canvas-fit" || op=="canvas-fill"}
+
+pub fn canvas_dimensions(w:u64,h:u64) -> bool {
+    w>=16 && h>=16 && w<=7680 && h<=7680 && w%2==0 && h%2==0
+}
+
+// These two operations use the proposal's layer and value for width and
+// height. The worker always receives actual layer zero, even for squares.
+priv fn canvas_local(v:Media,text:str) -> Option<CutProposal> {
+    let parts=text.split(" ")
+    if parts.len()!=5 || (parts[0]!="fit" && parts[0]!="fill") ||
+        parts[1]!="a" || parts[2]!="copy" || (parts[3]!="to" && parts[3]!="at") {return .None}
+    let pair=parts[4].replace("×","x")
+    let sides=pair.split("x")
+    if sides.len()!=2 {return .None}
+    let .Some(w)=cut_uint(sides[0]) else {return .None}
+    let .Some(h)=cut_uint(sides[1]) else {return .None}
+    if !canvas_dimensions(w,h) || pair!="${w}x$h" {return .None}
+    .Some(CutProposal {op:if parts[0]=="fit" {"canvas-fit"} else {"canvas-fill"},frame:v.frame,layer:w,value:h.to_i64()})
+}
+
+priv fn canvas_setup_warning(v:Media) -> str {
+    let cut=v.cut
+    if v.layer!=0 {return "Select the base picture to create a copy."}
+    if v.id==0 || cut.revision==0 || v.seq<cut.revision || v.seq>=1_999_999_999 ||
+        v.frames!=cut.frames || v.frame>=v.frames || v.frames>1_000_000_000 ||
+        cut.rate==0 || cut.scale==0 || !canvas_dimensions(cut.width,cut.height) ||
+        v.playing || v.busy || v.prime_record || v.need || v.seen!=v.frame || v.err!="" ||
+        v.browse || v.trim.active || v.multicam.open || camera_recording(v) || v.selects.open ||
+        v.links_stale || !media_can_edit(v) {return "Pause and wait for the current picture."}
+    if track_lock_mode(v,0)!=0 {return "Unlock the base picture before creating a resized copy."}
+    if !v.multicam.angles.is_empty() {
+        let draft="Resolve camera setup changes before creating a copy."
+        if v.multicam.session!=v.id || v.multicam.angles.len()!=cut.cameras.len() {return draft}
+        for i in 0..v.multicam.angles.len() {
+            if !bank_slot_matches(v.multicam.angles[i],cut,i) {return draft}
+        }
+    }
+    // Only the worker can attest the exact placement and project fields.
+    let issue="Use full-frame base movies and direct audio without overlays or nested cuts."
+    if !cut.canvas_copy {return issue}
+    let base=false
+    for c in cut.clips {
+        if c.nested || c.frames==0 || c.at>=v.frames || c.frames>v.frames-c.at ||
+            !recovery_file_ok(c.path,!c.video) {return issue}
+        if c.layer==0 {
+            if !c.video || !c.canvas_fill {return issue}
+            if c.at<=v.frame && v.frame-c.at<c.frames {base=true}
+        } else if c.video || !c.audio {return issue}
+    }
+    if base {""} else {issue}
+}
+
+priv fn canvas_warning(v:Media,p:CutProposal) -> str {
+    if !canvas_op(p.op) || p.value<0 || !canvas_dimensions(p.layer,p.value.to_u64()) {
+        return "Choose even dimensions from 16 to 7680 pixels."
+    }
+    if p.frame!=v.frame {return "Review the copy at the current frame."}
+    let reason=canvas_setup_warning(v)
+    if reason!="" {return move reason}
+    if p.layer==v.cut.width && p.value.to_u64()==v.cut.height {return "Choose a different size for the copy."}
+    ""
+}
+
+priv fn canvas_description(p:CutProposal) -> str {
+    let name=if p.op=="canvas-fit" {"Fit"} else {"Fill"}
+    "$name · ${p.layer} × ${p.value} · New JSON cut"
+}
+
+priv fn canvas_note(p:CutProposal) -> str {
+    let mode=if p.op=="canvas-fit" {"Keep the whole picture. Empty space may appear at the sides or above and below."}
+        else {"Fill the frame with a centered crop. Picture edges may be lost."}
+    "$mode Create a separate JSON cut in exports/. The current cut, source files and sound stay unchanged."
+}
+
+priv fn canvas_job(v:Media,p:CutProposal) -> Option<MediaJob> {
+    if canvas_warning(v,p)!="" {return .None}
+    .Some(MediaJob {op:p.op.clone(),seq:v.seq+1,revision:v.cut.revision,frame:v.frame,
+        rate:v.cut.rate,scale:v.cut.scale,layer:0,value:p.layer,duration:p.value.to_u64()})
+}
+
+priv fn current_canvas_job(v:Media,j:MediaJob) -> bool {
+    if !canvas_op(j.op) || !canvas_dimensions(j.value,j.duration) {return false}
+    let p=CutProposal {op:j.op.clone(),frame:j.frame,layer:j.value,value:j.duration.to_i64()}
+    let .Some(expected)=canvas_job(v,p) else {return false}
+    std.json.encode(expected)==std.json.encode(j)
+}
+
+priv fn canvas_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    if !s.media_job.submitting || !direction_matches(s) {return "Review the copy before creating it."}
+    let .Some(job)=canvas_job(s.media,p) else {return "The cut changed. Review the copy again."}
+    media_send(mut s,job)
+    if s.media.busy {""} else {"The copy was not submitted."}
+}
+
+// A manual choice uses the same approval card as a Director command.
+// Do not send it to a provider or overwrite a pending request or draft.
+priv fn canvas_review(mut s:Studio,op:str,w:u64,h:u64) -> str needs {std.sys.Fs} {
+    if !s.show_media || s.show_native || s.model_open || s.settings_open {return "Return to Media first."}
+    if s.media.director.pending || s.media.director.review || s.media_job.submitting {
+        return "Finish the previous review first."
+    }
+    if !canvas_op(op) || !canvas_dimensions(w,h) {return "Choose even dimensions from 16 to 7680 pixels."}
+    let p=CutProposal {op:op.clone(),frame:s.media.frame,layer:w,value:h.to_i64()}
+    let reason=canvas_warning(s.media,p)
+    if reason!="" {return move reason}
+    s.media_job=direction_snapshot(s)
+    s.media.deliver_open=false
+    s.media.director.open=true
+    s.media.director.attach=false
+    s.media.director.details=false
+    s.media.director.provider="Local"
+    s.media.director.sent=if op=="canvas-fit" {"Fit a copy to ${w}x$h"} else {"Fill a copy at ${w}x$h"}
+    media_prompt_blur(mut s)
+    direction_intent(mut s,p)
+    if s.media.director.review {""} else {s.media.director.answer.clone()}
+}

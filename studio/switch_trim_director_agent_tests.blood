@@ -1,0 +1,51 @@
+namespace studio.agent
+
+test "switch proposals require both anonymous slots, the current frame, signed handles and permission" {
+    let (c,_,readonly)=media_input("$MEDIA_EXAMPLE\nTrim switch +4")?
+    let p=r#"{"op":"camera-roll","frame":36,"layer":0,"value":4,"message":"Move the camera switch."}"#
+    assert !readonly && (try media_reply_json(c,p,false)).is_err()
+    c.clips[0].frames=37
+    c.clips[0].audio=false
+    c.clips[0].gain=0
+    c.clips[1].layer=0
+    c.clips[1].at=37
+    c.clips[1].frames=107
+    c.layer_count=1
+    c.switch_at=37
+    c.switch_from=8
+    c.switch_to=1
+    c.switch_earlier=5
+    c.switch_later=4
+    let negative=p.replace(":4,",":-5,")
+    assert valid_context(c) && media_reply_json(c,p,false)?==p && media_reply_json(c,negative,false)?==negative
+    assert (try media_reply_json(c,p,true)).is_err()
+    for bad in [p.replace(":4,",":0,"),p.replace(":4,",":5,"),p.replace(":4,",":-6,"),
+        p.replace(":4,",":10001,"),p.replace(":4,",":-10001,"),p.replace(":0,",":1,"),
+        p.replace(":36,",":37,"),p.replace("\"op\"","\"path\":\"A.mov\",\"op\"")] {
+        assert (try media_reply_json(c,bad,false)).is_err()
+    }
+    for i in 0..15u64 {
+        let b=c.clone()
+        if i==0 {b.switch_from=0}
+        if i==1 {b.switch_to=8}
+        if i==2 {b.switch_to=9}
+        if i==3 {b.switch_at=38}
+        if i==4 {b.switch_at=0}
+        if i==5 {b.switch_earlier=16}
+        if i==6 {b.switch_later=107}
+        if i==7 {b.switch_later=0;b.switch_earlier=0}
+        if i==8 {b.clips[1].linked=true}
+        if i==9 {b.layer=1}
+        if i==10 {b.clips[0].frames-=1}
+        if i==11 {b.frame=35}
+        if i==12 {b.links_stale=true}
+        if i==13 {b.clips[0].audio=true}
+        if i==14 {b.group_size=2}
+        assert !valid_context(b) && (try media_reply_json(b,p,false)).is_err()
+    }
+    c.frame=37
+    c.switch_later=0
+    let earlier=negative.replace(":36,",":37,")
+    assert valid_context(c) && media_reply_json(c,earlier,false)?==earlier
+    assert (try media_reply_json(c,p.replace(":36,",":37,"),false)).is_err()
+}

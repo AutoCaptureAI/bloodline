@@ -1,0 +1,113 @@
+namespace mediakit
+
+// Reconstruct the requested EDL from the fixture constants. Only its exact
+// boundaries are rounded. Source durations must not be rounded and summed.
+priv fn expected_clock(cut:MediaCut,pcm:[u8]) -> std.bytes.Bytes fails {std.sys.IoError} {
+    let rate=cut.rate
+    let out=std.bytes.Bytes.with_capacity(probe_ceil(rate,cut.frames)*6)
+    let at=0u64
+    for i in 0..41u64 {
+        let before=if i==5 || i==35 {2i64} else if i==20 { -3} else {0}
+        let after=if i==4 || i==34 {2i64} else if i==19 { -3} else {0}
+        let cin=((3+(11*i)%19).to_i64()+before).to_u64()
+        let length=((73+(17*i)%39).to_i64()+after-before).to_u64()
+        let c=cut.clips[i]
+        if c.at!=at || c.offset!=cin || c.frames!=length || c.id!="q$i" || !c.audio || !c.video {
+            fail std.sys.io(.Invalid,"Unexpected edit at $i")
+        }
+        let src=probe_sample(rate,cin)
+        let n=probe_sample(rate,at+length)-probe_sample(rate,at)
+        out.push_bytes(pcm[src*6..(src+n)*6])
+        at+=length
+    }
+    if at!=cut.frames {fail std.sys.io(.Invalid,"Unexpected edited length")}
+    move out
+}
+
+// Compare a short pattern on each side independently. The outgoing and
+// incoming signatures are deliberately different. Positive means late.
+priv fn probe_shift(gold:[u8],actual:[u8],expected:u64,offset:u64) -> str {
+    for d in [0i64,-1,1,-2,2,-3,3] {
+        let where_=((expected-offset).to_i64()+d).to_u64()
+        if std.bytes.eq(gold[(expected-5)*6..(expected+5)*6],
+            actual[(where_-5)*6..(where_+5)*6]) {return "$d"}
+    }
+    "?"
+}
+
+priv fn compare_clock(cut:MediaCut,gold:[u8],file:str,first:u64,count:u64,delivery:bool) -> bool
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let rate=cut.rate
+    let at=probe_sample(rate,first)
+    let n=probe_sample(rate,first+count)-at
+    let expected=probe_ceil(rate,count)
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,expected*6+65536)?
+    if !mix_header(bytes.view_of(),bytes.len(),expected) {fail std.sys.io(.Invalid,"Unexpected WAV format or length")}
+    let wave=bytes.view_of()[bytes.len()-expected*6..bytes.len()]
+    let common=std.num.min(n,expected)
+    let exact=n<=expected && std.bytes.eq(gold[at*6..(at+common)*6],wave[0..common*6])
+    let pad=n==expected || (n+1==expected && std.bytes.eq(wave[n*6..expected*6],b"\0\0\0\0\0\0"))
+    let evidence:Vec<str>=[]
+    let checked=0u64
+    for edge in cut.starts {
+        if edge<=first || edge>=first+count {continue}
+        let sample=probe_sample(rate,edge)
+        let out=probe_shift(gold,wave,sample-19,at)
+        let inc=probe_shift(gold,wave,sample+17,at)
+        if out!="0" || inc!="0" {evidence.push("f$edge@$sample[$out,$inc]")}
+        checked+=1
+    }
+    let kind=if delivery {"WAV"} else {"MON"}
+    let failed=std.text.join(evidence," ")
+    std.sys.Stdio.eprintln("$kind $rate/1001 f$first..${first+count} start=$at samples=$n stored=$expected exact=$exact pad=$pad edges=$checked shifted=${evidence.len()} $failed")
+    if delivery {
+        std.sys.Stdio.eprintln("Program PCM SHA-256 ${std.enc.hex_32(std.crypto.sha256(gold))} · WAV SHA-256 ${std.enc.hex_32(std.crypto.sha256(bytes.view_of()))}")
+    }
+    exact && pad && evidence.is_empty()
+}
+
+priv fn probe_trial(rate:u64) -> bool
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError,std.json.Bad} {
+    let rt=probe_session(rate)?
+    let pcm=probe_source(rate)?
+    let cut=probe_cut(rt,rate)?
+    let info=cut.current.info
+    let expected=expected_clock(info,pcm.view_of())?
+    let original=portable_read(project(rt,cut.current.rev))?
+    let mix=export_cut(rt,cut,Job {seq:5,op:"mix",revision:cut.current.rev},false)?
+    let ok=compare_clock(info,expected.view_of(),mix,0,info.frames,true)?
+    // Exercise the actual long-form worker, including look-ahead overlap
+    // and retention. Use the same 16 s stride and 2 s overlap as Studio.
+    let stride=16*rate/1001
+    let overlap=2*rate/1001
+    let first=0u64
+    let windows=0u64
+    let mismatched=0u64
+    loop {
+        let count=std.num.min(stride+overlap,info.frames-first)
+        if build_monitor(rt.id,cut.current.rev,first,count)!=0 {fail std.sys.io(.Invalid,"Could not build monitor")}
+        let file="${rt.dir}/monitor-${cut.current.rev}-$first-$count.wav"
+        if !compare_clock(info,expected.view_of(),file,first,count,false)? {mismatched+=1}
+        windows+=1
+        if first+count==info.frames {break}
+        first+=stride
+    }
+    if original!=portable_read(project(rt,cut.current.rev))? {fail std.sys.io(.Invalid,"Cut mutated while comparing")}
+    std.sys.Stdio.eprintln("$rate/1001 · 41 clips + 3 worker rolls · WAV exact $ok · ${windows-mismatched}/$windows windows exact · cut unchanged")
+    if rate==30000 {
+        // A split keeps continuous source sound. The original in-point is f16
+        // at f1359, giving absolute source sample 150551 at f1437. Rounding
+        // the split's f94 in-point independently would start one early.
+        let edge=1437u64
+        let source=probe_sample(rate,16)+probe_sample(rate,edge)-probe_sample(rate,1359)
+        if source!=150551 || probe_sample(rate,94)!=150550 {fail std.sys.io(.Invalid,"Wrong reference sample")}
+        change(rt,mut cut,Job {seq:6,revision:4,op:"split",frame:edge,clip_id:"q15"},false)?
+        if cut.current.info.clips.len()!=42 || build_monitor(rt.id,6,edge,538)!=0 {
+            fail std.sys.io(.Invalid,"Could not split and monitor the continuous run")
+        }
+        let path="${rt.dir}/monitor-6-1437-538.wav"
+        if !compare_clock(cut.current.info,expected.view_of(),path,edge,538,false)? {ok=false}
+        std.sys.Stdio.eprintln("Continuous worker split f1437 · source frame 94 · expected first source sample $source")
+    }
+    ok && mismatched==0
+}

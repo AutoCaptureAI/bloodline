@@ -1,0 +1,208 @@
+namespace studio
+
+// Start each process by measuring the saved picture-only switch. This
+// independently covers the edit edges, the proposed sound cut and the tail.
+priv fn held_pixels(mut s:Studio,mut sh:ui.Window,mut hashes:Vec<str>,capture:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let frames=[29u64,30,35,37,71,36]
+    if !capture && hashes.len()!=frames.len() {return false}
+    for i in 0..frames.len() {
+        let f=frames[i]
+        if !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f {return false}
+        let hash=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+        if capture {
+            if hashes.contains(hash) {return false}
+            hashes.push(move hash)
+        } else if hashes[i]!=hash {
+            std.sys.Stdio.eprintln("Unexpected picture change f$f")
+            return false
+        }
+    }
+    true
+}
+
+priv fn sound_matches(v:Media,base:MediaCut) -> bool {
+    let c=v.cut
+    if !c.banked || !c.undo || !c.audio || c.clips.len()!=4 || c.source_ids.len()!=4 ||
+        c.frames!=72 || c.rate!=base.rate || c.scale!=base.scale || c.starts!=base.starts || c.offsets!=base.offsets ||
+        c.camera_offsets!=base.camera_offsets || std.json.encode(c.cameras)!=std.json.encode(base.cameras) {return false}
+    for i in 0..2u64 {
+        if std.json.encode(c.clips[i])!=std.json.encode(base.clips[i]) || c.source_ids[i]!=base.source_ids[i] {return false}
+    }
+    let prefix=base.clips[2].clone()
+    prefix.frames=36
+    let tail=c.clips[3]
+    std.json.encode(c.clips[2])==std.json.encode(prefix) && c.source_ids[2]==base.source_ids[2] &&
+        tail.id.starts_with("mastercam_") && tail.id!=prefix.id && tail.layer==prefix.layer &&
+        tail.audio && !tail.video && tail.gain==prefix.gain && tail.path==base.cameras[4] &&
+        tail.at==36 && tail.offset==31 && tail.frames==36
+}
+
+priv fn sound_restored(v:Media,base:MediaCut) -> bool {
+    v.cut.redo && v.cut.banked && v.cut.camera_offsets==base.camera_offsets &&
+        std.json.encode(v.cut.cameras)==std.json.encode(base.cameras) &&
+        std.json.encode(v.cut.clips)==std.json.encode(base.clips) &&
+        std.json.encode(v.cut.source_ids)==std.json.encode(base.source_ids)
+}
+
+priv fn sound_button(mut s:Studio,mut sh:ui.Window) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !bank_wait(mut s,mut sh,"media-cam-open") || !bank_wait(mut s,mut sh,"media-cam-page",1) ||
+        !bank_wait(mut s,mut sh,"media-scrub",36) || s.media.frame!=36 || !bank_order(s.media,s.media.cut.cameras) {return false}
+    let m=Mouse {}
+    let w=1440.0f32
+    let h=900.0f32
+    draw_studio(mut s,mut sh,mut m,w,h)
+    let rect=ui.Rect.zero()
+    for cell in m.cells {
+        if cell.action=="media-cam-audio" && cell.arg==4 {rect=cell.r;break}
+    }
+    if rect.w<1.0 || rect.h<1.0 || !sh.screenshot(".runtime/sound-tile.png") {return false}
+    let a=((rect.x+rect.w*0.5)*16.0).to_i32()
+    let b=((rect.y+rect.h*0.5)*16.0).to_i32()
+    let rev=s.media.cut.revision
+    let t=now_ms()
+    for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+        event(mut s,mut sh,mut m,ui.engine.HostEvent {kind,mods:0,a,b,t_ns:std.perf.now_ns()},mut w,mut h)
+    }
+    if !bank_wait(mut s,mut sh) || s.media.cut.revision<=rev || s.media.frame!=36 {return false}
+    std.sys.Stdio.eprintln("Audio button through ready record and tile · ${now_ms()-t}ms")
+    true
+}
+
+priv fn sound_manual(mut s:Studio,mut sh:ui.Window,base:MediaCut,mut hashes:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !sound_button(mut s,mut sh) {return 10}
+    if !sound_matches(s.media,base) || s.media.layer!=base.clips[2].layer ||
+        !held_pixels(mut s,mut sh,mut hashes,false) {return 11}
+    if !bank_wait(mut s,mut sh,"media-undo") || !sound_restored(s.media,base) ||
+        !bank_wait(mut s,mut sh,"media-cam-close") || s.media.multicam.open ||
+        !bank_wait(mut s,mut sh,"media-layer",0) || !bank_wait(mut s,mut sh,"media-scrub",36) {return 12}
+    if s.media.layer!=0 || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=hashes[5] {return 13}
+    let rev=s.media.cut.revision
+    media_action(mut s,mut sh,"media-director",0)
+    // Move away during review and try the stale Apply action. A seek may
+    // advance the mailbox sequence but the cut revision must stay put.
+    s.media.director.prompt="Use audio from camera 5"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        !bank_wait(mut s,mut sh,"media-scrub",37) || s.media.frame!=37 ||
+        s.media.director.review || !s.media.director.error {return 33}
+    let seq=s.media.seq
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.seq!=seq ||
+        !sound_restored(s.media,base) || s.media.cut.revision!=rev ||
+        !bank_wait(mut s,mut sh,"media-scrub",36) || s.media.frame!=36 {return 34}
+    std.sys.Stdio.eprintln("PASS moved f36 to f37 during review · stale Apply sent no request")
+    s.media.director.prompt="Use audio from camera 5"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        !direction_matches(s) || s.media.frame!=36 || s.media.cut.revision!=rev ||
+        s.media.director.description!="Camera 5 · A2 f36–71 · source f31" ||
+        !sound_restored(s.media,base) {return 14}
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/sound-review.png") {return 15}
+    let t=now_ms()
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.director.error ||
+        s.media.cut.revision<=rev || s.media.frame!=36 || s.media.layer!=base.clips[2].layer ||
+        !sound_matches(s.media,base) {return 16}
+    std.sys.Stdio.eprintln("Local Apply through ready record · ${now_ms()-t}ms")
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/sound-applied.png") {return 17}
+    // Stay on the selected soundtrack. A second review must target A2
+    // directly. Dismissing it must preserve the preceding switch.
+    let accepted=s.media.cut.revision
+    let clips=std.json.encode(s.media.cut.clips)
+    s.media.director.prompt="Use audio from camera 1"
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        !direction_matches(s) || s.media.director.description!="Camera 1 · A2 f36–71 · source f36" ||
+        s.media.layer!=base.clips[2].layer || s.media.cut.revision!=accepted {return 35}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/sound-return.png") || !proof_step(mut s,mut sh,"media-director-cancel") ||
+        s.media.director.review || s.media.cut.revision!=accepted || s.media.frame!=36 ||
+        std.json.encode(s.media.cut.clips)!=clips || !held_pixels(mut s,mut sh,mut hashes,false) {return 36}
+    std.sys.Stdio.eprintln("PASS reviewed camera 1 on selected A2 · dismissed without changing clips")
+    if !select_command(mut s,mut sh,"Save cut",true) || !s.media.saved.ends_with(".json") ||
+        s.media.saved==read_local(".runtime/bank-cut").trim() || !put_local(".runtime/sound-cut",s.media.saved) {return 18}
+    let saved=read_local(s.media.saved)
+    if saved.is_empty() || saved.contains("/Users/") {return 19}
+    std.sys.Stdio.eprintln("PASS camera 5 sound only · tile · one undo · Local review and apply · A2 f36–71 from f31–66 · original gain")
+    0
+}
+
+priv fn sound_reopen(mut s:Studio,mut sh:ui.Window,base:MediaCut,mut hashes:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/sound-cut").trim()
+    if !saved.starts_with("exports/media-") || !saved.ends_with(".json") || saved.contains("..") {return 20}
+    let json=read_local(saved)
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if json.is_empty() || !proof_step(mut s,mut sh,"media-open") || !sound_matches(s.media,base) ||
+        !held_pixels(mut s,mut sh,mut hashes,false) {return 21}
+    let cut=std.json.encode(s.media.cut.clips)
+    let sources=std.json.encode(s.media.cut.source_ids)
+    if !select_command(mut s,mut sh,"Undo",true) || !sound_restored(s.media,base) ||
+        !held_pixels(mut s,mut sh,mut hashes,false) {return 22}
+    if !select_command(mut s,mut sh,"Redo",true) || !sound_matches(s.media,base) ||
+        std.json.encode(s.media.cut.clips)!=cut || std.json.encode(s.media.cut.source_ids)!=sources ||
+        !held_pixels(mut s,mut sh,mut hashes,false) {return 23}
+    media_action(mut s,mut sh,"media-director",0)
+    if !bank_wait(mut s,mut sh,"media-layer",base.clips[2].layer) {return 24}
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/sound-reopen.png") {return 25}
+    if !select_command(mut s,mut sh,"Export ProRes",true) || !s.media.saved.ends_with(".mov") ||
+        !put_local(".runtime/sound-master",s.media.saved) {return 26}
+    if !select_command(mut s,mut sh,"Export WAV",true) || !s.media.saved.ends_with(".wav") ||
+        !put_local(".runtime/sound-mix",s.media.saved) {return 27}
+    if !select_command(mut s,mut sh,"Export MP4",true) || !s.media.saved.ends_with(".mp4") ||
+        !put_local(".runtime/sound-movie",s.media.saved) || json!=read_local(saved) {return 28}
+    std.sys.Stdio.eprintln("PASS two-process camera sound · undo and redo · exact clips and source IDs · ProRes, WAV and MP4")
+    0
+}
+
+pub fn sound_proof(restart:bool) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/bank-cut").trim()
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" || !saved.starts_with("exports/media-") ||
+        !saved.ends_with(".json") || saved.contains("..") {return 2}
+    let paths:Vec<str>=[]
+    let hash=""
+    for i in 1..=5u64 {
+        let file=if i==1 {"Reference.mov"} else {"Camera $i.mov"}
+        let path=std.sys.Fs.resolve("exports/Clock media/$file") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,2_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if i==1 {hash=digest.clone()}
+        if digest!=hash || paths.contains(path) {return 4}
+        paths.push(move path)
+    }
+    let json=read_local(saved)
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Camera sound",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.media.sound.muted=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if json.is_empty() || !proof_step(mut s,mut sh,"media-open") || !bank_cut(s.media,paths) ||
+        s.media.cut.source_ids.len()!=3 {return 7}
+    let base=s.media.cut.clone()
+    let hashes:Vec<str>=[]
+    if !held_pixels(mut s,mut sh,mut hashes,true) {return 8}
+    let result=if restart {sound_reopen(mut s,mut sh,base,mut hashes)} else {sound_manual(mut s,mut sh,base,mut hashes)}
+    if result!=0 {
+        std.sys.Stdio.eprintln("Sound proof step $result · f${s.media.frame} · L${s.media.layer} · ${s.media.err} ${s.media.director.answer}")
+        return result
+    }
+    for path in paths {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,2_000_000) else {return 30}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hash {return 31}
+    }
+    if json!=read_local(saved) {return 32}
+    std.sys.Stdio.eprintln("PASS held monitor hashes at f29, f30, f35, f36, f37, f71 · original bank and all five movies intact")
+    0
+}

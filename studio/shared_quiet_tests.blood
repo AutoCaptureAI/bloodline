@@ -1,0 +1,122 @@
+namespace studio
+
+priv fn quiet_fixture() -> Studio {
+    let s=Studio {project:initial()}
+    s.shared.enabled=true
+    s.shared.mode="Auto"
+    s.shared.preset="Maximum"
+    s.shared.sample_at=10700
+    s.shared.load=SharedLoad {sampled_ms:10000,thermal:0,ram_mib:7000,physical_mib:16000,
+        cpu_percent:20,gpu_percent:30,disk_mib:8000,power_known:true}
+    s.quiet=QuietJob {id:17,peer:8,session:45,first:27,count:5}
+    s.pc=DeskPC {online:true,active:8,want:true,paired:true,seen:10000,measured:10000,
+        cpu:30,gpu:12,ram:12000,total:32000}
+    move s
+}
+
+test "background leaves playback, pressure and battery alone and keeps the authorized PC useful" {
+    let s=quiet_fixture()
+    assert quiet_budget(s,10000).mac && quiet_budget(s,10000).pc
+    for k in 0..12u64 {
+        let v=quiet_fixture()
+        if k==0 {v.media.playing=true}
+        if k==1 {v.playing=true}
+        if k==2 {v.shared.load.low_power=true}
+        if k==3 {v.shared.load.battery=true}
+        if k==4 {v.shared.load.power_known=false}
+        if k==5 {v.shared.load.cpu_percent=90}
+        if k==6 {v.shared.load.gpu_percent=90}
+        if k==7 {v.shared.load.thermal=1}
+        if k==8 {v.shared.load.gpu_percent=101}
+        if k==9 {v.shared.load.ram_mib=3500}
+        if k==10 {v.quiet.rest_until=11000}
+        if k==11 {v.show_media=true;v.media.need=true}
+        let b=quiet_budget(v,10000)
+        assert !b.mac && !b.pack && b.pc
+    }
+    s.shared.preset="Quiet"
+    assert quiet_budget(s,10000).rest==200
+    s.shared.mode="Mac Only"
+    assert !quiet_budget(s,10000).pc && quiet_budget(s,10000).mac
+    s.shared.mode="Windows Only"
+    assert quiet_budget(s,10000).pc && !quiet_budget(s,10000).mac
+}
+
+test "a stale heartbeat, foreground export or pause grants neither worker another frame" {
+    for k in 0..12u64 {
+        let s=quiet_fixture()
+        if k==0 {s.shared.load.thermal=2}
+        if k==1 {s.shared.load.disk_mib=2000}
+        if k==2 {s.shared.sample_at=6000}
+        if k==3 {s.shared.load.sampled_ms=0}
+        if k==4 {s.shared.revoked=true}
+        if k==5 {s.shared.paused=true}
+        if k==6 {s.shared.suspended=true}
+        if k==7 {s.shared.simulation=true}
+        if k==8 {s.quiet.paused=true}
+        if k==9 {s.queued_export=true}
+        if k==10 {s.batch.id=8}
+        if k==11 {s.shared.enabled=false}
+        let b=quiet_budget(s,10000)
+        assert !b.mac && !b.pc && !b.pack
+    }
+}
+
+test "Maximum can borrow a quiet GPU at moderate CPU load without admitting the encoder" {
+    let s=quiet_fixture()
+    s.shared.load.threads=12
+    s.shared.load.cpu_percent=70
+    let b=quiet_budget(s,10000)
+    assert b.mac && !b.pack && b.rest==300
+    s.shared.load.gpu_percent=31
+    assert !quiet_budget(s,10000).mac
+    s.shared.load.gpu_percent=12
+    s.shared.load.cpu_percent=76
+    assert !quiet_budget(s,10000).mac
+    s.shared.load.cpu_percent=70
+    s.media.playing=true
+    assert !quiet_budget(s,10000).mac
+    s.media.playing=false
+    s.shared.preset="Quiet"
+    assert !quiet_budget(s,10000).mac
+}
+
+test "a fresh link acknowledgement cannot substitute for actual PC load sampling" {
+    for k in 0..10u64 {
+        let s=quiet_fixture()
+        if k==0 {s.pc.measured=100}
+        if k==1 {s.pc.cpu=101}
+        if k==2 {s.pc.gpu=95}
+        if k==3 {s.pc.job=10}
+        if k==4 {s.pc.ram=4095}
+        if k==5 {s.pc.active=10}
+        if k==6 {s.pc.want=false}
+        if k==7 {s.pc.closing=true}
+        if k==8 {s.exchange.ticket=10}
+        if k==9 {s.pc.paired=false}
+        assert !quiet_budget(s,10000).pc && quiet_budget(s,10000).mac
+    }
+}
+
+test "completion must account for exactly the selected frames and bounded PC claims" {
+    let q=quiet_fixture().quiet
+    assert quiet_progress_valid(q,QuietProgress {phase:"ready",hits:2,pc:3,round:1})
+    assert !quiet_progress_valid(q,QuietProgress {phase:"ready",hits:2,pc:2})
+    assert !quiet_progress_valid(q,QuietProgress {phase:"ready",hits:2,pc:4})
+    assert !quiet_progress_valid(q,QuietProgress {phase:"ready",hits:std.u64.MAX,pc:2})
+    assert !quiet_progress_valid(q,QuietProgress {phase:"render",first:29,count:4,round:1})
+    assert !quiet_progress_valid(q,QuietProgress {phase:"render",first:26,count:2,round:1})
+    assert quiet_progress_valid(q,QuietProgress {phase:"render",first:29,count:3,round:1})
+}
+
+test "compact remote orders plus reused cuts cannot skip acknowledgement or double count" {
+    let x=Exchange {issued:2,credited:2,checked:true,sent:true}
+    assert cut_accounted(x,5,3) && !cut_accounted(x,5,4) && !cut_accounted(x,5,2)
+    assert !cut_accounted(x,5,std.u64.MAX) && !cut_accounted(x,0,0)
+    x.credited=1
+    assert !cut_accounted(x,5,3)
+    x.credited=2
+    x.refused=true
+    assert !cut_accounted(x,5,3)
+    assert cut_accounted(Exchange {},11,11) && !cut_accounted(Exchange {sent:true},11,11)
+}

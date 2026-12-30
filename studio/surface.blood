@@ -1,0 +1,113 @@
+namespace studio
+
+priv fn tone(a:u32,b:u32,shift:u32,k:f32) -> u32 {
+    let p=((a>>shift)&255).to_f32()
+    let q=((b>>shift)&255).to_f32()
+    ((p+(q-p)*k+0.5).to_u32()&255)<<shift
+}
+pub fn blend(a:u32,b:u32,k:f32) -> u32 {
+    let n=std.num.clamp(k,0.0,1.0)
+    tone(a,b,16,n)|tone(a,b,8,n)|tone(a,b,0,n)
+}
+pub fn fade_panel(mut sh:ui.Window,r:ui.Rect,from:u32,to:u32) {
+    let steps=std.num.min(48,r.h.to_u64())
+    if steps==0 {return}
+    for i in 0..steps {
+        let u=i.to_f32()/steps.to_f32()
+        let y=std.f32.floor(r.y+u*r.h)
+        let next=std.f32.floor(r.y+(i+1).to_f32()*r.h/steps.to_f32())
+        bar(mut sh,r.x,y,r.w,next-y,blend(from,to,u*(2.0-u)))
+    }
+}
+pub fn surface(mut sh:ui.Window,r:ui.Rect,color:u32,radius:f32,edge:u32,alpha:f32=0.24) {
+    let clip=rr(r.x-10.0,r.y-8.0,r.w+20.0,r.h+22.0)
+    sh.core.fb.quads.push(ui.engine.quad(r,clip,0,0,radius,1.0,rgb(color),rgb(edge),6.0,2.5,alpha,1.0))
+}
+/// The Director's ribbon is a family of parametric curves. They settle after
+/// entry, then follow focus, typing and the live verification state.
+pub fn ribbon(mut sh:ui.Window,r:ui.Rect,phase:f32,energy:f32) {
+    let center=r.y+r.h*0.5
+    for row in 0..17u64 {
+        let v=row.to_f32()/16.0
+        let col=if v<0.45 {blend(0x8458AB,0xFD3B63,v/0.45)} else {blend(0xFD3B63,0xFFAE62,(v-0.45)/0.55)}
+        let x0=r.x
+        let y0=center
+        for j in 1..73u64 {
+            let t=j.to_f32()/72.0
+            let x=r.x+r.w*t
+            let env=std.f32.sin(t*3.1415927)
+            let fn1=std.f32.sin(t*8.3-1.4+v*2.6+phase)
+            let fn2=std.f32.sin(t*15.0+v*3.4+phase*0.58)
+            let v0=(v-0.5)*0.35*std.f32.cos(t*5.1+phase)
+            let y=center+r.h*env*((0.26+energy*0.10)*fn1+0.075*fn2+v0)
+            let alpha=(0.15+0.85*env)*(0.54+0.46*v)
+            let dist=std.f32.sqrt((x-x0)*(x-x0)+(y-y0)*(y-y0))
+            sh.core.fb.strokes.push(ui.engine.stroke_inst(x0,y0,(x0+x)/2.0,(y0+y)/2.0,x,y,0.49,dist,0.0,1.0,0.0,0.0,255,ui.engine.STROKE_LINE,0,rgb(col),alpha,0))
+            x0=x
+            y0=y
+        }
+    }
+}
+
+priv fn direction_hint(s:Studio,i:u64) -> str {
+    let empty=s.project.shots.is_empty()
+    let stage=!empty && s.project.shots[index_of(s)].scene=="stage"
+    match i {
+        0=>if stage {"Set part 1 to jade glass"} else {"Make a 3D scene with a jade glass sphere"}
+        1=>if empty {"Create a Relic 3D shot"} else if s.remote {"How would you improve this shot?"} else {"Animate light from 30 to 90"}
+        2=>if empty {"Make a misty summit shot"} else {"Make it colder and add fog"}
+        _=>"Add an orbit shot for 4s"
+    }
+}
+
+priv fn starter(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if r.h<55.0 {return}
+    let x=r.x
+    let w=r.w
+    let empty=s.project.shots.is_empty()
+    let writing=!s.prompt.is_empty()
+    let hero=if r.h<229.0 {0.0} else {std.num.clamp(r.h-if writing {100.0} else {196.0},50.0,123.0)}
+    if hero>0.0 {
+        let phase=if s.headless {0.0} else {m.motion.phase}
+        let amt=if s.focus=="prompt" || s.verdict=="Checking" || s.ai.id>0 {0.9} else {0.27}
+        ribbon(mut sh,rr(x-6.0,r.y+hero*0.06,w+12.0,hero*0.85),phase,amt)
+    }
+    let y=r.y+hero+14.0
+    let title=if empty {"Direct your first shot"} else {"Direct this shot"}
+    txt(mut sh,title,x,y,w,if w<228.0 {16.0} else {18.5},INK,3)
+    let sub=if writing {"Press Enter to send."} else if s.remote {"Start with a prompt or ask a question."} else {"Try a direction or write your own."}
+    txt(mut sh,sub,x,y+23.0,w,if w<226.0 {11.0} else {12.0},SUB,1)
+    if writing {return}
+    let stage=!empty && s.project.shots[index_of(s)].scene=="stage"
+    let labels=[
+        if stage {"Try jade glass"} else {"Build a 3D glass sphere"}
+        if empty {"Create a 3D relic"} else if s.remote {"Suggest improvements"} else {"Animate the lighting"}
+        if empty {"Frame a misty summit"} else {"Cool the light and add fog"}
+        "Add a four-second orbit"
+    ]
+    let colors=[0x70D8C3u32,0xF5A96Fu32,0x96CEFFu32,0xC4A4F6u32]
+    let icons=[0xE7B8u32,0xE706u32,0xE9CAu32,0xE710u32]
+    let free=r.y+r.h-y-44.0
+    if free<30.0 {return}
+    let count=std.num.clamp((free/34.0).to_u64(),1,4)
+    let pitch=std.num.min(46.0,free/count.to_f32())
+    for i in 0..count {
+        let b=rr(x,y+44.0+i.to_f32()*pitch,w,pitch-5.0)
+        let hot=hit(mut m,b,"suggest",i,if s.remote {"Draft this prompt for review"} else {"Apply this direction"})
+        let amount=if hot {hover_amount(m)} else {0.0}
+        let tint=colors[i]
+        fill(mut sh,b,blend(0x1E2028,tint,0.09*amount),8.0,blend(0x30323C,tint,amount*0.55))
+        let cy=b.y+b.h*0.5
+        symbol(mut sh,icons[i],x+17.0,cy,13.5,tint)
+        txt(mut sh,labels[i],x+34.0,cy,w-54.0,if w<232.0 {11.4} else {12.5},if hot {INK} else {SOFT},1)
+        symbol(mut sh,0xE76C,x+w-15.0+2.0*amount,cy,9.5,if hot {tint} else {FAINT})
+    }
+}
+pub fn level_meter(s:Studio,mut sh:ui.Window,x:f32,cy:f32) {
+    let peak=if s.frame<s.peaks.len() {std.f32.sqrt(s.peaks[s.frame])} else {0.0}
+    for j in 0..14u64 {
+        let color:u32=if j>=12 {ACCENT} else if j>=10 {GOLD} else {OKAY}
+        let active=peak*14.0>j.to_f32()
+        bar(mut sh,x+4.0*j.to_f32(),cy-5.0,2.5,10.0,if active {color} else {0x363842},0.8)
+    }
+}

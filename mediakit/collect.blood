@@ -1,0 +1,178 @@
+namespace mediakit
+
+// A collection is Bloodshot's native package. The manifest records integrity,
+// not authorship. Keep all verification read-only, including on failed opens.
+priv fn collection_asset(path:str) -> bool {
+    if !path.starts_with("assets/") || path.len()<73 || path.byte(71)!='.' {return false}
+    for i in 7..71u64 {
+        let c=path.byte(i)
+        if !(c>='0' && c<='9') && !(c>='a' && c<='f') {return false}
+    }
+    true
+}
+
+priv fn collection_layout(raw:str) -> bool fails {std.json.Bad} {
+    let media=std.json.Cursor.new(raw).field("media")?
+    while media.next_field()? is .Some(row) {
+        if row.value.kind()? is .Str && collection_asset(row.value.as_str()?) {return true}
+    }
+    false
+}
+
+priv fn collection_manifest(raw:str) -> bool fails {std.json.Bad} {
+    let root=std.json.Cursor.new(raw)
+    root.get_field("project_sha256")?.is_some() ||
+        (root.get_field("source_revision")?.is_some() && root.get_field("assets")?.is_some())
+}
+
+priv fn collection_direct(raw:str) fails {std.json.Bad,std.sys.IoError} {
+    let media=std.json.Cursor.new(raw).field("media")?
+    while media.next_field()? is .Some(row) {
+        if !(row.value.kind()? is .Str) {
+            fail std.sys.io(.Invalid,"Collect supports direct movies and sound. Insert a snapshot instead of a linked cut.")
+        }
+    }
+}
+
+priv struct CollectionRequest {
+    path:str
+    project_hash:str
+    manifest_hash:str
+    base:str=""
+}
+
+priv fn collection_receipt(raw:str,request:CollectionRequest) -> str
+    fails {std.json.Bad,std.sys.IoError} {
+    let r=std.json.Cursor.new(raw)
+    let revision=r.field("revision")?.as_str()?
+    if !r.field("ok")?.as_bool()? || !r.field("verified")?.as_bool()? ||
+        r.field("project")?.as_str()?!=request.path || r.field("project_sha256")?.as_str()?!=request.project_hash ||
+        r.field("manifest_sha256")?.as_str()?!=request.manifest_hash || revision.is_empty() ||
+        (request.base!="" && r.field("source_revision")?.as_str()?!=request.base) ||
+        r.field("unique_assets")?.as_u64()?==0 || r.field("bytes")?.as_u64()?>1_073_741_824 {
+        fail std.sys.io(.Invalid,"The collected files or receipt changed. Restore the original package.")
+    }
+    move revision
+}
+
+priv fn check_collection(rt:Runtime,path:str,expected:[u8],base:str) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let folder=std.path.parent(path) ?? ""
+    let manifest=std.path.join(folder,"manifest.json")
+    let raw=portable_read(path)?
+    if expected.len()>0 && !std.bytes.eq(expected,raw) {
+        fail std.sys.io(.Invalid,"Project changed during collection verification")
+    }
+    let required=base!="" || collection_layout(raw)?
+    if !std.sys.Fs.exists(manifest)? {
+        if !required {return ""}
+        fail std.sys.io(.Invalid,"Missing collection manifest. Restore the complete folder.")
+    }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(manifest,2_097_152)?
+    if !required && !(collection_manifest(data.to_str() ?? "") ?? false) {return ""}
+    collection_direct(raw)?
+    let report=invoke(rt,["verify-package",folder])?
+    let revision=collection_receipt(report,CollectionRequest {
+        path:path.clone(),base:base.clone(),project_hash:std.enc.hex_32(std.crypto.sha256(raw))
+        manifest_hash:std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    })?
+    // Reopen the links from their final directory and require a valid Media
+    // edit as well as the verifier's inventory and content checks.
+    let absolute=portable_open(raw,path)?
+    let cut=saved_cut(absolute)?
+    let _=read_ordered_bank(mut cut.time,std.json.Cursor.new(absolute).field("media")?)?
+    check_links(cut)?
+    let validation=invoke(rt,["validate",path.clone(),"--preflight"])?
+    let doc=std.json.Cursor.new(validation)
+    if !doc.field("ok")?.as_bool()? || doc.field("revision")?.as_str()?!=revision ||
+        doc.field("frames")?.as_u64()?!=cut.time.frames {
+        fail std.sys.io(.Invalid,"The collected cut failed preflight. Restore the original package.")
+    }
+    move revision
+}
+
+priv fn verify_collection(rt:Runtime,path:str,expected:[u8]="")
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    if (std.path.file_name(path) ?? "").lower()!="project.json" {return}
+    let _=check_collection(rt,path,expected,"")?
+}
+
+// Bloodshot stores identical payloads once. Two registered slot paths
+// would then both resolve to one asset, which is an ambiguous camera bank.
+// Compare only same-length slots, within the host's existing 1 GiB budget.
+priv fn collection_digest(path:str,expected:std.sys.Stat) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?!=expected {fail std.sys.io(.Invalid,"Camera changed before collection")}
+    let hash=std.crypto.Sha256.new()
+    let offset=0u64
+    while offset<expected.len {
+        let data=std.bytes.Bytes.new()
+        let size=std.num.min(1_048_576,expected.len-offset)
+        if std.sys.Fs.read_at(fd,offset,size,mut data)?!=size {fail std.sys.io(.Invalid,"Incomplete camera read")}
+        std.crypto.Sha256.update(mut hash,data.view_of())
+        offset+=size
+    }
+    if std.sys.Fs.stat_fd(fd)?!=expected {fail std.sys.io(.Invalid,"Camera changed during collection")}
+    std.enc.hex_32(std.crypto.Sha256.finish(mut hash))
+}
+
+priv fn collection_slots(info:MediaCut) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !info.banked || info.cameras.len()<2 {return}
+    if info.cameras.len()>8 {fail std.sys.io(.Invalid,"Invalid camera bank")}
+    let stamps:Vec<std.sys.Stat>=[]
+    let bytes=0u64
+    for path in info.cameras {
+        let st=std.sys.Fs.lstat(path)?
+        if st.kind!=.File || st.len==0 || st.len>1_073_741_824-bytes {
+            fail std.sys.io(.Invalid,"Collect requires regular camera files within 1 GiB. Use Save to keep original paths.")
+        }
+        bytes+=st.len
+        stamps.push(st)
+    }
+    let seen=Set.new<str>()
+    for i in 0..stamps.len() {
+        let match_size=for k in 0..stamps.len() {
+            if k!=i && stamps[i].len==stamps[k].len {break true}
+        } else {false}
+        if match_size && !seen.insert(collection_digest(info.cameras[i],stamps[i])?) {
+            fail std.sys.io(.Invalid,"Collect would merge identical camera files. Use Save to keep separate camera slots.")
+        }
+    }
+    for i in 0..stamps.len() {
+        if std.sys.Fs.lstat(info.cameras[i])?!=stamps[i] {fail std.sys.io(.Invalid,"Camera changed before collection")}
+    }
+}
+
+priv fn collect_cut(rt:Runtime,cut:Cut,job:Job) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let current=cut.current
+    if job.op!="collect" || current.rev==0 || current.rev!=job.revision || current.hash=="" {
+        fail std.sys.io(.Invalid,"Open the current cut before collecting media")
+    }
+    let source=project(rt,current.rev)
+    collection_direct(portable_read(source)?)?
+    check_revision(rt,current,source)?
+    collection_slots(current.info)?
+    std.sys.Fs.make_dir_all("exports")?
+    if std.sys.Fs.lstat("exports")?.kind!=.Dir {fail std.sys.io(.Invalid,"Choose a local exports directory")}
+    let name="media-${rt.id}-${job.seq}"
+    let folder=std.path.join(std.sys.Fs.resolve("exports")?,name)
+    let path=std.path.join(folder,"project.json")
+    if std.sys.Fs.exists(folder)? {fail std.sys.io(.Exists,"Collection already exists")}
+    // The host owns private staging, hash deduplication, the byte cap and
+    // atomic publication to a fresh directory. Never overwrite a folder.
+    let report=invoke(rt,["package",source,"--base",current.hash.clone(),"-o",folder.clone()])?
+    let r=std.json.Cursor.new(report)
+    if !r.field("ok")?.as_bool()? || r.field("dry_run")?.as_bool()? ||
+        r.field("source_revision")?.as_str()?!=current.hash || r.field("out")?.as_str()?!=path ||
+        r.field("manifest")?.as_str()?!=std.path.join(folder,"manifest.json") ||
+        r.field("max_bytes")?.as_u64()?!=1_073_741_824 || r.field("bytes")?.as_u64()?>1_073_741_824 {
+        fail std.sys.io(.Invalid,"Unexpected Bloodshot collection receipt")
+    }
+    let revision=check_collection(rt,path,b"",current.hash)?
+    if revision!=r.field("revision")?.as_str()? {
+        fail std.sys.io(.Invalid,"Collection revision changed before verification")
+    }
+    "exports/$name/project.json"
+}

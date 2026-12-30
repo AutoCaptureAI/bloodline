@@ -1,0 +1,79 @@
+namespace studio
+
+// Bound the record arithmetic before cut_warning inspects the two lanes.
+// The worker packs each lane in time order and excludes overlapping clips.
+priv fn boundary_lane(v:Media,layer:u64) -> bool {
+    let end=0u64
+    for c in v.cut.clips {
+        if c.layer!=layer {continue}
+        if c.at<end || c.at>=v.frames || c.frames==0 || c.frames>v.frames-c.at ||
+            c.offset>1_000_000_000 {return false}
+        end=c.at+c.frames
+    }
+    true
+}
+
+// cut_warning has checked the signed delta, minimum durations and handles.
+// Check exact source membership too, including the incoming offset ceiling.
+priv fn boundary_sources(v:Media,p:CutProposal,layer:u64) -> SlipPreview {
+    let .Some(i)=cut_target(v,CutProposal {layer,frame:p.frame}) else {
+        return SlipPreview {error:"Select an edit with touching clips"}
+    }
+    let slide=p.op=="slide"
+    if (slide && i==0) || i+1>=v.cut.clips.len() {
+        return SlipPreview {error:"Select an edit with touching clips"}
+    }
+    let first=if slide {i-1} else {i}
+    let left=v.cut.clips[first]
+    let c=v.cut.clips[i]
+    let right=v.cut.clips[i+1]
+    for n in first..i+2 {
+        let row=v.cut.clips[n]
+        if row.layer!=layer || !alignment_range(v,row) ||
+            (!row.video && !row.audio) || (layer==0 && !row.video) {
+            return SlipPreview {error:"Refresh the clips to verify source handles"}
+        }
+        if n>first && (v.cut.clips[n-1].at+v.cut.clips[n-1].frames!=row.at ||
+            v.cut.clips[n-1].id==row.id) {
+            return SlipPreview {error:"Select an edit with distinct touching clips"}
+        }
+    }
+    let duration=left.frames.to_i64()+p.value
+    let incoming=right.offset.to_i64()+p.value
+    if duration<=0 || duration.to_u64()>left.source_frames-left.offset ||
+        incoming<0 || incoming>1_000_000_000 || right.frames.to_i64()<=p.value || left.id==right.id {
+        return SlipPreview {error:"The edit exceeds the available source handles"}
+    }
+    let outgoing=left.offset+duration.to_u64()-1
+    if slide {
+        return SlipPreview {before:.Some(outgoing),in_frame:c.offset,out_frame:c.offset+c.frames-1,
+            after:.Some(incoming.to_u64())}
+    }
+    SlipPreview {in_frame:outgoing,out_frame:incoming.to_u64()}
+}
+
+priv fn boundary_preview(v:Media,p:CutProposal) -> SlipPreview {
+    if p.op!="roll" && p.op!="slide" {return SlipPreview {error:"Choose Roll or Slide"}}
+    if p.op=="slide" && p.layer==0 && !v.slip_ids.is_empty() {
+        return SlipPreview {error:"Frame comparison is available for a single shot"}
+    }
+    let linked=p.layer==0 && v.sync_layer!=0
+    if v.frames>1_000_000_000 || !valid_edit_rate(v.cut) || !boundary_lane(v,p.layer) {
+        return SlipPreview {error:"Reopen the cut to verify the timeline boundaries"}
+    }
+    if linked && (v.sync_layer>1_000_000_000 || !v.layers.contains(v.sync_layer) ||
+        !boundary_lane(v,v.sync_layer)) {
+        return SlipPreview {error:"Choose a current audio layer with matching edits"}
+    }
+    let issue=cut_warning(v,p)
+    if issue!="" {return SlipPreview {error:move issue}}
+    let span=boundary_sources(v,p,p.layer)
+    if linked && span.error=="" {
+        let sound=boundary_sources(v,p,v.sync_layer)
+        if sound.error!="" {return SlipPreview {error:"Audio · ${sound.error}"}}
+        span.linked=true
+        span.sound_in=sound.in_frame
+        span.sound_out=sound.out_frame
+    }
+    move span
+}

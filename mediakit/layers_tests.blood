@@ -1,0 +1,55 @@
+namespace mediakit
+
+test "center and corner placements preserve proportions on an even pixel grid" {
+    let rect=placement(1280,720,1920,1080,0)?
+    assert rect[0]>640 && rect[1]<80
+    assert rect[2]>=434 && rect[3]>=244
+    for k in 0..5u64 {
+        let p=placement(1280,720,1080,1920,k)?
+        for value in p {assert value%2==0}
+        assert p[0]+p[2]<=1280 && p[1]+p[3]<=720 && p[2]<p[3]
+    }
+    assert (try placement(1280,720,1080,1920,5)).is_err()
+}
+
+test "overlapping tracks preserve base order and independent selection" {
+    let info=MediaCut {frames:100,clips:[
+        MediaClip {id:"top",layer:2,at:15,frames:50,audio:true}
+        MediaClip {id:"right",layer:0,at:50,frames:50,offset:12}
+        MediaClip {id:"bed",layer:1,at:0,frames:100,video:false,audio:true}
+        MediaClip {id:"left",layer:0,at:0,frames:50}
+    ]}
+    pack_timeline(mut info)?
+    assert info.audio && info.starts.len()==2 && info.offsets[1]==12
+    assert info.clips[0].id=="left" && info.clips[3].id=="top"
+    assert level_after(info)==3
+    assert !layered(info,14) && layered(info,15) && layered(info,64) && !layered(info,65)
+    assert selected(info,2,14).is_none() && selected(info,2,65).is_none()
+    let v=Version {info:move info}
+    let trim=edit_op(v,Job {op:"trim-in",layer:2,frame:47})?
+    assert trim.0.contains("\"id\":\"top\"") && trim.0.contains("\"ripple\":false") && trim.1==47
+    let remove=edit_op(v,Job {op:"remove",layer:0,frame:65})?
+    assert remove.0.contains("\"id\":\"bed\"") && remove.0.contains("\"end\":50")
+    assert remove.0.contains("\"id\":\"right\"") && !remove.0.contains("\"id\":\"left\"")
+    let edit=edit_op(v,Job {op:"gain",layer:1,frame:65,value:40})?
+    assert edit.0.contains("\"gain_db\"") && edit.0.contains("\"id\":\"bed\"")
+}
+
+test "gaps on base and overlaps on a single track fail before publication" {
+    let gap=MediaCut {frames:20,clips:[MediaClip {at:1,frames:19}]}
+    assert (try pack_timeline(mut gap)).is_err()
+    let overlap=MediaCut {frames:40,clips:[
+        MediaClip {frames:40},MediaClip {layer:1,at:2,frames:14},MediaClip {layer:1,at:15,frames:20}
+    ]}
+    assert (try pack_timeline(mut overlap)).is_err()
+}
+
+test "split keeps inserted clip identity after reopening a snapshot" {
+    let v=Version {
+        names:["nestpart12","nest4"]
+        info:MediaCut {frames:24,clips:[MediaClip {id:"nest4",frames:24,nested:true}]}
+    }
+    let op=edit_op(v,Job {seq:12,op:"split",frame:11})?
+    assert op.0.contains("\"new_id\":\"nestpart13\"")
+    assert occupied(v,4) && !occupied(v,5)
+}

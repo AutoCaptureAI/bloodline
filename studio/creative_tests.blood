@@ -1,0 +1,56 @@
+namespace studio
+test "Bloodshot operation requires a separate explicit review, does not grant native trust" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial(),remote:true,provider:"chatgpt",prompt:"/bs run frame celadon f24 out/look.png",attach_frame:true}
+        let saved=std.json.encode(s.project)
+        assert tool_direct(mut s,s.prompt.clone())
+        assert creative_ready(s.native) && !s.attach_frame && s.show_native && s.prompt==""
+        assert s.native.operation==["frame","celadon","f24","out/look.png"]
+        assert s.native.report.contains("celadon") && s.native.job.id==0 && s.ai.id==0
+        assert !s.native.armed && !s.native.built && std.json.encode(s.project)==saved
+        s.native.report="changed report"
+        creative_start(mut s,"")
+        assert !creative_ready(s.native) && s.native.job.id==0
+        assert tool_direct(mut s,"/bs run sync")
+        assert s.native.operation.is_empty() && !creative_ready(s.native)
+        s.remote=false
+        assert tool_direct(mut s,"/bs plan make a sheet")
+        assert s.native.job.id==0
+    }
+}
+
+test "Bloodshot operation excludes arbitrary paths, maintenance, untrusted programs and shell text" {
+    for line in ["setup","sync","check","project preview","edit --tree","/bin/sh","test","frames /private/a.mp4",
+            "image probe in/../secret","image probe in/.hidden","project apply in/a.json -o out/../config",
+            "list ; touch rogue","render in/source.blood out/t.mp4","verify bad","inspect .","build out/foo",
+            "state-diff --film bad","state-diff --film=bad","render celadon out/a.mp4 && rm","probe --json\nextra",
+            "frames in//bad","frames in/../foo","project init file:///bad","catalog $(pwd)","project init in/film.mp4 -o out/a/b"] {
+        assert !creative_valid(creative_tokens(line))
+    }
+    assert creative_valid(creative_tokens("frame celadon f2 out/a.png"))
+    assert creative_valid(creative_tokens(r#"["catalog","soft light","--json"]"#))
+    assert creative_valid(creative_tokens("project schema --section time --pretty"))
+    assert creative_valid(creative_tokens("frames in/Director-45/clip.mp4 --at 0,30 --out out/test.png --json"))
+}
+
+test "Bloodshot operations in Media preserve Studio text and the edit while showing local review" {
+    provide {std.sys.MemFs,std.sys.Process.Test,ui.WindowHost,SoundHost} {
+        let s=precision_session()
+        let sh=ui.Window.headless(.Dark)
+        s.remote=true
+        s.prompt="Hold this"
+        s.attach_frame=true
+        s.media.busy=false
+        s.media.director.open=true
+        let before=std.json.encode(s.media.cut)
+        command_draft(mut s,"/bs help")
+        assert !searching_commands(s.media.director)
+        media_prompt_action(mut s,mut sh,"media-director-send",0)
+        assert s.media.director.answer.contains("/bs plan") && !s.show_native
+        command_draft(mut s,"/bs run frame celadon f24 out/look.png")
+        media_prompt_action(mut s,mut sh,"media-director-send",0)
+        assert s.show_native && creative_ready(s.native) && s.native.job.id==0
+        assert s.prompt=="Hold this" && s.attach_frame && s.media.director.prompt==""
+        assert std.json.encode(s.media.cut)==before && s.ai.id==0 && s.media_job.id==0
+    }
+}

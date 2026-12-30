@@ -1,0 +1,170 @@
+namespace studio
+
+priv fn ease_fixture() -> Studio {
+    let shot = Shot { frames: 25, span: 25 }
+    set_key(mut shot, 4, 0, 0.0)
+    set_key(mut shot, 20, 0, 100.0)
+    Studio { project: Project { shots: [move shot] }, frame: 12 }
+}
+
+test "ease three presets produce distinct motion and replace a live bake" {
+    let s = ease_fixture()
+    let source = project_source(s.project)
+    assert ease_summary(s,0) == "f4–20"
+    assert can_ease(s,0) && !can_ease(s,0,"ease-linear")
+    apply_ease(mut s,0,"ease-in")
+    assert evaluated(s.project.shots[0],12,0) == 25.0
+    assert evaluated(s.project.shots[0],8,0) == 6.25
+    assert s.project.shots[0].keys.len() == 9
+    assert s.status.contains("Ease In") && s.status.contains("7 samples")
+    assert ease_active(s,0,"ease-in") && !can_ease(s,0,"ease-in")
+    apply_ease(mut s,0,"ease-in")
+    assert s.revision == 2 && s.undo.len() == 1
+    seek(mut s,8)
+    apply_ease(mut s,0,"ease-out")
+    assert evaluated(s.project.shots[0],12,0) == 75.0
+    assert evaluated(s.project.shots[0],8,0) == 43.75
+    apply_ease(mut s,0,"ease-both")
+    assert evaluated(s.project.shots[0],8,0) == 15.625
+    assert evaluated(s.project.shots[0],16,0) == 84.375
+    assert evaluated(s.project.shots[0],4,0) == 0.0
+    assert evaluated(s.project.shots[0],20,0) == 100.0
+    assert s.project.shots[0].keys.len() == 9 && valid_project(s.project)
+    assert can_ease(s,0,"ease-linear")
+    apply_ease(mut s,0,"ease-linear")
+    assert project_source(s.project) == source
+    assert !can_ease(s,0,"ease-linear")
+}
+
+test "ease undo redo and project serialization preserve a single transaction" {
+    let s = ease_fixture()
+    s.playing = true
+    s.verdict = "CLEAN"
+    s.checked = 1
+    s.preview_id = 22
+    let original = project_source(s.project)
+    apply_ease(mut s,0,"ease-both")
+    assert !s.playing && !s.saved && s.need_check && s.need_frame
+    assert s.verdict == "Pending" && s.checked == 0 && s.preview_id == 0
+    let baked = project_source(s.project)
+    let .Some(readback) = parse_project(baked) else { assert false; return }
+    assert project_source(readback) == baked
+    assert s.undo.len() == 1 && s.frame == 12
+    seek(mut s,19)
+    history(mut s,false)
+    assert project_source(s.project) == original && s.frame == 12 && s.undo.is_empty()
+    assert !ease_active(s,0,"ease-both")
+    history(mut s,true)
+    assert project_source(s.project) == baked && s.frame == 19 && s.redo.is_empty()
+    assert !can_ease(s,0,"ease-linear")
+    history(mut s,false)
+    apply_ease(mut s,0,"ease-out")
+    assert s.redo.is_empty() && s.undo.len() == 1
+}
+
+test "ease clipped source interval keeps hidden handles and other channels intact" {
+    let sh = Shot { span: 33, offset: 8, frames: 17 }
+    set_key(mut sh,0,2,190.0)
+    set_key(mut sh,32,2,62.0)
+    set_key(mut sh,16,0,62.5)
+    set_key(mut sh,11,7,39.0)
+    let s = Studio { project: Project { shots: [Shot { frames: 12, span: 12 },sh.clone()] }, frame: 20 }
+    let original = project_source(s.project)
+    assert ease_summary(s,2) == "f12–28"
+    apply_ease(mut s,2,"ease-in")
+    let next = s.project.shots[1].clone()
+    assert valid_keys(next) && next.keys.len() == 13
+    assert evaluated(next,16,2) == 142.0
+    for i in 0..33 {
+        if i <= 8 || i >= 24 { assert evaluated(next,i,2) == evaluated(sh,i,2) }
+        assert evaluated(next,i,0) == evaluated(sh,i,0)
+        assert evaluated(next,i,7) == evaluated(sh,i,7)
+    }
+    apply_ease(mut s,2,"ease-linear")
+    assert project_source(s.project) == original
+}
+
+test "ease exact keys prefer outgoing unless at the end of a clip" {
+    let s = Studio {project: initial(), frame: 48}
+    assert ease_summary(s,0) == "f48–143"
+    apply_ease(mut s,0,"ease-in")
+    assert !has_key(s.project.shots[0],24,0)
+    assert evaluated(s.project.shots[0],48,0) == 78.0
+    assert evaluated(s.project.shots[0],143,0) == 84.0
+    history(mut s,false)
+    seek(mut s,143)
+    assert ease_summary(s,0) == "f48–143"
+    s.project.shots[0].frames = 49
+    seek(mut s,48)
+    assert ease_summary(s,0) == "f0–48"
+    s.project.shots[0].offset = 48
+    s.project.shots[0].frames = 1
+    seek(mut s,0)
+    assert !can_ease(s,0)
+}
+
+test "ease rejects holds invalid commands and intervals without useful samples" {
+    let s = Studio { project: Project {}, frame: 0 }
+    apply_ease(mut s,0,"ease-in")
+    assert s.undo.is_empty()
+    s = ease_fixture()
+    for f in [0u64,3,21,24,25] {
+        s.frame = f
+        assert !can_ease(s,0)
+        apply_ease(mut s,0,"ease-both")
+    }
+    s.frame = 12
+    apply_ease(mut s,8,"ease-in")
+    apply_ease(mut s,1,"ease-in")
+    apply_ease(mut s,0,"unknown")
+    apply_ease(mut s,0,"")
+    set_key(mut s.project.shots[0],20,0,0.0)
+    assert !can_ease(s,0)
+    apply_ease(mut s,0,"ease-out")
+    assert s.undo.is_empty() && s.revision == 1
+    set_key(mut s.project.shots[0],12,0,19.0)
+    set_key(mut s.project.shots[0],14,0,87.0)
+    assert !can_ease(s,0,"ease-both") && can_ease(s,0,"ease-in")
+    apply_ease(mut s,0,"ease-both")
+    assert s.undo.is_empty() && s.status.contains("four frames")
+    apply_ease(mut s,0,"ease-in")
+    assert evaluated(s.project.shots[0],13,0) == 36.0
+    assert s.project.shots[0].keys.len() == 5
+    history(mut s,false)
+    set_key(mut s.project.shots[0],13,0,25.0)
+    assert !can_ease(s,0)
+}
+
+test "ease odd spacing stays monotonic and within all eight property bounds" {
+    for channel in 0..8 {
+        let limits_pair = limits(channel)
+        let s = Studio {project: Project {shots: [Shot {frames:1440,span:1440}]}, frame: 1439}
+        set_key(mut s.project.shots[0],0,channel,limits_pair.1)
+        set_key(mut s.project.shots[0],1439,channel,limits_pair.0)
+        for mode in ["ease-in","ease-out","ease-both"] {
+            apply_ease(mut s,channel,mode)
+            let shot = s.project.shots[0]
+            assert valid_keys(shot) && shot.keys.len() == 9
+            assert shot.keys[0].value == limits_pair.1 && shot.keys[8].value == limits_pair.0
+            for i in 1..9 { assert shot.keys[i-1].value > shot.keys[i].value }
+        }
+    }
+}
+
+test "ease never mistakes a manually edited sample for a reversible preset" {
+    let s = ease_fixture()
+    apply_ease(mut s,0,"ease-out")
+    let old = snapshot(s)
+    set_key(mut s.project.shots[0],12,0,58.125)
+    commit(mut s,move old)
+    let manual = project_source(s.project)
+    assert !ease_active(s,0,"ease-out") && !can_ease(s,0,"ease-linear")
+    apply_ease(mut s,0,"ease-linear")
+    assert project_source(s.project) == manual
+    assert ease_summary(s,0) == "f12–14"
+    apply_ease(mut s,0,"ease-in")
+    assert evaluated(s.project.shots[0],12,0) == 58.125
+    assert s.project.shots[0].keys.len() == 10
+    history(mut s,false)
+    assert project_source(s.project) == manual
+}

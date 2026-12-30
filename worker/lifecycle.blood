@@ -1,0 +1,115 @@
+namespace worker
+
+/// The studio seeds request IDs from a wall clock in microseconds and increments
+/// them on each submission. A fresh session can reject older work, while a
+/// worker restarted with the original seed can resume its own queue.
+priv fn session_arg(args: Vec<str>) -> u64 fails { Issue } {
+    if args.is_empty() || (args.len() == 1 && args[0] == "--once") { return 0 }
+    if args.len() == 2 && args[0] == "--session" {
+        if number(args[1]) is .Some(value) && value > 0 { return value }
+    }
+    fail problem("Use --once, --session SERIAL or no arguments")
+}
+
+priv fn stopping(s: Session) -> bool needs { std.sys.Fs } {
+    if exists(".runtime/worker.halt") { return true }
+    if !exists(".runtime/worker.stop") { return false }
+    if s.serial == 0 { return true }
+    let marker = number(read_log(".runtime/worker.stop").trim())
+    if marker is .Some(id) { return id >= s.serial }
+    true
+}
+
+priv fn abandon_before(serial: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for id in pending()? {
+        if id >= serial { break }
+        let prefix = base(id)
+        if exists("$prefix.done") {
+            remove_file("$prefix.job")
+            remove_file("$prefix.cancel")
+            remove_file("$prefix.progress")
+            continue
+        }
+        let raw = fetch("$prefix.job", 256) ?? ""
+        let job = parse_job(id, raw) ?? Job { id, op: .Stop }
+        track_input(mut job)
+        finish(id, "ERROR Cancelled when the previous editor closed")?
+        record_receipt(job, false)
+    }
+}
+
+/// Run under the single worker lock. Ignore only an earlier stop. If the UI
+/// closed while this process was waiting for the lock, leave it closed.
+priv fn open_session(serial: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stop = ".runtime/worker.stop"
+    if exists(stop) {
+        if serial > 0 && number(read_log(stop).trim()) is .Some(id) && id >= serial { return false }
+        remove_file(stop)
+    }
+    if serial > 0 {
+        abandon_before(serial)?
+        expire_ranges(serial)
+    }
+    true
+}
+
+/// One background task owns the high-volume work files. A forced process exit
+/// bypasses defers. Keep a stamp for that task until cleanup or publication.
+priv const ACTIVE: str = ".runtime/.receipts/running"
+
+@derive(std.Json)
+priv struct Active {
+    id: u64
+    op: str
+    frames: u64
+    first: u64 = 0
+    alternate_range: bool = false
+    snapshot: Stamp
+}
+
+priv fn stage_kind(op: Op) -> str {
+    match op {
+        .Preview => "preview"
+        .Range => "range"
+        .Render => "render"
+        .Wave => "wave"
+        _ => ""
+    }
+}
+
+priv fn mark_active(j: Job, total: u64) needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let .Some(snapshot) = fingerprint("${base(j.id)}.snapshot", 0) else { fail problem("Missing frozen project") }
+    let record = Active { id: j.id, op: stage_kind(j.op), frames: total, first: j.frame, alternate_range: j.alternate_range, snapshot }
+    std.sys.Fs.write_atomic(ACTIVE, std.json.encode(record))?
+}
+
+/// Only clean private work files if the frozen project still has the original
+/// identity and the queue still contains the matching unfinished request.
+priv fn recover_active() needs { std.sys.Fs } {
+    if !exists(ACTIVE) { return }
+    defer remove_file(ACTIVE)
+    let .Ok(active) = try std.json.decode<Active>(read_log(ACTIVE)) else { return }
+    let prefix = base(active.id)
+    if exists("$prefix.done") { return }
+    let job = parse_job(active.id, fetch("$prefix.job", 256) ?? "") catch { Issue { .. } => return }
+    if active.op.is_empty() || stage_kind(job.op) != active.op { return }
+    let .Some(snapshot) = fingerprint("$prefix.snapshot", 0) else { return }
+    if !unchanged(active.snapshot, snapshot) { return }
+    match job.op {
+        .Preview | .Range => {
+            if active.frames == 0 || active.frames > MAX_PREVIEW { return }
+            if job.op == .Range {
+                if active.frames != job.total || active.first != job.frame || active.alternate_range != job.alternate_range { return }
+                discard_range_source(job)
+            }
+            discard_preview(job.id, active.frames)
+        }
+        .Render => remove_file("$prefix.wip.mp4")
+        .Wave => remove_file("$prefix.wip.wav")
+        _ => return
+    }
+    remove_file("$prefix.snapshot")
+    remove_file("$prefix.stdout")
+    remove_file("$prefix.stderr")
+    remove_file("$prefix.progress")
+}

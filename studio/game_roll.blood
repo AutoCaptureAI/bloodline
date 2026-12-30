@@ -1,0 +1,66 @@
+/// Pack a five-second 60 fps RGBA8 decode into five 24 fps Bloodshot plates.
+/// Run studio.game_roll.main from the checkout root with the raw file path.
+namespace studio.game_roll
+
+priv const ROW: u64 = 960 * 4
+priv const FRAME: u64 = 540 * ROW
+
+// Keep the score and guitarist in real time. Match the camera push to
+// the rail close-up at source frame 264. Play that shot at 40% speed,
+// one original frame per output frame, bypassing the flashing table.
+priv fn source_frame(sheet: u64, tile: u64) -> u64 {
+    let n = sheet * 24 + tile
+    if n < 84 { n * 60 / 24 } else { 264 + n - 84 }
+}
+
+test "Gameplay insert clears the flashing section and ends within source" {
+    assert source_frame(0,0)==0
+    assert source_frame(3,11)==207
+    assert source_frame(3,12)==264
+    assert source_frame(4,23)==299
+}
+
+priv fn encode(fd: std.os.Fd, sheet: u64, raw: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let pixels = Vec.filled<u8>(FRAME * 24, 0)
+    let frame = std.bytes.Bytes.with_capacity(FRAME)
+    for tile in 0..24 {
+        frame.clear()
+        let start = source_frame(sheet, tile) * FRAME
+        if std.sys.Fs.read_at(fd, start, FRAME, mut frame)? != FRAME {
+            fail std.sys.io(.Invalid, raw)
+        }
+        let origin = ((tile / 4) * 540 * 4 + tile % 4) * ROW
+        for y in 0..540 {
+            pixels.copy_from_slice(origin + y * 4 * ROW, frame.view_of(), y * ROW, ROW)
+        }
+    }
+    image.png_encode(image.Image { w: 3840, h: 3240, pixels: move pixels })?
+}
+
+priv fn pack(raw: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, image.Error } {
+    let fd = std.sys.Fs.open(raw, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? != 300 * FRAME { fail std.sys.io(.Invalid, raw) }
+    for sheet in 0..5 {
+        let path = "assets/film/game$sheet.png"
+        let png = encode(fd, sheet, raw)?
+        std.sys.Fs.write_atomic(path, png)?
+        std.sys.Stdio.eprintln("Packed $path")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Expected 300 frames of 960x540 RGBA8 in one raw file.")
+            return 2
+        }
+        try { pack(args[0])?; 0 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path ($kind)"); 1 }
+            image.Error.Malformed => { std.sys.Stdio.eprintln("Malformed RGBA frame"); 1 }
+            _ => { std.sys.Stdio.eprintln("PNG encoding failed"); 1 }
+        }
+    }
+}

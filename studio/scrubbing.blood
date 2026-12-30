@@ -1,0 +1,38 @@
+namespace studio
+
+// The playhead always tracks the pointer. Until the exact frame arrives,
+// use the closest already-rendered frame from this revision and shot only.
+// Its true frame number stays attached to prevent sampling or sharing it
+// as the destination frame. No time interpolation across edits.
+priv fn remember_scrub(mut s:Studio,f:u64) {
+    if s.scrub_frames.contains(f) {return}
+    if s.scrub_frames.len()>=96 {let _=s.scrub_frames.try_remove(0)}
+    s.scrub_frames.push(f)
+}
+
+priv fn nearest_scrub(s:Studio) -> Option<u64> {
+    if s.scrub_frames.is_empty() || s.project.shots.is_empty() {return .None}
+    let i=index_of(s)
+    let start=start_frame(s.project,i)
+    let end=start+s.project.shots[i].frames
+    let dist=if s.shown_rev==s.revision && s.shown_frame>=start && s.shown_frame<end {
+        std.num.max(s.frame,s.shown_frame)-std.num.min(s.frame,s.shown_frame)
+    } else {end-start}
+    let best=s.frame
+    for f in s.scrub_frames {
+        if f<start || f>=end || f==s.frame {continue}
+        let gap=std.num.max(s.frame,f)-std.num.min(s.frame,f)
+        if gap<dist {best=f;dist=gap}
+    }
+    if best==s.frame {.None} else {.Some(best)}
+}
+
+priv fn show_nearby(mut s:Studio,mut sh:ui.Window) needs {std.sys.Fs,ui.WindowHost} {
+    let .Some(f)=nearest_scrub(s) else {return}
+    let path=s.cache.get(f) ?? ""
+    if path.ends_with(".bgra") && s.poster.load(mut sh,path,640) {
+        s.shown_rev=s.revision
+        s.shown_frame=f
+        s.dirty=true
+    }
+}

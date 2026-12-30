@@ -1,0 +1,19 @@
+namespace studio
+
+pub fn choose_sync(raw:str) -> str needs {std.sys.Fs} fails {std.json.Bad} {
+    let s=Studio {project:initial(),show_media:true}
+    let cut=std.json.decode<MediaCut>(raw)?
+    s.media=Media {precision:true,id:401,seq:2,frame:20,frames:cut.frames,cut:move cut,busy:true,op:"seek"}
+    media_ready(mut s.media)
+    s.media.layer=0
+    let .Some(p)=cut_local("Move audio to sync",s.media) else {return ""}
+    let issue=cut_apply(mut s,p)
+    if issue!="" {return issue}
+    let .Some(job)=s.media.queued else {return ""}
+    let director=std.json.encode(job)
+    s.media.queued=.None
+    precision_action(mut s,"media-precision-align",0)
+    let .Some(other)=s.media.queued else {return ""}
+    if std.json.encode(other)!=director {return ""}
+    director
+}

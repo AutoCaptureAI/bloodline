@@ -1,0 +1,97 @@
+namespace mediakit
+
+// Track 0 ends at f384. Every upper track ends at f368 and contains
+// exactly one clip spanning each 8-frame lift. No source file is opened.
+priv fn hold_bench_cut() -> MediaCut fails {std.sys.IoError} {
+    let cut=MediaCut {revision:31,rate:24000,scale:1001,width:1920,height:1080,frames:384}
+    for layer in 0..30u64 {
+        for i in 0..8u64 {
+            let at=if layer==0 || i==0 {48*i} else {48*i-16}
+            let length=if layer!=0 && i==0 {32u64} else {48u64}
+            let sound=layer%2==1
+            let file=if sound {"/sample/bed.wav"} else {"/sample/angle.mov"}
+            cut.clips.push(MediaClip {id:"layer${layer}_$i",path:file.clone(),at,layer,frames:length,
+                offset:96*i,source_frames:960,video:!sound,audio:sound})
+        }
+    }
+    pack_timeline(mut cut)?
+    move cut
+}
+
+priv struct HoldRun {
+    job:Job
+    times:Vec<u64>=[]
+}
+
+// Check the split pieces, the shortened base clip and all protected clips
+// outside the timer. Validate the same job through the precision dispatcher.
+priv fn check_hold_run(cut:MediaCut,j:Job,plan:PrecisionPlan) fails {std.sys.IoError} {
+    let head=j.op=="ripple-in"
+    let left=if head {144u64} else {184u64}
+    let trimmed=plan.clips[3]
+    assert trimmed.id==j.clip_id && trimmed.at==144 && trimmed.frames==40
+    assert trimmed.offset==if head {296u64} else {288u64}
+    assert plan.clips[4].at==184 && plan.clips[7].at+plan.clips[7].frames==376
+    let cursor=8u64
+    for layer in 1..30u64 {
+        if j.ripple_hold.contains(layer) {
+            for i in 0..8u64 {
+                assert std.json.encode(plan.clips[cursor+i])==std.json.encode(cut.clips[layer*8+i])
+            }
+            cursor+=8
+        } else {
+            let split=if head {3u64} else {4u64}
+            let old=cut.clips[layer*8+split]
+            let a=plan.clips[cursor+split]
+            let b=plan.clips[cursor+split+1]
+            assert a.id==old.id && a.at==old.at && a.offset==old.offset && a.at+a.frames==left
+            assert b.id!=old.id && b.at==left && b.offset==old.offset+a.frames+8
+            assert b.layer==layer && a.frames+b.frames+8==old.frames
+            assert plan.clips[cursor+8].at+plan.clips[cursor+8].frames==360
+            cursor+=9
+        }
+    }
+    assert cursor==plan.clips.len()
+    let dispatched=precision_plan(cut,j)?
+    assert std.json.encode(dispatched.ops)==std.json.encode(plan.ops)
+}
+
+test "Native planner cost for 240 clips with 0, 1, 24 and 29 held layers in both ripple directions" {
+    provide {std.sys.Host} {
+        let cut=hold_bench_cut()?
+        assert cut.clips.len()==240
+        let cases:Vec<HoldRun>=[]
+        for op in ["ripple-in","ripple-out"] {
+            for count in [0u64,1,24,29] {
+                let job=Job {seq:32,revision:31,op:op.clone(),rate:24000,scale:1001,clip_id:"layer0_3",
+                    frame:if op=="ripple-in" {152} else {183}}
+                for i in 0..count {job.ripple_hold.push(i+1)}
+                cases.push(HoldRun {job:move job})
+            }
+        }
+        // Rotate the first case across rounds. Warm all modes together.
+        for round in 0..117u64 {
+            for step in 0..cases.len() {
+                let k=(step+round)%cases.len()
+                let j=cases[k].job.clone()
+                let target=cut.clips[3]
+                let start=std.sys.Clock.now()
+                let plan=ripple_plan(cut,j,target)?
+                let stop=std.sys.Clock.now()
+                let count=j.ripple_hold.len()
+                assert stop>=start && plan.frames==376
+                assert plan.focus==if j.op=="ripple-in" {144u64} else {183u64}
+                assert plan.clips.len()==269-count && plan.ops.len()==30-count
+                if round==0 {check_hold_run(cut,j,plan)?}
+                if round>=16 {cases[k].times.push(stop-start)}
+            }
+        }
+        std.sys.Stdio.eprintln("ripple_plan only · 240 clips · 30 tracks · 16 warmups then 101 timed calls per case")
+        for run in mut cases {
+            assert run.times.len()==101
+            run.times.sort()
+            let held=run.job.ripple_hold.len()
+            std.sys.Stdio.eprintln("${run.job.op} held=$held lifts=${30-held} clips_out=${269-held} median_ns=${run.times[50]} p95_ns=${run.times[95]}")
+        }
+    }
+}

@@ -1,0 +1,52 @@
+namespace studio
+
+priv fn ease_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+14.0
+    let w=r.w-28.0
+    let p=s.ease_param
+    let top=r.y+24.0
+    txt(mut sh,"Keyframe easing",x,top,w-62.0,16.0,INK,3)
+    button(mut sh,mut m,rr(x+w-58.0,top-13.0,58.0,26.0),"Done","ease-open")
+    let y=top+29.0
+    for i in 0..8u64 {
+        let bx=x+(i%4).to_f32()*(w+4.0)/4.0
+        let by=y+(i/4).to_f32()*30.0
+        let label=if i==4 {"Pos X"} else if i==5 {"Pos Y"} else {field_name(i)}
+        button(mut sh,mut m,rr(bx,by,(w-12.0)/4.0,26.0),label,"ease-param",i,p==i,ease_summary(s,i))
+    }
+    y+=79.0
+    let summary=ease_summary(s,p)
+    let ready=can_ease(s,p)
+    txt(mut sh,if ready {"${field_name(p)}   ·   $summary"} else {summary.clone()},x,y,w,12.0,if ready {INK} else {GOLD},2)
+    y+=18.0
+    let step=std.num.min(75.0,(r.y+r.h-y-57.0)/2.0)
+    let actions=["ease-in","ease-out","ease-both","ease-linear"]
+    for i in 0..4u64 {
+        let action=actions[i]
+        let a=x+(i%2).to_f32()*(w+6.0)*0.5
+        let b=y+(i/2).to_f32()*step
+        let bw=(w-6.0)*0.5
+        let bh=step-6.0
+        let rect=rr(a,b,bw,bh)
+        let enabled=can_ease(s,p,action)
+        let on=ease_active(s,p,action)
+        let hover=enabled && hit(mut m,rect,action,p,"Apply ${ease_label(action)} to ${field_name(p)}   ·   Cmd+Z to undo")
+        fill(mut sh,rect,if on {0x41252E} else if hover {HOVER} else {FIELD},6.0,if on {ACCENT} else {LINE})
+        let color=if on || hover {ACCENT} else if enabled {0xCBADFF} else {FAINT}
+        for j in 0..24u64 {
+            let t=j.to_f64()/24.0
+            let u=(j+1).to_f64()/24.0
+            let v=if i==3 {t} else {ease_fraction(t,action)}
+            let z=if i==3 {u} else {ease_fraction(u,action)}
+            tl_line(mut sh,a+14.0+(bw-28.0)*t.to_f32(),b+9.0+(bh-35.0)*(1.0-v.to_f32()),
+                a+14.0+(bw-28.0)*u.to_f32(),b+9.0+(bh-35.0)*(1.0-z.to_f32()),1.8,color)
+        }
+        txt(mut sh,ease_label(action),a,b+bh-13.0,bw,12.0,if on || enabled {INK} else {SUB},2,1)
+    }
+    let help=if ready {"Creates editable keys. Switch curves until your next edit."} else {"Add two keys to a property. Place the playhead between them."}
+    let rows=wrapped(help,(w/6.5).to_u64())
+    for i in 0..rows.len() {
+        let cy=y+2.0*step+11.0+i.to_f32()*16.0
+        if cy+6.0<r.y+r.h {txt(mut sh,rows[i],x,cy,w,11.5,SOFT)}
+    }
+}

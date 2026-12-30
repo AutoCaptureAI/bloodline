@@ -1,0 +1,220 @@
+namespace studio
+
+// Use the live editor controls, its actual worker queue, the ordinary
+// media decoder and a native headless window. Never connects to a peer.
+priv fn pilot_button(m:Mouse,op:str,arg:u64) -> bool {
+    for c in m.cells {
+        if c.action==op && c.arg==arg {
+            let at=Mouse {x:c.r.x+c.r.w/2.0,y:c.r.y+c.r.h/2.0,cells:m.cells.clone()}
+            return mouse_cell(at) is .Some(cell) && cell.action==op && cell.arg==arg
+        }
+    }
+    false
+}
+
+priv fn pilot_wait(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,tag:str) -> bool
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,FolderHost} {
+    let start=std.perf.now_ns()
+    loop {
+        pump_ranges(mut s,m,jobs,returns)
+        pilot_tick(mut s,jobs)
+        if pilot_visible(s) {break}
+        if std.perf.now_ns()-start>6000000000 || s.shared.pilot.stage=="blocked" {
+            std.sys.Stdio.eprintln("Pilot rejected ${s.shared.pilot.stage} ${std.json.encode(s.media.cut)}")
+            return false
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+    }
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    let elapsed=(std.perf.now_ns()-start)/1000
+    let cuts=s.shared.pilot.cuts
+    if cuts.len()!=2 {return false}
+    std.sys.Stdio.write_out("$tag,${s.media.cut.revision},${s.media.frames},${cuts[0]},${cuts[1]},${s.shared.pilot.worker_us},$elapsed,0\n") ?? ()
+    pilot_button(m,"media-pilot-cut",0) && pilot_button(m,"media-pilot-cut",1)
+}
+
+// A completed range can legitimately contain no internal transitions.
+// Keep this path off stdout so that the original four-row audit stays exact.
+priv fn pilot_range_wait(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,expected:Vec<u64>) -> bool
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,FolderHost} {
+    let start=std.perf.now_ns()
+    loop {
+        pump_ranges(mut s,m,jobs,returns)
+        pilot_tick(mut s,jobs)
+        if pilot_visible(s) {break}
+        if std.perf.now_ns()-start>6000000000 || s.shared.pilot.stage=="blocked" {
+            std.sys.Stdio.eprintln("Range rejected ${s.shared.pilot.stage} ${std.json.encode(s.media.cut)}")
+            return false
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+    }
+    if s.shared.pilot.stage!="ready" || s.shared.pilot.cuts!=expected {return false}
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    let count=0u64
+    for c in m.cells {
+        if c.action=="media-pilot-cut" {
+            if c.arg>=expected.len() {return false}
+            count+=1
+        }
+    }
+    if count!=expected.len() {return false}
+    for i in 0..count {if !pilot_button(m,"media-pilot-cut",i) {return false}}
+    true
+}
+
+priv fn pilot_range_proof(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,refs:Vec<str>,path:str,
+    mut proof:ResidentProof) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio,FolderHost} {
+    let rows="edit,revision,source_in,frames,cut_count,first,second,worker_us,ready_draw_us,first_sha256,second_sha256,manual_matches,lan_bytes\n"
+    let tags=["trim-range","range-one","range-none","undo-head","undo-tail","restore-range"]
+    let offsets=[17u64,17,72,17,17,0]
+    let lengths=[235u64,100,45,100,235,252]
+    let ops=["media-trim-in","media-trim-out","media-trim-in","media-undo","media-undo","media-undo"]
+    // Trim-out retains f99. The next head trim places source f72 at
+    // record f0, where there is no preceding frame to form a transition.
+    let targets=[17u64,99,55]
+    for k in 0..tags.len() {
+        let tag=tags[k]
+        let old=s.media.cut.revision
+        if k<3 && !proof_step(mut s,mut sh,"media-scrub",targets[k]) {return 17}
+        if !proof_step(mut s,mut sh,ops[k]) || pilot_visible(s) ||
+            s.media.cut.revision==old || s.media.frames!=lengths[k] ||
+            s.media.cut.clips.len()!=1 || s.media.cut.clips[0].offset!=offsets[k] {return 18}
+        let revision=s.media.cut.revision
+        let expected:Vec<u64>=[]
+        if k==5 {expected.push(72);expected.push(168)}
+        else if k!=2 {
+            expected.push(55)
+            if k==0 || k==4 {expected.push(151)}
+        }
+        let start=std.perf.now_ns()
+        if !pilot_range_wait(mut s,mut sh,mut m,jobs,returns,expected) {return 19}
+        let elapsed=(std.perf.now_ns()-start)/1000
+        if !resident_pair(mut s,jobs,returns,mut proof,tag) {return 40}
+        let worker=s.shared.pilot.worker_us
+        let frames:Vec<str>=[]
+        let digests:Vec<str>=[]
+        for i in 0..expected.len() {
+            let f=expected[i]
+            // Move off the destination before invoking navigation, even on undo.
+            if !proof_step(mut s,mut sh,"media-scrub",f-1) ||
+                !proof_step(mut s,mut sh,"media-pilot-cut",i) ||
+                s.media.seen!=f || s.media.cut.revision!=revision {return 20}
+            let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+            if hash!=refs[i] {return 21}
+            if i==0 && k<2 {
+                draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+                if !sh.screenshot("$path/$tag.png") {return 22}
+            }
+            if !proof_step(mut s,mut sh,"media-scrub",f-1) {return 23}
+            s.shared.footage=FootageCache {}
+            if !proof_step(mut s,mut sh,"media-scrub",f) || s.media.seen!=f ||
+                dispatch.digest(s.media.monitor.pixels.view_of())!=hash {return 24}
+            frames.push("$f")
+            digests.push(hash.clone())
+        }
+        while frames.len()<2 {frames.push("");digests.push("")}
+        if k==2 {
+            if !proof_step(mut s,mut sh,"media-scrub",0) || s.media.seen!=0 ||
+                dispatch.digest(s.media.monitor.pixels.view_of())!=refs[0] {return 25}
+            draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+            if !sh.screenshot("$path/$tag.png") {return 26}
+        }
+        if s.media.cut.revision!=revision || !pilot_visible(s) || s.shared.pilot.cuts!=expected {return 27}
+        rows.push("$tag,$revision,${offsets[k]},${lengths[k]},${expected.len()},${frames[0]},${frames[1]},$worker,$elapsed,${digests[0]},${digests[1]},${expected.len()},0\n")
+    }
+    if !put_local("$path/ranges.csv",rows) {return 28}
+    0
+}
+
+// Re-evaluate the authenticated results for the same edit windows as the
+// separate native direct-decode reference. Never use its labels as input.
+priv fn pilot_index_ranges(path:str) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let starts=[0u64,5,17,0,0,5,72,71,73,168,40,167,167,168,250,100,1,1,69,168,2,0,18,53,72,53,169,90,68,0]
+    let ends=[252u64,252,252,168,169,169,252,169,170,252,151,169,168,169,252,104,251,72,171,250,17,1,245,212,168,70,170,178,74,74]
+    let rows="start,end,cuts\n"
+    let times="start,end,read_and_verify_index_ns\n"
+    for k in 0..starts.len() {
+        let a=starts[k]
+        let b=ends[k]
+        let start=std.perf.now_ns()
+        let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(pilot_csv(a,b-a),24576) else {return false}
+        let .Some(marks)=verified_cuts(data.view_of(),pilot_base(a,b-a),a,b-a) else {return false}
+        let elapsed=std.perf.now_ns()-start
+        if !pilot_anchors(marks,a,b-a) {return false}
+        times.push("$a,$b,$elapsed\n")
+        rows.push("$a,$b,")
+        if marks.is_empty() {rows.push("-")}
+        for i in 0..marks.len() {
+            if i>0 {rows.push("|")}
+            rows.push("${marks[i]}")
+        }
+        rows.push("\n")
+    }
+    put_local("$path/windows.csv",rows) && put_local("$path/window-times.csv",times)
+}
+
+priv fn pilot_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio,FolderHost} {
+    let sh=ui.Window.open(1360.0,846.0,"Analysis QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let initial=std.json.encode(s.project)
+    let m=Mouse {}
+    s.show_media=true
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if pilot_button(m,"media-pilot-open",0) || s.shared.enabled {return 3}
+    shared_control(mut s,"shared-enable",0)
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !pilot_button(m,"media-pilot-open",0) || !proof_step(mut s,mut sh,"media-pilot-open") ||
+        s.media.frames!=252 {return 4}
+    let path="../evidence/pilot-results/editor"
+    let proof=ResidentProof {}
+    let hashes=""
+    let refs:Vec<str>=[]
+    std.sys.Stdio.write_out("edit,revision,frames,first,second,worker_us,ready_draw_us,lan_bytes\n") ?? ()
+    for tag in ["original","trim","undo"] {
+        if tag=="trim" {
+            if !proof_step(mut s,mut sh,"media-scrub",5) || !proof_step(mut s,mut sh,"media-trim-in") ||
+                s.media.frames!=247 || pilot_visible(s) {return 5}
+        }
+        if tag=="undo" {
+            if !proof_step(mut s,mut sh,"media-undo") || s.media.frames!=252 || pilot_visible(s) {return 6}
+        }
+        if !pilot_wait(mut s,mut sh,mut m,jobs,returns,tag) {return 7}
+        if !resident_pair(mut s,jobs,returns,mut proof,tag) {return 41}
+        if !return_proof(mut s,mut sh,mut m,path,tag) {return 38}
+        let revision=s.media.cut.revision
+        for i in 0..2u64 {
+            let f=(if i==0 {72u64} else {168u64})-if tag=="trim" {5u64} else {0u64}
+            if !proof_step(mut s,mut sh,"media-pilot-cut",i) || s.media.seen!=f ||
+                s.media.cut.revision!=revision {return 8}
+            let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+            if tag=="original" {refs.push(hash.clone())} else if refs[i]!=hash {return 9}
+            hashes.push("$tag,$i,$f,$hash\n")
+            draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+            if i==0 && !sh.screenshot("$path/$tag.png") {return 10}
+            if !proof_step(mut s,mut sh,"media-scrub",f-1) {return 11}
+            s.shared.footage=FootageCache {}
+            if !proof_step(mut s,mut sh,"media-scrub",f) || dispatch.digest(s.media.monitor.pixels.view_of())!=hash {return 12}
+        }
+    }
+    if !proof_step(mut s,mut sh,"media-split") || pilot_trim(s.media).is_some() || pilot_visible(s) {return 13}
+    if !proof_step(mut s,mut sh,"media-undo") || !pilot_wait(mut s,mut sh,mut m,jobs,returns,"restore") {return 14}
+    if !resident_pair(mut s,jobs,returns,mut proof,"restore") {return 42}
+    let ranges=pilot_range_proof(mut s,mut sh,mut m,jobs,returns,refs,path,mut proof)
+    if ranges!=0 {return ranges}
+    if !pilot_index_ranges(path) {return 29}
+    if !resident_finish(mut s,jobs,returns,mut proof,path) {return 43}
+    shared_control(mut s,"shared-revoke",0)
+    if pilot_visible(s) || s.shared.pilot.ticket!=0 || !put_local("$path/pixels.csv",hashes) {return 15}
+    if std.json.encode(s.project)!=initial {return 16}
+    std.sys.Stdio.eprintln("Original, trim, undo, split, restore and revoke passed. Six frame jumps matched manual seeks.")
+    0
+}

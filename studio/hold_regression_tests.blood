@@ -1,0 +1,59 @@
+namespace studio
+
+test "H on an upper track then Ripple edits the base and preserves the held selection" {
+    provide {std.sys.MemFs,std.sys.Process.Test,ui.WindowHost,SoundHost} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let sh=ui.Window.headless(.Dark)
+        let m=Mouse {}
+        for side in ["in","out"] {
+            let s=precision_session()
+            s.media.layer=3
+            s.media.busy=false
+            key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:0,a:104,b:104,t_ns:50})
+            key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:ui.engine.MOD_REPEAT,a:104,b:104,t_ns:60})
+            assert s.media.layer==3 && s.media.ripple_hold.contains(3)
+            let .Some(wrong)=cut_local("Ripple $side here on layer 3",s.media) else {assert false;return}
+            assert wrong.layer==3 && cut_warning(s.media,wrong)!=""
+            let .Some(p)=cut_local("Ripple $side here",s.media) else {assert false;return}
+            assert p.layer==0 && p.frame==15 && cut_warning(s.media,p)==""
+            let director=s.clone()
+            media_action(mut s,mut sh,"media-precision-$side",0)
+            let path=".runtime/media-7/request"
+            let raw=read_local(path)
+            let job=std.json.decode<MediaJob>(raw)?
+            assert job.op=="ripple-$side" && job.layer==0 && job.frame==15 && job.clip_id=="two"
+            assert job.ripple_hold.len()==1 && job.ripple_hold[0]==3 && job.revision==5
+            assert s.media.busy && s.media.layer==3
+            director.media.director.open=true
+            director.media_job=direction_snapshot(director)
+            direction_intent(mut director,p)
+            assert director.media.director.review && director.media.director.description.contains("hold L3")
+            direction_commit(mut director)
+            assert director.media_job.submitting && director.media.layer==3 && read_local(path)==raw
+        }
+    }
+}
+
+test "held tails prevent invalid review and changing a hold invalidates pending ripple approval" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let s=precision_session()
+        s.media.busy=false
+        s.media.director.open=true
+        toggle_ripple_hold(mut s,3)
+        s.media.cut.clips[3].frames=20
+        for op in ["trim-in","trim-out","remove","ripple-in","ripple-out"] {
+            s.media_job=direction_snapshot(s)
+            direction_intent(mut s,CutProposal {op:op.clone(),frame:15})
+            assert !s.media.director.review && s.media.director.error && s.media.director.answer.contains("Held layer 3")
+        }
+        s.media.cut.clips[3].frames=10
+        s.media_job=direction_snapshot(s)
+        direction_intent(mut s,CutProposal {op:"ripple-out",frame:15})
+        assert s.media.director.review
+        toggle_ripple_hold(mut s,3)
+        direction_commit(mut s)
+        assert s.media.director.error && !s.media.director.review && !s.media.busy
+        assert !std.sys.Fs.exists(".runtime/media-7/request")?
+    }
+}

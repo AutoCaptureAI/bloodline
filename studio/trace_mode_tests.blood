@@ -1,0 +1,189 @@
+namespace studio
+
+test "Mac keeps the MetalRT backend and leaves foreign preferences intact" {
+    provide {std.sys.Env.Test,std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text(TRACE_PREFERENCE,"cpu")?
+        std.sys.Env.Test.set("BLOODSHOT_TRACE","cpu")
+        let s=Studio {project:initial(),settings_open:true}
+        select_trace_mode(mut s,0)
+        assert startup_trace_mode()=="auto" && s.trace_mode=="auto"
+        assert read_local(TRACE_PREFERENCE)=="cpu"
+    }
+}
+
+test "3D device starts on Auto, remembers CPU and respects a launch override without persisting it" {
+    provide {std.sys.Env.Test,std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        assert stored_trace_mode()=="auto"
+        let fresh=Studio {project:initial()}
+        assert fresh.trace_mode=="auto"
+        fresh.project.shots[0].scene="relic"
+        let task=submit(mut fresh,"still",960)
+        assert task.id==1 && read_local(".runtime/1.trace")=="auto"
+        change_trace_mode(mut fresh,0)
+        assert stored_trace_mode()=="cpu"
+        std.sys.write_text(TRACE_PREFERENCE,"gpu")?
+        assert stored_trace_mode()=="cpu"
+        std.sys.write_text(TRACE_PREFERENCE,"auto")?
+        assert stored_trace_mode()=="auto"
+        std.sys.Env.Test.set("BLOODSHOT_TRACE","cpu")
+        assert stored_trace_mode()=="cpu" && read_local(TRACE_PREFERENCE)=="auto"
+        std.sys.write_text(TRACE_PREFERENCE,"cpu")?
+        for mode in ["auto","wgpu"] {
+            std.sys.Env.Test.set("BLOODSHOT_TRACE",mode)
+            assert stored_trace_mode()=="auto" && read_local(TRACE_PREFERENCE)=="cpu"
+        }
+        std.sys.Env.Test.set("BLOODSHOT_TRACE","unrecognized")
+        assert stored_trace_mode()=="cpu"
+    }
+}
+
+test "3D mode travels with every snapshot without changing quality, frame rate or authored shots" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:initial(),quality:2,render_fps:60,trace_mode:"cpu"}
+        s.project.shots[0].scene="relic"
+        let original=project_source(s.project)
+        let cpu=submit(mut s,"render",1920)
+        assert cpu.id==1 && read_local(".runtime/1.trace")=="cpu"
+        assert read_local(".runtime/1.job")=="render\n48\n1920\ntransient\nfine\nfps=60\n"
+        change_trace_mode(mut s,1)
+        for kind in ["verify","still","refine","scrub","preview","save","strip","render"] {
+            let task=submit(mut s,kind,1920)
+            let id=task.id
+            assert id>1 && read_local(".runtime/$id.trace")=="auto"
+            assert read_local(".runtime/$id.job")==ticket(s,kind,1920)
+            assert read_local(".runtime/$id.json")==std.json.encode(s.project)
+        }
+        assert read_local(".runtime/1.trace")=="cpu" && project_source(s.project)==original
+        assert s.render_fps==60 && s.quality==2 && s.saved
+    }
+}
+
+test "changing the 3D device clears all picture caches and old in-flight verification" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:initial(),trace_mode:"cpu",revision:7,checked:7,verdict:"CLEAN",shown_rev:7,shown_frame:48,
+            preview_id:15,strip_preview:15,strip_slot:6,cached_frames:3,frame_trace:"CPU · requested",trace_id:15,
+            still:TaskInfo {id:9},wave_job:TaskInfo {id:10},check_job:TaskInfo {id:11},peaks:[0.25],need_frame:false}
+        change_trace_mode(mut s,1)
+        assert s.revision==7 && s.trace_mode=="cpu"
+        s.project.shots[0].scene="relic"
+        s.undo.push(snapshot(s))
+        s.cache.insert(48,".runtime/1.png")
+        s.fine_cache.insert(48,".runtime/2.png")
+        s.batch=TaskInfo {id:5,kind:"preview"}
+        change_trace_mode(mut s,1)
+        assert s.revision==7 && s.batch.id==5 && s.trace_mode=="cpu"
+        s.batch=TaskInfo {}
+        s.queued_export=true
+        change_trace_mode(mut s,1)
+        assert s.revision==7 && s.queued_export
+        s.queued_export=false
+        s.ai=TaskInfo {id:12}
+        change_trace_mode(mut s,1)
+        assert s.revision==7 && s.ai.id==12
+        s.ai=TaskInfo {}
+        change_trace_mode(mut s,1)
+        assert s.revision==8 && s.trace_mode=="auto" && read_local(TRACE_PREFERENCE)=="auto"
+        for id in 9..12u64 {assert read_local(".runtime/$id.cancel")=="cancel"}
+        assert s.check_job.id==0 && s.wave_job.id==0 && s.still.id==0
+        assert s.verdict=="Pending" && s.checked==0 && s.need_frame && s.need_check
+        assert s.shown_rev==0 && s.trace_id==0 && s.frame_trace==""
+        assert s.preview_id==0 && s.strip_preview==0 && s.strip_slot==0 && s.cached_frames==0
+        assert (s.cache.get(48) ?? "")=="" && (s.fine_cache.get(48) ?? "")==""
+        assert s.frame==48 && s.saved && s.undo.len()==1 && s.peaks.len()==1
+        change_trace_mode(mut s,1)
+        change_trace_mode(mut s,2)
+        assert s.revision==8
+        change_trace_mode(mut s,0)
+        assert s.revision==9 && s.trace_mode=="cpu" && read_local(TRACE_PREFERENCE)=="cpu"
+    }
+}
+
+test "3D monitor names only a worker-confirmed backend for a current plate" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=Studio {project:initial(),trace_mode:"auto",shown_rev:1,shown_frame:48}
+        s.project.shots[0].scene="relic"
+        for path in ["assets/hero.png",".runtime/01.png",".runtime/1.out.png",".runtime/1/temp.bgra",".runtime/1/48.txt"] {
+            assert trace_job_id(path)==0
+        }
+        for bogus in ["GPU","GPU · ","GPU · card\nGPU · other","trace: wgpu 120x80"] {
+            std.sys.write_text(".runtime/1.device",bogus)?
+            assert trace_proof(1)==""
+        }
+        update_frame_trace(mut s,".runtime/1.png")
+        assert trace_caption(s)=="3D · Auto"
+        std.sys.write_text(".runtime/2.device","GPU · Example card")?
+        s.batch=TaskInfo {id:2,kind:"preview"}
+        update_frame_trace(mut s,".runtime/2/48.bgra")
+        assert trace_caption(s)=="3D · Auto"
+        s.batch=TaskInfo {}
+        update_frame_trace(mut s,".runtime/2/48.bgra")
+        assert trace_caption(s)=="3D · GPU"
+        s.shown_frame=49
+        assert trace_caption(s)=="3D · Auto"
+        s.shown_frame=48
+        std.sys.write_text(".runtime/3.device","GPU + CPU · card · unsupported layout")?
+        update_frame_trace(mut s,".runtime/3.bgra")
+        assert trace_caption(s)=="3D · GPU + CPU"
+        std.sys.write_text(".runtime/4.device","CPU · GPU retry · device lost")?
+        update_frame_trace(mut s,".runtime/4.png")
+        assert trace_caption(s)=="3D · CPU"
+        s.revision+=1
+        assert trace_caption(s)=="3D · Auto"
+    }
+}
+
+test "3D preview manifests isolate modes and bind worker evidence and GPU runtime" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.project.shots[0].scene="relic"
+        assert remember_preview(s.project,19)
+        s.trace_mode="auto"
+        assert !restore_preview(mut s)
+        let auto=preview_inputs("auto") ?? ""
+        assert !auto.is_empty() && auto!=(preview_inputs() ?? "")
+        assert !save_preview_index(s.project,19,auto,[],"auto")
+        std.sys.write_text(".runtime/19.device","GPU · Example adapter")?
+        let receipt=std.json.decode<PreviewReceipt>(read_local(PREVIEW_RECEIPT))?
+        let .Some(proof)=preview_stamp(".runtime/19.device",7) else {assert false;return}
+        receipt.files.insert(1,move proof)?
+        std.sys.write_text(PREVIEW_RECEIPT,std.json.encode(receipt))?
+        assert !remember_preview(s.project,19)
+        assert save_preview_index(s.project,19,auto,[],"auto")
+        s.trace_mode="cpu"
+        assert !restore_preview(mut s)
+        s.trace_mode="auto"
+        assert restore_preview(mut s) && s.preview_id==19
+        s.preview_id=0
+        // The Metal runtime is linked into the film executable on macOS.
+        std.sys.write_text(".engine/target/bloodline","new Metal renderer")?
+        assert !restore_preview(mut s)
+        assert !save_preview_index(s.project,19,auto,[],"auto")
+        assert save_preview_index(s.project,19,preview_inputs("auto") ?? "",[],"auto")
+        std.sys.write_text(".runtime/19.device","CPU · fallback")?
+        assert !restore_preview(mut s)
+        let .Some(cpu)=preview_stamp(".runtime/19.device",7) else {assert false;return}
+        receipt.files[1]=move cpu
+        std.sys.write_text(PREVIEW_RECEIPT,std.json.encode(receipt))?
+        assert remember_preview(s.project,19)
+        assert !restore_preview(mut s)
+        s.trace_mode="cpu"
+        assert restore_preview(mut s)
+    }
+}
+
+test "Auto permits a 2D preview without 3D evidence and never reports a GPU" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.trace_mode="auto"
+        assert !contains_3d(s.project)
+        assert save_preview_index(s.project,19,preview_inputs("auto") ?? "",[],"auto")
+        assert restore_preview(mut s)
+        update_frame_trace(mut s,".runtime/19/0.bgra")
+        assert s.frame_trace.is_empty()
+    }
+}

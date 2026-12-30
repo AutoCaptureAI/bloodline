@@ -1,0 +1,246 @@
+namespace studio
+
+/// AVAudioPlayer plays short WAVs independently of the Studio transport.
+/// Longer sequences use a look-ahead mix with a two-second safety overlap.
+/// All positions are in timeline frames, including the end of the overlap.
+pub struct MediaMixWindow {
+    first:u64=0
+    end:u64=0
+    next:u64=0
+    path:str=""
+    began:u64=0
+}
+
+pub struct MediaSound {
+    mix:str = "silent"
+    path:str = ""
+    current:MediaMixWindow=MediaMixWindow {}
+    queued:MediaMixWindow=MediaMixWindow {}
+    polled:u64 = 0
+    active:bool = false
+    muted:bool = false
+    peaks:Vec<u64> = []
+    overview:Vec<u64> = []
+    peak_first:u64=0
+    peak_end:u64=0
+}
+
+priv fn media_stop(mut sound:MediaSound) needs {SoundHost} {
+    if sound.active {
+        audio_stop(1)
+        sound.active=false
+    }
+}
+
+// Keep a single, reusable bounce for short cuts. On long projects align
+// window starts across seeks. Absorb short tails into the previous window
+// so that the meter always has at least 400 ms of audio to analyze.
+priv fn mix_window(cut:MediaCut,frame:u64)->MediaMixWindow {
+    if cut.frames*cut.scale<=90*cut.rate {return MediaMixWindow {end:cut.frames}}
+    let stride=std.num.max(1,16*cut.rate/cut.scale)
+    let overlap=std.num.max(1,2*cut.rate/cut.scale)
+    let first=(frame/stride)*stride
+    if first>=stride && cut.frames-first<=overlap {first-=stride}
+    let end=std.num.min(cut.frames,first+stride+overlap)
+    MediaMixWindow {first,end,next:if end==cut.frames {0} else {first+stride}}
+}
+
+priv fn request_mix(v:Media,frame:u64,now:u64)->MediaMixWindow needs {std.sys.Fs,std.sys.Process} {
+    let item=mix_window(v.cut,frame)
+    let path="${media_dir(v.id)}/monitor-${v.cut.revision}"
+    let args:Vec<str> =["${v.id}","monitor","${v.cut.revision}"]
+    if item.first>0 || item.end<v.frames {
+        let count=item.end-item.first
+        path.push("-${item.first}-$count")
+        args.push("${item.first}")
+        args.push("$count")
+    }
+    item.began=now
+    let receipt=preview_text("$path.ready",16384) ?? ""
+    let cached=receipt=="quiet" || (receipt.starts_with("[") && (std.sys.Fs.exists("$path.wav") ?? false))
+    if !cached && receipt!="" {std.sys.Fs.remove("$path.ready") ?? ()}
+    if cached || spawn_local(MEDIA_TOOL,move args,"$path.log") {
+        item.path=move path
+    }
+    move item
+}
+
+priv fn select_mix(mut sound:MediaSound,move item:MediaMixWindow) {
+    sound.path=item.path.clone()
+    sound.current=move item
+    sound.queued=MediaMixWindow {}
+    sound.polled=0
+    sound.mix="preparing"
+}
+
+priv fn start_mix(mut v:Media,now:u64) needs {std.sys.Fs,std.sys.Process} {
+    let current=request_mix(v,v.frame,now)
+    select_mix(mut v.sound,move current)
+}
+
+// Keep detailed peaks for the active window and a fixed overview of visited
+// areas. Peak bins always refer to real sequence positions, even when zoomed.
+priv fn remember_mix(mut sound:MediaSound,total:u64,move peaks:Vec<u64>) {
+    let first=sound.current.first
+    let end=sound.current.end
+    let n=peaks.len()
+    sound.peak_first=first
+    sound.peak_end=end
+    if n>0 && total>0 && (first>0 || end<total) {
+        if sound.overview.is_empty() {
+            for _i in 0..std.num.min(total,8192) {sound.overview.push(0)}
+        }
+        let size=sound.overview.len()
+        for i in 0..n {
+            let j=(first*n+i*(end-first))*size/(total*n)
+            sound.overview[j]=std.num.max(sound.overview[j],peaks[i])
+        }
+    }
+    sound.peaks=move peaks
+}
+
+priv fn poll_mix(mut s:Studio,now:u64) needs {std.sys.Fs} {
+    if s.media.sound.mix!="preparing" || (s.media.sound.polled>0 && now<s.media.sound.polled+65) {return}
+    s.media.sound.polled=now
+    let path=s.media.sound.path
+    let text=if path=="" {"silent"} else {preview_text("$path.ready",16384) ?? ""}
+    if text=="" && now<s.media.sound.current.began+100_000 {return}
+    s.dirty=true
+    let total=s.media.frames
+    if text=="quiet" {
+        remember_mix(mut s.media.sound,total,[0])
+        s.media.sound.mix="quiet"
+        return
+    }
+    let data=try std.json.decode<Vec<u64>>(text)
+    if data is .Ok(values) && values.len()<=1024 {
+        remember_mix(mut s.media.sound,total,values.clone())
+        s.media.sound.mix="ready"
+    } else {
+        // An unreadable segment must not disable later dialogue or music.
+        if text=="silent" && path!="" {std.sys.Fs.remove("$path.ready") ?? ()}
+        s.media.sound.mix=if s.media.sound.current.next>0 || s.media.sound.current.first>0 {"quiet"} else {"silent"}
+        notify(mut s,"Audio monitor unavailable here. Export still uses the source mix.")
+    }
+}
+
+priv fn media_open_monitor(path:str) -> bool needs {SoundHost} {
+    let file="$path.wav"
+    audio_open(1,file)==48000
+}
+
+priv fn media_offset(cut:MediaCut,frame:u64) -> u64 {
+    edit_sample(cut,frame)
+}
+
+// Clock-based handoff preserves sub-frame timing across fractional frame
+// rates. Never add rounded durations from previous windows.
+priv fn mix_sample(v:Media,now:u64)->u64 {
+    let absolute=media_offset(v.cut,v.base)+now.saturating_sub(v.started)*48
+    absolute.saturating_sub(media_offset(v.cut,v.sound.current.first))
+}
+
+priv fn media_listen(v:Media,now:u64) -> bool needs {SoundHost} {
+    if !media_open_monitor(v.sound.path) {return false}
+    let at=mix_sample(v,now)
+    if audio_start(1,at)!=0 {return true}
+    audio_stop(1)
+    false
+}
+
+priv fn media_audio_tick(mut s:Studio, now:u64) -> bool needs {std.sys.Fs,std.sys.Process,SoundHost} {
+    if !s.media.playing || s.media.sound.muted {
+        media_stop(mut s.media.sound)
+        poll_mix(mut s,now)
+        return true
+    }
+    if s.media.sound.mix=="silent" || s.media.frames==0 {return true}
+    let frame=s.media.frame
+    let current=s.media.sound.current
+    let queued=s.media.sound.queued.clone()
+    let waiting=s.media.sound.mix=="preparing"
+    let elapsed=now.saturating_sub(s.media.started)
+    let target=s.media.base+elapsed*s.media.cut.rate/(1000*s.media.cut.scale)
+    if s.media.sound.mix=="cold" || frame<current.first || frame>=current.end {
+        media_stop(mut s.media.sound)
+        if frame>=queued.first && frame<queued.end {select_mix(mut s.media.sound,move queued)}
+        else {start_mix(mut s.media,now)}
+        s.media.started=now
+        s.media.base=frame
+        s.dirty=true
+    } else if queued.end>0 && target>=queued.first && target<s.media.frames &&
+        (target>=current.end || (std.sys.Fs.exists("${queued.path}.ready") ?? false)) {
+        media_stop(mut s.media.sound)
+        if target>=queued.end {
+            // On resume after a long suspension the clock may have skipped
+            // more than one complete window. Start at the actual playhead.
+            s.media.frame=target
+            s.media.need=true
+            media_follow(mut s.media)
+            start_mix(mut s.media,now)
+        } else {
+            if frame<queued.first {
+                s.media.frame=queued.first
+                s.media.need=true
+                media_follow(mut s.media)
+            }
+            select_mix(mut s.media.sound,move queued)
+        }
+        s.dirty=true
+    }
+    poll_mix(mut s,now)
+    if waiting && s.media.sound.mix!="preparing" {
+        // A ready mix starts at the held picture, including the final
+        // poll interval that elapsed while the bounce was in progress.
+        s.media.started=now
+        s.media.base=s.media.frame
+    }
+    if s.media.sound.mix=="preparing" {
+        // Pause both clocks if the decoder has used the whole overlap.
+        s.media.started=now
+        s.media.base=s.media.frame
+        return false
+    }
+    if s.media.sound.mix=="ready" && !s.media.sound.active {
+        if media_listen(s.media,now) {s.media.sound.active=true}
+        else {
+            s.media.sound.mix=if s.media.sound.current.next>0 || s.media.sound.current.first>0 {"quiet"} else {"silent"}
+            notify(mut s,"macOS could not open the monitor WAV")
+        }
+        s.dirty=true
+    }
+    let next=s.media.sound.current.next
+    if next>0 && s.media.sound.queued.end==0 && s.media.sound.mix!="silent" {
+        let ahead=request_mix(s.media,next,now)
+        s.media.sound.queued=move ahead
+    }
+    true
+}
+
+priv fn mix_peak(data:Vec<u64>,lo:u64,hi:u64,total:u64)->u64 {
+    let n=data.len()
+    let peak:u64=0
+    if total==0 || n==0 || hi<=lo {return 0}
+    let begin=lo*n/total
+    let end=(hi*n+total-1)/total
+    for j in begin..std.num.min(n,end) {peak=std.num.max(peak,data[j])}
+    peak
+}
+
+priv fn draw_media_wave(sound:MediaSound,mut sh:ui.Window,x:f32,y:f32,w:f32,first:u64,frames:u64,total:u64) {
+    if sound.peaks.is_empty() || total==0 || frames==0 {return}
+    let span=std.num.max(1,(w*0.45).to_u64())
+    let start=sound.peak_first*span
+    let stop=sound.peak_end*span
+    for i in 0..span {
+        let lo=first*span+i*frames
+        let hi=lo+frames
+        let peak=if lo<stop && hi>start {
+            mix_peak(sound.peaks,lo.saturating_sub(start),std.num.min(hi,stop)-start,stop-start)
+        } else {mix_peak(sound.overview,lo,hi,span*total)}
+        if peak==0 && (hi<=start || lo>=stop) {continue}
+        let h=std.num.clamp(12.0*std.f32.sqrt(peak.to_f32()/32768.0),0.5,12.0)
+        let left=x+i.to_f32()*w/span.to_f32()
+        bar(mut sh,left,y-h,1.25,2.0*h,if sound.muted {SUB} else {OKAY},0.5)
+    }
+}

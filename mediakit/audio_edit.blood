@@ -1,0 +1,56 @@
+namespace mediakit
+
+priv fn audio_gain_op(clip: MediaClip, value: u64) -> str fails { std.sys.IoError } {
+    if !clip.audio || clip.id.is_empty() || value > 200 {
+        fail std.sys.io(.Invalid, "Choose a clip with audio and a gain from 0 to 200%")
+    }
+    let db = if value == 0 { -120.0 } else { 20.0 * std.f64.log10(value.to_f64()/100.0) }
+    let id = std.json.encode(clip.id)
+    let gain = std.json.encode(db)
+    let active = std.json.encode(value > 0)
+    "[{\"op\":\"set\",\"id\":$id,\"fields\":{\"gain_db\":$gain,\"audio\":$active}}]"
+}
+
+priv fn read_gain(row: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if row.opt_field("audio")? is .Some(v) && !v.as_bool()? { return 0 }
+    let .Some(g) = row.opt_field("gain_db")? else { return 100 }
+    let db = g.as_f64()?
+    (std.num.clamp(100.0 * std.f64.pow(10.0,db/20.0),0.0,200.0) + 0.5).to_u64()
+}
+
+priv fn audio_file(path: str) -> bool {
+    if !disk_link(path) { return false }
+    let p = path.lower()
+    p.ends_with(".wav") || p.ends_with(".mp3") || p.ends_with(".m4a") || p.ends_with(".flac") ||
+        p.ends_with(".aac") || p.ends_with(".ogg") || p.ends_with(".opus") || p.ends_with(".aif") || p.ends_with(".aiff")
+}
+
+priv fn bed_ops(rt: Runtime, path: str, src: str, id: str, layer: u64, frame: u64, limit: u64, rate: u64, scale: u64) -> str
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    let file = path.trim()
+    if !audio_file(file) { fail std.sys.io(.Invalid, "Choose a local audio file such as WAV") }
+    if frame >= limit || rate == 0 || scale == 0 || layer == 0 {
+        fail std.sys.io(.Invalid, "Choose a position within the cut")
+    }
+    if !std.sys.Fs.exists(file)? { fail std.sys.io(.NotFound, "Audio file not found") }
+    let probe = invoke(rt, ["probe",file.clone()])?
+    let sources = std.json.Cursor.new(probe).field("sources")?
+    let .Some(item) = sources.next_elem()? else { fail std.sys.io(.Invalid, "No audio found") }
+    if !item.field("audio")?.as_bool()? { fail std.sys.io(.Invalid, "No audio stream found") }
+    let seconds = std.num.parse_f64(item.field("duration")?.as_str()?) ?? 0.0
+    // Bloodshot bounds audio-only sources by complete project frames.
+    let frames = bed_frames(seconds, rate, scale, limit - frame)?
+    let ref = std.json.encode(src)
+    let name = std.json.encode(id)
+    let source = std.json.encode(file)
+    "[{\"op\":\"media\",\"id\":$ref,\"path\":$source},{\"op\":\"add\",\"clip\":{\"id\":$name,\"src\":$ref,\"track\":$layer,\"at\":$frame,\"in\":0,\"duration\":$frames,\"video\":false,\"audio\":true}}]"
+}
+
+priv fn bed_frames(seconds: f64, rate: u64, scale: u64, available: u64) -> u64 fails { std.sys.IoError } {
+    if !(seconds > 0.0) || !std.f64.is_finite(seconds) || rate == 0 || scale == 0 || available == 0 {
+        fail std.sys.io(.Invalid, "Audio duration unavailable")
+    }
+    let count = std.f64.floor(seconds * rate.to_f64() / scale.to_f64() + 1e-8)
+    if count < 1.0 { fail std.sys.io(.Invalid, "Audio is shorter than one frame") }
+    std.num.min(count, available.to_f64()).to_u64()
+}

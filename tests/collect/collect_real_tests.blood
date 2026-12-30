@@ -1,0 +1,73 @@
+namespace mediakit
+
+test "collect a real Media cut then verify after relocation and reject inventory damage" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_COLLECTION_TEST_ROOT") ?? ""
+        assert root!="" && root==std.sys.Fs.resolve(".")?
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        assert (std.path.file_name(root) ?? "").starts_with("collect-media.")
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir(".runtime/media-812")?
+        std.sys.Fs.create_dir("exports")?
+        std.sys.Fs.create_dir("other")?
+        let rt=runtime(812)?
+        let input=std.sys.Fs.resolve("Reference.mov")?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(source,input)?
+        let cut=Cut{}
+        change(rt,mut cut,Job{seq:1,op:"open"},false)?
+        change(rt,mut cut,Job{seq:2,op:"split",revision:1,frame:18},false)?
+        let wav=std.sys.Fs.resolve("Cues.wav")?
+        change(rt,mut cut,Job{seq:3,op:"bed",revision:2,path:wav},false)?
+        let job=Job {seq:4,op:"collect",revision:3}
+        let published=collect_cut(rt,cut,job)?
+        assert published=="exports/media-812-4/project.json"
+        let refused:Option<str>=try collect_cut(rt,cut,job)
+        assert refused.is_none()
+        std.sys.Fs.rename("exports/media-812-4","other/moved")?
+        std.sys.Fs.rename("Reference.mov","other/old.mov")?
+        std.sys.Fs.rename("Cues.wav","other/old.wav")?
+        let path=std.sys.Fs.resolve("other/moved/project.json")?
+        assert std.sys.Fs.list("other/moved/assets")?.len()==2
+        let body=portable_read(path)?
+        let live:Option<(MediaCut,[u8;32])>=try read_child(path)
+        assert live.is_none()
+        let inserted=nest_ops(rt,path,"movie14","nest14",0,24,1,256,144)?
+        assert inserted.contains("nest14")
+        let file=std.json.Cursor.new(body).field("media")?.field("src1")?.as_str()?
+        assert collection_asset(file)
+        std.sys.Fs.write_atomic(source,path)?
+        let loaded=Cut{}
+        change(rt,mut loaded,Job{seq:5,op:"open"},false)?
+        assert loaded.current.info.frames==72 && loaded.current.info.clips.len()==3
+        assert loaded.current.info.clips[1].id=="part2"
+        let result=export_cut(rt,loaded,Job{seq:6,op:"export",revision:5},false)?
+        assert std.sys.Fs.lstat(result)?.len>0
+        let media=std.path.join("other/moved",file)
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(media,2_000_000)?
+        let damaged=std.bytes.Bytes.new()
+        damaged.push_byte(bytes.view_of()[0]^1u8)
+        damaged.push_bytes(bytes.view_of()[1..bytes.len()])
+        std.sys.Fs.write_atomic(media,damaged.view_of())?
+        let after=Cut{}
+        let failed:Option<()>=try change(rt,mut after,Job{seq:7,op:"open"},false)
+        assert failed.is_none() && after.current.rev==0
+        let invalid:Option<str>=try nest_ops(rt,path,"movie14","nest14",0,24,1,256,144)
+        assert invalid.is_none()
+        std.sys.Fs.write_atomic(media,bytes.view_of())?
+        let old=portable_read("other/moved/manifest.json")?
+        std.sys.Fs.write_atomic("other/moved/manifest.json","{}")?
+        let bad:Option<()>=try verify_collection(rt,path)
+        assert bad.is_none()
+        std.sys.Fs.remove("other/moved/manifest.json")?
+        let missing:Option<()>=try verify_collection(rt,path)
+        assert missing.is_none()
+        std.sys.Fs.write_atomic("other/moved/manifest.json",old)?
+        std.sys.Fs.write_atomic("other/moved/stray.bin","file")?
+        let extra:Option<()>=try verify_collection(rt,path)
+        assert extra.is_none()
+        std.sys.Fs.remove("other/moved/stray.bin")?
+        verify_collection(rt,path,body)?
+    }
+}

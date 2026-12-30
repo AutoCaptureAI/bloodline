@@ -1,0 +1,238 @@
+namespace overlay_preview
+
+// Use the public on-disk mailbox instead of calling the worker's private
+// helpers. The worker must publish a complete BGRA frame on each seek.
+@derive(std.Json)
+priv struct Request {
+    seq:u64=0, op:str="", revision:u64=0, frame:u64=0, layer:u64=0, value:u64=0, path:str=""
+}
+
+priv struct Session {
+    dir:str, seq:u64=0, revision:u64=0
+}
+
+priv fn start(id:u64,source:str) -> std.sys.IoChild
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let dir=".runtime/media-$id"
+    std.sys.Fs.create_dir(dir)?
+    std.sys.Fs.write_atomic("$dir/source",std.sys.Fs.resolve(source)?)?
+    std.sys.Fs.write_atomic("$dir/proof","overlay")?
+    let cmd=std.sys.command(std.sys.Fs.resolve("dist/mediakit")?)
+    cmd.args=["$id"]
+    cmd.timeout_ns=75_000_000_000
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.File {path:"$dir/worker.log"},
+        own_group:true,reset_sigpipe:true})?
+}
+
+priv fn submit(mut s:Session,job:Request,expect:str)
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    s.seq+=1
+    let wire=Request {seq:s.seq,..job.clone()}
+    let root=s.dir
+    std.sys.Fs.write_atomic("$root/request",std.json.encode(wire))?
+    let stop=std.sys.Clock.now()+35_000_000_000
+    loop {
+        let reply=std.sys.Fs.read_text("$root/reply") ?? ""
+        if reply.starts_with("${s.seq}\n") {
+            if reply!="${s.seq}\n$expect" {
+                std.sys.Stdio.eprintln("${job.op} f${job.frame} expected $expect, received $reply")
+                fail std.sys.io(.Invalid,"Unexpected preview response")
+            }
+            if expect=="READY" {s.revision=s.seq}
+            return
+        }
+        if std.sys.Clock.now()>=stop || std.sys.Fs.exists("$root/error")? {
+            std.sys.Stdio.eprintln(std.sys.Fs.read_text("$root/worker.log") ?? "No worker log")
+            fail std.sys.io(.Invalid,"Worker did not acknowledge the request")
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:2_000_000})
+    }
+}
+
+priv fn seek_frame(mut s:Session,n:u64,size:u64) -> Vec<u8>
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let job=Request {op:"seek",revision:s.revision,frame:n}
+    submit(mut s,job,"FRAME $n")?
+    assert !std.sys.Fs.exists("${s.dir}/plate.png")?
+    let data=std.sys.Fs.read_regular_bounded_nofollow("${s.dir}/frame.bgra",size)?
+    assert data.len()==size
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn finish(mut child:std.sys.IoChild,s:Session) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic("${s.dir}/stop","stop")?
+    assert child.wait_within(5_000_000_000)? is .Some(.Code {code:0})
+}
+
+// Clock has a five-pixel white stripe starting at x=16+3n on the source
+// centerline. Compare its center with the position predicted at inset scale.
+priv fn check_clock(img:[u8],stride:u64,x:u64,y:u64,n:u64) {
+    let sum=0u64
+    let hits=0u64
+    for p in 0..218u64 {
+        let i=4*((y+61)*stride+x+p)
+        if img[i]>190 && img[i+1]>190 && img[i+2]>190 {sum+=2*p+1;hits+=1}
+    }
+    assert hits>=3 && hits<=6
+    let actual=sum*256
+    let ideal=(37+6*n)*218*hits
+    let diff=if actual>ideal {actual-ideal} else {ideal-actual}
+    assert diff<=2*256*hits
+    let patch=4*((y+12)*stride+x+4)
+    let channel=if n<24 {2u64} else if n<48 {1u64} else {0u64}
+    for k in 0..3u64 {
+        if channel!=k {assert img[patch+channel].to_u64()>img[patch+k].to_u64()+45}
+    }
+}
+
+priv fn covered_hash(img:[u8],x:u64,y:u64) -> str {
+    let data=std.bytes.Bytes.with_capacity(216*122*4)
+    for row in y..y+122 {
+        let at=(row*640+x+1)*4
+        data.push_bytes(img[at..at+216*4])
+    }
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+// Compare all four channels of every pixel against independently opened
+// single-layer references. No worker placement helpers enter the oracle.
+priv fn compare(img:[u8],base:[u8],inset:[u8],x:u64,y:u64,frame:u64) needs {std.sys.Stdio} {
+    let outside=0u64
+    let inside=0u64
+    let changed=0u64
+    let peak=0u64
+    for row in 0..360u64 {
+        for col in 0..640u64 {
+            let i=(row*640+col)*4
+            let same=std.bytes.eq(img[i..i+4],base[i..i+4])
+            // A centered 16:9 source fitting 218×122 spans 216 8/9 pixels.
+            // The first and last pixel centers fall on the background.
+            if col<=x || col>=x+217 || row<y || row>=y+122 {
+                if !same {outside+=1}
+                continue
+            }
+            if !same {changed+=1}
+            let j=((row-y)*218+col-x)*4
+            if !std.bytes.eq(img[i..i+4],inset[j..j+4]) {
+                inside+=1
+                for k in 0..4u64 {
+                    let a=img[i+k].to_u64()
+                    let b=inset[j+k].to_u64()
+                    peak=std.num.max(peak,if a>b {a-b} else {b-a})
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("FRAME $frame · [$x,$y,218,122] · changed $changed · Skyline differences $outside · small Clock differences $inside · peak channel error $peak")
+    // Fractional sampling in a different canvas can round a channel up
+    // or down one level. Retain the exact mismatch count in the receipt.
+    assert outside==0 && changed==216*122 && peak<=1 && inside*200<=216*122
+    check_clock(img,640,x,y,frame-12)
+}
+
+@timeout(ms: 150000)
+test "Mac worker keeps Skyline behind Clock and moves the inset without a still fallback" {
+    provide {std.sys.Host} {
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        let root=std.sys.Fs.resolve(".")?
+        assert private!="" && (std.sys.Env.var("BLOODLINE_PREVIEW_TEST_ROOT") ?? "")==root
+        assert (std.path.file_name(root) ?? "").starts_with("overlay-preview.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp") && std.os.target_os()==1u8
+        for path in ["dist",".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for path in ["Reference.mov","Skyline.mov","dist/mediakit",".engine/target/project-mac",
+            ".engine/target/project_render",".engine/target/project_varispeed"] {
+            assert std.sys.Fs.lstat(path)?.kind==.File
+        }
+        for path in [".runtime","clock.json","same-size.json"] {assert !std.sys.Fs.exists(path)?}
+        std.sys.Fs.create_dir(".runtime")?
+        let body=r#"{"version":1,"size":[218,122],"rate":"24/1","media":{"src1":"Reference.mov"},
+            "clips":[{"id":"tick","src":"src1","track":0,"at":0,"in":0,"duration":72,"rect":[0,0,218,122]}]}"#
+        std.sys.Fs.write_atomic("clock.json",body)?
+        let frames=[0u64,11,12,35,36,59,60,83,84,95]
+        let clock:Vec<Vec<u8>>=[]
+        let a=Session {dir:".runtime/media-731"}
+        let reference=start(731,"clock.json")?
+        defer std.sys.IoChild.abort(move reference)
+        submit(mut a,Request {op:"open"},"READY")?
+        for n in frames {
+            if n>=12 && n<84 {
+                let pixels=seek_frame(mut a,n-12,218*122*4)?
+                check_clock(pixels.view_of(),218,0,0,n-12)
+                clock.push(move pixels)
+            } else {clock.push([])}
+        }
+        finish(mut reference,a)?
+        // Also compare bit-for-bit against a single track rendered on the
+        // same 640×360 canvas at each corner, without a background movie.
+        let control=r#"{"version":1,"size":[640,360],"rate":"24/1","media":{"src1":"Reference.mov"},
+            "clips":[{"id":"right","src":"src1","track":0,"at":0,"in":0,"duration":72,"rect":[408,14,218,122]},
+                     {"id":"left","src":"src1","track":0,"at":72,"in":0,"duration":72,"rect":[14,224,218,122]}]}"#
+        std.sys.Fs.write_atomic("same-size.json",control)?
+        let same:Vec<str>=[]
+        let c=Session {dir:".runtime/media-733"}
+        let single=start(733,"same-size.json")?
+        defer std.sys.IoChild.abort(move single)
+        submit(mut c,Request {op:"open"},"READY")?
+        for pass in 0..2u64 {
+            for n in frames {
+                if n<12 || n>=84 {same.push("");continue}
+                let pixels=seek_frame(mut c,n-12+72*pass,640*360*4)?
+                let x=if pass==0 {408u64} else {14u64}
+                let y=if pass==0 {14u64} else {224u64}
+                same.push(covered_hash(pixels.view_of(),x,y))
+            }
+        }
+        finish(mut single,c)?
+        let b=Session {dir:".runtime/media-732"}
+        let worker=start(732,"Skyline.mov")?
+        defer std.sys.IoChild.abort(move worker)
+        submit(mut b,Request {op:"open"},"READY")?
+        let base:Vec<Vec<u8>>=[]
+        for n in frames {base.push(seek_frame(mut b,n,640*360*4)?)}
+        let job=Request {op:"overlay",frame:12,revision:b.revision,path:std.sys.Fs.resolve("Reference.mov")?}
+        submit(mut b,job,"READY")?
+        let original=b.revision
+        let hashes:Vec<str>=[]
+        for pass in 0..2u64 {
+            if pass==1 {
+                let reposition=Request {op:"position",revision:b.revision,frame:36,layer:1,value:2}
+                submit(mut b,reposition,"READY")?
+                let previous=std.sys.Fs.read_regular_bounded_nofollow("${b.dir}/frame.bgra",640*360*4)?
+                submit(mut b,Request {op:"seek",revision:original,frame:36},"ERROR Preview failed · Stale preview request")?
+                let after=std.sys.Fs.read_regular_bounded_nofollow("${b.dir}/frame.bgra",640*360*4)?
+                assert previous.view_of()==after.view_of() && previous.len()==640*360*4
+                std.sys.Stdio.eprintln("Stale preview request refused · previous frame file unchanged")
+            }
+            let x=if pass==0 {408u64} else {14u64}
+            let y=if pass==0 {14u64} else {224u64}
+            let manifest=std.sys.Fs.read_text("${b.dir}/cut-${b.revision}.json")?
+            let clip=std.json.Cursor.new(manifest).field("clips")?.index(1)?
+            assert clip.field("rect")?.decode<Vec<u64>>()?==[x,y,218,122]
+            assert clip.field("at")?.as_u64()?==12 && clip.field("duration")?.as_u64()?==72
+            let prior:Vec<str>=[]
+            for i in [0u64,1,2,3,4,5,6,7,8,9,8,7,2,1,4,3] {
+                let n=frames[i]
+                let pixels=seek_frame(mut b,n,640*360*4)?
+                let digest=std.enc.hex_32(std.crypto.sha256(pixels.view_of()))
+                if i==prior.len() {prior.push(digest.clone())} else {assert prior[i]==digest}
+                if n<12 || n>=84 {
+                    assert std.bytes.eq(pixels.view_of(),base[i].view_of())
+                    std.sys.Stdio.eprintln("FRAME $n · full clean Skyline match")
+                } else {
+                    compare(pixels.view_of(),base[i].view_of(),clock[i].view_of(),x,y,n)
+                    if covered_hash(pixels.view_of(),x,y)!=same[pass*frames.len()+i] {
+                        fail std.sys.io(.Invalid,"Inset differs from the same-canvas single-track Clock")
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("[$x,$y] · same-canvas single-track Clock matched exactly on every covered pixel")
+            if pass==0 {hashes=move prior} else {assert hashes[4]!=prior[4]}
+        }
+        let undo=Request {op:"undo",revision:b.revision,frame:36}
+        submit(mut b,undo,"READY")?
+        let restored=seek_frame(mut b,36,640*360*4)?
+        assert std.enc.hex_32(std.crypto.sha256(restored.view_of()))==hashes[4]
+        finish(mut worker,b)?
+        std.sys.Stdio.eprintln("PASS · top right and bottom left · [12,84) · stale revision refused · undo restored f36 ${hashes[4]}")
+    }
+}

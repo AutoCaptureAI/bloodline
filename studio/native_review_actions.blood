@@ -1,0 +1,107 @@
+namespace studio
+
+priv fn review_show(mut s:Studio,mut sh:ui.Window) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    let r=s.native.review
+    let id=if r.show_b {r.trial} else {r.id}
+    let .Some(bytes)=review_sheet(id) else {return false}
+    let expected=if r.show_b {r.alternative.clone()} else {r.digest.clone()}
+    if review_hash(bytes.view_of())!=expected {return false}
+    let path="${review_folder(id)}/sheet.png"
+    let .Some(image)=read_plate(path,move bytes) else {return false}
+    display_frame(mut s.native.review_display,mut sh,path,move image,.None,false)
+}
+
+priv fn review_poll(mut s:Studio,mut sh:ui.Window) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    let task=s.native.job
+    if task.kind!="reviewA" && task.kind!="reviewB" && task.kind!="critique" {return false}
+    let timeout=if task.kind=="critique" {director_wait_ms(task.wait_minutes)} else {2_400_000u64}
+    let reply=preview_text(".runtime/${task.id}.reply",65536) ?? ""
+    if reply.is_empty() && now_ms()<task.started+timeout {return true}
+    if review_finish(mut s,reply) && !review_show(mut s,mut sh) {
+        s.native.review_display.path=""
+        native_status(mut s,"Couldn't show the sheet. Review the original files.",true)
+    }
+    true
+}
+
+priv fn review_action(mut s:Studio,mut sh:ui.Window,action:str)
+    needs {std.sys.Fs,std.sys.Process,ui.WindowHost} {
+    if action=="native-review-back" {s.native.tab="source";return}
+    if review_busy(s) {notify(mut s,"Finish the active job first.");return}
+    if action=="native-review-new" {
+        if s.native.tab=="review" && s.native.review.id!=0 && s.native.review.trial==0 &&
+            !s.native.review.applied && s.native.review.note.control.is_empty() {
+            s.native.review=VisualReview {}
+            s.native.review_next=ReviewRequest {}
+        }
+        return
+    }
+    if action=="native-review-near" || action=="native-review-hd" || action=="native-review-poses" || action=="native-review-handoff" {
+        if s.native.tab!="review" || s.native.review.id!=0 {return}
+        let request=if action=="native-review-poses" {review_poses(s.native.params)}
+            else if action=="native-review-handoff" {first_handoff(s.native.params)}
+            else {review_nearby(s.native.params,action=="native-review-hd")}
+        if request is .Some(req) {
+            if review_stage(mut s,req,false) {return}
+        }
+        notify(mut s,if action=="native-review-handoff" {"Choose a verified moment with two earlier frames and one later frame."} else {"Verify a film with at least four frames first."})
+        return
+    }
+    if action=="native-review-open" {
+        s.native.tab="review"
+        if s.native.review.id==0 {return}
+    } else if s.native.tab!="review" {return}
+    if !review_matches(s) {
+        native_status(mut s,"The film or settings have changed. Start a fresh review.",true)
+        return
+    }
+    let r=s.native.review.clone()
+    let id=if r.show_b {r.trial} else {r.id}
+    if action=="native-review-folder" {
+        let folder=review_folder(id)
+        if project_directory("exports") && project_directory(folder) {
+            if (try std.sys.Fs.resolve(folder)) is .Ok(path) {
+                if spawn_local("/usr/bin/open",[path.clone()],".runtime/native-editor.log") {return}
+            }
+        }
+        notify(mut s,"See $folder")
+        return
+    }
+    if action!="native-review-open" && action!="native-review-restore" && (s.native.review_display.path!="${review_folder(id)}/sheet.png" ||
+        s.native.review_display.id.is_none()) {
+        native_status(mut s,"Reopen the review to inspect the sheet first.",true)
+        return
+    }
+    if contact_step(r,action) is .Some(req) {
+        if !review_intact(r.id,r.digest) || !review_stage(mut s,req,false) {
+            native_status(mut s,"Cannot recapture. Check the local sheet and the verified film.",true)
+        }
+        return
+    }
+    let ready=match action {
+        "native-review-open"=>true
+        "native-review-send"=>{
+            if r.note.take==0 && review_send(mut s) {return}
+            false
+        }
+        "native-review-try"=>{
+            if review_stage(mut s,ReviewRequest {packet:r.packet.clone()},true) {return}
+            false
+        }
+        "native-review-toggle"=>{
+            if r.trial==0 {return}
+            s.native.review.show_b= !r.show_b
+            true
+        }
+        "native-review-apply"=>review_choose(mut s,false)
+        "native-review-restore"=>review_choose(mut s,true)
+        _=>return
+    }
+    if !ready {native_status(mut s,"Check the approved build, review files and selected controls. No change applied.",true);return}
+    if !review_show(mut s,mut sh) {
+        s.native.review_display.path=""
+        native_status(mut s,if action=="native-review-restore" {"Restored original settings. Recapture the missing preview."} else {"Review unavailable or changed. Capture fresh frames."},true)
+        return
+    }
+    review_describe(mut s)
+}

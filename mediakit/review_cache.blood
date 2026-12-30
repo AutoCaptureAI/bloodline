@@ -1,0 +1,162 @@
+/// A single receipt, private to one MediaKit process. The movie is the
+/// user's previous verified publish. No persistent cache is trusted.
+namespace mediakit
+
+priv const REVIEW_SOURCE_CAP:u64=268435456
+priv const REVIEW_MOVIE_CAP:u64=134217728
+
+priv struct ReviewRecord {
+    marker:Option<std.sys.Stat>=.None
+    epoch:u64=0
+    stage:Option<std.sys.Stat>=.None
+    picture:str=""
+    mix:str=""
+    header:str=""
+    sha:str=""
+    bytes:u64=0
+    seq:u64=0
+}
+priv struct ReviewInput {
+    marker:std.sys.Stat
+    epoch:u64
+    sound:ReviewSound=ReviewSound {}
+    header:str
+    source:str
+    media:std.sys.Stat
+    doc:std.sys.Stat
+}
+
+priv fn review_missing(path:str) -> bool needs {std.sys.Fs} {
+    let result=try std.sys.Fs.lstat(path)
+    if result is .Err(err) {return err.kind==.NotFound}
+    false
+}
+
+priv fn review_allowed(rt:Runtime) -> bool needs {std.sys.Fs} {
+    rt.review && session_directory(rt.id) && review_missing(std.path.join(rt.dir,"review-disabled")) &&
+        review_missing(std.path.join(rt.dir,"stop"))
+}
+
+priv fn review_pin(path:str,limit:u64,digest:str) -> bool needs {std.sys.Fs} {
+    let .Ok(st)=try std.sys.Fs.lstat(path) else {return false}
+    if st.kind!=.File || st.len==0 || st.len>limit {return false}
+    (collection_digest(path,st) ?? "")==digest
+}
+
+priv fn review_policy(rt:Runtime) -> bool needs {std.sys.Fs} {
+    review_ready(rt.target) &&
+        review_pin(std.path.join(rt.target,"project_render"),8388608,
+            "576d9a71f4021d74d570a6e6752961e98f5182d18dfad832fbd111edd801cf69") &&
+        review_pin(std.path.join(rt.target,"project_varispeed"),1048576,
+            "0186e57b820277973e2ad8b03bea87307c7c9a0e65145be6ab0f8896d131046b") &&
+        review_pin(std.path.join(rt.target,"project-mac"),8388608,
+            "06674c83a1eacdc26155321a8a3f9d77f3891b32f677d915eadd03ec1bca91e4") &&
+        review_pin("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",1048576,
+            "679c3d4378fdc6f0c65705e479a186d1ed2cfc70ba78f1d2f439f10e17dc297a") &&
+        review_pin("/opt/homebrew/opt/ffmpeg-full/bin/ffprobe",1048576,
+            "c060197804d14778c5a939de48e30295656d50e54825d4f65ba8cd0fd3aa36b7")
+}
+
+priv fn review_shape(v:Version) -> bool {
+    let i=v.info
+    if v.hash.len()!=64 || !v.links.is_empty() || v.sources.len()!=1 || v.sources[0]!="src1" ||
+        i.clips.is_empty() || i.clips.len()>1024 || i.banked || i.codec!="h264" ||
+        !i.path.lower().ends_with(".mp4") || !disk_link(i.path) || i.path.len()>4096 {return false}
+    for c in i.clips {
+        if c.layer!=0 || c.nested || c.path!=i.path || !c.video {return false}
+    }
+    true
+}
+
+priv fn review_header(v:Version,digest:str,st:std.sys.Stat) -> str {
+    let i=v.info
+    let path=std.enc.hex_32(std.crypto.sha256(i.path))
+    let profile="review-v1/avc-vt-q70/420/aac-256/48000"
+    "$profile/${v.hash}/$path/$digest/${st.len}/${st.dev}/${st.inode}/${st.inode_hi}/${st.modified.ns}/${st.changed.ns}/${i.width}/${i.height}/${i.rate}/${i.scale}/${i.frames}/${i.audio}"
+}
+
+priv fn review_stat(path:str,cap:u64) -> Option<std.sys.Stat> needs {std.sys.Fs} {
+    let .Ok(s)=try std.sys.Fs.lstat(path) else {return .None}
+    if s.kind!=.File || s.len==0 || s.len>cap || s.changed.ns==0 {return .None}
+    .Some(s)
+}
+
+priv fn review_input(rt:Runtime,v:Version,source:str,epoch:u64) -> Option<ReviewInput> needs {std.sys.Fs} {
+    if epoch==0 || !review_shape(v) || review_epoch(rt)!=epoch || !review_policy(rt) {return .None}
+    let marker=review_stat(std.path.join(rt.dir,"review-active"),20)?
+    let doc=review_stat(source,16777216)?
+    let path=v.info.path
+    if (std.sys.Fs.resolve(path) ?? "")!=path {return .None}
+    let media=review_stat(path,REVIEW_SOURCE_CAP)?
+    let .Ok(digest)=try collection_digest(path,media) else {return .None}
+    if review_stat(path,REVIEW_SOURCE_CAP)!=.Some(media) {return .None}
+    let sound=review_audio_plan(v,digest,source)
+    if !sound.picture.is_empty() {
+        let stamp="${media.dev}/${media.inode}/${media.inode_hi}/${media.modified.ns}/${media.changed.ns}"
+        sound.picture=std.enc.hex_32(std.crypto.sha256("${sound.picture}/$path/$stamp"))
+    }
+    .Some(ReviewInput {marker,epoch,sound,header:"$epoch/${marker.inode}/${marker.changed.ns}/${review_header(v,digest,media)}",source:path.clone(),media,doc})
+}
+
+priv fn review_current(rt:Runtime,input:ReviewInput,source:str) -> bool needs {std.sys.Fs} {
+    review_allowed(rt) && review_stat(input.source,REVIEW_SOURCE_CAP)==.Some(input.media) &&
+        review_stat(source,16777216)==.Some(input.doc)
+}
+
+priv fn review_matches(r:ReviewRecord,key:str,seq:u64) -> bool {
+    r.seq>0 && r.seq<seq && r.bytes>0 && r.bytes<=REVIEW_MOVIE_CAP && r.sha.len()==64 &&
+        !key.is_empty() && r.header==key
+}
+
+// Copy only authenticated bytes into a new, exclusive staging file. No path
+// is taken from a disk receipt. The new file is never linked to the prior one.
+priv fn review_copy(rt:Runtime,r:ReviewRecord,key:str,seq:u64,dest:str) -> bool
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !review_matches(r,key,seq) {return false}
+    let previous=std.path.join(std.sys.Fs.resolve("exports")?,"media-${rt.id}-${r.seq}.mp4")
+    let .Some(before)=review_stat(previous,REVIEW_MOVIE_CAP) else {return false}
+    if before.len!=r.bytes {return false}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(previous,r.bytes) else {return false}
+    if data.len()!=r.bytes || std.enc.hex_32(std.crypto.sha256(data.view_of()))!=r.sha ||
+        review_stat(previous,REVIEW_MOVIE_CAP)!=.Some(before) {return false}
+    review_checkpoint(rt,r.epoch)?
+    let fd=std.sys.Fs.open(dest,.CreateNew)?
+    let complete=false
+    defer {if !complete {std.sys.Fs.remove(dest) ?? ()}}
+    let write=try std.sys.Fs.write_all(fd,data.view_of())
+    std.sys.Fs.close(move fd)?
+    if write is .Err(e) {fail e}
+    complete=true
+    true
+}
+
+priv fn review_receipt(dest:str,header:str,seq:u64) -> Option<ReviewRecord> needs {std.sys.Fs} {
+    let st=review_stat(dest,REVIEW_MOVIE_CAP)?
+    let .Ok(sha)=try collection_digest(dest,st) else {return .None}
+    if review_stat(dest,REVIEW_MOVIE_CAP)!=.Some(st) {return .None}
+    .Some(ReviewRecord {header:header.clone(),sha,bytes:st.len,seq,stage:.Some(st)})
+}
+
+// A stale route detected after startup must not select a replaced helper.
+// Always recompute eligibility immediately before launching a Review render.
+priv fn invoke_review(rt:Runtime,move args:Vec<str>) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    if review_route(rt.review,args.view_of())=="project-export-mac" && !review_ready(rt.target) {
+        let legacy=Runtime {review:false,..rt.clone()}
+        return invoke(legacy,move args)?
+    }
+    invoke(rt,move args)?
+}
+
+priv fn review_epoch(rt:Runtime) -> u64 needs {std.sys.Fs} {
+    if !review_allowed(rt) {return 0}
+    let path=std.path.join(rt.dir,"review-active")
+    let .Some(before)=review_stat(path,20) else {return 0}
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,20) else {return 0}
+    if review_stat(path,20)!=.Some(before) {return 0}
+    number(std.text.from_utf8_slice(bytes.view_of()) ?? "")
+}
+
+priv fn review_checkpoint(rt:Runtime,epoch:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if epoch==0 || review_epoch(rt)!=epoch {fail std.sys.io(.Invalid,"Review reuse cancelled")}
+}

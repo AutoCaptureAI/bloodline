@@ -1,0 +1,96 @@
+namespace studio
+
+priv fn preparation_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    let s=timeline_fixture()?
+    s.shared.mode="Auto"
+    let map=timeline_test_map(s.media)
+    s.shared.footage=FootageCache {session:s.shared.session,id:1,rev:14,
+        direct:ImportClock {timeline:map.clone()}}
+    s.preparation=CutPreparation {owner:1,revision:14,session:s.shared.session,link:44,map:move map,running:true}
+    s.pc=DeskPC {online:true,active:44,want:true,paired:true,seen:now_ms()}
+    move s
+}
+
+test "one job per movie with seek priority, wraparound and no work past the end" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        assert preparation_same(s)
+        assert preparation_next(s.preparation,s.media)==.Some(0u64)
+        s.media.frame=32
+        assert preparation_next(s.preparation,s.media)==.Some(1u64)
+        s.media.frame=60
+        assert preparation_next(s.preparation,s.media)==.Some(0u64)
+        s.preparation.ready.push(PreparedSource {slot:0,name:"proxy-1.mp4",encoder:"h264_nvenc",cuts:[],elapsed:12})
+        assert preparation_next(s.preparation,s.media)==.Some(1u64)
+        s.preparation.ready.push(PreparedSource {slot:1,name:"proxy-2.mp4",encoder:"h264_nvenc",cuts:[],elapsed:15})
+        assert preparation_next(s.preparation,s.media).is_none()
+        s.media.frame=90
+        assert preparation_next(s.preparation,s.media).is_none()
+    }
+}
+
+test "scene hints are projected only inside each used range in either direction" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        s.preparation.ready.push(PreparedSource {slot:0,name:"proxy-1.mp4",encoder:"h264_nvenc",cuts:[2,12,39,40,50,54,80],elapsed:12})
+        s.preparation.ready.push(PreparedSource {slot:1,name:"proxy-2.mp4",encoder:"h264_nvenc",cuts:[1,29,30],elapsed:15})
+        assert exchange_hints(s,false)==[2u64,29]
+        s.media.frame=29
+        assert exchange_hints(s,false)==[31u64,59]
+        s.media.frame=75
+        assert exchange_hints(s,true)==[64u64,60]
+        s.shared.footage.items.push(FootageFrame {at:60,rgba:[]})
+        assert exchange_hints(s,true)==[64u64,59]
+        s.shared.footage.rev=15
+        assert exchange_hints(s,true).is_empty()
+    }
+}
+
+test "a session switch, replacement source or edit cancels a staged request before upload" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        s.exchange=Exchange {ticket:12,link:44,waiting:true,owner:1,revision:14}
+        s.preparation.ticket=12
+        for fault in 0..11u64 {
+            let changed=s.clone()
+            if fault==0 {changed.shared.session+=1}
+            if fault==1 {changed.pc.active+=1}
+            if fault==2 {changed.media.cut.revision+=1}
+            if fault==3 {changed.media.id+=1}
+            if fault==4 {changed.media.cut.clips[1].path="/Users/test/C.mov"}
+            if fault==5 {changed.shared.mode="Mac Only"}
+            if fault==6 {changed.shared.paused=true}
+            if fault==7 {changed.shared.revoked=true}
+            if fault==8 {changed.pc.online=false}
+            if fault==9 {changed.media.busy=true;changed.media.op="trim"}
+            // The last case has matching metadata but invalid OS stamps.
+            assert preparation_same(changed)==(fault==10)
+            std.sys.Fs.write_atomic(".runtime/compute-12.request","staged")?
+            preparation_guard(mut changed)
+            assert !preparation_busy(changed.preparation) && changed.exchange.ticket==0 && !changed.exchange.waiting
+            assert !std.sys.Fs.exists(".runtime/compute-12.request")?
+        }
+    }
+}
+
+test "review and stop never launch work, and outputs cannot bypass source or ticket checks" {
+    provide {std.sys.MemFs} {
+        let s=preparation_fixture()?
+        s.settings_open=true
+        s.shared.page=true
+        s.compute_page=1
+        s.preparation.reviewing=true
+        s.preparation.running=false
+        s.preparation.folder="@paired"
+        preparation_action(mut s,2)
+        assert s.exchange.ticket==0 && !preparation_busy(s.preparation)
+        assert s.exchange.status=="No video sent" && s.pc.online
+        let running=preparation_fixture()?
+        running.exchange=Exchange {ticket:12,link:44,sent:true,owner:1,revision:14}
+        running.preparation.ticket=12
+        let r=ExchangeReply {state:"ready",stamp:"wrong",encoder:"h264_nvenc",name:"proxy-12.mp4",cuts:[15]}
+        preparation_accept(mut running,r,12,40)
+        assert running.preparation.ready.is_empty() && !running.preparation.running
+        assert running.exchange.output.is_empty()
+    }
+}

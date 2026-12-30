@@ -1,0 +1,501 @@
+namespace studio
+
+test "opening sequence maps cuts to the incoming frame" {
+    let p = initial()
+    assert valid_project(p)
+    assert total(p) == 288
+    assert locate(p, 0) == 0
+    assert locate(p, 143) == 0
+    assert locate(p, 144) == 1
+    assert locate(p, 239) == 1
+    assert locate(p, 240) == 2
+    assert locate(p, std.u64.MAX) == 2
+    assert start_frame(p, 1) == 144
+    assert start_frame(p, 2) == 240
+    assert start_frame(p, 99) == 288
+}
+
+test "Relic is a valid scene ID and round trips through the existing project format" {
+    provide {std.sys.MemFs} {
+        let p=initial()
+        p.shots[1].scene="relic"
+        assert valid_project(p)
+        assert save_project(p)
+        let .Some(saved)=load_project(p.name) else {assert false;return}
+        assert std.json.encode(saved)==std.json.encode(p)
+        for invalid in ["3d","Relic","relic.obj","relic ",""] {
+            p.shots[1].scene=invalid.clone()
+            assert !valid_project(p)
+        }
+    }
+}
+
+test "default stage stays out of legacy Blood files and JSON fills omitted fields" {
+    let text = project_source(initial())
+    assert !text.contains("stage:")
+    let .Some(saved) = parse_project(text) else { assert false; return }
+    assert saved.shots[0].stage.parts.is_empty()
+    assert project_source(saved) == text
+    let old = std.json.decode<Shot>("{\"scene\":\"orbit\"}")?
+    assert old.stage.parts.is_empty() && old.stage.world == "studio"
+    let plan = std.json.decode<StagePlan>("{\"parts\":[{\"shape\":\"ring\"}],\"lamps\":[{}]}")?
+    assert plan.parts[0].finish == "metal" && plan.parts[0].color == "D5AD62"
+    assert plan.parts[0].roughness == 0.24 && plan.lamps[0].power == 45.0
+    assert plan.elevation == 10.0 && plan.orbit == 30.0
+    for invalid in ["{\"extra\":1}", "{\"parts\":[{\"file\":1}]}", "{\"lamps\":[{\"light\":1}]}"] {
+        let rejected = try {
+            let _ = std.json.decode<StagePlan>(invalid)?
+            false
+        } catch { std.json.Bad { .. } => true }
+        assert rejected
+    }
+}
+
+test "typed stage plans round trip alongside keys and survive switching scenes" {
+    let p = initial()
+    p.shots[0].scene = "stage"
+    assert !valid_project(p)
+    p.shots[0].stage = StagePlan {
+        world: "dusk", yaw: -360.0, elevation: 75.0, orbit: 360.0,
+        parts: [
+            Part {
+                shape: "torus", finish: "glass", color: "ab12EF",
+                x: -20.0, y: 20.0, z: -2.5, w: 0.02, h: 20.0, d: 0.125,
+                yaw: 360.0, pitch: -360.0, roll: 22.5, spin: -1440.0,
+                rise: 10.0, roughness: 0.0, glow: 12.0
+            },
+            Part { shape: "crystal", finish: "ceramic", roughness: 1.0 }
+        ],
+        lamps: [Lamp { color: "a0b1c2", x: 20.0, y: -20.0, z: 0.0, power: 300.0, width: 0.1, height: 12.0 }]
+    }
+    assert valid_project(p)
+    let text = project_source(p)
+    assert text.contains("stage: StagePlan {")
+    let .Some(restored) = parse_project(text.replace("\n", "\r\n")) else { assert false; return }
+    assert std.json.encode(p) == std.json.encode(restored)
+    assert project_source(restored) == text
+    assert parse_project(text.replace("glow: 12.0", "glow: access_disk()")).is_none()
+    assert parse_project(text.replace("spin: -1440.0", "spin: -1440.1")).is_none()
+    assert parse_project(text.replace("parts: [", "extra: 1,\nparts: [")).is_none()
+    p.shots[0].scene = "orbit"
+    assert valid_project(p)
+    let .Some(dormant) = parse_project(project_source(p)) else { assert false; return }
+    assert std.json.encode(dormant) == std.json.encode(p)
+    assert edit(mut p, 0, 50, "split") == 1
+    p.shots[1].stage.parts[0].x = 0.0
+    assert p.shots[0].stage.parts[0].x == -20.0
+    p.shots[1].stage.parts[0].color = "#ff0044"
+    assert !valid_project(p)
+}
+
+test "stage limits apply to all parts, lights and the camera" {
+    let plan = StagePlan {}
+    for shape in ["box", "sphere", "cylinder", "ring", "cone", "crystal", "torus"] {
+        plan.parts.push(Part { shape: shape.clone(), finish: "matte" })
+    }
+    for world in ["studio", "void", "dusk", "ice"] {
+        plan.world = world.clone()
+        assert valid_stage_plan(plan)
+    }
+    for i in 7..48 { plan.parts.push(Part { x: i.to_f64() / 4.0 }) }
+    assert valid_stage_plan(plan)
+    for i in 0..6 { plan.lamps.push(Lamp { power: i.to_f64() }) }
+    assert valid_stage_plan(plan)
+    plan.parts.push(Part {})
+    assert !valid_stage_plan(plan)
+    let _ = plan.parts.try_remove(48)
+    plan.lamps.push(Lamp {})
+    assert !valid_stage_plan(plan)
+    for bad in [
+        Part { shape: "import" }, Part { finish: "plastic" }, Part { color: "GGFF11" },
+        Part { x: -20.1 }, Part { h: 0.0 }, Part { w: 20.01 }, Part { d: 0.01 },
+        Part { pitch: 361.0 }, Part { roll: -361.0 }, Part { yaw: 361.0 },
+        Part { rise: 10.1 }, Part { glow: -0.1 }, Part { roughness: 1.01 }
+    ] {
+        assert !valid_plan_part(bad)
+    }
+    for lamp in [
+        Lamp { color: "FFFFF" }, Lamp { y: 20.1 }, Lamp { power: 301.0 },
+        Lamp { width: 0.0 }, Lamp { height: 12.01 }
+    ] {
+        assert !valid_stage_plan(StagePlan { lamps: [lamp.clone()] })
+    }
+    assert !valid_stage_plan(StagePlan { world: "forest" })
+    assert !valid_stage_plan(StagePlan { yaw: 360.1 })
+    assert !valid_stage_plan(StagePlan { elevation: -10.1 })
+    assert !valid_stage_plan(StagePlan { orbit: -361.0 })
+}
+
+test "every source frame survives a repeated split" (seed: u64) {
+    let p = initial()
+    let first = 1 + seed % 67
+    let second = 90 + seed % 52
+    assert edit(mut p, 0, first, "split") == 1
+    assert edit(mut p, 1, second, "split") == 2
+    assert total(p) == 288
+    assert valid_project(p)
+    for f in 0..144 {
+        let i = locate(p, f)
+        assert p.shots[i].offset + (f - start_frame(p, i)) == f
+        assert p.shots[i].span == 144
+    }
+}
+
+test "a split on another shot or right at a cut is a no-op" {
+    let p = initial()
+    let before = std.json.encode(p)
+    assert edit(mut p, 0, 144, "split") == 0
+    assert edit(mut p, 1, 144, "split") == 1
+    assert edit(mut p, 2, 90, "trim_in") == 2
+    assert edit(mut p, 1, std.u64.MAX, "trim_out") == 1
+    assert edit(mut p, 99, 0, "delete") == 2
+    assert std.json.encode(p) == before
+}
+
+test "both trim directions retain the playhead frame" {
+    let p = initial()
+    assert edit(mut p, 1, 172, "trim_in") == 1
+    assert p.shots[1].offset == 28
+    assert p.shots[1].frames == 68
+    assert edit(mut p, 1, 144, "trim_out") == 1
+    assert p.shots[1].frames == 1
+    assert p.shots[1].span == 96
+    assert start_frame(p, 2) == 145
+    assert valid_project(p)
+}
+
+test "duplicate is an independent object and move follows selection" {
+    let p = initial()
+    assert edit(mut p, 1, 0, "duplicate") == 2
+    p.shots[2].name = "Satellite"
+    assert p.shots[1].name == "Pale Orbit"
+    assert edit(mut p, 2, 0, "left") == 1
+    assert p.shots[1].name == "Satellite"
+    assert edit(mut p, 1, 0, "right") == 2
+    assert p.shots[2].name == "Satellite"
+    assert edit(mut p, 2, 0, "delete") == 2
+    assert std.json.encode(p) == std.json.encode(initial())
+}
+
+test "editing permits an empty sequence and caps the project at 24" {
+    let p = initial()
+    for i in 0..32 { let _ = edit(mut p, 0, i, "add") }
+    assert p.shots.len() == 24
+    assert p.shots[1].scene == "relay"
+    assert edit(mut p, 0, 60, "split") == 0
+    assert p.shots[0].frames == 144
+    assert valid_project(p)
+    for i in 0..32 { let _ = edit(mut p, 0, i, "delete") }
+    assert p.shots.is_empty()
+    assert valid_project(p)
+}
+
+test "an empty project only gains a shot on add and deleting the final shot resets the cursor" {
+    let p = Project { name: "Empty sequence", shots: [] }
+    assert valid_project(p)
+    assert total(p) == 0
+    assert start_frame(p, std.u64.MAX) == 0
+    assert locate(p, std.u64.MAX) == 0
+    for action in ["delete", "split", "duplicate", "left", "right", "trim_in", "trim_out", "longer", "shorter"] {
+        assert edit(mut p, 0, 0, action) == 0
+        assert p.shots.is_empty()
+    }
+    assert edit(mut p, 0, 0, "add") == 0
+    assert p.shots.len() == 1 && p.shots[0].name == "Shot 1"
+    assert total(p) == 72
+    assert edit(mut p, 0, 71, "delete") == 0
+    assert p.shots.is_empty() && total(p) == 0
+    assert valid_project(p)
+    p.name = "../bad"
+    assert !valid_project(p)
+}
+
+test "empty projects persist without placeholder shots and retain the previous populated cut" {
+    provide { std.sys.MemFs } {
+        let p = Project { name: "Blank" }
+        let empty = project_source(p)
+        assert empty.contains("shots: []")
+        assert !empty.contains("Shot {")
+        assert parse_project(empty.replace("shots: []", "shots: [\n        ]")).is_some()
+        assert parse_project(empty.replace("shots: []", "shots: [bad()]")).is_none()
+        assert save_project(p)
+        let .Some(saved) = load_project("Blank") else { assert false; return }
+        assert saved.shots.is_empty() && saved.name == "Blank"
+        assert edit(mut p, 0, 0, "add") == 0
+        let populated = project_source(p)
+        assert save_project(p)
+        assert std.sys.Fs.read_text("projects/Blank/project.previous")? == empty
+        assert edit(mut p, 0, 0, "delete") == 0
+        assert save_project(p)
+        assert std.sys.Fs.read_text("projects/Blank/project.previous")? == populated
+        assert std.sys.Fs.read_text("projects/Blank/project.blood")? == empty
+    }
+}
+
+test "duration controls preserve whole-shot time and cut boundaries" {
+    let p = initial()
+    for i in 0..67 { let _ = edit(mut p, 0, i, "longer") }
+    assert p.shots[0].frames == 1440
+    assert p.shots[0].span == 1440
+    for i in 0..67 { let _ = edit(mut p, 0, i, "shorter") }
+    assert p.shots[0].frames == 12
+    assert p.shots[0].span == 12
+    assert edit(mut p, 0, 11, "split") == 1
+    assert edit(mut p, 1, 11, "longer") == 1
+    assert p.shots[1].frames == 25
+    assert p.shots[1].offset == 11
+    assert p.shots[1].span == 36
+    assert valid_project(p)
+}
+
+test "oversized source intervals and invalid controls are rejected" {
+    let p = initial()
+    p.shots[0].offset = std.u64.MAX
+    assert !valid_project(p)
+    p.shots[0].offset = 0
+    p.shots[0].frames = std.u64.MAX
+    assert !valid_project(p)
+    p.shots[0].frames = 144
+    p.shots[0].palette = "ultraviolet"
+    assert !valid_project(p)
+    p.shots[0].palette = "ice"
+    p.shots[0].sun_y = 100.0001
+    assert !valid_project(p)
+    p.shots[0].sun_y = 100.0
+    assert valid_project(p)
+}
+
+test "project names stay within one portable directory component" {
+    for bad in ["", ".", "..", "NUL", "Com1.txt", "Lpt²", "a.", " a", "\\bad", "../cut", "C:cut", "a|b", "test\nfile"] {
+        assert !valid_project_name(bad)
+    }
+    assert valid_project_name("Nœud · 02")
+}
+
+test "source round trip preserves Unicode, interpolation and escapes" {
+    let p = initial()
+    p.name = "節奏 · Take $$2"
+    p.shots[0].title = "\"Sunrise\" \\ midnight\n$$9.00, 100% · café"
+    p.shots[2].sun_x = 33.333333333333336
+    let source = project_source(p)
+    let restored = parse_project(source.replace("\n", "\r\n")) ?? Project {}
+    assert std.json.encode(restored) == std.json.encode(p)
+    assert project_source(restored) == source
+    let changed = parse_project(source.replace("haze: 42.0", "haze: 67.0")) ?? Project {}
+    assert changed.shots.len() == 3
+    assert changed.shots[0].haze == 67.0
+}
+
+test "refuse injected source, unsupported revisions, malformed literals and truncation" {
+    let src = project_source(initial())
+    assert parse_project(src.replace("Bloodline 1", "Bloodline 2")).is_none()
+    assert parse_project(src.replace("42.0", "access_disk()")).is_none()
+    assert parse_project(src.replace("42.0", "42.0, hidden: true")).is_none()
+    assert parse_project(src.replace("78.0", "101.0")).is_none()
+    assert parse_project(src.replace("The Crossing", "$$operation")).is_none()
+    assert parse_project(src[0..src.len() - 3]).is_none()
+    assert parse_project("$src\npub fn other() {}").is_none()
+}
+
+test "atomic project save keeps a previous good revision and refuses unknown data" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        assert list_projects().is_empty()
+        assert save_project(p)
+        assert list_projects().len() == 1
+        assert list_projects()[0] == p.name
+        let previous = project_source(p)
+        p.shots[1].volume = 0.0
+        assert save_project(p)
+        assert save_project(p)
+        let prior = std.sys.Fs.read_text("projects/Into the Quiet/project.previous")?
+        assert prior == previous
+        let restored = load_project(p.name) ?? Project {}
+        assert std.json.encode(restored) == std.json.encode(p)
+        let path = "projects/Into the Quiet/project.blood"
+        std.sys.write_text(path, "custom source")?
+        assert load_project(p.name).is_none()
+        assert !save_project(p)
+        assert std.sys.Fs.read_text(path)? == "custom source"
+    }
+}
+
+test "portable saves reject folded directory and filename collisions without touching either cut" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        p.name = "Été 02"
+        assert save_project(p)
+        let original = project_source(p)
+        let names = list_projects()
+        assert project_name_taken(names, "Été 02")
+        assert project_name_taken(names, "été 02")
+        assert !project_name_taken(names, "Été 03")
+        p.name = "été 02"
+        p.shots[0].volume = 0.0
+        assert !save_project(p)
+        assert list_projects().len() == 1
+        assert std.sys.Fs.read_text("projects/Été 02/project.blood")? == original
+        p.name = "Second"
+        std.sys.Fs.make_dir_all("projects/Second")?
+        std.sys.write_text("projects/Second/Project.BLOOD", "preserve")?
+        assert !save_project(p)
+        assert std.sys.Fs.read_text("projects/Second/Project.BLOOD")? == "preserve"
+    }
+}
+
+test "a no-op save preserves hand formatting and the next edit backs up the exact bytes" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        p.name = "Blue $$2"
+        p.shots[0].title = "Rain \\ snow · 雪\n$$ then $$$$"
+        assert save_project(p)
+        let path = "projects/Blue $$2/project.blood"
+        let backup = "projects/Blue $$2/project.previous"
+        let raw = project_source(p).replace("haze: ", "haze:   ").replace("\n", "\r\n")
+        std.sys.write_text(path, raw)?
+        assert save_project(p)
+        assert std.sys.Fs.read_text(path)? == raw
+        assert !std.sys.Fs.exists(backup)?
+        p.shots[0].light = 10.0
+        assert save_project(p)
+        assert std.sys.Fs.read_text(backup)? == raw
+        let last = project_source(p)
+        p.shots[0].light = 20.0
+        assert save_project(p)
+        assert std.sys.Fs.read_text(backup)? == last
+        assert std.sys.Fs.read_text(path)? == project_source(p)
+    }
+}
+
+test "unknown, mismatched or differently cased backups block replacement without data loss" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        let original = project_source(p)
+        assert save_project(p)
+        let main = "projects/Into the Quiet/project.blood"
+        let backup = "projects/Into the Quiet/project.previous"
+        let foreign = original.replace("Into the Quiet", "Other project")
+        p.shots[1].title = "New title"
+        for occupied in ["unreadable cut", foreign.clone()] {
+            std.sys.write_text(backup, occupied)?
+            assert !save_project(p)
+            assert std.sys.Fs.read_text(main)? == original
+            assert std.sys.Fs.read_text(backup)? == occupied
+        }
+        std.sys.Fs.rename(backup, "projects/Into the Quiet/Project.Previous")?
+        assert !save_project(p)
+        assert std.sys.Fs.read_text(main)? == original
+        assert std.sys.Fs.read_text("projects/Into the Quiet/Project.Previous")? == foreign
+    }
+}
+
+test "keys sort by channel and source frame, holding endpoints and interpolating inside" {
+    let s = Shot {}
+    set_key(mut s, 19, 4, 7.0)
+    set_key(mut s, 80, 0, 70.0)
+    set_key(mut s, 30, 0, 10.0)
+    set_key(mut s, 0, 6, 100.0)
+    assert valid_keys(s)
+    assert animated(s, 0)
+    assert !animated(s, 3)
+    assert evaluated(s, 38, 3) == s.drift
+    assert evaluated(s, 0, 0) == 10.0
+    assert evaluated(s, 55, 0) == 40.0
+    assert evaluated(s, 80, 0) == 70.0
+    assert evaluated(s, 140, 0) == 70.0
+    assert evaluated(s, 35, 4) == 7.0
+    assert evaluated(s, 99, 7) == s.volume
+    set_key(mut s, 30, 0, 30.0)
+    assert s.keys.len() == 4
+    assert evaluated(s, 55, 0) == 50.0
+    assert has_key(s, 30, 0)
+    toggle_key(mut s, 30, 0, 30.0)
+    assert !has_key(s, 30, 0)
+    assert evaluated(s, 55, 0) == 70.0
+    toggle_key(mut s, 30, 0, 30.0)
+    assert evaluated(s, 55, 0) == 50.0
+}
+
+test "split and trim preserve crossing curves on both sides" {
+    let p = initial()
+    set_key(mut p.shots[0], 10, 2, 100.0)
+    set_key(mut p.shots[0], 110, 2, 200.0)
+    let source = p.shots[0].clone()
+    assert edit(mut p, 0, 60, "split") == 1
+    assert edit(mut p, 1, 63, "trim_in") == 1
+    for frame in 0..141 {
+        let i = locate(p, frame)
+        let offset = frame - start_frame(p, i) + p.shots[i].offset
+        let original = if frame < 60 { frame } else { frame + 3 }
+        assert evaluated(p.shots[i], offset, 2) == evaluated(source, original, 2)
+    }
+    assert valid_project(p)
+}
+
+test "retiming a dense curve resolves collisions and preserves both endpoints" {
+    let s = Shot {}
+    for f in 0..144 {
+        set_key(mut s, f, 2, 50.0 + f.to_f64())
+    }
+    set_key(mut s, 143, 7, 25.0)
+    retime_keys(mut s, 12)
+    assert s.span == 12
+    assert s.keys.len() == 13
+    assert valid_keys(s)
+    assert evaluated(s, 0, 2) == 50.0
+    assert evaluated(s, 11, 2) == 193.0
+    assert evaluated(s, 11, 7) == 25.0
+    retime_keys(mut s, 144)
+    assert valid_keys(s)
+    assert has_key(s, 143, 2)
+    assert has_key(s, 143, 7)
+}
+
+test "project source preserves curves and rejects out of range, duplicate and unsorted keys" {
+    let p = initial()
+    set_key(mut p.shots[0], 30, 0, 53.125)
+    set_key(mut p.shots[0], 50, 0, 86.5)
+    set_key(mut p.shots[0], 72, 7, 0.0)
+    let src = project_source(p)
+    let restored = parse_project(src) ?? Project {}
+    assert std.json.encode(restored) == std.json.encode(p)
+    assert parse_project(src.replace("frame: 30", "frame: 51")).is_none()
+    assert parse_project(src.replace("frame: 30", "frame: 50")).is_none()
+    assert parse_project(src.replace("frame: 72", "frame: 144")).is_none()
+    assert parse_project(src.replace("param: 7", "param: 8")).is_none()
+    assert parse_project(src.replace("value: 53.125", "value: 143.0")).is_none()
+    assert parse_project(src.replace("value: 53.125", "value: call()")).is_none()
+}
+
+test "invalid automation commands preserve the original curve" {
+    let s = Shot {}
+    set_key(mut s, 144, 1, 20.0)
+    set_key(mut s, 5, 2, 49.0)
+    set_key(mut s, 10, 8, 99.0)
+    set_key(mut s, 0, 7, -1.0)
+    assert s.keys.is_empty()
+    assert valid_keys(s)
+}
+
+test "linked projects and previous files leave the target intact" {
+    provide { std.sys.MemFs } {
+        let p = initial()
+        std.sys.Fs.make_dir_all("projects")?
+        std.sys.Fs.make_dir_all("separate")?
+        let original = project_source(p)
+        std.sys.write_text("separate/project.blood", original)?
+        std.sys.Fs.symlink("../separate", "projects/Into the Quiet")?
+        p.shots[0].title = "New draft"
+        assert !save_project(p)
+        assert load_project(p.name).is_none()
+        assert std.sys.Fs.read_text("separate/project.blood")? == original
+        std.sys.Fs.remove("projects/Into the Quiet")?
+        assert save_project(p)
+        std.sys.Fs.symlink("../../separate/project.blood", "projects/Into the Quiet/project.previous")?
+        let before = project_source(p)
+        p.shots[0].title = "Another draft"
+        assert !save_project(p)
+        assert std.sys.Fs.read_text("projects/Into the Quiet/project.blood")? == before
+        assert std.sys.Fs.read_text("separate/project.blood")? == original
+    }
+}

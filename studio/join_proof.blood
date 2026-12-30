@@ -1,0 +1,295 @@
+namespace studio
+
+// Picture 1 at f0, an existing cut to 3 at f24, optional 2 at f12 and
+// again at f36. Every row uses the original clock, including the bed.
+priv fn join_shape(v:Media,paths:Vec<str>,takes:u64) -> bool {
+    let c=v.cut
+    if takes>2 || paths.len()!=5 || !c.banked || c.cameras!=paths || c.camera_offsets.len()!=5 ||
+        c.primary!=paths[0] || c.rate!=24 || c.scale!=1 || v.frames!=72 || c.frames!=72 || !c.audio ||
+        c.starts.len()!=2+takes || c.offsets!=c.starts || c.clips.len()!=3+takes || !c.undo {return false}
+    for offset in c.camera_offsets {if offset!=0 {return false}}
+    let starts:Vec<u64>=[0]
+    let slots:Vec<u64>=[0]
+    if takes!=0 {starts.push(12);slots.push(1)}
+    starts.push(24)
+    slots.push(2)
+    if takes==2 {starts.push(36);slots.push(1)}
+    if starts!=c.starts {return false}
+    for i in 0..slots.len() {
+        let clip=c.clips[i]
+        let end=starts.get(i+1) ?? 72
+        if clip.at!=starts[i] || clip.offset!=clip.at || clip.frames!=end-clip.at || clip.path!=paths[slots[i]] ||
+            clip.layer!=0 || !clip.video || clip.audio || clip.gain!=0 {return false}
+    }
+    let bed=c.clips[slots.len()]
+    bed.id.starts_with("mastercam_") && bed.layer==1 && bed.path==paths[0] && bed.offset==0 &&
+        bed.at==0 && bed.frames==72 && bed.audio && !bed.video && bed.gain==100
+}
+
+priv fn join_record(mut s:Studio,mut sh:ui.Window,takes:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    for f in [0u64,11,12,23,24,35,36,71] {
+        let slot=if f<12 || (takes==0 && f<24) {0u64} else if f<24 || (takes==2 && f>=36) {1u64} else {2u64}
+        if !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f ||
+            !grid_pixels(s.media.monitor,slot,f) {
+            std.sys.Stdio.eprintln("Record expected camera ${slot+1} and its tick at f$f")
+            return false
+        }
+    }
+    bank_wait(mut s,mut sh,"media-scrub",36)
+}
+
+// The proof drives the elapsed clock to an exact frame while pumping
+// Studio's own seek queue. It does not assign frames, decisions or plates.
+priv fn join_advance(mut s:Studio,mut sh:ui.Window,f:u64,record:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let start=now_ms()
+    loop {
+        if now_ms()>start+15_000 || s.media.base!=12 || !s.media.playing || !s.media.sound.muted ||
+            f<12 || f>=72 || s.media.multicam.page!=0 || s.media.multicam.angles.len()!=5 {return false}
+        s.media.started=now_ms()-((f-12)*1000+23)/24
+        media_tick(mut s,mut sh)
+        multicam_tick(mut s,mut sh)
+        let v=s.media
+        if v.frame!=f || v.err!="" || v.multicam.message!="" || v.multicam.fault!="" || !camera_recording(v) {
+            std.sys.Stdio.eprintln("Advance expected f$f · transport f${v.frame} · ${v.multicam.message}")
+            return false
+        }
+        if !v.multicam.pending && v.multicam.sent_frame==f && angle_current(v) && (!record ||
+            (!v.need && (!v.busy || record_wait(v)) && v.seen==f)) {
+            for slot in 0..4u64 {
+                let camera=v.multicam.angles[slot]
+                if !angle_fresh(v,slot) || camera.shown!=f || !grid_pixels(camera.plate,slot,f) {return false}
+            }
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+    }
+}
+
+// Check the actual Program image command in the 1440x900 headless window.
+// At f35 also measure the timeline bar starting at f12 in frame units.
+priv fn join_draw(mut s:Studio,mut sh:ui.Window,record:bool,before:bool,label:str) -> bool
+    needs {ui.WindowHost,std.sys.Stdio} {
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    let v=s.media
+    let f=v.frame
+    let slot=if record {2u64} else {1u64}
+    let id=if record {v.monitor.id.raw} else {v.multicam.angles[slot].plate.id.raw}
+    let found=false
+    for item in sh.core.fb.images {
+        let r=std.simd.f32x4.to_array(item.rect)
+        if r[0]>950.0 && r[2]>400.0 && r[3]>200.0 && item.image==id {found=true}
+    }
+    let file=".runtime/join-$label-$f.png"
+    if !sh.screenshot(file) {return false}
+    if !found || live_camera(v)!=slot || (record && (v.seen!=f || !grid_pixels(v.monitor,slot,f))) {
+        std.sys.Stdio.eprintln("Program mismatch · f$f · wanted camera ${slot+1} · actual ${live_camera(v)+1} · expected texture $found")
+        return false
+    }
+    if f==35 {
+        if media_span(v)!=72 || v.first!=0 {return false}
+        let unit=1410.0f32/72.0f32
+        let length=0u64
+        for quad in sh.core.fb.quads {
+            let r=std.simd.f32x4.to_array(quad.rect)
+            if r[0]>249.0 && r[0]<251.0 && r[1]>825.0 && r[3]>28.0 {
+                length=(r[2]/unit+0.5).to_u64()
+            }
+        }
+        std.sys.Stdio.eprintln("Timeline · f12 camera 2 bar · $length frames")
+        if length!=if before {24u64} else {12u64} {return false}
+    }
+    std.sys.Stdio.eprintln("Program f$f · camera ${slot+1} · Record texture $record · camera colors and moving ticks verified")
+    true
+}
+
+priv fn join_key(mut s:Studio,mut sh:ui.Window,key:i32)
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Fs} {
+    let m=Mouse {}
+    let digit=key==50
+    key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:if digit {ui.engine.EV_TEXT} else {ui.engine.EV_KEY},
+        a:if digit {0} else {key},b:if digit {key} else {0},mods:0,t_ns:std.perf.now_ns()})
+}
+
+priv fn join_pass(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,label:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let initial=std.json.encode(s.media.cut)
+    let before=label=="before"
+    if !s.media.multicam.open && !bank_wait(mut s,mut sh,"media-cam-open") {return false}
+    if !bank_wait(mut s,mut sh,"media-cam-page",0) || !bank_wait(mut s,mut sh,"media-scrub",12) {return false}
+    media_action(mut s,mut sh,"media-play",0)
+    join_key(mut s,mut sh,50)
+    if !camera_recording(s.media) || live_camera(s.media)!=1 || s.media.multicam.live.decisions.len()!=1 ||
+        s.media.multicam.live.decisions[0].frame!=12 || s.media.multicam.live.decisions[0].path!=paths[1] {return false}
+    for f in [23u64,24,35,36] {
+        let record= !before && f>=24
+        if !join_advance(mut s,mut sh,f,record) {return false}
+        if label!="escape" && !join_draw(mut s,mut sh,record,before,label) {return false}
+    }
+    if initial!=std.json.encode(s.media.cut) {return false}
+    if label=="escape" {
+        join_key(mut s,mut sh,27)
+        return !s.media.multicam.open && !s.media.playing && !camera_recording(s.media) &&
+            bank_wait(mut s,mut sh) && initial==std.json.encode(s.media.cut) && grid_pixels(s.media.monitor,2,36)
+    }
+    if label=="twice" {
+        join_key(mut s,mut sh,50)
+        if s.media.multicam.live.decisions.len()!=2 || s.media.multicam.live.decisions[1].frame!=36 ||
+            s.media.multicam.live.decisions[1].path!=paths[1] || !join_draw(mut s,mut sh,false,false,"retake") {return false}
+    }
+    join_key(mut s,mut sh,32)
+    let n=if label=="twice" {2u64} else {1u64}
+    if !bank_wait(mut s,mut sh) || s.media.playing || camera_recording(s.media) ||
+        !join_shape(s.media,paths,n) || !join_record(mut s,mut sh,n) {return false}
+    std.sys.Stdio.eprintln("Applied $label · picture starts ${std.json.encode(s.media.cut.starts)} · original camera 1 sound")
+    true
+}
+
+priv fn join_save(mut s:Studio,mut sh:ui.Window,name:str,kind:str="cut") -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let command=match kind {"master"=>"Export ProRes","mix"=>"Export WAV",_=>"Save cut"}
+    let ext=match kind {"master"=>".mov","mix"=>".wav",_=>".json"}
+    if !select_command(mut s,mut sh,command,true) || !s.media.saved.starts_with("exports/media-") ||
+        !s.media.saved.ends_with(ext) || s.media.saved.contains("..") {return false}
+    put_local(".runtime/$name",s.media.saved)
+}
+
+priv fn join_setup(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,before:bool) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    s.focus="media-path"
+    s.input=paths[0].clone()
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=72 || !s.media.cut.audio ||
+        !bank_wait(mut s,mut sh,"media-cam-open") {return 10}
+    for i in 1..5u64 {
+        if !stage_add(mut s,mut sh,paths[i],i) {return 11}
+    }
+    if !bank_wait(mut s,mut sh,"media-cam-page",0) || !bank_wait(mut s,mut sh,"media-scrub",24) ||
+        !grid_press(mut s,mut sh,"media-cam-cut",2) || !bank_wait(mut s,mut sh) ||
+        !join_shape(s.media,paths,0) || !join_record(mut s,mut sh,0) ||
+        !bank_wait(mut s,mut sh,"media-cam-close") {return 12}
+    let base=if before {"join-before"} else {"join"}
+    if !join_save(mut s,mut sh,"$base-original") {return 13}
+    let original=s.media.saved.clone()
+    let json=read_local(original)
+    let clips=std.json.encode(s.media.cut.clips)
+    let master=std.json.encode(s.media.cut.clips[2])
+    if json=="" {return 14}
+    if !before {
+        if !join_pass(mut s,mut sh,paths,"escape") {return 15}
+        std.sys.Stdio.eprintln("Escape preserved both original pictures, bed and history")
+    }
+    if !join_pass(mut s,mut sh,paths,if before {"before"} else {"once"}) ||
+        std.json.encode(s.media.cut.clips[3])!=master {return 16}
+    if before {
+        if !bank_wait(mut s,mut sh,"media-cam-close") || !join_save(mut s,mut sh,"join-before-cut") ||
+            s.media.saved==original || read_local(original)!=json {return 17}
+        std.sys.Stdio.eprintln("REPRODUCED · live camera 2 after f23 · committed camera 3 f24 through f71")
+        return 0
+    }
+    if !bank_wait(mut s,mut sh,"media-undo") || !s.media.cut.redo ||
+        std.json.encode(s.media.cut.clips)!=clips || !join_shape(s.media,paths,0) {return 18}
+    if !join_pass(mut s,mut sh,paths,"twice") || std.json.encode(s.media.cut.clips[4])!=master {return 19}
+    let final=std.json.encode(s.media.cut.clips)
+    if !bank_wait(mut s,mut sh,"media-undo") || !s.media.cut.redo ||
+        std.json.encode(s.media.cut.clips)!=clips || !bank_wait(mut s,mut sh,"media-redo") ||
+        std.json.encode(s.media.cut.clips)!=final || !bank_wait(mut s,mut sh,"media-cam-close") {return 20}
+    if !join_save(mut s,mut sh,"join-cut") || s.media.saved==original || read_local(original)!=json {return 21}
+    std.sys.Stdio.eprintln("PASS · both camera 2 decisions in one Undo/Redo · original f24–35 and soundtrack held")
+    0
+}
+
+priv fn join_open(mut s:Studio,mut sh:ui.Window,path:str,paths:Vec<str>,n:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !path.starts_with("exports/media-") || !path.ends_with(".json") || path.contains("..") {return false}
+    let id=s.media.id
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(path) ?? ""
+    !s.input.is_empty() && proof_step(mut s,mut sh,"media-open") && s.media.id!=id &&
+        join_shape(s.media,paths,n) && join_record(mut s,mut sh,n)
+}
+
+priv fn join_reopen(mut s:Studio,mut sh:ui.Window,paths:Vec<str>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let saved=read_local(".runtime/join-cut").trim()
+    let original=read_local(".runtime/join-original").trim()
+    if saved==original || !join_open(mut s,mut sh,saved,paths,2) {return 30}
+    let json=read_local(saved)
+    let final=std.json.encode(s.media.cut.clips)
+    let bed=std.json.encode(s.media.cut.clips[4])
+    if json=="" || !select_command(mut s,mut sh,"Undo",true) || !s.media.cut.redo ||
+        !join_shape(s.media,paths,0) || std.json.encode(s.media.cut.clips[2])!=bed ||
+        !join_record(mut s,mut sh,0) || !select_command(mut s,mut sh,"Redo",true) ||
+        !join_shape(s.media,paths,2) || std.json.encode(s.media.cut.clips)!=final ||
+        !join_record(mut s,mut sh,2) {return 31}
+    if !join_save(mut s,mut sh,"join-master","master") ||
+        !join_save(mut s,mut sh,"join-mix","mix") {return 32}
+    let mix=s.media.saved.clone()
+    let .Ok(audio)=try std.sys.Fs.read_regular_bounded_nofollow(mix,1_000_000) else {return 33}
+    if !join_open(mut s,mut sh,original,paths,0) || std.json.encode(s.media.cut.clips[2])!=bed {return 34}
+    let prior=read_local(original)
+    for i in 0..2u64 {
+        let f=if i==0 {12u64} else {36u64}
+        if !select_command(mut s,mut sh,"Go to frame $f",false) || s.media.frame!=f {return 35}
+        let before=std.json.encode(s.media.cut)
+        s.media.director.prompt="Cut to camera 2"
+        if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+            !direction_matches(s) || !s.media.director.description.contains("source f$f") ||
+            before!=std.json.encode(s.media.cut) {return 36}
+        let m=Mouse {}
+        draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+        if !sh.screenshot(".runtime/join-local-$f.png") || !proof_step(mut s,mut sh,"media-director-apply") ||
+            s.media.director.error || !join_shape(s.media,paths,i+1) || s.media.frame!=f ||
+            std.json.encode(s.media.cut.clips[i+3])!=bed || !grid_pixels(s.media.monitor,1,f) ||
+            !join_record(mut s,mut sh,i+1) {return 37}
+    }
+    if !join_save(mut s,mut sh,"join-local-cut") || s.media.saved==saved || s.media.saved==original ||
+        !join_save(mut s,mut sh,"join-local-master","master") ||
+        !join_save(mut s,mut sh,"join-local-mix","mix") || s.media.saved==mix {return 38}
+    let .Ok(replay)=try std.sys.Fs.read_regular_bounded_nofollow(s.media.saved,1_000_000) else {return 39}
+    if !std.bytes.eq(audio.view_of(),replay.view_of()) || audio.is_empty() ||
+        read_local(original)!=prior || read_local(saved)!=json {return 40}
+    std.sys.Stdio.eprintln("PASS · reopened f12 and f36 · Undo/Redo · reviewed Local replay · monitors and WAV agree")
+    0
+}
+
+pub fn join_proof(mode:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if hashes.contains(digest) || paths.contains(path) {return 4}
+        paths.push(move path)
+        hashes.push(move digest)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Existing camera joins",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=match mode {
+        "join"|"join-before"=>join_setup(mut s,mut sh,paths,mode=="join-before")
+        "join-reopen"=>join_reopen(mut s,mut sh,paths)
+        _=>return 2
+    }
+    if code!=0 {
+        std.sys.Stdio.eprintln("Join step $code · f${s.media.frame} · ${s.media.err} ${s.media.multicam.message} ${s.media.director.answer}")
+        return code
+    }
+    for i in 0..5u64 {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 7}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hashes[i] {return 8}
+    }
+    std.sys.Stdio.eprintln("PASS · original Stage movies unchanged")
+    0
+}

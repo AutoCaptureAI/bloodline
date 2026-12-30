@@ -1,0 +1,452 @@
+/// Bloodline sends numeric and boolean timeline metadata, one direction and,
+/// with explicit consent, one PNG. No source paths or previous chats are
+/// included. OpenCode adds environment context such as its temp directory.
+namespace studio.agent
+
+// OpenCode v2.4.3 injects a forced end-of-session summary at the step limit.
+// With two steps the first request gets the Media instructions. Tools stay
+// denied even if a model attempts a call instead of returning text.
+priv const MEDIA_POLICY:str = r#"{"update":"disable","share":"disabled","snapshots":false,"automations":false,"agents":{"bloodline-director":{"mode":"primary","steps":2,"description":"Advise on a local media edit or propose one operation.","system":"Reply with exactly one JSON object in the requested media schema. Never invoke tools, inspect files or execute commands. The user may review a proposed operation later. No edit has happened. Questions require a read-only summary.","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}"#
+
+priv const MEDIA_BRIEF:str = """
+You advise a film editor using Bloodline Media. Use anonymous timing, layer, picture and sound
+metadata and only an explicitly attached frame. You cannot hear audio, view a whole movie or
+inspect files. Never invent their subjects. Return one JSON object with exactly five fields.
+{"op":"split","frame":100,"layer":0,"value":0,"message":"Split the base picture at frame 100."}
+For advice, questions, ambiguous instructions, more than one change, or an unsupported operation
+use op "summary" with the current frame and layer, value 0, and useful plain-language guidance.
+For a direct request propose one operation for review. Describe the proposal in message. Never
+claim an edit was applied. Keep message under 1024 UTF-8 bytes on one line. No markdown, paths,
+URLs, commands, tool requests or additional fields. Never propose removal without explicit consent.
+Use exact integer values. Frames and layers are zero-based. The rate is rate/scale frames per second.
+frame and layer identify the timeline target. Use the current playhead and selected layer by default.
+Each clip covers [at, at+frames). Its source starts at offset. The base picture is layer 0.
+Only a subset near the playhead may be shown. Never assume a missing clip is absent. An upper
+layer can carry video, audio or both. gain is clip volume in percent, independent of monitor mute.
+Use value 0 unless specified below. The only operations are
+summary, seek (target frame), layer (select existing layer), undo or redo when available,
+zoom (timeline view only, value 0 fit, 1 in, 2 out at current layer and frame),
+split (keep both sides), trim-in (first frame to keep), trim-out (last frame to keep), remove,
+gain (0..200), mute (set gain to zero; unmute via gain 100), position (overlay video only,
+0 upper right, 1 upper left, 2 lower left, 3 lower right, 4 full frame), nudge (upper layers,
+signed frames -10000..10000 excluding zero), reorder (base only, -1 earlier or 1 later),
+roll (move the selected clip's outgoing cut), slip (shift its source), slide (move it between
+adjacent clips). For these three use value as signed nonzero frames from -10000 to 10000.
+ripple-in or ripple-out only on explicit request. Layer 0 only, value 0. Held layers in ripple_hold
+stay fixed. If a request says all tracks but layers are held, use summary to explain the conflict.
+ripple-hold or ripple-follow changes a single upper layer's participation in later ripples.
+Use the CURRENT frame and layer, with value the requested positive layer ID. No implicit changes.
+For explicit destination requests on the selected base picture propose route at the CURRENT frame.
+Set layer to the raw picture destination (V2 is 1) and value to the raw sound destination (A3 is 2).
+Use 0 for an omitted component. Both cannot be zero or equal. Positive destinations are 1..65535.
+route-clear resets both to zero only when explicitly requested. One route change never edits the cut.
+Only use already routed, marked material on explicit request. Use current frame, layer 0, value 0.
+mark-insert requires can_route_insert, mark-overwrite requires can_route_overwrite. Use the record
+marks only via record-insert with can_record_insert or record-overwrite with can_record_overwrite.
+Only routed destinations change. Never infer routing, alter locks or combine actions.
+For a request to view 1, 2 or 4 camera tiles, use camera-grid only when can_show_grid is true.
+Use layer 0, current frame and that exact count as value. This opens Multicam without making a cut.
+For an explicit request to swap two camera numbers, use camera-swap at the current frame.
+For this operation alone layer is the first camera number and value is the second. Both must
+be distinct one-based camera numbers in swappable_slots. Never fill gaps in this list.
+An empty list disables swaps.
+Only the camera order changes. Existing picture and sound stay in place. Never infer camera
+numbers from subjects or use reorder, camera-cut or camera-audio to exchange slots.
+For an explicit trim of an existing camera switch, use camera-roll only if switch_at is nonzero.
+This moves the cut from camera switch_from to camera switch_to, keeping the soundtrack fixed.
+Use the CURRENT frame and layer 0, even when switch_at differs from the current frame. Use the
+requested signed nonzero frame count as value, negative for earlier and positive for later.
+Respect -switch_earlier through +switch_later. Never clamp the request or substitute a normal
+roll. Both pictures must be previewed and approved locally.
+For an explicit picture switch that keeps the original sound, propose camera-cut with current
+record frame, layer 0 and value equal to the one-based camera number in camera_choices. It replaces
+picture from the playhead through this shot only. Never infer a camera from its subject or select a file.
+For an explicit request to use a different camera's audio while keeping picture, propose camera-audio
+with the current frame and layer and a one-based number from audio_choices. Only sound on master_layer
+changes from the playhead to the end of that sound clip. Never use a picture choice for a sound request
+or vice versa. If the numbered camera is unavailable, give a summary.
+On explicit viewer requests, use current record frame and layer. For source-view choose only a value
+listed in viewer_ops. 0 closes, 1 opens, 2 steps back, 3 steps forward, 4 sets source In, 5 sets
+source Out, 6 sets record In, 7 sets record Out and 8 clears record marks alone. Never infer a mark.
+For source-frame use the requested original file frame in [source_first,source_first+source_count).
+source_cursor is the displayed file frame when source_count is positive. Keep the record frame unchanged.
+group-size sets a slip or slide selection at the CURRENT frame on layer 0. Value 2 through 64 selects that
+many consecutive base clips starting here. Value 1 clears it. Only base slips and slides affect the group.
+With group_size positive, a base slip moves all selected sources together. A base slide moves
+the whole group between two touching exterior clips, keeping all selected source ranges unchanged.
+Use the CURRENT frame for a grouped slide. Never infer a group.
+Frame identifies the first or last frame to keep respectively. Do not infer ripple from trim.
+prune removes unused project references only. Require an explicit request to remove unused sources.
+Use the current frame, layer 0 and value 0. All files remain on disk.
+detach-audio extracts sound from ALL audible base clips to one new track, only upon explicit
+request to separate all base audio. Select an audible base clip, layer 0 and value 0.
+sync-audio slips the selected separated audio clip to its original picture on explicit request.
+Use a sound-only layer and value 0. Bloodline checks the original file and source handles locally.
+align-audio moves separated audio to its original picture, keeping source in and out. Select the
+base picture or a separated sound layer and value 0. Never infer a destination yourself.
+Only when can_copy_canvas is true, an explicit request for a separate resized JSON cut may use
+canvas-fit (keep the whole picture with possible margins) or canvas-fill (center crop the edges).
+Use the current frame. For these two operations alone put width in layer and height in value.
+Require both dimensions and the Fit or Fill choice explicitly. Each side is an even integer from
+16 through 7680 and the new size must differ from the current size. Never change the current cut.
+These following tool actions use the CURRENT frame and layer. For deliver require an explicit output request.
+deliver value 1 saves the cut, 2 PNG still, 3 MP4, 4 EDL, 5 collects media, 6 ProRes MOV,
+7 clip metadata CSV, 8 full stereo WAV, 9 only for explicit H.264 CRF 0 requests. Local review is required.
+find-media 0 asks the user to choose a relink folder. Never choose a file path or name.
+previous-cut 0 requests the previous edited session’s recovery snapshot, subject to review.
+scope values 0 levels, 1 luma waveform, 2 RGB parade, 3 vectorscope, 4 red, 5 green, 6 blue, 7 YCbCr parade.
+index values 0 all edits, 1 picture, 2 audible, 3 jumps, 4 long shots, 5 short shots, 6 duplicate ranges.
+next-event values 3 to 6 use these same index criteria. Do not guess the result from partial metadata.
+match-use 1 jumps to the next use of the exact source frame, 2 to the previous use.
+Current frame and layer 0 only. The editor resolves the matching clip locally.
+long-shots value 1 to 120 seconds, short-shots 50 to 1000 ms in steps of 50.
+display-clock 0 elapsed, 1 non-drop, 2 drop frame, 3 audio samples. audio-link uses the layer number
+to couple trims to a matching audio layer or zero to unlink trims.
+move (value is the absolute new start frame on the same layer; use free space on upper layers
+or an exact base cut boundary after removing the clip; prefer reorder for an adjacent swap).
+Use frame to locate the original clip even when moving it. For stale links use only summary, seek,
+layer, undo or redo. Only deliver, canvas-fit, canvas-fill, previous-cut and find-media may request reviewed file operations.
+Never propose arbitrary file access, code generation, deletion of files or model changes.
+"""
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields: true)
+priv struct MediaItem {
+    layer:u64, at:u64, frames:u64, offset:u64
+    video:bool, audio:bool, gain:u64, position:u64, linked:bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct MediaContext {
+    frames:u64, frame:u64, layer:u64, width:u64, height:u64, rate:u64, scale:u64
+    layer_count:u64, clip_count:u64, undo:bool, redo:bool, links_stale:bool, clips:Vec<MediaItem>
+    ripple_hold:Vec<u64>=[]
+    group_size:u64=0
+    can_show_grid:bool=false
+    can_copy_canvas:bool=false
+    swappable_slots:Vec<u64>=[]
+    switch_from:u64=0,switch_to:u64=0,switch_at:u64=0
+    switch_earlier:u64=0,switch_later:u64=0
+    camera_choices:Vec<u64>=[]
+    audio_choices:Vec<u64>=[]
+    master_layer:u64=0
+    viewer_ops:Vec<u64>=[]
+    source_first:u64=0
+    source_count:u64=0
+    source_cursor:u64=0
+    route_picture:u64=0
+    route_sound:u64=0
+    can_route_insert:bool=false
+    can_route_overwrite:bool=false
+    can_record_insert:bool=false
+    can_record_overwrite:bool=false
+}
+
+priv fn valid_swap_slots(c:MediaContext) -> bool {
+    let slots=c.swappable_slots
+    if slots.is_empty() {return true}
+    if slots.len()<2 || slots.len()>8 || c.layer!=0 || c.frame>=c.frames ||
+        c.clip_count==0 || c.links_stale {return false}
+    let previous=0u64
+    for n in slots {
+        if n<=previous || n>8 {return false}
+        previous=n
+    }
+    true
+}
+
+priv fn valid_switch_context(c:MediaContext) -> bool {
+    let at=c.switch_at
+    let early=c.switch_earlier
+    let late=c.switch_later
+    if at==0 {return c.switch_from==0 && c.switch_to==0 && early==0 && late==0}
+    if c.layer!=0 || c.links_stale || c.frame>=c.frames || at>=c.frames || c.clip_count<2 ||
+        c.group_size!=0 || (c.frame!=at && c.frame!=at-1) ||
+        c.switch_from==0 || c.switch_to==0 || c.switch_from>8 || c.switch_to>8 ||
+        c.switch_from==c.switch_to || early>10000 || late>10000 || (early==0 && late==0) {return false}
+    let left=false
+    let right=false
+    for item in c.clips {
+        if item.linked || (item.layer>0 && item.video) {return false}
+        if item.layer!=0 {continue}
+        if !item.video || item.at>=c.frames || item.frames==0 || item.frames>c.frames-item.at {return false}
+        if item.at<at && item.frames==at-item.at {
+            if left || item.audio || item.gain!=0 || early>=item.frames {return false}
+            left=true
+        } else if item.at==at {
+            if right || item.audio || item.gain!=0 || late>=item.frames || early>item.offset ||
+                item.offset>1_000_000_000-late {return false}
+            right=true
+        } else if item.at<at && item.frames>at-item.at {return false}
+    }
+    left && right
+}
+
+priv fn canvas_context(c:MediaContext) -> bool {
+    if !c.can_copy_canvas || c.layer!=0 || c.frame>=c.frames || c.links_stale || c.clip_count==0 ||
+        !studio.canvas_dimensions(c.width,c.height) {return false}
+    let picture=false
+    for item in c.clips {
+        if item.linked {return false}
+        if item.layer==0 {
+            if !item.video {return false}
+            if item.at<=c.frame && c.frame-item.at<item.frames {picture=true}
+        } else if item.video || !item.audio {return false}
+    }
+    picture
+}
+
+priv fn valid_context(c:MediaContext) -> bool {
+    for n in [c.frames,c.frame,c.layer,c.width,c.height,c.rate,c.scale,c.layer_count,c.clip_count] {
+        if n>1_000_000_000 {return false}
+    }
+    if c.can_show_grid && (c.layer!=0 || c.frames==0 || c.frame>=c.frames || c.links_stale || c.clip_count==0) {
+        return false
+    }
+    if !valid_swap_slots(c) {return false}
+    if !valid_switch_context(c) {return false}
+    if c.can_copy_canvas && !canvas_context(c) {return false}
+    if c.camera_choices.len()>8 || (!c.camera_choices.is_empty() &&
+        (c.layer!=0 || c.frame>=c.frames || c.links_stale || c.clip_count==0)) {return false}
+    for i in 0..c.camera_choices.len() {
+        let id=c.camera_choices[i]
+        if id==0 || id>8 || (i>0 && id<=c.camera_choices[i-1]) {return false}
+    }
+    if c.audio_choices.len()>8 || (c.audio_choices.is_empty()!=(c.master_layer==0)) {return false}
+    if !c.audio_choices.is_empty() {
+        if (c.layer!=0 && c.layer!=c.master_layer) || c.frame>=c.frames || c.links_stale || c.layer_count<2 ||
+            c.clip_count<2 || c.master_layer>65535 {return false}
+        let bed=false
+        let base=false
+        for item in c.clips {
+            if item.at>c.frame || c.frame-item.at>=item.frames {continue}
+            if item.layer==0 {
+                if base || !item.video || item.audio || item.linked {return false}
+                base=true
+            } else if item.layer==c.master_layer {
+                if bed || !item.audio || item.video || item.gain==0 || item.linked {return false}
+                bed=true
+            }
+        }
+        if !base || !bed {return false}
+        for i in 0..c.audio_choices.len() {
+            let id=c.audio_choices[i]
+            if id==0 || id>8 || (i>0 && id<=c.audio_choices[i-1]) {return false}
+        }
+    }
+    if c.viewer_ops.len()>9 || c.source_first>1_000_000_000 || c.source_count>c.frames ||
+        c.source_cursor>1_000_000_000 || (c.source_count==0 && (c.source_first!=0 || c.source_cursor!=0)) ||
+        (c.source_count>0 && (c.links_stale || c.source_cursor<c.source_first ||
+        c.source_cursor-c.source_first>=c.source_count || !c.viewer_ops.contains(0))) {return false}
+    for i in 0..c.viewer_ops.len() {
+        let n=c.viewer_ops[i]
+        if n>8 || (i>0 && n<=c.viewer_ops[i-1]) || (n==1 && (c.layer!=0 || c.source_count!=0 || c.viewer_ops.len()!=1)) ||
+            (n>=2 && !c.viewer_ops.contains(0)) || (n>=4 && c.source_count==0) {return false}
+    }
+    if c.route_picture>65535 || c.route_sound>65535 || (c.route_picture!=0 && c.route_picture==c.route_sound) {return false}
+    if (c.can_route_insert || c.can_route_overwrite || c.can_record_insert || c.can_record_overwrite) &&
+        (c.frames==0 || c.layer!=0 || c.links_stale || (c.route_picture==0 && c.route_sound==0)) {return false}
+    if c.group_size>64 || c.group_size==1 || c.group_size>c.clip_count {return false}
+    if c.clips.len()>64 || c.clips.len()>c.clip_count || c.ripple_hold.len()>64 {return false}
+    let prev=0u64
+    for n in c.ripple_hold {
+        if n<=prev || n>1_000_000_000 {return false}
+        prev=n
+    }
+    if !c.ripple_hold.is_empty() && (c.frames==0 || c.ripple_hold.len()>=c.layer_count) {return false}
+    if c.frames==0 {return c.frame==0 && c.clips.is_empty() && c.clip_count==0 && c.layer==0}
+    if c.frame>=c.frames || c.rate==0 || c.scale==0 || c.clips.is_empty() {return false}
+    for item in c.clips {
+        if item.layer>1_000_000_000 || item.at>=c.frames || item.frames==0 || item.frames>c.frames-item.at ||
+            item.offset>1_000_000_000 || item.position>4 || item.gain>200 || (!item.video && !item.audio) {return false}
+    }
+    true
+}
+
+priv fn media_private_path(text:str) -> bool {
+    if text.len()<3 {return false}
+    let lower=text.lower()
+    for prefix in [":\\","://","\\\\","../","..\\","/users/","/home/","/mnt/","/private/","/var/","/tmp/"] {
+        if lower.contains(prefix) {return true}
+    }
+    for i in 1..lower.len().saturating_sub(1) {
+        if lower.byte(i)==':' && lower.byte(i+1)=='/' && std.text.is_ascii_alpha(lower.byte(i-1)) {return true}
+    }
+    false
+}
+
+priv fn media_input(raw:str,attached:bool=false) -> (MediaContext,str,bool) fails {Rejected} {
+    let parts=std.text.splitn(raw,"\n",2)
+    if parts.len()!=2 || parts[0].len()>16384 || parts[1].len()>4096 || parts[1].trim().is_empty() {
+        fail Rejected {message:"Enter a media direction up to 4096 bytes."}
+    }
+    let context=std.json.decode<MediaContext>(parts[0]) catch {
+        std.json.Bad {..}=>fail Rejected {message:"Expected anonymous Media timeline metadata."}
+    }
+    if !valid_context(context) {fail Rejected {message:"Media timing is invalid. Reopen the cut and try again."}}
+    let prompt=answer_text(parts[1])?
+    if media_private_path(prompt) {fail Rejected {message:"Use clip positions and layer numbers instead of paths or URLs."}}
+    let readonly=review_request(prompt) || context.frames==0
+    let rule=if readonly {"READ ONLY. Use summary. Do not propose an edit."} else {"Propose only an explicitly requested action."}
+    let image=if attached {"One image is attached. Review this frame only."} else {"No image is attached. Use timing and metadata only."}
+    let body="$MEDIA_BRIEF\nAnonymous cut\n${std.json.encode(context)}\n$image\n$rule\nUser direction\n${std.json.encode(prompt)}"
+    (move context,move body,readonly)
+}
+
+priv fn media_move_ok(c:MediaContext,i:u64,to:i64) -> bool {
+    let clip=c.clips[i]
+    if to<0 || to.to_u64()>c.frames-clip.frames || to.to_u64()==clip.at {return false}
+    let at=to.to_u64()
+    if clip.layer==0 {
+        if at==0 || at==c.frames-clip.frames {return true}
+        for j in 0..c.clips.len() {
+            let other=c.clips[j]
+            if i==j || other.layer!=0 {continue}
+            let point=if other.at<clip.at {other.at} else {other.at.saturating_sub(clip.frames)}
+            if at==point {return true}
+        }
+        return false
+    }
+    for j in 0..c.clips.len() {
+        let other=c.clips[j]
+        if i!=j && clip.layer==other.layer && at<other.at+other.frames && other.at<at+clip.frames {return false}
+    }
+    true
+}
+
+priv fn media_edit_ok(c:MediaContext,p:studio.CutProposal) -> bool {
+    if p.frame>=std.num.max(1,c.frames) || p.layer>1_000_000_000 {return false}
+    let v=p.value
+    if p.op=="summary" {return v==0}
+    if c.frames==0 {return false}
+    if p.op=="undo" || p.op=="redo" {
+        return v==0 && p.frame==c.frame && p.layer==c.layer && (if p.op=="undo" {c.undo} else {c.redo})
+    }
+    if p.op=="seek" {return v==0 && p.layer==c.layer}
+    if p.op=="layer" {
+        if v!=0 || p.frame!=c.frame {return false}
+        for item in c.clips {if item.layer==p.layer {return true}}
+        return false
+    }
+    if c.links_stale {return false}
+    if p.op=="camera-roll" {
+        return valid_switch_context(c) && c.switch_at!=0 && p.frame==c.frame && p.layer==0 &&
+            v!=0 && v>= -c.switch_earlier.to_i64() && v<=c.switch_later.to_i64()
+    }
+    if studio.canvas_op(p.op) {
+        return canvas_context(c) && p.frame==c.frame && v>0 && studio.canvas_dimensions(p.layer,v.to_u64()) &&
+            (p.layer!=c.width || v.to_u64()!=c.height)
+    }
+    if p.op=="source-log" || p.op=="source-find" {return false}
+    if p.op=="camera-swap" {
+        return valid_swap_slots(c) && p.frame==c.frame && v>=1 && v<=8 && p.layer!=v.to_u64() &&
+            c.swappable_slots.contains(p.layer) && c.swappable_slots.contains(v.to_u64())
+    }
+    if p.op=="route" || p.op=="route-clear" {
+        if c.layer!=0 || p.frame!=c.frame || p.layer>65535 || v<0 || v>65535 {return false}
+        if p.op=="route-clear" {return p.layer==0 && v==0 && (c.route_picture!=0 || c.route_sound!=0)}
+        return p.layer!=v.to_u64() && (p.layer!=c.route_picture || v.to_u64()!=c.route_sound)
+    }
+    if p.op=="mark-insert" || p.op=="mark-overwrite" || p.op=="record-insert" || p.op=="record-overwrite" {
+        if c.layer!=0 || p.layer!=0 || p.frame!=c.frame || v!=0 || (c.route_picture==0 && c.route_sound==0) {return false}
+        return match p.op {
+            "mark-insert"=>c.can_route_insert
+            "mark-overwrite"=>c.can_route_overwrite
+            "record-insert"=>c.can_record_insert
+            _=>c.can_record_overwrite
+        }
+    }
+    if studio.media_tool_allowed(p.op,v) {
+        if p.frame!=c.frame || p.layer!=c.layer {return false}
+        if p.op=="camera-grid" {return c.can_show_grid && p.layer==0}
+        if p.op=="camera-cut" {return p.layer==0 && c.camera_choices.contains(v.to_u64())}
+        if p.op=="camera-audio" {
+            return (p.layer==0 || p.layer==c.master_layer) && c.master_layer>0 && c.audio_choices.contains(v.to_u64())
+        }
+        if p.op=="source-view" {return c.viewer_ops.contains(v.to_u64())}
+        if p.op=="source-frame" {
+            return c.source_count>0 && v.to_u64()>=c.source_first && v.to_u64()-c.source_first<c.source_count
+        }
+        if p.op=="match-use" {return p.layer==0}
+        if p.op=="group-size" {
+            if v==1 {return c.group_size>0}
+            return p.layer==0 && v.to_u64()<=c.clip_count
+        }
+        if p.op=="ripple-hold" || p.op=="ripple-follow" {
+            let held=c.ripple_hold.contains(v.to_u64())
+            if p.op=="ripple-follow" {return held}
+            if held || c.ripple_hold.len()>=64 {return false}
+            for item in c.clips {if item.layer==v.to_u64() {return true}}
+            return false
+        }
+        return true
+    }
+    for i in 0..c.clips.len() {
+        let item=c.clips[i]
+        if item.layer!=p.layer || p.frame<item.at || p.frame>=item.at+item.frames {continue}
+        match p.op {
+            "gain"=>return item.audio && v>=0 && v<=200
+            "mute"=>return item.audio && v==0
+            "position"=>return item.video && p.layer>0 && v>=0 && v<=4
+            "split"|"trim-in"=>return v==0 && p.frame>item.at
+            "trim-out"=>return v==0 && p.frame+1<item.at+item.frames
+            "ripple-in"=>return p.layer==0 && v==0 && p.frame>item.at
+            "prune"=>return p.layer==0 && v==0 && p.frame==c.frame
+            "ripple-out"=>return p.layer==0 && v==0 && p.frame+1<item.at+item.frames
+            "detach-audio"=>return p.layer==0 && v==0 && item.video && item.audio && item.gain>0
+            "sync-audio"=>return p.layer>0 && v==0 && !item.video && item.audio
+            "align-audio"=>return v==0 && ((p.layer==0 && item.video && !item.audio) ||
+                (p.layer>0 && item.audio && !item.video))
+            "roll"|"slip"|"slide"=>return v>= -10000 && v<=10000 && v!=0
+            "remove"=>return v==0 && (item.layer>0 || item.frames<c.frames)
+            "nudge"=>return p.layer>0 && v>= -10000 && v<=10000 && v!=0 && media_move_ok(c,i,item.at.to_i64()+v)
+            "reorder"=>return p.layer==0 && ((v== -1 && item.at>0) || (v==1 && item.at+item.frames<c.frames))
+            "move"=>return media_move_ok(c,i,v)
+            _=>return false
+        }
+    }
+    false
+}
+
+priv fn media_reply_json(c:MediaContext,raw:str,readonly:bool) -> str fails {Rejected} {
+    if raw.len()>4096 {fail Rejected {message:"The model reply is too long. Request one edit or a short answer."}}
+    let .Some(proposal)=studio.cut_parse(raw) else {
+        fail Rejected {message:"Expected one structured Media reply. Ask for a single edit or a short answer."}
+    }
+    if proposal.message.trim().is_empty() || proposal.message.len()>1024 || media_private_path(proposal.message) {
+        fail Rejected {message:"Expected a short Media response without paths or links."}
+    }
+    for code in proposal.message.chars() {
+        if code<32 || (code>=127 && code<=159) || code==8232 || code==8233 || (code>=8234 && code<=8238) {
+            fail Rejected {message:"The reply contained unsupported formatting."}
+        }
+    }
+    if readonly && proposal.op!="summary" {
+        fail Rejected {message:"The model suggested an edit in a read-only conversation. Ask for a summary."}
+    }
+    if !media_edit_ok(c,proposal) {fail Rejected {message:"The proposal does not fit this cut. Select a clip and request one supported edit."}}
+    if proposal.op=="summary" {proposal.layer=c.layer;proposal.frame=c.frame}
+    std.json.encode(proposal)
+}
+
+priv fn dispatch_media(id:str,provider:str,with_frame:bool=false,minutes:u64=0) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process} fails {std.sys.IoError} {
+    if !valid_id(id) || !(std.sys.Fs.lstat(".runtime")?.kind is .Dir) {return 2}
+    let input=".runtime/$id.media-ai"
+    let output=".runtime/$id.media-reply"
+    defer {
+        std.sys.Fs.remove(input) ?? ()
+        if with_frame {std.sys.Fs.remove(".runtime/$id.frame.png") ?? ()}
+    }
+    if std.sys.Fs.exists(output)? {return 2}
+    let reply=try {
+        let raw=draft_text(input,20_481)
+        let (context,payload,readonly)=media_input(raw,with_frame)?
+        let image=if with_frame {attachment(id)?} else {""}
+        let (answer,_)=query_model(provider,payload,image,false,true,minutes)?
+        let text=media_reply_json(context,answer,readonly)?
+        "OK $text"
+    } catch {Rejected {message}=>"ERROR $message"}
+    std.sys.Fs.write_atomic(output,reply)?
+    if reply.starts_with("OK ") {0} else {1}
+}

@@ -1,0 +1,18 @@
+namespace studio.agent
+
+test "provider can request audio movement but supplies neither a destination nor source paths" {
+    let (cut,_,_)=media_input("$MEDIA_EXAMPLE\nMove audio to sync.")?
+    let raw=r#"{"op":"align-audio","frame":36,"layer":0,"value":0,"message":"Move the matching separated sound."}"#
+    assert (try media_reply_json(cut,raw,false)).is_err()
+    cut.clips[0].audio=false
+    assert media_reply_json(cut,raw,false)?==raw
+    assert (try media_reply_json(cut,raw,true)).is_err()
+    assert (try media_reply_json(cut,raw.replace("\"value\":0","\"value\":4"),false)).is_err()
+    let track=raw.replace("\"layer\":0","\"layer\":1")
+    assert (try media_reply_json(cut,track,false)).is_err()
+    cut.clips[1].video=false
+    cut.clips[1].audio=true
+    assert media_reply_json(cut,track,false)?==track
+    cut.links_stale=true
+    assert (try media_reply_json(cut,track,false)).is_err()
+}

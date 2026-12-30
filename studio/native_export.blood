@@ -1,0 +1,28 @@
+namespace studio
+
+// Display PNG remains the preview for both formats. The extra EXR is the
+// same exposure's scene-linear plate, prior to the grade and display ink.
+priv fn native_still_format(n:NativeView,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let right=r.x+r.w
+    let cy=r.y+r.h*0.5
+    txt(mut sh,"Still format",r.x,cy,r.w-152.0,12.0,INK,2)
+    let box=rr(right-145.0,r.y,145.0,r.h)
+    fill(mut sh,box,0x111217,6.0,LINE)
+    for i in 0..2u64 {
+        let exr=i==1
+        let selected=n.negative==exr
+        let btn=if exr {rr(right-88.0,r.y+2.0,86.0,r.h-4.0)} else {rr(right-143.0,r.y+2.0,53.0,r.h-4.0)}
+        let tip=if exr {"Also save the linear 3D or EXR plate before grading and titles"} else {"Save the displayed still in exports"}
+        let hot=n.job.id==0 && hit(mut m,btn,"native-format",i,tip)
+        if selected || hot {fill(mut sh,btn,if selected {0x48282D} else {HOVER},4.0)}
+        txt(mut sh,if exr {"PNG + EXR"} else {"PNG"},btn.x,cy,btn.w,11.5,if selected {ACCENT} else {SOFT},2,1)
+    }
+}
+
+priv fn native_still_folder(n:NativeView) -> bool needs {std.sys.Fs,std.sys.Process} {
+    if !n.still.starts_with("exports/") || !project_directory("exports") {return false}
+    let dir=std.path.parent_in(std.path.host_flavor(),n.still) ?? ""
+    if dir.is_empty() || !project_directory(dir) {return false}
+    let .Ok(folder)=try std.sys.Fs.resolve(dir) else {return false}
+    spawn_local("/usr/bin/open",[folder.clone()],".runtime/native-editor.log")
+}

@@ -1,0 +1,155 @@
+namespace studio
+
+priv fn pc_test_panel() -> Studio {
+    let s=Studio {project:initial(),settings_open:true}
+    s.shared.page=true
+    move s
+}
+priv fn pc_test_remember(mut s:Studio) needs {std.sys.Fs} {
+    pc_action(mut s,"shared-pc-add",0)
+    pc_action(mut s,"shared-pc-remember",0)
+}
+test "PC panel remembers exactly Helios with no connection until a separate choice" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=pc_test_panel()
+        pc_load(mut s)
+        for action in ["shared-pc-remember","shared-pc-connect","shared-pc-auto","shared-pc-check","shared-pc-scopes"] {
+            pc_action(mut s,action,0)
+        }
+        assert !s.pc.want && !s.pc.paired && !s.pc.auto && !s.pc.check && !s.pc.scopes && pc_missing()
+        pc_action(mut s,"shared-pc-add",0)
+        assert s.pc.page && !s.pc.paired && pc_missing() && !s.shared.enabled
+        pc_action(mut s,"shared-pc-back",0)
+        assert !s.pc.page && pc_missing()
+        pc_test_remember(mut s)
+        assert s.pc.paired && !s.pc.page && !s.pc.auto && !s.pc.want && !s.shared.enabled
+        assert read_local(PC_PREF)=="Bloodline PC 1 helios18-360edcc2-mac5fd00f5d manual\n"
+        let reopen=pc_test_panel()
+        pc_load(mut reopen)
+        assert reopen.pc.paired && !reopen.pc.want && !reopen.pc.online && !reopen.shared.enabled
+        pc_action(mut reopen,"shared-pc-connect",0)
+        assert reopen.shared.enabled && reopen.pc.want && !reopen.pc.online && !reopen.pc.auto
+        assert pc_read()==.Some(false)
+    }
+}
+test "PC panel auto is explicit and session-only pixels and checks never persist" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=pc_test_panel()
+        pc_test_remember(mut s)
+        pc_action(mut s,"shared-pc-auto",0)
+        assert s.shared.enabled && s.pc.auto && s.pc.want && pc_read()==.Some(true)
+        pc_action(mut s,"shared-pc-check",0)
+        pc_action(mut s,"shared-pc-scopes",0)
+        assert !s.pc.check && !s.pc.scopes
+        s.pc.online=true
+        s.pc.active=7
+        s.pc.serial=7
+        pc_action(mut s,"shared-pc-check",0)
+        pc_action(mut s,"shared-pc-scopes",0)
+        assert s.pc.check && s.pc.scopes
+        s.pc.check=false
+        s.pc.checking=true
+        pc_action(mut s,"shared-pc-check",0)
+        assert !s.pc.check
+        let reopen=pc_test_panel()
+        pc_load(mut reopen)
+        assert reopen.shared.enabled && reopen.pc.paired && reopen.pc.auto && reopen.pc.want
+        assert !reopen.pc.scopes && !reopen.pc.check && !reopen.pc.checking && !reopen.pc.online
+        let proof=pc_test_panel()
+        proof.headless=true
+        pc_load(mut proof)
+        assert !proof.pc.paired && !proof.pc.want && !proof.shared.enabled
+        pc_action(mut s,"shared-pc-scopes",0)
+        pc_action(mut s,"shared-pc-auto",0)
+        assert !s.pc.scopes && !s.pc.auto && s.pc.want && pc_read()==.Some(false)
+    }
+}
+test "PC panel disconnect and disable retire work and auto while keeping the helper identity for closure" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        for action in ["shared-pc-disconnect","shared-disconnect","shared-enable","shared-revoke","shared-test"] {
+            let s=pc_test_panel()
+            pc_test_remember(mut s)
+            pc_action(mut s,"shared-pc-auto",0)
+            s.pc.active=77
+            s.pc.serial=78
+            s.pc.online=true
+            s.pc.status="Connected"
+            s.pc.result="previous result"
+            s.pc.cpu=24
+            s.pc.total=32768
+            s.pc.scopes=true
+            s.pc.check=true
+            pc_action(mut s,action,0)
+            assert !s.pc.want && !s.pc.online && !s.pc.scopes && !s.pc.check && !s.pc.auto && s.pc.paired
+            assert s.pc.status=="Offline" && s.pc.result=="" && s.pc.cpu==101 && s.pc.total==0
+            assert s.pc.active==77 && s.pc.serial==78 && pc_read()==.Some(false)
+            pc_action(mut s,"shared-pc-connect",0)
+            pc_action(mut s,"shared-pc-auto",0)
+            assert !s.pc.want && !s.pc.auto && pc_read()==.Some(false)
+        }
+    }
+}
+test "PC panel forget requires confirmation and removes even the launch choice" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let s=pc_test_panel()
+        pc_test_remember(mut s)
+        pc_action(mut s,"shared-pc-auto",0)
+        pc_action(mut s,"shared-pc-forget-now",0)
+        assert s.pc.paired && pc_read()==.Some(true)
+        pc_action(mut s,"shared-pc-forget",0)
+        assert s.pc.confirm && s.pc.want
+        pc_action(mut s,"shared-pc-back",0)
+        assert !s.pc.confirm && s.pc.want
+        pc_action(mut s,"shared-pc-forget",0)
+        pc_action(mut s,"shared-pc-forget-now",0)
+        assert pc_missing() && !s.pc.want && !s.pc.paired && !s.pc.auto && !s.pc.confirm
+        let reopen=pc_test_panel()
+        pc_load(mut reopen)
+        assert !reopen.pc.paired && !reopen.shared.enabled
+    }
+}
+test "PC panel rejects changed identities oversized, truncated, appended and linked preferences" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let raw=pc_preference(true)
+        for text in ["",raw.trim(),raw.replace("360edcc2","360edcc3"),raw.replace("1 ","2 ")," $raw","$raw$raw","$raw$raw$raw","$raw\n"] {
+            std.sys.Fs.write_atomic(PC_PREF,text)?
+            let s=pc_test_panel()
+            pc_load(mut s)
+            assert !s.pc.want && !s.pc.auto && !s.pc.paired && !s.shared.enabled
+        }
+        std.sys.Fs.remove(PC_PREF)?
+        std.sys.Fs.write_atomic("outside",raw)?
+        std.sys.Fs.symlink("../outside",PC_PREF)?
+        let s=pc_test_panel()
+        pc_load(mut s)
+        pc_test_remember(mut s)
+        assert !s.pc.want && !s.pc.paired && !s.pc.result.is_empty() && !pc_unremember()
+        assert read_local("outside")==raw
+    }
+}
+test "PC panel never follows a redirected runtime folder or acts from a stale button" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("other")?
+        std.sys.Fs.write_atomic("other/helios-pc",pc_preference(true))?
+        std.sys.Fs.symlink("other",".runtime")?
+        let s=pc_test_panel()
+        pc_load(mut s)
+        pc_test_remember(mut s)
+        assert !s.pc.want && !s.pc.paired && !s.shared.enabled
+        s.pc.paired=true
+        pc_action(mut s,"shared-pc-auto",0)
+        assert !s.pc.auto && !s.pc.want && !s.pc.result.is_empty()
+        s.shared.page=false
+        pc_action(mut s,"shared-pc-connect",0)
+        s.shared.page=true
+        pc_action(mut s,"shared-pc-connect",3)
+        s.settings_open=false
+        pc_action(mut s,"shared-pc-connect",0)
+        assert !s.pc.want && !s.shared.enabled
+    }
+}

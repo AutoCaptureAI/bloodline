@@ -1,0 +1,23 @@
+namespace studio
+
+test "mocap polls only the active capture and leaves native film trust intact" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial()}
+        s.native.source="reviewed"
+        s.native.trusted_source="reviewed"
+        s.native.built=true
+        s.native.clean=true
+        s.native.job=TaskInfo {id:20,kind:"mocap",started:now_ms()}
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.write_atomic(".runtime/19.mocap.reply","unrelated")?
+        std.sys.Fs.write_atomic(".runtime/20.mocap.progress","Tracking")?
+        assert mocap_poll(mut s)
+        assert s.native.report=="Tracking" && s.native.job.id==20
+        std.sys.Fs.write_atomic(".runtime/20.mocap.reply","Done\nFolder")?
+        assert mocap_poll(mut s)
+        assert s.native.job.id==0 && s.native.report=="Done\nFolder" && s.native.tab=="report"
+        assert s.native.clean && s.native.built && s.native.trusted_source=="reviewed"
+        s.native.job=TaskInfo {id:21,kind:"build"}
+        assert !mocap_poll(mut s) && s.native.job.id==21
+    }
+}

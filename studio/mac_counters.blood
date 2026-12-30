@@ -1,0 +1,157 @@
+namespace studio
+
+// No application paths, process lists or assertion owners are collected.
+// 101 denotes unknown load, 2 denotes an unknown binary power reading.
+priv const MAC_UNKNOWN:u64=101
+priv const MAC_FRESH_NS:u64=3000000000
+
+priv fn mac_field(dict:MacObject,key:std.ffi.CStr,unknown:u64) -> u64 needs {FolderHost} {
+    if dict.raw==0 || !FolderHost.kind(dict,FolderHost.dictionaries()) {return unknown}
+    let value=FolderHost.field(dict,FolderHost.string(FolderHost.strings(),key)) ?? mac_nil()
+    if value.raw==0 || !FolderHost.kind(value,FolderHost.numbers()) {return unknown}
+    FolderHost.number(value)
+}
+
+priv fn mac_gpu() -> u64 needs {FolderHost} {
+    let matching=FolderHost.match_service(c"IOAccelerator") ?? mac_nil()
+    if matching.raw==0 {return MAC_UNKNOWN}
+    let device=FolderHost.service_id(0,matching)
+    if device==0 {return MAC_UNKNOWN}
+    let key=FolderHost.string(FolderHost.strings(),c"PerformanceStatistics")
+    let stats=FolderHost.property(device,key,0,0) ?? mac_nil()
+    let _=FolderHost.release_io(device)
+    if stats.raw==0 {return MAC_UNKNOWN}
+    defer FolderHost.cf_release(stats)
+    std.num.min(MAC_UNKNOWN,mac_field(stats,c"Device Utilization %",MAC_UNKNOWN))
+}
+
+priv fn mac_display() -> u64 needs {FolderHost} {
+    let handle:[u64;1]=[0]
+    let result=FolderHost.assertions(mut handle)
+    if handle[0]==0 {return 2}
+    let states=MacObject {raw:handle[0]}
+    defer FolderHost.cf_release(states)
+    if result!=0 {return 2}
+    let n=mac_field(states,c"PreventUserIdleDisplaySleep",std.u64.MAX)
+    if n==std.u64.MAX {2} else if n==0 {0} else {1}
+}
+
+priv fn mac_battery() -> u64 needs {FolderHost} {
+    let info=FolderHost.sources() ?? mac_nil()
+    if info.raw==0 {return 2}
+    defer FolderHost.cf_release(info)
+    let source=FolderHost.source(info) ?? mac_nil()
+    if source.raw==0 {return 2}
+    if FolderHost.equal(source,FolderHost.string(FolderHost.strings(),c"AC Power")) {0} else {1}
+}
+
+// A synchronized immutable copy holds [cpu time, load, four ticks,
+// device time, GPU, battery, display, read in flight]. No Blood address
+// escapes a call. Never hold this lock while querying a device.
+priv fn mac_cache(owner:MacObject) -> [u64;11] needs {FolderHost} {
+    let state:[u64;11]=[0;11]
+    let data=FolderHost.get(owner,FolderHost.key(c"blStudioCounterSnapshot")) ?? mac_nil()
+    if data.raw!=0 {FolderHost.read_data(data,mut state,88)}
+    state
+}
+
+priv fn mac_store(owner:MacObject,state:[u64;11]) needs {FolderHost} {
+    let data=FolderHost.copy_data(FolderHost.data(),state,88)
+    FolderHost.set(owner,FolderHost.key(c"blStudioCounterSnapshot"),data,1)
+}
+
+@c_fn("bl_read_devices")
+pub fn mac_read_devices(_context:u64) {
+    provide {FolderHost} { mac_refresh_devices() }
+}
+
+priv fn mac_refresh_devices() needs {FolderHost} {
+    let pool=FolderHost.pool()
+    defer FolderHost.drain(pool)
+    let gpu=mac_gpu()
+    let display=mac_display()
+    let battery=mac_battery()
+    let owner=FolderHost.info(FolderHost.processes())
+    let _=FolderHost.lock(owner)
+    let state=mac_cache(owner)
+    state[6]=FolderHost.now(6)
+    state[7]=gpu
+    state[8]=battery
+    state[9]=display
+    state[10]=0
+    mac_store(owner,state)
+    let _=FolderHost.unlock(owner)
+}
+
+priv fn mac_cpu(mut state:[u64;11],ticks:[u32;4],valid:bool,now:u64) -> u64 {
+    let elapsed=now.saturating_sub(state[0])
+    let fresh=state[0]!=0 && elapsed<=MAC_FRESH_NS
+    if !fresh {state[1]=MAC_UNKNOWN}
+    if valid && (state[0]==0 || elapsed>=250000000) {
+        let busy=0u64
+        let total=0u64
+        for i in 0..4u64 {
+            // HOST_CPU_LOAD_INFO is four wrapping natural_t counters.
+            let current=ticks[i].to_u64()
+            let delta=(current+4294967296-state[i+2]) & 0xffffffff
+            total+=delta
+            if i!=2 {busy+=delta}
+            state[i+2]=current
+        }
+        if fresh && total>0 {state[1]=100*busy/total}
+        state[0]=now
+    }
+    state[1]
+}
+
+priv fn mac_sample() -> [u64;12] needs {FolderHost} {
+    let pool=FolderHost.pool()
+    defer FolderHost.drain(pool)
+    let out:[u64;12]=[0;12]
+    let host=FolderHost.host()
+    let task=FolderHost.task()
+    // Darwin arm64, Mach counts are measured in 32-bit words. Supply
+    // aligned, oversized storage and check the returned prefix lengths.
+    let words:[u64;64]=[0;64]
+    let count:[u32;1]=[128]
+    let page=FolderHost.page()
+    if FolderHost.vm(host,4,mut words,mut count)==0 && count[0]>=4 && page>0 {
+        let pages=(words[0] & 0xffffffff)+(words[1] & 0xffffffff)
+        out[0]=(pages*page.to_u64())>>20
+    }
+    // Darwin statfs64 starts with block size, I/O size, then the total,
+    // free and user-available block counts.
+    let disk:[u64;320]=[0;320]
+    if FolderHost.disk(c".",mut disk)==0 {out[1]=(disk[3]*(disk[0] & 0xffffffff))>>20}
+    let owner=FolderHost.info(FolderHost.processes())
+    out[2]=FolderHost.processors(owner)
+    out[3]=FolderHost.thermal(owner).to_u64()
+    if FolderHost.responds(owner,FolderHost.key(c"isLowPowerModeEnabled")) && FolderHost.low_power(owner) {out[4]=1}
+    count[0]=128
+    if FolderHost.task_info(task,20,mut words,mut count)==0 && count[0]>=4 {out[5]=words[1]>>20}
+    out[6]=FolderHost.memory(owner)>>20
+    let _=FolderHost.lock(owner)
+    let now=FolderHost.now(6)
+    let state=mac_cache(owner)
+    let last=state[0]
+    // Avoid a Mach request when the 250 ms CPU interval has not elapsed.
+    if last==0 || now.saturating_sub(last)>=250000000 {
+        count[0]=4
+        let ticks:[u32;4]=[0;4]
+        let valid=FolderHost.ticks(host,3,mut ticks,mut count)==0 && count[0]==4
+        out[7]=mac_cpu(mut state,ticks,valid,now)
+    } else {out[7]=state[1]}
+    let age=now.saturating_sub(state[6])
+    let fresh=state[6]!=0 && age<=MAC_FRESH_NS
+    let refresh=state[10]==0 && (state[6]==0 || age>=500000000)
+    out[8]=if fresh {state[7]} else {MAC_UNKNOWN}
+    out[9]=if fresh {state[8]} else {2}
+    out[10]=now/1000000
+    out[11]=if fresh {state[9]} else {2}
+    if refresh {state[10]=1}
+    if refresh || last!=state[0] {mac_store(owner,state)}
+    let _=FolderHost.unlock(owner)
+    let _=FolderHost.deallocate(task,host)
+    if refresh {FolderHost.enqueue(FolderHost.queue(17,0),0,FolderHost.reader())}
+    out
+}

@@ -1,0 +1,108 @@
+namespace studio
+
+priv fn press_field(mut s:Studio,key:i32,mods:u32) {
+    let _=edit_key(mut s,ui.engine.HostEvent {kind:ui.engine.EV_KEY,mods,a:key,b:0,t_ns:500})
+}
+
+test "text cursor moves and deletes whole graphemes in both directions" {
+    let s=Studio {project:Project {},focus:"prompt",prompt:"é🎥👩🏽‍🚀Z"}
+    press_field(mut s,63234,0)
+    assert caret_text(s,s.prompt,12)=="é🎥👩🏽‍🚀│Z"
+    press_field(mut s,127,0)
+    assert s.prompt=="é🎥Z"
+    press_field(mut s,63273,0)
+    press_field(mut s,63272,0)
+    assert s.prompt=="🎥Z"
+    press_field(mut s,63235,0)
+    insert_text(mut s,"⭐",600,false,false)
+    assert caret_text(s,s.prompt,12)=="🎥⭐│Z"
+    press_field(mut s,63275,0)
+    assert caret_text(s,s.prompt,12)=="🎥⭐Z│"
+}
+
+test "text cursor replaces a selection, restores it on undo and redoes without changing the film" {
+    let s=Studio {project:Project {},focus:"title",input:"Warm sun"}
+    press_field(mut s,63234,if std.os.macos() {6} else {3})
+    assert s.cursor.editor.selected()=="sun"
+    assert caret_text(s,s.input,20)=="Warm ‹sun›"
+    insert_text(mut s,"light",800,true,false)
+    assert s.input=="Warm light"
+    press_field(mut s,122,1)
+    assert s.input=="Warm sun" && s.cursor.editor.selected()=="sun"
+    press_field(mut s,121,1)
+    assert s.input=="Warm light" && s.undo.is_empty()
+    press_field(mut s,97,1)
+    press_field(mut s,63234,0)
+    assert caret_text(s,s.input,20)=="│Warm light"
+}
+
+test "text cursor preserves the library filter across select all and replacement" {
+    let s=Studio {project:Project {},focus:"library",query:"#guides move"}
+    s.lib.push(Entry {category:"Docs",label:"Camera",kind:"guide",signature:"Lens",summary:"Move",path:".engine/docs/c.md",line:"1"})
+    press_field(mut s,97,1)
+    assert s.cursor.editor.selected()=="move"
+    insert_text(mut s,"Camera",1,true,false)
+    assert s.query=="#guides Camera" && s.results.len()==1
+    press_field(mut s,63273,0)
+    press_field(mut s,127,0)
+    assert s.query=="#guides Camera"
+    press_field(mut s,63272,0)
+    assert s.query=="#guides amera"
+}
+
+test "text cursor validates a numeric replacement before deleting the selection" {
+    let s=Studio {project:Project {},focus:"number",input:"125",replace:true}
+    assert caret_text(s,s.input,6)=="‹125›"
+    insert_text(mut s,"no",1,true,false)
+    insert_text(mut s,"123456789",1,true,false)
+    assert s.input=="125" && s.cursor.editor.selected()=="125"
+    insert_text(mut s,"77.5",2,true,false)
+    press_field(mut s,63234,0)
+    insert_text(mut s,".",3,false,false)
+    assert s.input=="77.5"
+    insert_text(mut s,"2",4,false,false)
+    assert s.input=="77.25"
+    s.focus="name"
+    s.replace=true
+    insert_text(mut s,"Sun\r\nrise",5,true,false)
+    assert s.input=="Sun rise"
+}
+
+test "text cursor handles Windows spaces and complete IME commits" {
+    let s=Studio {project:Project {},focus:"prompt",prompt:"shot"}
+    press_field(mut s,32,0)
+    let _=edit_key(mut s,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:0,a:97,b:65,t_ns:505})
+    assert s.prompt=="shot A"
+    s.cursor.editor.preedit("日",3,3)
+    assert s.prompt=="shot A" && caret_text(s,s.prompt,20)=="shot A日│"
+    insert_text(mut s,"日本",550,false,true)
+    assert s.prompt=="shot A日本"
+    press_field(mut s,122,1)
+    assert s.prompt=="shot A"
+}
+
+test "text cursor keeps the active end visible across long paths and merged emoji" {
+    let s=Studio {project:Project {},focus:"media-path",input:"0123456789👩🚀"}
+    press_field(mut s,63234,0)
+    insert_text(mut s,"‍",1,false,false)
+    assert caret_text(s,s.input,6)=="…789👩‍🚀│"
+    press_field(mut s,63273,0)
+    assert caret_text(s,s.input,6)=="│0123…"
+    for _ in 0..6 {press_field(mut s,63235,0)}
+    assert caret_text(s,s.input,6)=="…5│67…"
+    assert caret_text(s,s.input,0)==""
+    assert caret_text(s,s.input,1)=="│"
+}
+
+test "text cursor leaves media transport and save shortcuts isolated from the main film" {
+    assert media_shortcut(32,false,false)=="media-play"
+    assert media_shortcut(63234,false,false)=="media-prev"
+    assert media_shortcut(63235,false,false)=="media-next"
+    assert media_shortcut(115,true,false)=="media-save"
+    assert media_shortcut(122,true,false)=="media-undo"
+    assert media_shortcut(122,true,true)=="media-redo"
+    assert media_shortcut(121,true,false)=="media-redo"
+    assert media_shortcut(101,true,false)=="media-export"
+    assert media_shortcut(115,false,false)=="media-split"
+    assert media_shortcut(32,true,false)==""
+}

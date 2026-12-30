@@ -1,0 +1,46 @@
+namespace studio
+
+// Match source time in the sequence clock. Two clip IDs can point at the
+// same expanded path. Distinct paths stay distinct even with equal basenames.
+priv fn source_match(v:Media,forward:bool) -> Option<u64> {
+    if v.layer!=0 || v.frame>=v.frames || v.frames>1_000_000_000 || v.frames!=v.cut.frames ||
+        v.cut.revision==0 || v.links_stale || !valid_edit_rate(v.cut) {return .None}
+    let .Some(index)=media_selected(v) else {return .None}
+    let current=v.cut.clips[index]
+    if current.offset>1_000_000_000 {return .None}
+    let source=current.offset+(v.frame-current.at)
+
+    // Validate the entire packed picture lane before returning a destination.
+    // Cache format checks by path. Older receipts can omit source capacity.
+    let movies:Set<str>=Set.new()
+    let ids:Set<str>=Set.new()
+    let end=0u64
+    let upper=false
+    let direct:Option<u64>=.None
+    let wrapped:Option<u64>=.None
+    for i in 0..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        if c.layer!=0 {upper=true;continue}
+        if upper || !c.video || c.nested || c.at!=end || c.frames==0 || c.frames>v.frames-end ||
+            c.offset>1_000_000_000 || c.id.is_empty() || !ids.insert(c.id.clone()) {return .None}
+        if c.source_frames!=0 && (c.offset>=c.source_frames || c.frames>c.source_frames-c.offset) {return .None}
+        if !movies.contains(c.path) {
+            if !dropped_movie(c.path) {return .None}
+            let _=movies.insert(c.path.clone())
+        }
+        end+=c.frames
+        if i==index || c.path!=current.path || source<c.offset || source-c.offset>=c.frames {continue}
+        let at=c.at+(source-c.offset)
+        // In record order the first later use and the last earlier use
+        // are nearest. Keep the far end as a fallback for one wrap.
+        if forward {
+            if at>v.frame && direct.is_none() {direct=.Some(at)}
+            if at<v.frame && wrapped.is_none() {wrapped=.Some(at)}
+        } else {
+            if at<v.frame {direct=.Some(at)}
+            if at>v.frame {wrapped=.Some(at)}
+        }
+    }
+    if end!=v.frames {return .None}
+    if direct.is_some() {direct} else {wrapped}
+}

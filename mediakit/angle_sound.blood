@@ -1,0 +1,149 @@
+namespace mediakit
+
+// Sound follows its own edit boundaries. The picture ID stays the action
+// anchor even when the master is shorter or longer than the visible shot.
+priv fn sound_master(v:Version,j:Job) -> MediaClip fails {std.sys.IoError} {
+    let t=v.info
+    if j.op!="angle-sound" || j.bank=="" || !t.banked || t.cameras.len()<2 ||
+        v.rev==0 || j.revision!=v.rev || t.revision!=v.rev || j.seq<=v.rev || j.seq>=2_000_000_000 ||
+        j.rate!=t.rate || j.scale!=t.scale || j.rate==0 || j.scale==0 || j.frame>=t.frames ||
+        j.layer==0 || j.layer>65535 || j.value>1_000_000_000 || j.undo_cursor!=0 {
+        fail std.sys.io(.Invalid,"Choose a current registered camera and its master sound track")
+    }
+    if t.position_locks.contains(j.layer) || t.full_locks.contains(j.layer) {
+        fail std.sys.io(.Invalid,"Unlock the camera sound track before switching")
+    }
+    let .Some(picture)=selected(t,0,j.frame) else {fail std.sys.io(.Invalid,"Missing base picture")}
+    if picture.id!=j.clip_id || !picture.video || picture.audio || picture.gain!=0 || picture.nested ||
+        !local_media(picture.path,false) || !t.cameras.contains(picture.path) {
+        fail std.sys.io(.Invalid,"Choose a silent picture in the current camera bank")
+    }
+    let .Some(bed)=selected(t,j.layer,j.frame) else {fail std.sys.io(.Invalid,"No camera sound at this frame")}
+    if !bed.id.starts_with("mastercam_") || bed.video || !bed.audio || bed.gain==0 || bed.nested ||
+        !local_media(bed.path,false) || !t.cameras.contains(bed.path) {
+        fail std.sys.io(.Invalid,"Choose the audible detached camera master")
+    }
+    let end=bed.at+bed.frames
+    if end>t.frames || end-j.frame>1_000_000_000-j.value {
+        fail std.sys.io(.Invalid,"Camera sound exceeds the source frame limit")
+    }
+    for c in t.clips {
+        if c.id==bed.id || c.at>=end || c.at+c.frames<=j.frame {continue}
+        if c.id.starts_with("mastercam_") || (c.layer==0 && c.audio && c.gain>0) {
+            fail std.sys.io(.Invalid,"Choose a single camera master without overlapping picture sound")
+        }
+    }
+    if bed.path==j.path && bed.offset+j.frame-bed.at==j.value {
+        fail std.sys.io(.Invalid,"This camera is already supplying sound at that frame")
+    }
+    bed
+}
+
+// The movie's duration describes video. Probe stream a:0 directly and
+// convert its own integral timestamps to complete project frames.
+priv fn angle_sound_capacity(raw:str,rate:u64,scale:u64) -> u64 fails {std.sys.IoError,std.json.Bad} {
+    let streams=std.json.Cursor.new(raw).field("streams")?
+    let .Some(stream)=streams.next_elem()? else {fail std.sys.io(.Invalid,"This camera has no audio stream")}
+    if stream.field("start_pts")?.as_i64()?!=0 {
+        fail std.sys.io(.Invalid,"Use one camera sound stream starting at zero")
+    }
+    let units=stream.field("time_base")?.as_str()?.split("/")
+    let ticks=stream.field("duration_ts")?.as_u64()?
+    if streams.next_elem()?.is_some() || units.len()!=2 || number(units[0])==0 || number(units[1])==0 || ticks==0 ||
+        ticks>std.u64.MAX/number(units[0]) {fail std.sys.io(.Invalid,"Cannot establish camera audio duration")}
+    source_capacity("${ticks*number(units[0])}/${units[1]}",rate,scale)
+}
+
+priv fn angle_sound_probe(rt:Runtime,j:Job,span:u64)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let stamp=std.sys.Fs.lstat(j.path)?
+    if stamp.kind!=.File {fail std.sys.io(.Invalid,"Choose a regular camera file")}
+    let cmd=std.sys.command("/opt/homebrew/opt/ffmpeg-full/bin/ffprobe")
+    cmd.env=.Some(rt.env.clone())
+    cmd.args=["-v","error","-protocol_whitelist","file","-select_streams","a:0",
+        "-show_entries","stream=start_pts,duration_ts,time_base","-of","json",j.path.clone()]
+    cmd.timeout_ns=15_000_000_000
+    let result=std.sys.Process.run_status(cmd)?
+    if !(result.status is std.sys.Exit.Code {code:0u8}) || !result.stderr.is_empty() || result.stdout.len()>65536 {
+        fail std.sys.io(.Invalid,"Cannot read this camera's audio stream")
+    }
+    let sound=angle_sound_capacity(result.stdout,j.rate,j.scale) catch {
+        std.json.Bad {..}=>fail std.sys.io(.Invalid,"Camera sound needs a known start and duration")
+        _=>?
+    }
+    if sound<j.value+span {fail std.sys.io(.Invalid,"Camera sound ends before the next master edit")}
+    let report=invoke(rt,["probe",j.path.clone()])?
+    let src=std.json.Cursor.new(report).field("sources")?.index(0)?
+    if !src.bool_or("audio",false)? || !src.bool_or("video",false)? ||
+        source_capacity(src.str_or("seconds","")?,j.rate,j.scale)<j.value+span ||
+        std.sys.Fs.lstat(j.path)?!=stamp {
+        fail std.sys.io(.Invalid,"The camera changed or cannot cover the full sound edit")
+    }
+}
+
+priv fn angle_sound_id(info:MediaCut,bed:MediaClip,j:Job) -> str {
+    if bed.at==j.frame {return bed.id.clone()}
+    let ids=Set.new<str>()
+    for c in info.clips {let _=ids.insert(c.id.clone())}
+    ripple_id(bed,j.seq,ids)
+}
+
+priv fn angle_sound_apply(rt:Runtime,v:Version,j:Job) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let bed=sound_master(v,j)?
+    angle_sound_probe(rt,j,bed.at+bed.frames-j.frame)?
+    let doc=std.json.Cursor.new(portable_read(project(rt,v.rev))?)
+    let ops:Vec<str>=[]
+    let serial=0u64
+    let key=if j.path==v.info.primary {"src1"} else {
+        camera_source(mut ops,doc.field("media")?,j.path,j.value.to_i64()-j.frame.to_i64(),mut serial)?
+    }
+    let id=angle_sound_id(v.info,bed,j)
+    if j.frame!=bed.at {
+        ops.push("{\"op\":\"split\",\"id\":${std.json.encode(bed.id)},\"at\":${j.frame},\"new_id\":\"$id\"}")
+    }
+    ops.push("{\"op\":\"set\",\"id\":${std.json.encode(id)},\"fields\":{\"src\":\"$key\",\"in\":${j.value}}}")
+    "[${std.text.join(ops,",")}]"
+}
+
+priv fn angle_sound_gain(raw:str,id:str) -> f64 fails {std.sys.IoError,std.json.Bad} {
+    let rows=std.json.Cursor.new(raw).field("clips")?
+    while rows.next_elem()? is .Some(row) {
+        if row.field("id")?.as_str()?==id {return row.f64_or("gain_db",0.0)?}
+    }
+    fail std.sys.io(.Invalid,"Missing camera gain")
+}
+
+priv fn verify_angle_sound(rt:Runtime,v:Version,next:Version,j:Job)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad} {
+    let bed=sound_master(v,j)?
+    let after=next.info
+    let tail=after.clips[precision_index(after,j.layer,j.frame)?]
+    let id=angle_sound_id(v.info,bed,j)
+    let extra=if j.frame==bed.at {0u64} else {1u64}
+    if after.frames!=v.info.frames || after.frame!=j.frame || after.rate!=v.info.rate || after.scale!=v.info.scale ||
+        after.width!=v.info.width || after.height!=v.info.height || after.clips.len()!=v.info.clips.len()+extra ||
+        std.json.encode(v.info.logs)!=std.json.encode(after.logs) || tail.id!=id || tail.path!=j.path ||
+        tail.at!=j.frame || tail.frames!=bed.at+bed.frames-j.frame || tail.offset!=j.value ||
+        tail.gain!=bed.gain || !tail.audio || tail.video || tail.nested {
+        fail std.sys.io(.Invalid,"Camera sound verification failed")
+    }
+    for c in v.info.clips {
+        if c.id==bed.id {continue}
+        let old=v.details.lookup(c.id)
+        if old.is_none() || old!=next.details.lookup(c.id) {
+            fail std.sys.io(.Invalid,"Sound switch changed another clip")
+        }
+    }
+    let gain=angle_sound_gain(portable_read(project(rt,v.rev))?,bed.id)?
+    let raw=portable_read(project(rt,next.rev))?
+    if angle_sound_gain(raw,id)?!=gain {fail std.sys.io(.Invalid,"Camera gain changed")}
+    if extra==1 {
+        let k=precision_index(after,j.layer,bed.at)?
+        let prefix=MediaClip {frames:j.frame-bed.at,..bed.clone()}
+        if std.json.encode(after.clips[k])!=std.json.encode(prefix) || angle_sound_gain(raw,bed.id)?!=gain {
+            fail std.sys.io(.Invalid,"Camera master changed before the switch")
+        }
+        verify_camera_source(v.info,after,precision_index(v.info,j.layer,bed.at)?,k)?
+    }
+}

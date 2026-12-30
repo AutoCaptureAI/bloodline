@@ -1,0 +1,130 @@
+namespace setup
+
+// Reuse the phase and the eye-ray integration formula from the same
+// pinned shaders as CPU. Shadow chords reuse portable scene visibility.
+priv fn cold_gpu_light(metal:str,scattering:str) -> str fails {Problem} {
+    let hg=host_section(scattering,"float phase_hg(float mu, float g) {","float3 phase_direction(")?
+    host_change(mut hg,"float phase_hg(float mu, float g) {","fn coldHG(mu:f32,g:f32)->f32 {")?
+    hg=hg.replace("float d","let d").replace("rsqrt(","inverseSqrt(")
+    let phase=host_section(metal,"float cryo_phase(","float3 cryo_incident(")?
+    host_change(mut phase,"float cryo_phase(float mu, float g, float tau) {","fn coldPhase(mu:f32,g:f32,depth:f32)->f32 {")?
+    host_change(mut phase,"float tr = exp(-tau), t2 = sqrt(tr), t4 = sqrt(t2);",
+        "let tr=exp(-depth); let t2=sqrt(tr); let t4=sqrt(t2);")?
+    phase=phase.replace("phase_hg(","coldHG(").replace("float primary","let primary")
+    let code="$hg\n$phase\n"
+    code.push(r#"
+fn coldTau(r:Ray,end:f32)->f32 {
+    if(cam.coldLow.w>1.) {
+        let root=coldClip(cam.coldLow.xyz,cam.coldHigh.xyz,r,end,0.);
+        if(root.y<=root.x) {return 0.;}
+    }
+    var depth=0.;
+    for(var i=0u;i<u32(cam.coldLow.w);i++) {
+        let f=cam.fields[i];
+        let bounds=coldClip(f.lo.xyz,f.hi.xyz,r,end,0.);
+        var t=bounds.x;
+        var column=0.;
+        for(var j=0u;j<16u && t<bounds.y;j++) {
+            let c=coldCoord(f,r.o+t*r.d);
+            let radius=select(f.origin.w,f.axis.w,f.hi.w==2.);
+            var h=length(c.xyz);
+            if(f.hi.w==2.) {h=abs(h-f.origin.w-.5*radius);}
+            let ds=min(bounds.y-t,max(.72*max(radius,h),(bounds.y-t)/f32(16u-j)));
+            let mid=r.o+(t+.5*ds)*r.d;
+            column+=ds*coldDensity(f,mid,coldCoord(f,mid),0.,0.,false);
+            if(depth+column>=10.) {return 10.;}
+            t+=ds;
+        }
+        depth+=column;
+    }
+    return depth;
+}
+fn coldIncident(p:vec3f,rd:vec3f,time:f32,g:f32)->vec3f {
+    var sum=vec3f(0);
+    for(var i=0u;i<cam.lights;i++) {
+        let lamp=objects[objects[i].light];
+        let sun=lamp.finish.w==6.;
+        if((!sun && lamp.finish.w!=8.) || lamp.lamp.x<=0.) {continue;}
+        let v=select(lamp.offset.xyz-p,-lamp.z.xyz,sun);
+        let d2=dot(v,v);
+        if(d2<1.e-12) {continue;}
+        let to=v*inverseSqrt(d2);
+        let dist=select(sqrt(d2),far,sun);
+        var E=lamp.emit.xyz*(2./(1.+lamp.cone.x));
+        if(!sun) {E=pointFlux(lamp,-to,d2);}
+        E*=lamp.lamp.x;
+        if(peak(E)<=1.e-6) {continue;}
+        let ray=Ray(p,to);
+        E*=visibilityFrom(ray,dist,time,0.,select(u32(lamp.cone.w),0u,sun));
+        if(peak(E)>0.) {sum+=E*coldPhase(dot(rd,to),g,coldTau(ray,dist));}
+    }
+    var sky=max(cam.sky.xyz+.5*cam.dome.xyz/(1.+cam.dome.w),vec3f(0));
+    if(peak(sky)>0.) {
+        let ray=Ray(p,vec3f(0,1,0));
+        sky*=visibilityFrom(ray,far,time,0.,0u);
+        if(peak(sky)>0.) {sum+=sky*exp(-.55*coldTau(ray,far));}
+    }
+    return sum;
+}
+"#)
+    move code
+}
+
+priv fn cold_gpu_march(metal:str,segment:str) -> str fails {Problem} {
+    require(metal.contains("cache.until = t+.77f*width;") && metal.contains("abs(g-cache.g)>.02f"),
+        "Bloodshot cryogenic incident-light cache changed")?
+    let step=host_section(segment,"                float ds = min(until-tc,max(wish,floorDs));","                float3 wp =")?
+    let energy=host_section(segment,"                    float tau = ds * cv.a;","                    } else {")?
+    host_change(mut energy,"if (steamOnly) {","")?
+    step=step.replace("float ","let ").replace("until","q.end")
+    energy=energy.replace("float ","let ").replace("cv.a","sigma").replace("tau","optical")
+    let src=r#"
+fn coldSegment(r:Ray,end:f32,time:f32,n:Net,turn:u32,pitch:f32,width:f32,share:vec3f)->vec4f {
+    if(peak(share)<=0.) {return vec4f(0.,0.,0.,exp(-coldTau(r,end)));}
+    let q=coldRay(r,end,pitch,width);
+    if(q.mask==0u) {return vec4f(0.,0.,0.,1.);}
+    var uj=draw(Net(n.seed+0x882du+turn*5963u,n.sample),3u);
+    var tc=q.start;
+    var T=1.;
+    var light=vec3f(0);
+    var incident=vec3f(0);
+    var cacheEnd=0.;
+    var cacheG=0.;
+    for(var sub=0u;sub<384u && tc<q.end && T>.0005;sub++) {
+        let floorDs=select((q.end-tc)/f32(384u-sub),max(1.e-8,tc*1.2e-7),sub<192u);
+        let wish=coldStep(q,r.o+r.d*tc,width+tc*pitch,q.end-tc);
+"#
+    src.push(step)
+    src.push(r#"
+        tc+=ds;
+        let p=r.o+tm*r.d;
+        let fp=tm*pitch+width;
+        var sigma=0.;
+        var g=0.;
+        var radius=far;
+        var coeff=vec3f(0);
+        for(var bits=q.mask;bits!=0u;bits&=bits-1u) {
+            let f=cam.fields[countTrailingZeros(bits)];
+            let pad=select(0.,1.5*fp,f.hi.w==1.);
+            if(any(p<f.lo.xyz-pad) || any(p>f.hi.xyz+pad)) {continue;}
+            let o=objects[u32(f.lo.w)];
+            let c=coldCoord(f,p);
+            let a=coldDensity(f,p,c,fp,o.media.w,true);
+            if(a<=0.) {continue;}
+            sigma+=a;
+            coeff+=a*o.base.xyz;
+            g=select(mix(g,o.detail.z,a/sigma),o.detail.z,sigma==a);
+            radius=min(radius,select(max(fp,f.origin.w+.18*c.w*f.bend.w),f.axis.w,f.hi.w==2.));
+        }
+        if(sigma<=1.e-6) {continue;}
+        if(peak(coeff)>0. && (tm>=cacheEnd || abs(g-cacheG)>.02)) {
+            incident=coldIncident(p,r.d,time,g);
+            cacheEnd=tm+.77*radius;
+            cacheG=g;
+        }
+        let l0=coeff*incident/sigma;
+"#)
+    src.push(energy)
+    src.push("        T*=tr;\n    }\n    return vec4f(share*light,T);\n}\n")
+    move src
+}

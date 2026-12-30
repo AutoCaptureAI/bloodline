@@ -1,0 +1,134 @@
+namespace mediakit
+
+priv fn sound_test_media(move args:Vec<str>) needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
+    cmd.args=["-v","error","-n","-nostdin","-threads","1","-filter_threads","1"]
+    for item in args {cmd.args.push(item.clone())}
+    cmd.timeout_ns=20_000_000_000
+    let r=std.sys.Process.run_status(cmd)?
+    if !(r.status is std.sys.Exit.Code {code:0u8}) {fail std.sys.io(.Invalid,r.stderr)}
+}
+
+priv fn sound_test_job(v:Version,n:u64,frame:u64,k:u64) -> Job fails {std.sys.IoError} {
+    let bank:Vec<BankCamera>=[]
+    for i in 0..v.info.cameras.len() {
+        bank.push(BankCamera {path:v.info.cameras[i].clone(),shift:v.info.camera_offsets[i]})
+    }
+    let pic=v.info.clips[precision_index(v.info,0,frame)?]
+    Job {op:"angle-sound",seq:n,revision:v.rev,frame,clip_id:pic.id.clone(),layer:1,
+        rate:24,scale:1,path:bank[k].path.clone(),value:(frame.to_i64()+bank[k].shift).to_u64(),bank:std.json.encode(bank)}
+}
+
+priv fn sound_test_reject(rt:Runtime,mut cut:Cut,j:Job,needle:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let old=cut.current.hash.clone()
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let reason=try {change(rt,mut cut,j,false)?;""} catch {
+        std.sys.IoError {path,..}=>path.clone()
+        std.json.Bad {..}=>"unexpected JSON error"
+    }
+    if !reason.contains(needle) {std.sys.Stdio.eprintln("expected $needle · got $reason")}
+    assert reason.contains(needle) && old==cut.current.hash
+    assert (try std.sys.Fs.lstat(project(rt,j.seq))).is_err()
+    assert portable_read(".runtime/media-proof-last.json")?==recovery
+}
+
+priv fn sound_test_check(rt:Runtime,v:Version,file:str,until:u64)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let wav=std.path.join(rt.dir,"$file.wav")
+    let _=monitor_bounce(rt,project(rt,v.rev),wav)?
+    sound_test_media(["-i",wav,"-map","0:a:0","-c:a","pcm_s24le","-f","s24le","$file.raw"])?
+    if file=="initial" {return}
+    let initial=std.sys.Fs.read_regular_bounded_nofollow("initial.raw",864000)?
+    let actual=std.sys.Fs.read_regular_bounded_nofollow("$file.raw",864000)?
+    assert initial.len()==864000 && actual.len()==initial.len()
+    for f in 0..72u64 {
+        let mapped=if f>=36 && f<until {f-5} else {f}
+        let a=actual.view_of()[12000*f..12000*(f+1)]
+        let b=initial.view_of()[12000*mapped..12000*(mapped+1)]
+        if a!=b {std.sys.Stdio.eprintln("Mismatch $file · frame $f, expected $mapped")}
+        assert a==b
+    }
+    assert actual.view_of()!=initial.view_of()
+    std.sys.Stdio.eprintln("PASS $file · original through f35, camera 5 f36..${until-1}, original after · all 144000 stereo PCM24 pairs")
+}
+
+@timeout(ms:180000)
+test "switch the held-picture sound on a locked picture, verify short streams, exact gain, undo and reopen" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_SOUND_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("angle-sound.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target","Clock media"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","bank.json"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","fixture.json","Short.mov","Silent.mov"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.make_dir_all(".runtime/media-986")?
+        let rt=runtime(986)?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"sound")?
+        sound_test_media(["-i","Reference.mov","-c:v","copy","-af","atrim=end_sample=142000","-c:a","pcm_s16le","Short.mov"])?
+        sound_test_media(["-i","Reference.mov","-c:v","copy","-an","Silent.mov"])?
+        let fixture=portable_read("bank.json")?.replace("Clock media/Camera 4.mov","Short.mov")
+            .replace("Clock media/Camera 3.mov","Silent.mov").replace("\"gain_db\": 0.0","\"gain_db\": -3.875")
+        std.sys.Fs.write_atomic("fixture.json",fixture)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("fixture.json")?)?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        let bed=cut.current.info.clips[precision_index(cut.current.info,1,36)?]
+        assert bed.gain<100 && bed.frames==72 && cut.current.info.banked
+        change(rt,mut cut,Job {seq:2,op:"source-log",revision:1,frame:36,layer:1,clip_id:bed.id.clone(),value:13,log_text:"003"},false)?
+        change(rt,mut cut,Job {seq:3,op:"track-lock",revision:2,frame:36,layer:0,value:2},false)?
+        let seq=4u64
+        for mode in [1u64,2u64,0u64] {
+            change(rt,mut cut,Job {seq,op:"track-lock",revision:cut.current.rev,frame:36,layer:1,value:mode},false)?
+            if mode!=0 {
+                let j=sound_test_job(cut.current,seq+1,36,4)?
+                sound_test_reject(rt,mut cut,j,"Unlock")?
+            }
+            seq+=2
+        }
+        for i in [0u64,2u64,3u64] {
+            let j=sound_test_job(cut.current,seq,36,i)?
+            sound_test_reject(rt,mut cut,j,if i==0 {"already"} else if i==2 {"no audio"} else {"ends before"})?
+        }
+        let job=sound_test_job(cut.current,seq,36,4)?
+        sound_test_reject(rt,mut cut,Job {value:32,..job.clone()},"sync")?
+        sound_test_reject(rt,mut cut,Job {bank:job.bank.replace(":-5",":-4"),..job.clone()},"alignment")?
+        sound_test_reject(rt,mut cut,Job {revision:1,..job.clone()},"Refresh")?
+        std.sys.Stdio.eprintln("PASS · both sound locks, current source, absent sound, 71/72 frames, stale sync, bank and revision refused · recovery unchanged")
+        let prior=cut.current.hash.clone()
+        sound_test_check(rt,cut.current,"initial",0)?
+        change(rt,mut cut,job,false)?
+        let switched=cut.current.hash.clone()
+        assert cut.current.info.layer==1 && cut.current.info.clips.len()==4 && cut.current.info.full_locks.contains(0)
+        assert cut.current.info.logs[0].take=="003"
+        let save=export_cut(rt,cut,Job {seq:11,op:"save",frame:36,revision:10},false)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(save)?)?
+        let again=Cut {}
+        change(rt,mut again,Job {seq:12,op:"open"},false)?
+        assert again.current.hash==switched && again.current.info.full_locks.contains(0)
+        sound_test_check(rt,again.current,"reopened",72)?
+        change(rt,mut again,Job {seq:13,op:"undo",revision:12,frame:36,layer:1},false)?
+        assert again.current.hash==prior && again.current.info.clips.len()==3
+        change(rt,mut again,Job {seq:14,op:"redo",revision:13,frame:36,layer:1},false)?
+        assert again.current.hash==switched
+        let back=sound_test_job(again.current,15,60,0)?
+        change(rt,mut again,back,false)?
+        assert again.current.info.clips.len()==5
+        sound_test_check(rt,again.current,"return",60)?
+        let replace=sound_test_job(again.current,16,60,4)?
+        change(rt,mut again,replace,false)?
+        assert again.current.info.clips.len()==5
+        sound_test_check(rt,again.current,"boundary",72)?
+        let mid=sound_test_job(again.current,17,56,0)?
+        change(rt,mut again,mid,false)?
+        let final=again.current.info
+        let at=precision_index(final,1,56)?
+        assert final.clips[at].frames==4 && final.clips[at+1].at==60 && final.clips[at+1].offset==55
+        assert final.logs[0].take=="003"
+        std.sys.Stdio.eprintln("PASS · applied gain -3.875 dB and logs preserved, one revision Undo/Redo, split ends at next master edit")
+    }
+}

@@ -1,0 +1,91 @@
+namespace setup
+
+// The fixture runs 2 directional-light shots, 3 transmission measurements
+// and 4 shell exposures. A successful Auto run on this GPU proof must show
+// the same cold pipeline and real Vulkan adapter as forced hardware.
+priv fn cryo_receipts(text:str,mode:str) -> bool {
+    let count=0u64
+    let hardware=false
+    for line in text.lines() {
+        let msg=line.trim()
+        if msg.starts_with("compute: Vulkan ") && msg.contains("type=") && !msg.ends_with(" CPU") {
+            hardware=true
+        }
+        if !msg.starts_with("trace: ") {continue}
+        if mode=="cpu" {
+            if msg!="trace: CPU (requested)" {return false}
+        } else {
+            let shape=if count<2 {"32x32, 8 spp,"} else if count<5 {"17x17, 32 spp,"} else {"32x32, 12 spp,"}
+            if !msg.starts_with("trace: wgpu $shape") {return false}
+            let parts=msg.split("variant=")
+            if parts.len()!=2 {return false}
+            let key=std.num.parse_u64(parts[1].split(",")[0]) ?? 0
+            if (key & 262144)==0 {return false}
+        }
+        count+=1
+    }
+    count==9 && (mode=="cpu" || hardware)
+}
+
+priv fn cryo_delta(reference:[f32],tested:[f32]) -> (f32,f32) fails {Problem} {
+    require(reference.len()==12288 && tested.len()==reference.len(),"Incomplete cryo pixel data")?
+    let sum=0.0f32
+    let worst=0.0f32
+    for i in 0..reference.len() {
+        let error=std.f32.abs(reference[i]-tested[i])
+        require(std.f32.is_finite(error),"Non-finite cold field in channel $i")?
+        sum+=error
+        worst=std.num.max(worst,error)
+    }
+    (sum/reference.len().to_f32(),worst)
+}
+
+priv fn cryo_check(exe:str,cwd:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let reference:Vec<f32>=[]
+    let automatic:Vec<f32>=[]
+    for mode in ["cpu","auto","wgpu"] {
+        let cmd=std.sys.command(exe)
+        cmd.cwd=cwd.clone()
+        cmd.args=["--cryo-proof"]
+        let env=compiler_env(true)?
+        env.push("BLOODSHOT_GPU_INFO=1")
+        env.push("BLOODSHOT_TRACE=$mode")
+        cmd.env=.Some(move env)
+        cmd.timeout_ns=120_000_000_000
+        let done=std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero {output} => fail Problem {detail:"$mode cryo test failed\n${output.stderr}"}
+            _ => ?
+        }
+        let lines=done.stdout.trim().split("\n")
+        require(cryo_receipts(done.stderr,mode) && lines.len()==2 && lines[0].starts_with("Cryo key "),
+            "Expected nine $mode cryo probe readings\n${done.stderr}")?
+        let data=std.json.decode<Vec<f32>>(lines[1]) catch {
+            std.json.Bad {..} => fail Problem {detail:"Invalid $mode cryo pixel data"}
+        }
+        if mode=="cpu" {reference=move data;log(lines[0].trim());continue}
+        let delta=cryo_delta(reference,data)?
+        log("$mode cryo mean absolute error ${delta.0}, worst ${delta.1}")
+        require(delta.0<=0.00002 && delta.1<=0.01,"$mode cryo diverged from CPU")?
+        if mode=="auto" {automatic=move data}
+        else {require(cryo_delta(automatic,data)?.1==0.0,"Auto and forced GPU cryo differed")?}
+    }
+    log("Verified cold jets, shell peeling, repeatable seeking and 12,288 RGB samples on CPU and hardware Vulkan.")
+}
+
+test "cryo proof requires all nine active-field receipts and real hardware" {
+    let cpu=""
+    let gpu="compute: Vulkan NVIDIA GeForce RTX, type=1\n"
+    for i in 0..9 {
+        cpu.push("trace: CPU (requested)\n")
+        let shape=if i<2 {"32x32, 8 spp,"} else if i<5 {"17x17, 32 spp,"} else {"32x32, 12 spp,"}
+        gpu.push("trace: wgpu $shape 1 strips x 1 batches, variant=262146, DI=0\n")
+    }
+    assert cryo_receipts(cpu,"cpu") && cryo_receipts(gpu,"auto") && cryo_receipts(gpu,"wgpu")
+    assert !cryo_receipts(cpu,"auto") && !cryo_receipts(gpu,"cpu")
+    assert !cryo_receipts("trace: CPU (requested)","cpu")
+    assert !cryo_receipts("${gpu}trace: CPU (retry)","auto")
+    assert !cryo_receipts(gpu.replace("variant=262146","variant=2"),"wgpu")
+    assert !cryo_receipts(gpu.replace("type=1","type=3 CPU"),"wgpu")
+    assert !cryo_receipts(gpu.replace("32 spp","4 spp"),"wgpu")
+}

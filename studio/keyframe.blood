@@ -1,0 +1,111 @@
+namespace studio
+
+/// Every channel is contiguous and sorted on the untrimmed source clock.
+priv fn key_index(shot: Shot, source_frame: u64, param: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = shot.keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = shot.keys[mid]
+        if k.param < param || (k.param == param && k.frame < source_frame) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Hold endpoint values and interpolate only between adjacent keys of this channel.
+pub fn evaluated(shot: Shot, source_frame: u64, param: u64) -> f64 {
+    if shot.keys.is_empty() { return param_value(shot, param) }
+    let i = key_index(shot, source_frame, param)
+    let right = i < shot.keys.len() && shot.keys[i].param == param
+    if right && shot.keys[i].frame == source_frame { return shot.keys[i].value }
+    if i == 0 || shot.keys[i - 1].param != param {
+        if right { return shot.keys[i].value }
+        return param_value(shot, param)
+    }
+    let a = shot.keys[i - 1]
+    if !right { return a.value }
+    let b = shot.keys[i]
+    let t = (source_frame - a.frame).to_f64() / (b.frame - a.frame).to_f64()
+    a.value + (b.value - a.value) * t
+}
+
+pub fn animated(shot: Shot, param: u64) -> bool {
+    let i = key_index(shot, 0, param)
+    i < shot.keys.len() && shot.keys[i].param == param
+}
+
+pub fn has_key(shot: Shot, source_frame: u64, param: u64) -> bool {
+    let i = key_index(shot, source_frame, param)
+    i < shot.keys.len() && shot.keys[i].param == param && shot.keys[i].frame == source_frame
+}
+
+priv fn key_value_ok(param: u64, value: f64) -> bool {
+    if param == 2 { return value >= 50.0 && value <= 200.0 }
+    if param == 6 { return value >= 20.0 && value <= 200.0 }
+    param <= 7 && value >= 0.0 && value <= 100.0
+}
+
+pub fn valid_keys(shot: Shot) -> bool {
+    for i in 0..shot.keys.len() {
+        let k = shot.keys[i]
+        if k.frame >= shot.span || !key_value_ok(k.param, k.value) { return false }
+        if i > 0 {
+            let prev = shot.keys[i - 1]
+            if prev.param > k.param || (prev.param == k.param && prev.frame >= k.frame) { return false }
+        }
+    }
+    true
+}
+
+pub fn set_key(mut shot: Shot, source_frame: u64, param: u64, value: f64) {
+    if source_frame >= shot.span || !key_value_ok(param, value) { return }
+    let i = key_index(shot, source_frame, param)
+    if i < shot.keys.len() && shot.keys[i].param == param && shot.keys[i].frame == source_frame {
+        shot.keys[i].value = value
+    } else {
+        let key = Automation { frame: source_frame, param, value }
+        shot.keys.insert(i, move key) catch { NotFound {} => return }
+    }
+}
+
+pub fn toggle_key(mut shot: Shot, source_frame: u64, param: u64, value: f64) {
+    if has_key(shot, source_frame, param) {
+        let i = key_index(shot, source_frame, param)
+        let _ = shot.keys.try_remove(i)
+    } else {
+        set_key(mut shot, source_frame, param, value)
+    }
+}
+
+/// Match the two endpoints exactly. In a collision preserve the key nearest
+/// its destination in source time, with ties favoring the earlier key.
+pub fn retime_keys(mut shot: Shot, new_span: u64) {
+    if new_span == shot.span || new_span < 12 || new_span > 1440 { return }
+    if shot.span < 2 || shot.span > 1440 || !valid_keys(shot) { return }
+    let old_end = shot.span - 1
+    let new_end = new_span - 1
+    let next: Vec<Automation> = []
+    let last_error: u64 = 0
+    for key in shot.keys {
+        let sample = key.frame * new_end
+        let frame = (sample + old_end / 2) / old_end
+        let target = frame * old_end
+        let distance = if sample >= target { sample - target } else { target - sample }
+        let n = next.len()
+        if n > 0 && next[n - 1].param == key.param && next[n - 1].frame == frame {
+            if distance < last_error {
+                next[n - 1].value = key.value
+                last_error = distance
+            }
+        } else {
+            next.push(Automation { frame, param: key.param, value: key.value })
+            last_error = distance
+        }
+    }
+    shot.keys = move next
+    shot.span = new_span
+}

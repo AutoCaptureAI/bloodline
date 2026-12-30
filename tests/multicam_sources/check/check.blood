@@ -1,0 +1,70 @@
+namespace stage_check
+
+// Read the full software decode for each input, independently of the
+// rendering source. Check every center scanline, not just cut points.
+priv fn picture(camera:u64,p:[u8]) -> bool needs {std.sys.Stdio} {
+    if p.len()!=72*256*144*3 {return false}
+    let patches=[0xA82831u32,0x1A8031,0x1A28AE,0xFAA01A,0x12C8DF,0xD348B1,0x92D137]
+    let misses=0u64
+    let max_error=0i32
+    for f in 0..72u64 {
+        for x in 0..256u64 {
+            let pos=((f*144+72)*256+x)*3
+            let white=p[pos]>195 && p[pos+1]>195 && p[pos+2]>195
+            if white!=(x>=16+3*f && x<21+3*f) {misses+=1}
+        }
+        let pos=((f*144+12)*256+230)*3
+        let color=patches[if camera==1 {f/24} else {camera+1}]
+        for component in 0..3u64 {
+            let reference=(color>>((2-component)*8).to_u32() & 255).to_i32()
+            let diff=p[pos+component].to_i32()-reference
+            max_error=std.num.max(max_error,std.num.max(diff,-diff))
+        }
+        if f==0 || (camera==1 && f%24==0) {
+            std.sys.Stdio.eprintln("Camera $camera · f$f · RGB ${p[pos]} ${p[pos+1]} ${p[pos+2]}")
+        }
+    }
+    std.sys.Stdio.eprintln("72 frames · y72 mask mismatches $misses · maximum patch channel error $max_error")
+    misses==0 && max_error<=4
+}
+
+priv fn sound(camera:u64,data:[u8]) -> bool needs {std.sys.Stdio} {
+    if data.len()!=144000*4 {return false}
+    let groups=if camera==1 {2u64} else {6u64}
+    for channel in 0..2u64 {
+        let expected=0u64
+        let first=0u64
+        let last=0u64
+        let offsets:Vec<u64>=[]
+        for k in 0..144000u64 {
+            let v=std.bytes.load_i16_le(data,k*4+channel*2)
+            if v>= -327 && v<=327 {continue}
+            if offsets.is_empty() || k-last>=4800 {
+                let n=offsets.len()
+                expected=if camera==1 {48000*(n+1)} else {12000+24000*n}
+                first=k
+                offsets.push(k)
+                if first+32<expected || first>expected+96 {return false}
+            }
+            last=k
+        }
+        std.sys.Stdio.eprintln("Channel $channel · cue samples ${std.json.encode(offsets)}")
+        if offsets.len()!=groups {return false}
+    }
+    true
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let hashes=Set.new<str>()
+        for cam in 1..=5u64 {
+            let frames=std.sys.Fs.read_regular_bounded_nofollow("target/$cam.dec",8000000)?
+            let pcm=std.sys.Fs.read_regular_bounded_nofollow("target/$cam.pcm",600000)?
+            if !picture(cam,frames.view_of()) {return 1}
+            if !sound(cam,pcm.view_of()) {return 2}
+            if !hashes.insert(std.enc.hex_32(std.crypto.sha256(pcm.view_of()))) {return 3}
+        }
+        std.sys.Stdio.eprintln("PASS · 360 frames · 720000 stereo sample pairs · five distinct audio hashes")
+        0u8
+    }
+}

@@ -1,0 +1,131 @@
+namespace setup
+
+// AetherVol pressure projection. Reuse the Windows solver's weighted
+// Jacobi sweep and Slab barriers at every level, including empty slices.
+// Each nested grid owns just three scalar buffers and its obstacle mask.
+priv fn plume_levels(mut header:str,mut domain:str,metal:str) fails {Problem} {
+    let mask=host_section(metal,"    float s = 0.0f;\n    for (uint z = 0; z < 2; z++)","    dst.write(float4(s >= 5.0f")?
+    let lookup=host_section(mask,"        uint3 q = min(","        s += src.read")?
+    require(lookup.contains("fd - 1u"),"Unexpected plume obstacle stencil")?
+    let index=r#"        unsigned i=index3(n,2*cx+x<n.x ? 2*cx+x : n.x-1,
+                               2*cy+y<n.y ? 2*cy+y : n.y-1,2*cz+z<n.z ? 2*cz+z : n.z-1);
+"#
+    host_change(mut mask,lookup,index)?
+    mask=mask.replace("uint ","unsigned ").replace("src.read(q).x","f->surface[i].x>.99f")
+    let levels=r#"static bool plume_levels(Fire *f) {
+  for (unsigned level=1;level<4;level++) {
+    Size3 n=f->box.n,c={(n.x+1)/2,(n.y+1)/2,(n.z+1)/2};
+    Fire *g=f->coarse=calloc(1,sizeof *g);
+    if (!g) return false;
+    g->box.n=c;
+    g->plume_mode=f->plume_mode;
+    unsigned count=volume(c);
+    g->surface=calloc(count,sizeof(V4));
+    g->rhs=malloc(count*3*sizeof(float));
+    if (!g->surface || !g->rhs) return false;
+    g->pressure[0]=g->rhs+count;
+    g->pressure[1]=g->rhs+2*count;
+    for (unsigned cz=0;cz<c.z;cz++)
+      for (unsigned cy=0;cy<c.y;cy++)
+        for (unsigned cx=0;cx<c.x;cx++) {
+          // COARSE_MASK
+          g->surface[index3(c,cx,cy,cz)].x=s>=5.f;
+        }
+    f=g;
+  }
+  return true;
+}
+"#
+    host_change(mut levels,"// COARSE_MASK",mask)?
+    host_change(mut header,"struct Fire {","struct Fire {\n  Fire *coarse;")?
+    let cleanup=r#"  while (f->coarse) {
+    Fire *g=f->coarse;
+    f->coarse=g->coarse;
+    free(g->rhs);
+    free(g->surface);
+    free(g);
+  }
+  free(f->key);"#
+    host_change(mut domain,"  free(f->key);",cleanup)?
+    let start="static bool allocate(Fire *f) {"
+    host_change(mut domain,start,"$levels$start\n  if ((f->plume_mode & BS_PLUME_MULTIGRID) && !plume_levels(f)) return false;")?
+}
+
+// The same clamped neighbor stencil is used in the full-resolution pressure
+// solve and in the residual. Only fluid cells count toward the coarse mean.
+priv fn plume_restriction(pressure:str,metal:str) -> str fails {Problem} {
+    let taps=host_section(pressure,"static inline float pressure(","void fire_rhs(")?
+    let sum=host_section(pressure,"        float sum=((f->plume_mode","        out[i]=f->plume_mode")?
+    let kernel=host_section(metal,"    float acc = 0.0f;\n    float cnt = 0.0f;","    cP.write(float4(0), i);")?
+    let tiled=host_section(kernel,"        uint3 q = i * 2u","        // Residual")?
+    require(tiled.contains("ts[c] != 0u") && tiled.contains("ae_mg_nb"),"Unexpected plume restriction")?
+    let substitute=r#"        unsigned x0=cx*2+x,y0=cy*2+y,z0=cz*2+z;
+        if (x0>=n.x || y0>=n.y || z0>=n.z) continue;
+        unsigned i=index3(n,x0,y0,z0);
+        if (f->surface[i].x>.99f) continue;
+        Near h=around(n,i,x0,y0,z0);
+        float own=p[i],v=own;
+"#
+    substitute.push(sum)
+    host_change(mut kernel,tiled,substitute)?
+    kernel=kernel.replace("uint ","unsigned ").replace("rhs.read(q).x","f->rhs[i]")
+    host_change(mut kernel,"cRhs.write(float4(cnt > 0.0f ? (4.0f * acc / cnt) : 0.0f, 0, 0, 0), i);",
+        "g->rhs[j]=cnt>0 ? 4.f*acc/cnt : 0.f;\n    g->pressure[0][j]=0;")?
+    taps.push(r#"static void plume_restrict(Fire *f,Team *team,unsigned id) {
+  Fire *g=f->coarse;
+  Size3 n=f->box.n,c=g->box.n;
+  const float *p=f->pressure[0];
+  for (unsigned cz=c.z*id/team->count;cz<c.z*(id+1)/team->count;cz++)
+    for (unsigned cy=0;cy<c.y;cy++)
+      for (unsigned cx=0;cx<c.x;cx++) {
+    unsigned j=index3(c,cx,cy,cz);
+"#)
+    taps.push(kernel)
+    taps.push("\n  }\n}\n")
+    move taps
+}
+
+priv fn plume_grid(mut header:str,mut domain:str,mut ticks:str,pressure:str,metal:str,mac:str) fails {Problem} {
+    require(mac.contains("MgLevels = 4") && mac.contains("!ae_vcycle(cb, open, err, cap) || !ae_vcycle") &&
+        mac.contains("s < 16; ++s") && mac.contains("s = 1; s <= 3; ++s") && mac.contains("s < 2; ++s") &&
+        metal.contains("cP.sample(sl, uv, level(0.0f))") && metal.contains("fP.read(i).x + corr"),
+        "Unexpected Aether pressure cycle")?
+    plume_levels(mut header,mut domain,metal)?
+    let sampler=host_section(header,"static inline V4 sample4(","static inline V4 tween(")?
+    sampler=sampler.replace("V4","float").replace("sample4","plume_sample").replace("lerp4(","lerp(")
+    let core=plume_restriction(pressure,metal)?
+    core.push(sampler)
+    core.push(r#"static void plume_vcycle(Team *t,Fire *f,unsigned id) {
+  Size3 n=f->box.n;
+  Slab s={.f=f,.begin=n.z*id/t->count,.end=n.z*(id+1)/t->count};
+  Fire *g=f->coarse;
+  for (unsigned pass=0;pass<(g ? 2u : 16u);pass++) {
+    fire_pressure(&s,pass);
+    sync_phase(t);
+  }
+  if (!g) return;
+  plume_restrict(f,t,id);
+  sync_phase(t);
+  plume_vcycle(t,g,id);
+  V ratio=vec3(g->box.n)/vec3(n);
+  for (unsigned z=s.begin;z<s.end;z++)
+    for (unsigned y=0;y<n.y;y++)
+      for (unsigned x=0;x<n.x;x++) {
+    unsigned i=index3(n,x,y,z);
+    Stencil st=stencil(g->box.n,(v3(x,y,z)+.5f)*ratio-.5f);
+    float corr=plume_sample(g->pressure[0],st);
+    f->pressure[1][i]=f->surface[i].x>.99f ? 0 : f->pressure[0][i]+corr;
+  }
+  sync_phase(t);
+  for (unsigned pass=1;pass<=3;pass++) {
+    fire_pressure(&s,pass);
+    sync_phase(t);
+  }
+}
+"#)
+    let enter="static void run_slice(Team *t,unsigned id) {"
+    host_change(mut ticks,enter,"$core$enter")?
+    let iteration="    for (unsigned k=0;k<12;k++) {"
+    let calls="    if (f->coarse) {\n      plume_vcycle(t,f,id);\n      plume_vcycle(t,f,id);\n    } else"
+    host_change(mut ticks,iteration,"$calls $iteration")?
+}

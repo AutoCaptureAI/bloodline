@@ -1,0 +1,65 @@
+namespace setup
+
+// The pinned Windows compute bridge and Linux host share the same shutter
+// ABI. Use the upstream routing buffers, cropped matte allocation, coverage
+// and isolated range fold on Windows. Keep Windows' own UI submission pump.
+priv fn route_buffers(mut host:str,canvas:str) fails {Problem} {
+    host_change(mut host,"#include \"../linux/layer_map.h\"","#include \"../linux/routes.h\"")?
+    host_change(mut host,"} Resources;","  Routes routes;\n} Resources;")?
+    let layout=host_section(canvas,"stock[4], paper[4];","  bool drawn, ready, finished, high, grade;")?
+    host_change(mut host,"stock[4], clear[4];\n  } params;\n",layout)?
+    host_change(mut host,"  clear_pipelines();","  clear_pipelines();\n  release_routes(&gpu.routes);")?
+    let buffers=host_section(canvas,"  gpu.routes.empty = buffer(","  gpu.canvas = buffer(")?
+    host_change(mut host,"  gpu.canvas = buffer(","${buffers}  gpu.canvas = buffer(")?
+    host_change(mut host,"!gpu.params || !gpu.filtered","!gpu.params || !gpu.routes.empty || !gpu.routes.isolated || !gpu.filtered")?
+    let hold=host_section(canvas,"  if ((frame.params.flags & InGroup)","  bool print = frame.film.active")?
+    host_change(mut host,"  bool print = frame.film.active","${hold}  bool print = frame.film.active")?
+
+    // Match all eight buffer bindings in the original routed WGSL. The
+    // isolated RGBA and packed half2 mask persist only as long as their device.
+    let head="  const WGPUBuffer bufs[] = {\n      gpu.sum,"
+    let linux=host_section(canvas,head,"    fail(\"cannot bind Linux shutter\");")?
+    let windows=host_section(host,head,"    fail(\"cannot bind Windows shutter\");")?
+    require(linux.contains(".nbufs = 8") && linux.contains("gpu.routes.current"),"Unexpected canvas route bindings")?
+    host_change(mut host,windows,linux)?
+    let anchor="static _Thread_local UiGpu *high;"
+    host_change(mut host,anchor,"#include \"../linux/isolation.h\"\n$anchor")?
+}
+
+priv fn routed_layers(mut host:str,canvas:str,filters:str) fails {Problem} {
+    // Clear tags on every shutter tap. Retain allocations until resize.
+    let before="  frame.count = 0;\n  frame.params.layer[8] = 0;\n  if (av)"
+    let reset=host_section(canvas,"  memset(frame.params.layer, 0, sizeof frame.params.layer);","  frame.armed = frame.aborted = false;")?
+    host_change(mut host,before,"  frame.count = 0;\n${reset}  gpu.routes.count = 0;\n  if (av)")?
+    // Read light wrap donors from the current group. Its first child sees
+    // transparent black. Adjustment layers first fold any remaining group.
+    let start="static bool read_backdrop("
+    let finish="static void reset(void)"
+    let readback=host_section(filters,start,"static bool read_ink(")?
+    host_change(mut host,host_section(host,start,finish)?,readback.replace("Linux adjustment","Windows adjustment"))?
+    let layer="uint64_t bloodshot_canvas_arm_layer("
+    let hud="uint64_t bloodshot_canvas_arm_hud("
+    let adjust="uint64_t bloodshot_canvas_arm_adjustment("
+    let old=host_section(host,layer,"uint64_t bloodshot_canvas_finish(")?
+    let arm_layer=host_section(canvas,layer,hud)?
+    let arm_adjustment=host_section(filters,adjust,start)?
+    let arm_hud=host_section(canvas,hud,"uint64_t bloodshot_canvas_finish(")?
+    host_change(mut host,old,"$arm_layer${arm_adjustment.replace("Linux adjustment","Windows adjustment")}$arm_hud")?
+    let final="  if (win.armed || frame.pending)\n    bloodshot_canvas_ui_done();"
+    host_change(mut host,final,"$final\n  if (frame.drawn && !end_group(true)) return 0;")?
+}
+
+priv fn windows_routes(mut host:str,mut shader:str,src:str,dest:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    check_file("$dest/linux/routes.h")?
+    check_file("$dest/linux/isolation.h")?
+    let canvas=read("$src/linux/canvas.c")?.replace("\r\n","\n")
+    let filters=read("$src/linux/prefilter.h")?.replace("\r\n","\n")
+    let routed=read("$src/linux/shutter.wgsl.inc")?.replace("\r\n","\n")
+    require(shader.contains("stock:vec4f, clear:vec4f,") && routed.contains("fn save_mask(") &&
+        routed.contains("fn coverage(") && routed.contains("finish_plate(") &&
+        routed.contains("@binding(8) var<storage,read> filtered:"),"Unexpected Bloodshot routed shader")?
+    route_buffers(mut host,canvas)?
+    routed_layers(mut host,canvas,filters)?
+    shader=move routed
+}

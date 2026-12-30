@@ -1,0 +1,377 @@
+namespace bloodshot.skyline_fixture
+
+// A silent four-second rail crossing for the editor. The skyline is painted
+// once at twice delivery resolution. Water, train and camera use frame time.
+priv const W:i32=1344
+priv const H:i32=720
+
+priv fn clamp(x:f32) -> f32 {std.num.clamp(x,0.0,1.0)}
+priv fn wave(x:f32) -> f32 {std.f32.sin(x)}
+priv fn dist(x:f32) -> f32 {std.f32.abs(x)}
+
+priv fn random(n:i32) -> i32 {
+    let a=(n.to_i64()+100003)*48271%2147483647
+    ((a*a+131071)%2147483647).to_i32()
+}
+
+priv fn blend(a:u32,b:u32,amount:f32) -> u32 {
+    let u=(256.0*clamp(amount)).to_u32()
+    let v=256-u
+    let outer=((a&0xff00ff)*v+(b&0xff00ff)*u)>>8
+    let inner=((a&0x00ff00)*v+(b&0x00ff00)*u)>>8
+    (outer&0xff00ff)|(inner&0x00ff00)
+}
+
+priv fn box(mut p:Vec<u32>,x:i32,y:i32,w:i32,h:i32,c:u32) {
+    let left=std.num.max(x,0)
+    let end=std.num.min(x+w,W)
+    let top=std.num.max(y,0)
+    let bottom=std.num.min(y+h,H)
+    if left>=end || top>=bottom {return}
+    for row in top..bottom {
+        for col in left..end {p[(row*W+col).to_u64()]=c}
+    }
+}
+
+priv fn line(mut p:Vec<u32>,x:i32,y:i32,x2:i32,y2:i32,w:i32,c:u32) {
+    let n=std.num.max(1i32,std.num.max(dist((x2-x).to_f32()),dist((y2-y).to_f32())).to_i32())
+    for i in 0..n+1 {
+        box(mut p,x+(x2-x)*i/n,y+(y2-y)*i/n,w,w,c)
+    }
+}
+
+priv fn flare(mut p:Vec<u32>,x:i32,y:i32,r:i32,c:u32,a:f32) {
+    let left=std.num.max(0i32,x-r)
+    let right=std.num.min(W,x+r)
+    if left>=right {return}
+    for j in std.num.max(0i32,y-r)..std.num.min(H,y+r) {
+        for i in left..right {
+            let d=((i-x)*(i-x)+(j-y)*(j-y)).to_f32()
+            let k=(j*W+i).to_u64()
+            p[k]=blend(p[k],c,a/(1.0+22.0*d/(r*r).to_f32()))
+        }
+    }
+}
+
+// A scalloped upper cloud bank and narrow, sunlit lower rim.
+priv fn cloud(mut p:Vec<u32>,x:i32,y:i32,w:i32,h:i32,seed:i32,tone:u32,rim:u32) {
+    for i in 0..w {
+        let col=x+i
+        if col<0 || col>=W {continue}
+        let t=i.to_f32()/w.to_f32()
+        let weight=wave(3.14159265*t)
+        let top=0.0f32
+        for j in 0..24i32 {
+            let a=random(seed+j)
+            let z=(t-(a%113).to_f32()/113.0)/(0.02+(a%19).to_f32()*0.006)
+            let bulge=std.f32.sqrt(clamp(1.0-z*z))
+            top=std.num.max(top,bulge*(a%45+20).to_f32()*0.015)
+        }
+        let floor=y+((t-0.5)*w.to_f32()*0.028+weight*(2.0*wave(18.0*t)+wave(42.0*t))).to_i32()
+        let depth=((top+0.21)*weight*h.to_f32()).to_i32()
+        for j in 0..depth {
+            let row=floor-j
+            if row<0 || row>=H {continue}
+            let k=(row*W+col).to_u64()
+            let lip=if j<2 {0.9f32} else {0.26*clamp(1.0-j.to_f32()/8.0)}
+            let fill=blend(tone,rim,lip)
+            let strength=if j<3 {0.77f32} else {0.63f32}
+            p[k]=blend(p[k],fill,strength)
+        }
+    }
+}
+
+priv fn dusk(mut p:Vec<u32>) {
+    for y in 0..486i32 {
+        let t=y.to_f32()
+        let base=if y<130 {blend(0x33255f,0xae488c,t/130.0)}
+            else if y<262 {blend(0xae488c,0xff6b85,(t-130.0)/132.0)}
+            else {blend(0xff6b85,0xffdd91,(t-262.0)/148.0)}
+        for x in 0..W {
+            let a=x.to_f32()-793.0
+            let b=t-270.0
+            let d=std.f32.sqrt(a*a+b*b)
+            let sky=blend(base,0xff915e,0.70*clamp(1.0-d/490.0))
+            sky=blend(sky,0xffcd79,0.94*clamp(1.0-d/200.0))
+            sky=blend(sky,0xffe699,0.72*clamp((124.0-d)/29.0))
+            let gold=blend(0xfffef0,0xffefaf,(t-230.0)/132.0)
+            p[(y*W+x).to_u64()]=blend(sky,gold,100.5-d)
+        }
+    }
+    for i in 0..104i32 {
+        let s=random(i*9)
+        let x=s%W
+        let y=s%127
+        if i%13==0 {flare(mut p,x,y,7,0xffbbda,0.42)}
+        box(mut p,x,y,if i%2==0 {2} else {1},1,0xffbdd6)
+    }
+    cloud(mut p,-136,95,675,88,42,0x472557,0xff819d)
+    cloud(mut p,-54,127,412,28,212,0x6e336b,0xff99b0)
+    cloud(mut p,909,95,652,74,60,0x572960,0xff8eac)
+    cloud(mut p,977,144,452,37,161,0x8d3b71,0xff9081)
+    cloud(mut p,317,183,367,26,298,0xcc5375,0xffbc8e)
+    cloud(mut p,848,232,397,21,72,0xe06370,0xffbf90)
+    cloud(mut p,544,314,227,9,346,0xfe9a65,0xffdf90)
+    cloud(mut p,821,332,262,7,303,0xff9962,0xffd689)
+    for i in 0..39i32 {
+        let a=random(i+456)
+        let y=a%218+79
+        let x=a%1239
+        let len=a%105+17
+        if dist((x-790).to_f32())>165.0 {
+            line(mut p,x,y,x+len,y+len/33,1,if y<172 {0xdd6190} else {0xffba85})
+        }
+    }
+    // Haze separates the foothills from the city.
+    for x in 0..W {
+        let u=x.to_f32()
+        let valley=dist(u-793.0)
+        let top=401.0-valley*0.15+wave(u/73.0)*24.0+wave(u/23.0)*5.5+wave(u/8.0)*2.0
+        let color=blend(0xa0497d,0xff9872,1.0-valley/510.0)
+        box(mut p,x,top.to_i32(),1,230,color)
+    }
+}
+
+priv fn building(mut p:Vec<u32>,x:i32,y:i32,w:i32,id:i32,layer:i32) {
+    let d=dist((x-793).to_f32())
+    let light=clamp(1.0-d/442.0)
+    let side=w/4
+    let depth=if layer==0 {blend(0x853c74,0xf0806b,light)} else if layer==1 {blend(0x47255d,0xc85875,light)}
+        else if layer==2 {blend(0x231d4d,0x82345a,light)} else {blend(0x171738,0x3e2046,light)}
+    let shade=blend(depth,0x111435,(id%7).to_f32()*0.044)
+    let edge=blend(shade,0xff8861,if layer==0 {0.38} else {0.24})
+    let lit=if x<793 {x+w-side} else {x}
+    let face=if x<793 {x} else {x+side}
+    let roof=if w<18 {3} else {9}
+    box(mut p,x+side,y-roof,w/2,roof,shade)
+    if id%3==0 {
+        box(mut p,x+side+1,y-roof-16,1,18,shade)
+        box(mut p,x+side+1,y-roof-16,2,2,0xff7370)
+    }
+    box(mut p,x,y,w,486-y,shade)
+    box(mut p,lit,y,side,486-y,edge)
+    box(mut p,if x<793 {x+w-1} else {x},y,1,486-y,0xff9d70)
+    if layer==0 {return}
+    let floor=if layer==1 {5i32} else if layer==2 {7i32} else {9i32}
+    let pitch=if layer==1 {4i32} else {6i32}
+    let row=y+4
+    while row<481 {
+        let glow=if row%4==0 {0xff9171u32} else {0xffc477u32}
+        let u=0i32
+        while u+pitch<=w-side {
+            let rnd=random(id%32768+row*37+u*29)
+            let bright=if rnd%13==0 {0x75cae4u32} else {glow}
+            if rnd%5<=1 || id%6==2 {
+                let c=blend(shade,bright,if rnd%7<4 {0.96} else {0.45})
+                box(mut p,face+2+u,row,pitch-2,if id%3==1 {2} else {3},c)
+            } else if layer>1 {
+                box(mut p,face+2+u,row,pitch-2,3,blend(shade,0x9269ab,0.20))
+            }
+            u+=pitch
+        }
+        if id%5!=0 {box(mut p,lit,row,side,1,shade)}
+        row+=floor
+    }
+}
+
+priv fn mast(mut p:Vec<u32>) {
+    let iron=0x3d1e47u32
+    let light=0xed745cu32
+    let x=334i32
+    for i in 0..14i32 {
+        let a=139+i*18
+        let w=3+i*i/3
+        let end=3+(i+1)*(i+1)/3
+        for sign in [-1i32,1] {
+            line(mut p,x+sign*w,a,x+sign*end,a+18,3,iron)
+            line(mut p,x+sign*w,a,x-sign*end,a+18,1,iron)
+            line(mut p,x+sign*w,a,x+sign*w/2,a,1,light)
+        }
+        box(mut p,x-w,a,w*2+1,2,iron)
+    }
+    box(mut p,x-2,63,5,104,iron)
+    box(mut p,x,51,1,120,iron)
+    for y in [83i32,96,109,122] {box(mut p,x-2,y,5,6,light)}
+    box(mut p,x-13,135,29,12,iron)
+    box(mut p,x-12,141,27,2,0xffcd86)
+    box(mut p,x-31,238,65,16,iron)
+    box(mut p,x-25,254,53,6,iron)
+    for i in 0..11i32 {box(mut p,x-26+i*5,243,4,5,0xffb877)}
+    for y in [51i32,77,132,234] {
+        box(mut p,x-1,y,4,3,0xffceb1)
+        flare(mut p,x,y,18,0xff565a,0.74)
+    }
+}
+
+priv fn city(mut p:Vec<u32>) {
+    for layer in 0..4i32 {
+        if layer==2 {mast(mut p)}
+        let x= -10i32
+        let i=0i32
+        while x<W {
+            let id=random(i+layer*182+15)
+            let w=if layer==0 {id%16+7} else if layer==1 {id%23+15}
+                else if layer==2 {id%36+24} else {id%42+20}
+            let u=clamp(dist((x-793).to_f32())/610.0)
+            let side=u*u
+            let h=if layer==0 {100+id%45+(116.0*side).to_i32()}
+                else if layer==1 {62+id%57+(136.0*side).to_i32()}
+                else if layer==2 {32+id%49+(91.0*side).to_i32()}
+                else {19+id%30+(52.0*side).to_i32()}
+            building(mut p,x,486-h,w,id,layer)
+            x+=w+id%6
+            i+=1
+        }
+        if layer==1 {
+            building(mut p,39,188,77,163,2)
+            building(mut p,131,228,55,466,2)
+            building(mut p,1138,189,57,967,2)
+            building(mut p,1206,223,47,355,2)
+            building(mut p,1302,157,62,987,2)
+        }
+    }
+    box(mut p,0,479,W,8,0x221634)
+    for i in 0..70i32 {
+        let x=i*20
+        flare(mut p,x,480,12,0xff6b33,0.58)
+        box(mut p,x,480,3,2,0xffd6a0)
+    }
+}
+
+// Water reflects the lit bank. Horizontal waves are tied to depth, with a
+// broken band of warm specular reflections directly below the low sun.
+priv fn harbor(mut p:Vec<u32>,sky:Vec<u32>,time:f32) {
+    for y in 486..H {
+        let depth=(y-486).to_f32()/234.0
+        let r=random(y)
+        let t=time*0.071+r.to_f32()*0.00001
+        let w=wave(t)
+        let row=std.num.clamp(483-((y-486).to_f32()*0.82+w*(3.0+7.0*depth)).to_i32(),231,485)
+        let shift=(w*(6.0+depth*31.0)).to_i32()
+        let blue=blend(0x9e477d,0x181a41,depth)
+        let x=0i32
+        while x<W {
+            let z=random(x+y*1050)
+            let width=4+z%21+(depth*9.0).to_i32()
+            let phase=t*0.7+z.to_f32()*0.000017
+            let bend=wave(phase)
+            let reach=dist((x-793+shift).to_f32())
+            let sun=clamp(1.0-reach/(45.0+depth*72.0))
+            let sparkle=clamp((sun+bend-0.67)*1.5)
+            let shimmer=blend(blue,0xff685a,sun*0.8)
+            let dx=shift+(bend*(7.0+depth*27.0)).to_i32()
+            let light=blend(0xff8766,0xffffc2,sun)
+            for u in x..std.num.min(W,x+width) {
+                let ref=sky[(row*W+std.num.clamp(u+dx,0,W-1)).to_u64()]
+                let color=blend(ref,shimmer,0.36+0.37*depth+0.16*bend)
+                p[(y*W+u).to_u64()]=blend(color,light,sparkle)
+            }
+            x+=width
+        }
+    }
+}
+
+priv fn crossing(mut p:Vec<u32>,frame:i32) {
+    let ink=0x12132eu32
+    let y=539i32
+    for i in 0..9i32 {
+        let x=i*184-10
+        box(mut p,x-3,y+8,29,64,ink)
+        box(mut p,x-9,y+59,42,12,ink)
+        line(mut p,x-39,y+9,x-3,y+27,7,ink)
+        line(mut p,x+49,y+9,x+19,y+27,7,ink)
+        box(mut p,x+25,y+16,2,42,0x6c375e)
+        for k in 0..18i32 {
+            let z=random(k+i*34)
+            box(mut p,x-10+z%21,y+70+k*3,z%23+9,2,0x231838)
+        }
+    }
+    box(mut p,0,y,W,14,ink)
+    box(mut p,0,y+3,W,2,0x422444)
+    for i in 0..96i32 {box(mut p,i*16,y+4,2,8,0x352044)}
+    for i in 0..6i32 {
+        let x=242+frame*14-i*185
+        let roof=0x261737u32
+        box(mut p,x-180,y-34,171,31,ink)
+        box(mut p,x-172,y-36,147,2,roof)
+        box(mut p,x-142,y-39,43,4,roof)
+        box(mut p,x-179,y-29,170,2,0xf76955)
+        box(mut p,x-179,y-9,171,2,0xae4264)
+        box(mut p,x-182,y-6,187,6,ink)
+        for j in 0..11i32 {
+            let a=x-176+j*15
+            let glow=if j%5==0 {0xffad58u32} else {0xffdb91u32}
+            box(mut p,a,y-24,12,11,glow)
+            box(mut p,a,y-24,12,2,0xff8e52)
+            if random(j+i*37)%3==0 {
+                box(mut p,a+6,y-20,3,3,roof)
+                box(mut p,a+5,y-17,5,4,roof)
+            }
+        }
+        if i==0 {
+            for k in 0..14i32 {box(mut p,x-10+k,y-34+k,1,31-k,ink)}
+            line(mut p,x-7,y-29,x,y-21,2,0xff9c57)
+            box(mut p,x,y-11,6,3,0xffffbb)
+            flare(mut p,x+5,y-11,29,0xffad5d,0.89)
+        }
+    }
+    for i in 0..9i32 {
+        let x=i*184-5
+        box(mut p,x,y-79,3,79,ink)
+        box(mut p,x-8,y-72,21,2,ink)
+        for j in 0..184i32 {
+            box(mut p,x+j,y-72+j*(184-j)/1600,1,1,ink)
+        }
+    }
+    box(mut p,0,y-52,W,1,ink)
+}
+
+priv fn birds(mut p:Vec<u32>,frame:i32) {
+    for i in 0..8i32 {
+        let n=random(991+i)
+        let x=569+n%253-frame*2
+        let y=95+n%86+(wave(frame.to_f32()/25.0+i.to_f32())*5.0).to_i32()
+        let spread=n%5+4
+        let dy=(wave(frame.to_f32()*0.28+i.to_f32())*4.0).to_i32()-2
+        line(mut p,x-spread,y+dy,x,y,2,0x351942)
+        line(mut p,x,y,x+spread,y+dy-2,1,0x351942)
+    }
+}
+
+priv fn write_frame(mut bytes:std.bytes.Bytes,sky:Vec<u32>,frame:i32) {
+    let p=sky.clone()
+    harbor(mut p,sky,frame.to_f32())
+    crossing(mut p,frame)
+    birds(mut p,frame)
+    let pan=frame/2
+    for y in 0..360i32 {
+        for x in 0..640i32 {
+            let k=(2*y*W+2*x+pan).to_u64()
+            let a=p[k]
+            let b=p[k+1]
+            let c=p[k+1344]
+            let d=p[k+1345]
+            let outer=(((a&0xff00ff)+(b&0xff00ff)+(c&0xff00ff)+(d&0xff00ff))>>2)&0xff00ff
+            let inner=(((a&0x00ff00)+(b&0x00ff00)+(c&0x00ff00)+(d&0x00ff00))>>2)&0x00ff00
+            bytes.push_byte((outer>>16).to_u8())
+            bytes.push_byte((inner>>8).to_u8())
+            bytes.push_byte((outer&255).to_u8())
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let sky=Vec.filled<u32>(1344*720,0)
+        dusk(mut sky)
+        city(mut sky)
+        let bytes=std.bytes.Bytes.with_capacity(640*360*3*96)
+        for frame in 0..96i32 {write_frame(mut bytes,sky,frame)}
+        try {
+            std.sys.Fs.write("target/skyline.rgb",std.bytes.Bytes.into_vec(move bytes))?
+            0u8
+        } catch {
+            std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1u8}
+        }
+    }
+}

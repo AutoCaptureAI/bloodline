@@ -1,0 +1,81 @@
+namespace studio
+
+// The CPU verdict is independent of the measured picture. A missing motion
+// report for a continuous sample cannot be treated as an uneventful scan.
+priv fn review_scan(packet:ReviewPacket,path:str) -> Option<ReviewScan> needs {std.sys.Fs} {
+    if packet.frames.len()!=4 || packet.fps==0 || packet.fps>240 {return .None}
+    for i in 0..4 {
+        if packet.frames[i]>4294967295 || (i>0 && packet.frames[i]<=packet.frames[i-1]) {return .None}
+    }
+    let span=packet.frames[3]-packet.frames[0]
+    if span!=3 {
+        let ms=(span*1000+packet.fps/2)/packet.fps
+        return .Some(ReviewScan {label:"Four poses over ${ms} ms · Nonconsecutive frames, motion scan skipped"})
+    }
+    let .Some(raw)=preview_text(path,65536) else {return .None}
+    let .Ok(scan)=try review_scan_text(packet,raw) else {return .None}
+    scan.clone()
+}
+
+priv fn review_scan_text(p:ReviewPacket,raw:str) -> Option<ReviewScan> fails {std.json.Bad} {
+    let doc=std.json.Cursor.new(raw)
+    let picture=doc.field("picture")?
+    let changes=doc.field("flicker")?
+    let pass=doc.field("passed")?.as_bool()?
+    let errors=picture.field("flash_violations")?.as_u64()?
+    let warnings=picture.field("warning_count")?.as_u64()?
+    let pops=changes.field("total_pops")?.as_u64()?
+    if doc.field("start_frame")?.as_u64()?!=p.frames[0] || picture.field("width")?.as_u64()?!=p.width ||
+        picture.field("height")?.as_u64()?!=p.height || picture.field("fps")?.as_f64()?!=p.fps.to_f64() ||
+        picture.field("frames")?.as_u64()?!=4 || changes.field("pairs")?.as_u64()?!=3 ||
+        changes.field("triples")?.as_u64()?!=2 || picture.field("passed")?.as_bool()?!=pass || pass!=(errors==0) {return .None}
+    let verdict=if pass {"Four frames"} else {"Failed picture scan"}
+    .Some(ReviewScan {label:"$verdict · $errors violations · $warnings warnings · $pops local changes",
+        failed:!pass,attention:warnings>0 || pops>0})
+}
+
+// A flash pass can still contain one or two black frames. The worker writes
+// four gapless, equally sized tiles in reading order. Use the same bytes as
+// the saved sheet digest. This is an advisory about the reduced sheet only.
+@derive(Copy,std.Eq)
+priv enum Exposure { Dark, Visible, Uncertain }
+
+priv fn review_exposure(sheet:image.Image,tile:u64) -> Exposure {
+    let w=sheet.w.to_u64()/2
+    let h=sheet.h.to_u64()/2
+    let x=(tile%2)*w
+    let y=(tile/2)*h
+    let bright=0u64
+    let black=true
+    for row in y..y+h {
+        let offset=4*(row*w*2+x)
+        for col in 0..w {
+            let i=offset+4*col
+            if sheet.pixels[i+3]!=255 {return .Uncertain}
+            let peak=std.num.max(sheet.pixels[i],std.num.max(sheet.pixels[i+1],sheet.pixels[i+2]))
+            if peak>3 {black=false}
+            if peak>=32 {bright+=1}
+        }
+    }
+    if black {.Dark} else if bright*1000>=w*h {.Visible} else {.Uncertain}
+}
+
+priv fn review_blackout(p:ReviewPacket,bytes:[u8],mut scan:ReviewScan) -> bool {
+    if p.frames.len()!=4 {return false}
+    for i in 1..4 {
+        if p.frames[i]!=p.frames[i-1]+1 {return true}
+    }
+    let .Ok(sheet)=try image.png_decode(bytes,image.Caps {max_pixels:1920*1920},.Libpng) else {return false}
+    if sheet.w<2 || sheet.h<2 || sheet.w%2!=0 || sheet.h%2!=0 {return false}
+    let a=review_exposure(sheet,1)
+    let b=review_exposure(sheet,2)
+    if (a!=.Dark && b!=.Dark) || a==.Uncertain || b==.Uncertain {return true}
+    if review_exposure(sheet,0)!=.Visible || review_exposure(sheet,3)!=.Visible {return true}
+    let frames=if a!=.Dark {"f${p.frames[2]}"} else if b!=.Dark {"f${p.frames[1]}"}
+        else {"f${p.frames[1]}–${p.frames[2]}"}
+    let alert="Near black $frames · Check cut or obstruction"
+    if scan.failed || scan.attention {scan.label="$alert · ${scan.label}"}
+    else {scan.label=move alert}
+    scan.attention=true
+    true
+}

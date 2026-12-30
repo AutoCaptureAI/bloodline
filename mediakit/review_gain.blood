@@ -1,0 +1,156 @@
+/// Restricted to the approved continuous 24p source and cut boundaries.
+/// Only gain itself may vary. Bloodshot builds and encodes the entire sound
+/// chain again. FFmpeg only interleaves existing encoded streams.
+namespace mediakit
+
+priv const REVIEW_CLARITY:str="22a4ad4c890805aac64a9cf383676cd6dc9fb4683d9c730bda9c686e2e647926"
+
+priv struct ReviewSound {
+    picture:str=""
+    json:str=""
+}
+
+priv fn review_sound(raw:str,path:str) -> ReviewSound fails {std.json.Bad,std.sys.IoError} {
+    let boundaries:[u64;34]=[0,78,186,252,336,408,474,516,653,696,743,792,876,960,1032,1188,1248,
+        1380,1464,1547,1641,1679,1709,1742,1781,1810,1836,1865,1903,1952,1993,2043,2178,2256]
+    let doc=std.json.Cursor.new(raw)
+    let root=doc
+    cut_fields(mut root,["version","size","rate","media","clips"])?
+    if doc.field("version")?.as_u64()?!=1 || doc.field("rate")?.as_str()?!="24" ||
+        doc.field("size")?.decode<Vec<u64>>()?!=[1920u64,1080u64] {return ReviewSound {}}
+    let media=doc.field("media")?
+    let keys=media
+    cut_fields(mut keys,["src1"])?
+    if media.field("src1")?.as_str()?!=path {return ReviewSound {}}
+    let json="{\"version\":1,\"size\":[16,16],\"rate\":\"24\",\"media\":{\"src1\":${std.json.encode(path)}},\"clips\":["
+    let ids:Vec<str>=[]
+    let rows=doc.field("clips")?
+    while rows.next_elem()? is .Some(row) {
+        let i=ids.len()
+        if i>=33 {return ReviewSound {}}
+        let fields=row
+        cut_fields(mut fields,["id","track","src","at","in","duration","gain_db","audio"])?
+        let id=row.field("id")?.as_str()?
+        if !media_key(id) || ids.contains(id) || row.field("track")?.as_u64()?!=0 ||
+            row.field("src")?.as_str()?!="src1" || row.field("at")?.as_u64()?!=boundaries[i] ||
+            row.field("in")?.as_u64()?!=boundaries[i] || !row.bool_or("audio",true)? ||
+            row.field("duration")?.as_u64()?!=boundaries[i+1]-boundaries[i] {return ReviewSound {}}
+        if row.opt_field("gain_db")? is .Some(g) {
+            let db=g.as_f64()?
+            if !(db>= -40.0 && db<=6.021) {return ReviewSound {}}
+        }
+        ids.push(id)
+        if i>0 {json.push(",")}
+        let text=std.text.from_utf8_slice(row.raw()?) ?? ""
+        if !text.starts_with("{") {return ReviewSound {}}
+        json.push("{\"video\":false,")
+        json.push(text[1..text.len()])
+    }
+    if ids.len()!=33 {return ReviewSound {}}
+    json.push("]}")
+    ReviewSound {picture:std.enc.hex_32(std.crypto.sha256(std.json.encode(ids))),json:move json}
+}
+
+priv fn review_audio_plan(v:Version,digest:str,source:str) -> ReviewSound needs {std.sys.Fs} {
+    if digest!=REVIEW_CLARITY || v.info.width!=1920 || v.info.height!=1080 || v.info.frames!=2256 ||
+        v.info.rate!=24 || v.info.scale!=1 || v.info.clips.len()!=33 || !v.info.audio {return ReviewSound {}}
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(source,65536) else {return ReviewSound {}}
+    let raw=std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    review_sound(raw,v.info.path) ?? ReviewSound {}
+}
+
+// Every subprocess reads only staged local files. Validate cancellation
+// between bounded subprocesses and check both audio and picture clocks.
+priv fn review_run(rt:Runtime,i:ReviewInput,tool:str,move args:Vec<str>) -> str
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    review_checkpoint(rt,i.epoch)?
+    let cmd=std.sys.command(tool)
+    cmd.cwd=rt.dir.clone()
+    cmd.env=.Some(rt.env.clone())
+    cmd.args=move args
+    cmd.timeout_ns=30_000_000_000
+    let attempt:Option<std.sys.Output>=try std.sys.Process.run(cmd)
+    let .Some(result)=attempt else {
+        fail std.sys.io(.Invalid,"Review sound or packet verification failed")
+    }
+    review_checkpoint(rt,i.epoch)?
+    result.stdout.trim()
+}
+
+priv fn review_packets(rt:Runtime,i:ReviewInput,path:str,stream:str,count:u64) -> str
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let tool="/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
+    let entries="packet=pts,dts,duration,size,flags,data_hash:stream=codec_name,pix_fmt,sample_rate,channels,sample_aspect_ratio,display_aspect_ratio,start_pts,time_base,duration_ts,nb_frames"
+    let result=review_run(rt,i,tool,["-v","error","-protocol_whitelist","file","-select_streams",stream.clone(),
+        "-show_packets","-show_data_hash","sha256","-show_entries",entries,"-of","compact=p=0",path.clone()])?
+    if result.len()>1048576 || !result.contains("nb_frames=$count") {
+        fail std.sys.io(.Invalid,"Unexpected Review stream length")
+    }
+    let packets=0u64
+    for line in result.split("\n") {
+        if line.starts_with("pts=") && line.contains("data_hash=SHA256:") {packets+=1}
+    }
+    if packets!=count {fail std.sys.io(.Invalid,"Review packet count differs")}
+    std.enc.hex_32(std.crypto.sha256(result))
+}
+
+priv fn review_text_ok(path:str,expected:str,stamp:std.sys.Stat) -> bool needs {std.sys.Fs} {
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(path,expected.len()) else {return false}
+    std.bytes.eq(data.view_of(),expected) && review_stat(path,131072)==.Some(stamp)
+}
+
+priv fn review_remix(rt:Runtime,r:ReviewRecord,i:ReviewInput,seq:u64,dest:str) -> bool
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.json.Bad} {
+    if i.sound.json.is_empty() || i.sound.picture.is_empty() || r.picture!=i.sound.picture ||
+        r.mix==std.enc.hex_32(std.crypto.sha256(i.sound.json)) || r.epoch!=i.epoch {return false}
+    let json=std.path.join(rt.dir,"review-audio-$seq.json")
+    let sound=std.path.join(rt.dir,"review-audio-$seq.mp4")
+    let video=std.path.join(rt.dir,"review-picture-$seq.mp4")
+    if !review_missing(json) || !review_missing(sound) || !review_missing(video) {return false}
+    review_checkpoint(rt,i.epoch)?
+    if !review_copy(rt,r,r.header,seq,video)? {return false}
+    defer {std.sys.Fs.remove(video) ?? ()}
+    let fd=std.sys.Fs.open(json,.CreateNew)?
+    defer {std.sys.Fs.remove(json) ?? ()}
+    let written=try std.sys.Fs.write_all(fd,i.sound.json)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) {fail e}
+    let stamp=std.sys.Fs.lstat(json)?
+    if !review_text_ok(json,i.sound.json,stamp) || !review_ready(rt.target) {
+        fail std.sys.io(.Invalid,"Review sound plan or helper changed")
+    }
+    let tool=std.path.join(rt.target,"project-export-mac")
+    let report=review_run(rt,i,tool,["validate",json.clone(),"--preflight"])?
+    let hash=std.json.Cursor.new(report).field("revision")?.as_str()?
+    if hash.len()!=64 || !review_text_ok(json,i.sound.json,stamp) || !review_ready(rt.target) {
+        fail std.sys.io(.Invalid,"Review sound plan changed during preflight")
+    }
+    defer {std.sys.Fs.remove(sound) ?? ()}
+    let result=review_run(rt,i,tool,["render",json.clone(),"-o",sound.clone(),"--base",hash.clone()])?
+    let ack=std.json.Cursor.new(result)
+    let audio_stamp=review_stat(sound,16777216)
+    if !ack.field("ok")?.as_bool()? || ack.field("revision")?.as_str()?!=hash ||
+        ack.field("frames")?.as_u64()?!=2256 || !ack.field("audio")?.as_bool()? ||
+        ack.field("codec")?.as_str()?!="h264_videotoolbox" || !review_text_ok(json,i.sound.json,stamp) ||
+        audio_stamp.is_none() || !review_policy(rt) {
+        fail std.sys.io(.Invalid,"Sound receipt mismatch")
+    }
+    let picture=review_packets(rt,i,video,"v:0",2256)?
+    let audio=review_packets(rt,i,sound,"a:0",4408)?
+    if !review_missing(dest) {fail std.sys.io(.Exists,"Review staging file already exists")}
+    let done=false
+    defer {if !done {std.sys.Fs.remove(dest) ?? ()}}
+    let _=review_run(rt,i,"/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+        ["-nostdin","-v","error","-xerror","-n","-protocol_whitelist","file","-i",video.clone(),
+         "-protocol_whitelist","file","-i",sound.clone(),"-map","0:v:0","-map","1:a:0","-map_metadata","-1",
+         "-map_chapters","-1","-c","copy","-movie_timescale","48000","-movflags","+faststart",dest.clone()])?
+    let prior=review_receipt(video,r.header,r.seq)
+    let muxed=review_stat(dest,REVIEW_MOVIE_CAP)
+    if (prior ?? ReviewRecord {}).sha!=r.sha || muxed.is_none() || review_stat(sound,16777216)!=audio_stamp ||
+        review_packets(rt,i,dest,"v:0",2256)?!=picture || review_packets(rt,i,dest,"a:0",4408)?!=audio ||
+        review_stat(dest,REVIEW_MOVIE_CAP)!=muxed {
+        fail std.sys.io(.Invalid,"Review payload or timing changed")
+    }
+    done=true
+    true
+}

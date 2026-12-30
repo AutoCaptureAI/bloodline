@@ -1,0 +1,1 @@
+Package {name:"toolinspect",caps:[.Fs,.Env,.Process,.Stdio]}

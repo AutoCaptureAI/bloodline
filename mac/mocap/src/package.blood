@@ -1,0 +1,30 @@
+Package {
+    name:"mocap"
+    caps:[.Fs,.Env,.Process,.Stdio]
+    ffi:Ffi {
+        symbols:[
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+            "NSApplication",
+            "sharedApplication",
+            "activateIgnoringOtherApps:",
+            "NSOpenPanel",
+            "openPanel",
+            "NSString",
+            "stringWithUTF8String:",
+            "NSMutableArray",
+            "array",
+            "addObject:",
+            "setAllowedFileTypes:",
+            "setAllowsMultipleSelection:",
+            "setCanChooseDirectories:",
+            "setMessage:",
+            "runModal",
+            "URL",
+            "isFileURL",
+            "path",
+            "UTF8String"
+        ]
+        macos:Link {frameworks:["AppKit"]}
+    }
+}

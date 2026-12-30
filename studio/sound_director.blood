@@ -1,0 +1,50 @@
+namespace studio
+
+// A reviewed proposal identifies a camera. Only the editor chooses which
+// master clip and lane the worker may replace. No paths enter model context.
+priv fn sound_identity(v:Media) -> str {
+    if !v.cut.banked {return ""}
+    let .Some(k)=sound_bed(v) else {return "no-master"}
+    std.json.encode(v.cut.clips[k])
+}
+
+priv fn sound_description(v:Media,p:CutProposal) -> str {
+    let .Some(k)=sound_bed(v) else {return "Choose a camera master"}
+    let slots=camera_slots(v)
+    if p.value<1 || p.value.to_u64()>slots.len() {return "Choose a registered camera"}
+    let bed=v.cut.clips[k]
+    let f=v.frame.to_i64()+slots[p.value.to_u64()-1].shift
+    "Camera ${p.value} · A${bed.layer+1} f${p.frame}–${bed.at+bed.frames-1} · source f$f"
+}
+
+priv fn sound_review(v:Media,p:CutProposal) -> str {
+    if p.op!="camera-audio" || p.frame!=v.frame || p.layer!=v.layer ||
+        p.value<1 || p.value>8 || v.multicam.open {
+        return "Choose a registered camera at the current frame"
+    }
+    let issue=sound_warning(v,p.value.to_u64()-1)
+    if issue!="" {return move issue}
+    let .Some(k)=sound_bed(v) else {return "Choose the camera sound track"}
+    if v.layer!=0 && v.layer!=v.cut.clips[k].layer {return "Select the base picture or its camera sound track"}
+    ""
+}
+
+priv fn sound_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let issue=sound_review(s.media,p)
+    if issue!="" {return move issue}
+    let .Some(j)=sound_job(s.media,p.value.to_u64()-1) else {return "Check the camera audio before switching"}
+    media_send(mut s,j)
+    if s.media.busy {""} else {"Camera audio switch was not submitted"}
+}
+
+// Rebuild the request immediately before writing the mailbox. Reject a stale
+// sound lane, preview or camera replacement even if the playhead did not move.
+priv fn current_sound_job(v:Media,j:MediaJob) -> bool {
+    let slots=camera_slots(v)
+    for i in 0..slots.len() {
+        if j.path!=slots[i].path {continue}
+        let .Some(fresh)=sound_job(v,i) else {return false}
+        return std.json.encode(j)==std.json.encode(fresh)
+    }
+    false
+}

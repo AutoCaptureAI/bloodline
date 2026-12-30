@@ -1,0 +1,59 @@
+namespace studio
+
+test "frame size panel works in the compact inspector and typing never edits media" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=canvas_review_fixture()
+        let m=Mouse {}
+        let rect=rr(0.0,0.0,244.0,248.0)
+        media_action(mut s,mut sh,"media-deliver",0)
+        draw_delivery(s.media,mut sh,mut m,rect)
+        assert page_hit(m,"media-canvas-open",0)
+        media_action(mut s,mut sh,"media-canvas-open",0)
+        media_action(mut s,mut sh,"media-canvas-preset",3)
+        assert s.media.shape.width=="2520" && s.media.shape.height=="1080"
+        media_action(mut s,mut sh,"media-canvas-mode",1)
+        m.cells.clear()
+        draw_delivery(s.media,mut sh,mut m,rect)
+        for i in 0..4 {assert page_hit(m,"media-canvas-preset",i)}
+        assert page_hit(m,"media-canvas-review",1)
+        for c in m.cells {
+            assert c.r.x>=0.0 && c.r.y>=0.0 && c.r.y+c.r.h<=rect.h && c.r.x+c.r.w<=rect.w
+            m.x=c.r.x+c.r.w*0.5
+            m.y=c.r.y+c.r.h*0.5
+            let .Some(t)=mouse_cell(m) else {assert false;return}
+            assert t.action==c.action && t.arg==c.arg
+        }
+        media_action(mut s,mut sh,"media-canvas-field",1)
+        for code in [49i32,52,52] {
+            key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:code,mods:0,t_ns:0})
+        }
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:9,b:0,mods:0,t_ns:0})
+        for code in [50i32,53,53] {
+            key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:code,mods:0,t_ns:0})
+        }
+        assert s.media.shape.width=="144" && s.media.shape.height=="255"
+        media_action(mut s,mut sh,"media-canvas-review",1)
+        assert !s.media.director.review && !s.media.busy
+        media_action(mut s,mut sh,"media-canvas-field",2)
+        for code in [50i32,53,54] {
+            key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:code,mods:0,t_ns:0})
+        }
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:13,b:0,mods:0,t_ns:0})
+        media_action(mut s,mut sh,"media-canvas-review",1)
+        let .Some(p)=s.media_job.proposal else {assert false;return}
+        assert s.media.director.review && p.op=="canvas-fill" && p.layer==144 && p.value==256 && !s.media.busy
+    }
+}
+
+test "centered framing guide keeps the entire source or crops both edges equally" {
+    let view=rr(0.0,0.0,128.0,128.0)
+    let fit=canvas_box(view,256,144,false)
+    assert fit.x==0.0 && fit.y==28.0 && fit.w==128.0 && fit.h==72.0
+    let fill=canvas_box(rr(0.0,0.0,144.0,144.0),256,144,true)
+    assert fill.x== -56.0 && fill.y==0.0 && fill.w==256.0 && fill.h==144.0
+    let s=canvas_review_fixture()
+    s.media.cut.canvas_fitted=true
+    let p=CutProposal {op:"deliver",frame:s.media.frame,layer:0,value:4}
+    assert cut_warning(s.media,p).contains("EDL")
+}

@@ -1,0 +1,93 @@
+namespace studio
+
+test "a picture quality change keeps the exact mix but never a stale or replaced WAV" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/.receipts")?
+        std.sys.write_text(".runtime/7.done","OK Mix")?
+        let bytes=Vec.filled<u8>(8044,0)
+        std.sys.Fs.write_atomic(".runtime/7.wav",bytes.view_of())?
+        let .Some(audio)=preview_stamp(".runtime/7.wav",2) else {assert false;return}
+        let proof=PreviewReceipt {id:7,files:[move audio]}
+        std.sys.write_text(".runtime/.receipts/wave",std.json.encode(proof))?
+        let s=Studio {project:Project {shots:[Shot {frames:1,span:1}]},revision:2,
+            shared:PreviewLane {audio_rev:2,audio_id:7}}
+        refresh_pictures(mut s)
+        assert s.revision==3 && s.shared.audio_rev==3
+        s.shared.audio_rev=1
+        refresh_pictures(mut s)
+        assert s.shared.audio_rev!=s.revision
+        s.shared.audio_rev=s.revision
+        std.sys.write_text(".runtime/7.wav","truncated")?
+        refresh_pictures(mut s)
+        assert s.shared.audio_rev!=s.revision
+    }
+}
+
+test "the color picker and missing workers cannot start cached audio without a picture" {
+    provide {std.sys.MemFs} {
+        let s=continuation_fixture()?
+        assert cached_runway(s)
+        s.picker=true
+        assert !cached_runway(s)
+        s.picker=false
+        s.worker=false
+        assert !cached_runway(s)
+        s.worker=true
+        s.shared.unavailable=true
+        assert !cached_runway(s)
+    }
+}
+
+test "returning to the cached shot can play despite a different installed window" {
+    provide {std.sys.MemFs} {
+        let s=continuation_fixture()?
+        s.preview_id=91
+        s.preview_first=1524
+        s.preview_count=66
+        assert cached_runway(s)
+        assert s.preview_id==91 && s.preview_count==66
+        s.preview_first=1500
+        assert !cached_runway(s)
+        s.preview_count=0
+        assert !cached_runway(s)
+        s.preview_first=1524
+        s.preview_count=66
+        s.frame=1501
+        assert !cached_runway(s)
+    }
+}
+
+test "loss of the supplemental worker retires pending tickets and sends nothing" {
+    let jobs=std.sync.Channel.new<RangeTask>(2)
+    let returns=std.sync.Channel.new<RangePacket>(2)
+    defer std.sync.Channel.release<RangeTask>(move jobs)
+    defer std.sync.Channel.release<RangePacket>(move returns)
+    let s=pilot_fixture()
+    s.shared.cancel=true
+    s.shared.active=RangeTask {id:23}
+    returns.close()
+    range_maintenance(mut s,jobs,returns)
+    assert s.shared.unavailable && !s.shared.cancel && !pilot_enabled(s)
+    assert s.shared.active.id==0 && s.shared.pilot.ticket==0 && jobs.len()==0
+    jobs.close()
+}
+
+test "a saved Media cut prevents background Studio page requests" {
+    let requests=std.sync.Channel.new<HotRequest>(2)
+    let packets=std.sync.Channel.new<HotPacket>(4)
+    defer std.sync.Channel.release<HotRequest>(move requests)
+    defer std.sync.Channel.release<HotPacket>(move packets)
+    let s=Studio {project:Project {shots:[Shot {frames:30,span:30}]},
+        preview_id:41,preview_width:640,show_media:true,worker:true}
+    pump_transport(mut s,requests,packets)
+    assert requests.len()==0 && !s.hot.busy
+    s.show_media=false
+    s.media.pending=22
+    pump_transport(mut s,requests,packets)
+    assert requests.len()==0 && !s.hot.busy
+    s.media.pending=0
+    pump_transport(mut s,requests,packets)
+    assert requests.len()==1 && s.hot.busy
+    requests.close()
+    packets.close()
+}

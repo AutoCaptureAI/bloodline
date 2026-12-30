@@ -1,0 +1,169 @@
+namespace studio
+
+priv struct CopyShape {
+    open:bool=false
+    width:str="1080"
+    height:str="1920"
+    fill:bool=false
+    edit:u64=0
+    replace:bool=false
+    latest:str=""
+    digest:str=""
+    revision:u64=0
+}
+
+priv fn canvas_preset(i:u64) -> (str,str,str) {
+    match i {
+        0=>("1080","1080","Square")
+        1=>("1080","1920","Portrait")
+        2=>("1920","1080","Wide")
+        _=>("2520","1080","Cinema")
+    }
+}
+
+priv fn canvas_box(r:ui.Rect,w:u64,h:u64,cover:bool) -> ui.Rect {
+    if w==0 || h==0 || r.w<=0.0 || r.h<=0.0 {return ui.Rect.zero()}
+    let x=r.w/w.to_f32()
+    let y=r.h/h.to_f32()
+    let scale=if cover {std.num.max(x,y)} else {std.num.min(x,y)}
+    let width=w.to_f32()*scale
+    let height=h.to_f32()*scale
+    rr(r.x+(r.w-width)*0.5,r.y+(r.h-height)*0.5,width,height)
+}
+
+// The current monitor is a display proxy. This guide can only crop what
+// is present in it. A previously fitted copy may reveal more on reframe.
+priv fn canvas_guide(v:Media,mut sh:ui.Window,view:ui.Rect,w:u64,h:u64,crop:bool) {
+    if !canvas_dimensions(w,h) || v.monitor.id.is_none() || v.seen!=v.frame || v.monitor.w==0 ||
+        v.monitor.h==0 || view.h<70.0 || v.cut.canvas_fitted {
+        let _=v.monitor.draw(mut sh,view)
+        return
+    }
+    let frame=canvas_box(rr(view.x,view.y,view.w,view.h-26.0),w,h,false)
+    let plate=canvas_box(frame,v.cut.width,v.cut.height,crop)
+    fill(mut sh,rr(frame.x-1.0,frame.y-1.0,frame.w+2.0,frame.h+2.0),0x000000,0.0,FAINT)
+    sh.core.fb.images.push(ui.engine.image_inst(plate,frame,v.monitor.id,0,1.0))
+    let mode=if crop {"Fill"} else {"Fit"}
+    txt(mut sh,"Framing guide   ·   $mode   ·   $w × $h",view.x,view.y+view.h-10.0,view.w,12.0,SOFT,2,1)
+}
+
+priv fn canvas_key(mut s:Studio,key:i32,scalar:bool,mods:u32) -> bool {
+    let c=s.media.shape
+    if !s.media.deliver_open || !c.open || s.media.director.open || s.media.multicam.open {return false}
+    if !scalar && key==27 {
+        if c.edit==0 {s.media.shape.open=false}
+        s.media.shape.edit=0
+        s.dirty=true
+        return true
+    }
+    if c.edit==0 {return false}
+    s.dirty=true
+    if !scalar && (key==13 || key==9) {
+        s.media.shape.edit=if key==9 {3-c.edit} else {0}
+        s.media.shape.replace=true
+        return true
+    }
+    if (mods & 13)!=0 {return true}
+    let value=if c.edit==1 {c.width.clone()} else {c.height.clone()}
+    if key>=48 && key<=57 {
+        if c.replace {value=""}
+        if value.len()<4 {value.push("${key-48}")}
+    } else if !scalar && (key==8 || key==127 || key==63272) {
+        value=if c.replace || value.is_empty() {""} else {value[0..value.len()-1].clone()}
+    } else {return true}
+    if c.edit==1 {s.media.shape.width=move value} else {s.media.shape.height=move value}
+    s.media.shape.replace=false
+    true
+}
+
+priv fn canvas_action(mut s:Studio,action:str,i:u64) needs {std.sys.Fs,std.sys.Process} {
+    if !s.media.deliver_open || s.media.director.open || s.media.multicam.open {return}
+    s.media.shape.edit=0
+    if action=="media-canvas-open" {s.media.shape.open=true;return}
+    if !s.media.shape.open {return}
+    if action=="media-canvas-back" {s.media.shape.open=false;return}
+    if action=="media-canvas-preset" && i<4 {
+        let size=canvas_preset(i)
+        s.media.shape.width=size.0.clone()
+        s.media.shape.height=size.1.clone()
+    }
+    if action=="media-canvas-field" && (i==1 || i==2) {
+        s.media.shape.edit=i
+        s.media.shape.replace=true
+    }
+    if action=="media-canvas-mode" && i<2 {s.media.shape.fill=i==1}
+    if action=="media-canvas-review" && i<2 {
+        let w=cut_uint(s.media.shape.width) ?? 0
+        let h=cut_uint(s.media.shape.height) ?? 0
+        let reason=canvas_review(mut s,if i==0 {"canvas-fit"} else {"canvas-fill"},w,h)
+        if reason!="" {notify(mut s,reason)} else {s.media.shape.open=false}
+    }
+    if action=="media-canvas-result" {
+        let c=s.media.shape
+        if c.latest=="" || c.digest=="" || c.revision!=s.media.cut.revision ||
+            cut_digest(c.latest)!=c.digest || !drop_can_replace(s.media) ||
+            canvas_setup_warning(s.media)!="" || s.media.director.pending || s.media.director.review {
+            notify(mut s,"Save the current cut and check the copy before opening it.")
+            return
+        }
+        let path=std.sys.Fs.resolve(c.latest) ?? ""
+        if path!="" {media_import(mut s,path)}
+    }
+}
+
+priv fn draw_canvas(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let c=v.shape
+    let x=r.x+12.0
+    let w=r.w-24.0
+    let half=(w-6.0)*0.5
+    let y=r.y+8.0
+    let step=std.num.clamp((r.h-48.0)/8.0,21.0,39.0)
+    let line=step-4.0
+    txt(mut sh,"Frame size",x,y+line*0.5,w-72.0,15.0,INK,3)
+    button(mut sh,mut m,rr(x+w-61.0,y,61.0,line),"Back","media-canvas-back")
+    y+=step
+    if r.h>=390.0 {
+        txt(mut sh,"Current   ${v.cut.width} × ${v.cut.height}   ·   f${v.frame}",x,y+9.0,w,12.0,SUB,4)
+        y+=27.0
+    }
+    for i in 0..4u64 {
+        let p=canvas_preset(i)
+        let card=rr(x+(i%2).to_f32()*(half+6.0),y+(i/2).to_f32()*step,half,line)
+        let active=c.width==p.0 && c.height==p.1
+        let hot=hit(mut m,card,"media-canvas-preset",i,"${p.2} · ${p.0} × ${p.1}")
+        fill(mut sh,card,if active {0x203755} else if hot {HOVER} else {FIELD},5.0,if active {SKY} else {LINE})
+        let box=canvas_box(rr(card.x+8.0,card.y+line*0.5-6.0,18.0,12.0),cut_uint(p.0) ?? 1,cut_uint(p.1) ?? 1,false)
+        fill(mut sh,box,BASE,1.5,if active {SKY} else {SUB})
+        txt(mut sh,p.2,card.x+32.0,card.y+line*0.5,half-36.0,12.0,if active {SKY} else {INK},2)
+    }
+    y+=2.0*step
+    for i in 1..3u64 {
+        let left=x+(i-1).to_f32()*(half+6.0)
+        let a=rr(left,y,half,line)
+        let label=if i==1 {"W"} else {"H"}
+        let value=if i==1 {c.width} else {c.height}
+        let hot=hit(mut m,a,"media-canvas-field",i,"Type an even pixel count from 16 to 7680 · Tab changes field")
+        fill(mut sh,a,BASE,5.0,if c.edit==i {SKY} else if hot {SOFT} else {LINE})
+        txt(mut sh,label,left+9.0,y+line*0.5,18.0,11.0,SUB,3)
+        txt(mut sh,value,left+28.0,y+line*0.5,half-35.0,13.0,if c.edit==i {SKY} else {INK},4,2)
+    }
+    y+=step
+    button(mut sh,mut m,rr(x,y,half,line),"Fit","media-canvas-mode",0,!c.fill,"Keep the whole picture")
+    button(mut sh,mut m,rr(x+half+6.0,y,half,line),"Fill","media-canvas-mode",1,c.fill,"Crop the edges to fill the frame")
+    y+=step
+    let width=cut_uint(c.width) ?? 0
+    let height=cut_uint(c.height) ?? 0
+    let valid=canvas_dimensions(width,height)
+    let note=if !valid {"Use even sizes from 16 to 7680."} else if c.fill {"Crop around the center."} else {"Keep the whole picture."}
+    txt(mut sh,note,x,y+line*0.5,w,12.0,if valid {SOFT} else {GOLD},2,1)
+    y+=step
+    button(mut sh,mut m,rr(x,y,w,line),if c.fill {"Review Fill copy"} else {"Review Fit copy"},"media-canvas-review",if c.fill {1} else {0},true)
+    y+=step
+    if c.latest!="" && c.revision==v.cut.revision && y+line<r.y+r.h {
+        button(mut sh,mut m,rr(x,y,w,line),"Open last copy","media-canvas-result",0,false,c.latest)
+        y+=step
+    }
+    if y+20.0<r.y+r.h {
+        txt(mut sh,if v.cut.canvas_fitted {"Viewer shows the current cut."} else {"Saves a new cut in exports/"},x,y+10.0,w,11.5,SUB,2,1)
+    }
+}

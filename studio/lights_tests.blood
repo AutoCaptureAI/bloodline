@@ -1,0 +1,99 @@
+namespace studio
+
+test "Lights presets replace automatic lighting and restore it in one undoable edit" {
+    for i in 0..2u64 {
+        let s=stage_panel_fixture()
+        stage_action(mut s,"stage-page",3)
+        assert s.stage_page==3 && s.undo.is_empty()
+        stage_action(mut s,"stage-light-rig",i)
+        assert s.project.shots[0].stage.lamps.len()==3 && s.undo.len()==1
+        assert valid_project(s.project) && !s.saved && s.need_frame && s.need_check
+        let custom=project_source(s.project)
+        let .Some(reopened)=parse_project(custom) else {assert false;return}
+        assert std.json.encode(reopened)==std.json.encode(s.project)
+        stage_action(mut s,"stage-light-rig",1-i)
+        assert project_source(s.project)==custom
+        stage_action(mut s,"stage-light-auto",0)
+        assert s.project.shots[0].stage.lamps.is_empty() && s.lamp_index==0
+        history(mut s,false)
+        assert project_source(s.project)==custom
+        history(mut s,true)
+        assert s.project.shots[0].stage.lamps.is_empty()
+    }
+}
+
+test "Lights selection is local, additions stop at six and removing the last restores Auto" {
+    let s=stage_panel_fixture()
+    stage_action(mut s,"stage-light-remove",0)
+    stage_action(mut s,"stage-light-select",99)
+    stage_action(mut s,"stage-light-rig",2)
+    assert s.undo.is_empty()
+    for i in 0..7u64 {stage_action(mut s,"stage-light-add",i)}
+    assert s.undo.len()==6 && s.lamp_index==5 && s.project.shots[0].stage.lamps.len()==6
+    for i in 0..6u64 {
+        let a=s.project.shots[0].stage.lamps[i]
+        for j in 0..i {
+            let b=s.project.shots[0].stage.lamps[j]
+            assert a.x!=b.x || a.y!=b.y || a.z!=b.z
+        }
+    }
+    stage_action(mut s,"stage-light-select",2)
+    assert s.undo.len()==6 && s.lamp_index==2
+    stage_action(mut s,"stage-light-swatch",3)
+    assert s.project.shots[0].stage.lamps[2].color=="FF5398"
+    stage_action(mut s,"stage-light-swatch",99)
+    assert s.undo.len()==7 && s.project.shots[0].stage.lamps[0].color=="FFF2DB"
+    for i in 0..6u64 {stage_action(mut s,"stage-light-remove",i)}
+    assert s.project.shots[0].stage.lamps.is_empty() && s.lamp_index==0 && valid_project(s.project)
+    s.project.shots[0].scene="summit"
+    stage_action(mut s,"stage-light-add",0)
+    assert s.project.shots[0].stage.lamps.is_empty()
+}
+
+test "Light inspector accepts precise color and numbers and rejects bad text without an undo step" {
+    let s=stage_panel_fixture()
+    stage_action(mut s,"stage-light-add",0)
+    stage_action(mut s,"stage-light-color",0)
+    assert s.focus=="stage-light-color" && s.replace
+    s.input="#a3fB08"
+    provide {std.sys.MemFs} {finish_field(mut s,0)}
+    assert s.project.shots[0].stage.lamps[0].color=="A3FB08" && lights_rgb("a3fB08")==0xA3FB08
+    stage_action(mut s,"stage-light-value-1",1)
+    assert s.input=="-3.5"
+    s.input="-19.95"
+    provide {std.sys.MemFs} {finish_field(mut s,1)}
+    assert s.project.shots[0].stage.lamps[0].x== -19.95
+    for bad in ["","FFFF","??1000","1000000","1.2e5","nan","-21"] {
+        s.input=bad.clone()
+        lights_finish(mut s,"stage-light-color")
+        lights_finish(mut s,"stage-light-value-1")
+    }
+    assert s.undo.len()==3 && valid_project(s.project)
+}
+
+test "All six light controls clamp, drag as one edit and cancel without modifying authored values" {
+    for i in 0..6u64 {
+        let s=stage_panel_fixture()
+        stage_action(mut s,"stage-light-add",0)
+        let (lo,hi)=lights_limits(i)
+        let before=project_source(s.project)
+        let m=Mouse {drag:"stage-light-slider",area:rr(20.0,0.0,100.0,20.0),arg:i,x: -50.0,before:.Some(snapshot(s))}
+        drag_to(mut s,m)
+        assert lights_value(s.project.shots[0].stage.lamps[0],i)==lo && valid_project(s.project)
+        m.x=500.0
+        drag_to(mut s,m)
+        assert lights_value(s.project.shots[0].stage.lamps[0],i)==hi && valid_project(s.project)
+        release_drag(mut s,mut m)
+        stage_action(mut s,"stage-light-inc",i)
+        assert s.undo.len()==2
+        history(mut s,false)
+        assert project_source(s.project)==before
+        m.before=.Some(snapshot(s))
+        m.drag="stage-light-slider"
+        drag_to(mut s,m)
+        cancel_drag(mut s,mut m)
+        assert project_source(s.project)==before && s.undo.len()==1
+        stage_action(mut s,"stage-light-dec",i)
+        assert s.undo.len()==2 && valid_project(s.project)
+    }
+}

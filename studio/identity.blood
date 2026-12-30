@@ -1,0 +1,156 @@
+/// Bloodline's masthead, print master and small optical sizes. Build the
+/// studio.identity.main target and run it in the repository root.
+namespace studio.identity
+
+// An eclipsed sun cut by the line of sight. The iris draws down into a needle.
+// Open the channels at taskbar sizes instead of shrinking a large PNG.
+priv fn emblem(x:f32,y:f32,small:f32) -> u32 {
+    let u=(x-512.0).abs()
+    let v=y-439.0
+    let rad=374.0+small*16.0
+    let k=std.num.max(0.0,1.0-u/rad)
+    let slit=10.0+small*23.0+224.0*k*k*k
+    let in_disk=u*u+v*v<rad*rad
+    let red:u32=0xFF302F
+    if in_disk && v< -slit {return red}
+    if in_disk && v>slit && u>56.0+small*22.0 {return red}
+    let r=87.0+small*6.0
+    if u*u+v*v<r*r {return red}
+    let q=std.num.max(0.0,1.0-v/548.0)
+    if v>0.0 && v<548.0 && u<(37.0+small*11.0)*q+small*7.0 {return red}
+    if u>rad-5.0 && u<502.0 && v.abs()<(502.0-u)*0.075 {return red}
+    0
+}
+
+// Bold, narrow capitals with chamfered bowls and a shared line across the OO.
+priv fn bowl(x:f32,y:f32,w:f32,h:f32,c:f32,left:bool) -> bool {
+    if x<0.0 || x>w || y<0.0 || y>h {return false}
+    let dy=std.num.min(y,h-y)
+    let dx=if left {std.num.min(x,w-x)} else {w-x}
+    if dx>=c || dy>=c {return true}
+    let a=c-dx
+    let b=c-dy
+    a*a+b*b<=c*c
+}
+priv fn letter(i:u64,x:f32,y:f32) -> bool {
+    if y<0.0 || y>100.0 || x<0.0 {return false}
+    if i==0 {
+        let top=y<48.0
+        let yy=if top {y} else {y-48.0}
+        let w=if top {54.0} else {56.0}
+        let outer=if top {bowl(x,yy,w,50.0,14.0,false)} else {bowl(x,yy+2.0,w,54.0,14.0,false)}
+        let inner=if top {bowl(x-19.0,yy-15.0,16.0,26.0,4.0,false)} else {bowl(x-19.0,yy-8.0,18.0,29.0,4.0,false)}
+        return outer && !inner
+    }
+    if i==1 || i==5 {return x<=19.0 || (x<=46.0 && y>=83.0)}
+    if i==2 || i==3 {
+        return bowl(x,y,56.0,100.0,19.0,true) && !bowl(x-19.0,y-16.0,18.0,68.0,7.0,true)
+    }
+    if i==4 {
+        return bowl(x,y,56.0,100.0,17.0,false) && !bowl(x-19.0,y-16.0,18.0,68.0,6.0,false)
+    }
+    if i==6 {return x<=19.0}
+    if i==7 {
+        if x>59.0 {return false}
+        return x<=17.0 || x>=42.0 || (x>=0.244*y && x<=21.0+0.244*y)
+    }
+    x<=19.0 || (x<=48.0 && (y<=16.5 || y>=83.5)) || (x<=43.0 && y>=41.0 && y<=57.0)
+}
+priv fn word(x:f32,y:f32) -> u32 {
+    let starts:[f32;9]=[0.0,64.0,116.0,180.0,244.0,308.0,362.0,390.0,457.0]
+    for i in 0..9u64 {
+        if x<starts[i] {break}
+        if i<8 && x>=starts[i+1] {continue}
+        if letter(i,x-starts[i],y) {return 0xFFF7EF}
+    }
+    0
+}
+priv fn plate(side:u32,logotype:bool=false,lockup:bool=false,red_type:bool=false) -> image.Image {
+    let height=side.to_u64()
+    let size=if lockup {height*3} else if logotype {height*505/100} else {height}
+    let factor:u64=if height<=64 {10} else if height<=256 {4} else {2}
+    let step=1024.0/(height*factor).to_f32()
+    let small=std.num.clamp((46.0-side.to_f32())/30.0,0.0,1.0)
+    let sums=Vec.filled<u64>(size*4,0)
+    let pixels=Vec.with_capacity_u8(size*height*4)
+    for row in 0..height {
+        for n in 0..size*4 {sums[n]=0}
+        for k in 0..factor {
+            let y=((row*factor+k).to_f32()+0.5)*step
+            for j in 0..size*factor {
+                let x=(j.to_f32()+0.5)*step
+                let rgb=if logotype {word(x/10.24,y/10.24)}
+                    else if lockup {
+                        let logo=if x<930.0 {emblem((x-255.0)*1.55,(y-187.0)*1.55,0.0)}
+                            else {word((x-990.0)/3.62,(y-312.0)/3.62)}
+                        if logo==0 {0x0A090D} else {logo}
+                    } else {emblem(x,y,small)}
+                if rgb==0 {continue}
+                if red_type {rgb=0xFF302F}
+                let i=(j/factor)*4
+                sums[i]+=(rgb>>16).to_u64()
+                sums[i+1]+=((rgb>>8)&255).to_u64()
+                sums[i+2]+=(rgb&255).to_u64()
+                sums[i+3]+=1
+            }
+        }
+        for j in 0..size {
+            let off=j*4
+            let count=sums[off+3]
+            for c in 0..3u64 {pixels.push((sums[off+c]/std.num.max(1,count)).to_u8())}
+            pixels.push(((count*255+factor*factor/2)/(factor*factor)).to_u8())
+        }
+    }
+    image.Image {w:size.to_u32(),h:side,pixels:move pixels}
+}
+priv fn le16(mut buf:Vec<u8>,v:u64) {
+    buf.push((v&255).to_u8())
+    buf.push(((v>>8)&255).to_u8())
+}
+priv fn le32(mut buf:Vec<u8>,v:u64) {
+    le16(mut buf,v)
+    le16(mut buf,v>>16)
+}
+priv fn generate() needs {std.sys.Fs} fails {std.sys.IoError,image.Error} {
+    let sizes:Vec<u32>=[16,20,24,32,40,48,64,96,128,256]
+    let ico:Vec<u8>=[]
+    le16(mut ico,0)
+    le16(mut ico,1)
+    le16(mut ico,sizes.len())
+    let blobs:Vec<u8>=[]
+    for side in sizes {
+        let encoded=image.png_encode(plate(side))?
+        if side==20 {std.sys.Fs.write_atomic("assets/bloodline-small.png",encoded)?}
+        if side==48 {std.sys.Fs.write_atomic("assets/bloodline.png",encoded)?}
+        let dimension=(side&255).to_u8()
+        ico.push(dimension)
+        ico.push(dimension)
+        le16(mut ico,0)
+        le16(mut ico,1)
+        le16(mut ico,32)
+        le32(mut ico,encoded.len())
+        le32(mut ico,6+16*sizes.len()+blobs.len())
+        blobs.push_bytes(encoded.view_of())
+    }
+    ico.push_bytes(blobs.view_of())
+    std.sys.Fs.write_atomic("assets/bloodline.ico",ico)?
+    std.sys.Fs.write_atomic("assets/wordmark.png",image.png_encode(plate(40,true))?)?
+    std.sys.Fs.write_atomic("docs/art/identity.png",image.png_encode(plate(384,false,true))?)?
+    std.sys.Fs.write_atomic("docs/art/bloodline.png",image.png_encode(plate(1024))?)?
+}
+/// Large alpha masters for Bloodshot. All sizes use the original vectors.
+pub fn film_masters() needs {std.sys.Fs} fails {std.sys.IoError,image.Error} {
+    std.sys.Fs.make_dir_all("assets/film")?
+    std.sys.Fs.write_atomic("assets/film/mark.png",image.png_encode(plate(1024))?)?
+    std.sys.Fs.write_atomic("assets/film/ivory.png",image.png_encode(plate(512,true))?)?
+    std.sys.Fs.write_atomic("assets/film/scarlet.png",image.png_encode(plate(640,true,false,true))?)?
+}
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        try {generate()?;film_masters()?;0} catch {
+            std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln("Could not write $path");1}
+            image.Error.Malformed=>1
+            _=>{std.sys.Stdio.eprintln("Could not encode icon");1}
+        }
+    }
+}

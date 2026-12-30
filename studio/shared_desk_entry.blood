@@ -1,0 +1,26 @@
+namespace studio
+
+// Keep the interactive release free of automation triggers.
+priv const DESK_QA:bool=false
+priv fn desk_exercise(second:bool) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    if !DESK_QA || std.tasks.Tasks.width()<5 {return 30}
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/editor") catch {
+        std.sys.IoError {..}=>return 31
+    } else {return 31}
+    defer std.sys.Fs.Lock.release(move lock)
+    let queue=std.sync.Channel.new<DeskCommand>(2)
+    let reports=std.sync.Channel.new<DeskEvent>(20)
+    defer std.sync.Channel.release<DeskCommand>(move queue)
+    defer std.sync.Channel.release<DeskEvent>(move reports)
+    let caller=std.perf.thread_id()
+    scope {
+        let service=fork {desk_worker(caller,queue,reports)}
+        let code=desk_proof(second,queue,reports)
+        queue.close()
+        let joined=std.tasks.Task.join(move service)
+        reports.close()
+        if joined is .Err {return 32}
+        code
+    }
+}

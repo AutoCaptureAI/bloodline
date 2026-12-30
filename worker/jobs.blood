@@ -1,0 +1,306 @@
+namespace worker
+
+priv const MAX_PREVIEW: u64 = 1800
+
+priv struct Still {
+    key: str
+    bytes: Vec<u8>
+    device: str
+}
+
+priv struct FrameCache {
+    items: Vec<Still> = []
+    total: u64 = 0
+}
+
+/// Compare the exact snapshot instead of trusting a path, revision number or lossy hash.
+priv fn cache_key(j: Job, snapshot: str, modified: i64) -> str {
+    let detail = if j.traced && refinement(j) { "fine" } else { "base" }
+    "$modified/${trace_name(j.trace)}/$detail/${j.width}/${j.frame}/$snapshot"
+}
+
+priv fn frame_hit(cache: FrameCache, key: str, path: str, id: Option<u64> = .None) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in cache.items {
+        if key == item.key {
+            std.sys.Fs.write_atomic(path, item.bytes)?
+            if id is .Some(n) { publish_device(n, item.device) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn remember(mut cache: FrameCache, move key: str, move bytes: Vec<u8>, device: str = "") {
+    let size = key.len() + bytes.len() + device.len()
+    let budget: u64 = 33_554_432
+    if size > budget { return }
+    while cache.total + size > budget || cache.items.len() >= 48 {
+        let oldest = cache.items[0].key.len() + cache.items[0].bytes.len() + cache.items[0].device.len()
+        cache.total -= oldest
+        cache.items.drop_front(1)
+    }
+    cache.items.push(Still { key: move key, bytes: move bytes, device: device.clone() })
+    cache.total += size
+}
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Issue } {
+    std.sys.Fs.make_dir_all(dir)?
+    let info = std.sys.Fs.stat(dir)?
+    if !(info.kind is .Dir) { fail problem("Expected a local directory · $dir") }
+}
+
+priv fn available(path: str) needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail problem("Destination already exists · $path") }
+}
+
+priv fn require_success(r: Outcome) fails { Issue } {
+    if !succeeded(r.exit) { fail failed_output(r.exit, r.stderr, r.stdout) }
+}
+
+priv fn dimensions_ok(image: Vec<u8>, width: u64) -> bool {
+    if image.len() < 45 || image[0] != 137 || image[1] != 'P' || image[2] != 'N' || image[3] != 'G' { return false }
+    let w = image[18].to_u64() * 256 + image[19].to_u64()
+    let h = image[22].to_u64() * 256 + image[23].to_u64()
+    w == width && h == width * 9 / 16
+}
+
+priv fn frame_status(j: Job) -> str {
+    if j.op == .Strip { return "Rendering contact sheet" }
+    if j.traced { return "Tracing frame ${j.frame}" }
+    "Rendering frame ${j.frame}"
+}
+
+priv fn still(
+    engine: Engine, mut s: Session, j: Job, key: str, mut cache: FrameCache
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    let prefix = base(j.id)
+    let final = match j.op {
+        .Save => "exports/${j.id}.png"
+        .Strip => "exports/${j.id}-strip.png"
+        _ => "$prefix.png"
+    }
+    if j.op != .Still { ensure_dir("exports")? }
+    available(final)?
+    let stage = "$prefix.wip.png"
+    if j.op == .Still && frame_hit(cache, key, final, .Some(j.id))? { return "Frame ${j.frame} · cached" }
+    report(j, frame_status(j))
+    available(stage)?
+    errdefer remove_file(stage)
+    let result = run_film(engine, mut s, j, "../$stage")?
+    require_success(result)?
+    if j.op == .Strip {
+        std.sys.Fs.rename(stage, final)?
+        publish_device(j.id, result.device)
+        return "Exported $final"
+    }
+    let pixels = std.sys.Fs.read(stage)?
+    if !dimensions_ok(pixels, j.width.to_u64()) { fail problem("Bloodshot returned an invalid still") }
+    check_cancel(mut s, j)?
+    std.sys.Fs.rename(stage, final)?
+    publish_device(j.id, result.device)
+    if j.op == .Save { return "Exported $final" }
+    if !result.device.starts_with("CPU · GPU retry") {
+        remember(mut cache, key.clone(), move pixels, result.device)
+    }
+    "Frame ${j.frame} · ${j.width} × ${j.width * 9 / 16}"
+}
+
+priv fn preview_status(j: Job, ready: u64) -> str {
+    // The studio reads the completed/total pair before the size suffix.
+    "Preview · $ready/${j.total} frames · ${j.width} × ${j.width * 9 / 16}"
+}
+
+/// The producer publishes complete BGRA8 plates atomically. Verify the size
+/// before advertising a frame to live playback, and again before caching it.
+priv fn preview_frame_ready(j: Job, frame: u64) -> bool needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    plate_ready(j, frame, "${base(j.id)}/$frame.bgra")?
+}
+
+priv fn plate_ready(j: Job, frame: u64, path: str) -> bool needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        _ => ?
+    }
+    let width = j.width.to_u64()
+    let height = width * 9 / 16
+    if !(stat.kind is .File) || stat.len != width * height * 4 {
+        fail problem("Invalid preview frame $frame · expected $width × $height BGRA")
+    }
+    true
+}
+
+/// Bloodshot keeps one scene reader open for the take. No second GPU upload,
+/// PNG encoding, command-line list limits, or per-frame process startup.
+priv fn preview(
+    engine: Engine, mut s: Session, j: Job, total: u64
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    if total > MAX_PREVIEW {
+        fail problem("Preview cache fits ${MAX_PREVIEW / 24} seconds · export longer timelines directly")
+    }
+    let folder = base(j.id)
+    available(folder)?
+    available("$folder.wav")?
+    ensure_dir(folder)?
+    errdefer {
+        if j.op == .Range { discard_range_source(j) }
+        discard_preview(j.id, total)
+    }
+    mark_active(j, total)?
+    defer remove_file(ACTIVE)
+    let batch = Job { total, ..j }
+    report(batch, preview_status(batch, 0))
+    let output = run_film(engine, mut s, batch, "../$folder")?
+    require_success(output)?
+    if j.op == .Range {
+        // A short take can finish before the first monitor poll.
+        for frame in 0..total {
+            if !advance_preview(batch, frame)? { fail problem("Missing range frame $frame") }
+        }
+        std.sys.Fs.remove("$folder/source")?
+    }
+    validate_wave("$folder.wav", total)?
+    for frame in 0..total {
+        if !preview_frame_ready(batch, frame)? { fail problem("Missing preview frame $frame") }
+    }
+    check_cancel(mut s, j)?
+    publish_device(j.id, output.device)
+    if j.op == .Range { record_range(j)? }
+    else { record_preview(j.id, total) }
+    "Preview · $total frames · 24 fps · ${j.width} × ${j.width * 9 / 16}"
+}
+
+priv fn inspect(
+    engine: Engine, mut s: Session, j: Job, total: u64
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    match j.op {
+        .Verify => report(j, "Verifying $total frames")
+        .Layout => report(j, "Inspecting layout")
+        .Params => report(j, "Reading film controls")
+        .Scout => report(j, "Analysing subjects")
+        _ => ()
+    }
+    let r = run_film(engine, mut s, j, "")?
+    let document = r.stdout.trim()
+    if document.starts_with("{") || document.starts_with("[") {
+        std.sys.Fs.write_atomic("${base(j.id)}.jsonreport", document)?
+        if j.op == .Verify {
+            return verify_summary(document, succeeded(r.exit), total) catch {
+                std.json.Bad { .. } => fail problem("Incomplete Bloodshot verification report")
+                _ => ?
+            }
+        }
+        require_success(r)?
+        return "Bloodshot report ready"
+    }
+    require_success(r)?
+    fail problem("Bloodshot did not return JSON")
+}
+
+priv fn check_video(text: str, total: u64, width: u64, expect_audio: bool, fps: u64 = 24) fails { Issue, std.json.Bad } {
+    if fps != 24 && fps != 60 { fail problem("Invalid delivery rate") }
+    let expected = total.to_f64() / fps.to_f64()
+    let streams = std.json.Cursor.new(text).field("streams")?
+    let found_video = false
+    let found_audio = false
+    while (streams.next_elem()?) is .Some(stream) {
+        let kind = stream.field("codec_type")?.as_str()?
+        let raw = stream.field("duration")?.as_str()?
+        let seconds = std.num.parse_f64(raw) ?? -1.0
+        // ffprobe prints six decimal places. MP4 audio edit lists use milliseconds.
+        let tolerance: f64 = if kind == "audio" { 0.001001 } else { 0.000001 }
+        if !(seconds >= expected - tolerance && seconds <= expected + tolerance) {
+            fail problem("Decoded $kind duration differs from the timeline")
+        }
+        if kind == "video" {
+            let w = stream.field("width")?.as_u64()?
+            let h = stream.field("height")?.as_u64()?
+            let count = stream.field("nb_read_frames")?.as_str()?
+            let rate = stream.field("r_frame_rate")?.as_str()?
+            let average = stream.str_or("avg_frame_rate", rate)?
+            if w != width || h != width * 9 / 16 || count != "$total" || rate != "$fps/1" || average != rate {
+                fail problem("Decoded ${w}×$h, $count frames at $rate · output does not match timeline")
+            }
+            found_video = true
+        }
+        if kind == "audio" {
+            let rate = stream.field("sample_rate")?.as_str()?
+            let channels = stream.field("channels")?.as_u64()?
+            let count = stream.field("nb_read_frames")?.as_str()?
+            if rate != "48000" || channels != 2 || (number(count) ?? 0) == 0 {
+                fail problem("Decoded audio is not 48 kHz stereo")
+            }
+            found_audio = true
+        }
+    }
+    if !found_video { fail problem("No video stream in the rendered file") }
+    if expect_audio && !found_audio { fail problem("The exported film lost its soundtrack") }
+}
+
+/// Bloodshot owns verification and media generation. Its bundled ffprobe independently
+/// reads the encoded frames before the destination is published.
+priv fn render(
+    engine: Engine, mut s: Session, j: Job, total: u64
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    ensure_dir("exports")?
+    let target = "exports/${j.id}.mp4"
+    let tmp = "${base(j.id)}.wip.mp4"
+    available(target)?
+    available(tmp)?
+    mark_active(j, total)?
+    defer remove_file(ACTIVE)
+    let _ = inspect(engine, mut s, Job { op: .Verify, quality: .Authored, traced: false, ..j }, total)?
+    let details = read_log("${base(j.id)}.jsonreport")
+    let audio = std.json.Cursor.new(details).opt_field("audio_qa") ?? .None
+    report(j, "Encoding $total frames")
+    errdefer remove_file(tmp)
+    let output = run_film(engine, mut s, j, "../$tmp")?
+    require_success(output)?
+    report(j, "Checking decoded video")
+    let args: Vec<str> = [
+        "-v", "error", "-count_frames", "-show_entries"
+        "stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration,sample_rate,channels", "-of", "json", "../$tmp"
+    ]
+    let probe = run(engine, mut s, j, engine.probe, move args)?
+    require_success(probe)?
+    if !probe.stderr.trim().is_empty() { fail problem(probe.stderr) }
+    check_video(probe.stdout, total, j.width.to_u64(), audio.is_some(), delivery_fps(j)) catch {
+        std.json.Bad { .. } => fail problem("Could not inspect the encoded video")
+        _ => ?
+    }
+    std.sys.Fs.write_atomic("${base(j.id)}.delivery", probe.stdout)?
+    available(target)?
+    std.sys.Fs.rename(tmp, target)?
+    publish_device(j.id, output.device)
+    "Exported $target · $total frames"
+}
+
+priv fn execute(
+    engine: Engine, mut s: Session, request: Job, mut cache: FrameCache
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    check_cancel(mut s, request)?
+    let prefix = base(request.id)
+    let snapshot = fetch("$prefix.json", 4_194_304)?
+    let clock = project_clock(snapshot, request.frame, request.total) catch {
+        std.json.Bad { .. } => fail problem("Invalid project snapshot")
+        _ => ?
+    }
+    let j = bind_frame(request, clock)?
+    let total = output_frames(j, clock.total)
+    if !exists(engine.film) { fail problem("Build the Bloodshot film target before rendering") }
+    let file = "$prefix.snapshot"
+    std.sys.Fs.write_atomic(file, snapshot)?
+    defer remove_file(file)
+    match j.op {
+        .Still | .Save | .Strip => {
+            let version = std.sys.Fs.stat(engine.film)?.modified.ns
+            still(engine, mut s, j, cache_key(j, snapshot, version), mut cache)?
+        }
+        .Verify | .Layout | .Scout | .Params => inspect(engine, mut s, j, total)?
+        .Render => render(engine, mut s, j, total)?
+        .Preview => preview(engine, mut s, j, total)?
+        .Range => preview(engine, mut s, j, j.total)?
+        .Wave => wave(engine, mut s, j, total)?
+        .Scrub => fail problem("Scrubbing requires a take source")
+        .Stop => "Stopped"
+    }
+}

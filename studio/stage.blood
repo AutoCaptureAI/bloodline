@@ -1,0 +1,53 @@
+namespace studio
+
+/// A small editable mobile above a stepped podium. It is ordinary scene data
+/// so the inspector and the Director can rebuild it one object at a time.
+pub fn default_stage() -> StagePlan {
+    StagePlan {
+        world:"dusk", yaw:-22.0, elevation:8.0, orbit:48.0
+        parts:[
+            Part {shape:"crystal",finish:"glass",color:"3DDFDC",w:1.27,h:1.75,d:1.27,y:1.76,spin:150.0,rise:0.20,roughness:0.04},
+            Part {shape:"torus",color:"FFC060",w:2.46,h:0.105,d:2.46,y:1.86,pitch:74.0,roll:32.0,spin:78.0,roughness:0.16},
+            Part {shape:"ring",color:"FFF0C9",w:2.94,h:0.065,d:2.94,y:1.86,pitch:42.0,roll:-21.0,spin:-95.0},
+            Part {shape:"sphere",color:"FF8C4B",w:0.30,h:0.30,d:0.30,y:2.45,x:-1.55,rise:0.43,glow:0.18},
+            Part {shape:"sphere",finish:"ceramic",color:"74FBE3",w:0.48,h:0.48,d:0.48,y:1.32,x:1.87,rise:-0.35},
+            Part {shape:"cylinder",finish:"ceramic",color:"1A202D",w:2.54,h:0.28,d:2.54,y:0.14},
+            Part {shape:"cylinder",color:"ECA353",w:2.26,h:0.04,d:2.26,y:0.30,glow:0.20},
+            Part {shape:"cylinder",finish:"ceramic",color:"1C222B",w:2.24,h:0.07,d:2.24,y:0.355}
+        ]
+    }
+}
+pub fn traced_shot(shot:Shot) -> bool {
+    !shot.hidden && (shot.scene=="relic" || shot.scene=="stage" || shot.scene=="optic" || shot.scene=="emo")
+}
+pub fn traced_frame(s:Studio) -> bool {
+    !s.project.shots.is_empty() && traced_shot(s.project.shots[index_of(s)])
+}
+// The scenic default follows an off-axis sun. Subject-led shots need
+// their own starting composition. Preserve hand-placed and animated axes.
+pub fn frame_new_subject(mut shot:Shot,id:str) {
+    if id!="signature" && id!="type" && id!="optic" && id!="relic" && id!="emo" &&
+        id!="pulse" && id!="interface" {return}
+    let position=false
+    let scale=false
+    for key in shot.keys {
+        if key.param==4 || key.param==5 {position=true}
+        if key.param==6 {scale=true}
+    }
+    if !position && shot.sun_x==66.0 && shot.sun_y==39.0 {
+        shot.sun_x=50.0
+        shot.sun_y=50.0
+    }
+    if id=="signature" && !scale && shot.size==100.0 {shot.size=85.0}
+}
+
+priv fn set_scene(mut shot:Shot,id:str) {
+    if id!=shot.scene {frame_new_subject(mut shot,id)}
+    if id=="stage" && shot.stage.parts.is_empty() {
+        shot.stage=default_stage()
+        shot.sun_x=50.0
+        shot.sun_y=50.0
+        shot.drift=50.0
+    }
+    shot.scene=id.clone()
+}

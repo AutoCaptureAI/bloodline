@@ -1,0 +1,312 @@
+/// Headless integration test for the 60 fps Pinball and Skate source loops.
+/// Run from a staged Bloodline copy containing .multimedia-proof, local tools,
+/// assets and the editor. Inputs are read only. All writes stay in staging.
+namespace studio.multimedia_proof
+
+priv fn require(ok:bool,detail:str) fails {std.sys.IoError} {
+    if !ok {fail std.sys.io(.Invalid,detail)}
+}
+
+priv fn step(mut s:studio.Studio,mut sh:ui.Window,op:str,arg:u64=0,path:str="")
+    needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    if !path.is_empty() {
+        s.focus="media-path"
+        s.input=path.clone()
+    }
+    studio.media_action(mut s,mut sh,op,arg)
+    let began=studio.now_ms()
+    let max_wait:u64=if op=="media-export" {360000} else {90000}
+    loop {
+        studio.media_tick(mut s,mut sh)
+        if !s.media.err.is_empty() {fail std.sys.io(.Invalid,"$op · ${s.media.err}")}
+        if !s.media.need && !s.media.busy {break}
+        require(studio.now_ms()-began<max_wait,"$op did not finish")?
+        std.sys.Clock.sleep(std.time.Duration {ns:15_000_000})
+    }
+    require(!s.media.monitor.id.is_none() && s.media.seen==s.media.frame,"$op · stale preview")?
+    std.sys.Stdio.eprintln("$op · f${s.media.frame}/${s.media.frames} · revision ${s.media.cut.revision}")
+}
+
+priv fn screenshot(mut s:studio.Studio,mut sh:ui.Window,name:str)
+    needs {ui.WindowHost} fails {std.sys.IoError} {
+    let m=studio.Mouse {}
+    studio.draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    require(sh.screenshot("evidence/$name.png"),"Screenshot $name")?
+}
+
+priv fn save(mut s:studio.Studio,mut sh:ui.Window,op:str,ext:str) -> str
+    needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let previous=s.media.saved.clone()
+    step(mut s,mut sh,op)?
+    let path=s.media.saved
+    require(path!=previous && path.ends_with(ext) && std.sys.Fs.stat(path)?.len>0,"$op missing output")?
+    std.sys.Stdio.eprintln("Saved $path")
+    std.sys.Fs.resolve(path)?
+}
+
+/// Independent decoding only. Every still, edit, mix and movie comes from
+/// Bloodshot through the same media_action and media_tick path as the UI.
+priv fn decode(tool:str,move args:Vec<str>) -> str
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command(std.sys.Fs.resolve("/opt/homebrew/opt/ffmpeg-full/bin/$tool")?)
+    cmd.args=move args
+    cmd.timeout_ns=120_000_000_000
+    let result=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output }=>fail std.sys.io(.Invalid,"$tool · ${output.stderr}")
+        _=>?
+    }
+    require(result.stderr.trim().is_empty(),"$tool · ${result.stderr}")?
+    result.stdout.trim()
+}
+
+priv fn decoded_frame(path:str,frame:u64) -> Vec<u8>
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let dest="evidence/decoded.rgba"
+    let _=decode("ffmpeg",[
+        "-nostdin","-v","error","-xerror","-y","-i",path.clone(),"-map","0:v:0",
+        "-vf","select=eq(n\\,$frame)","-frames:v","1","-pix_fmt","rgba","-f","rawvideo",dest.clone()
+    ])?
+    let bytes=std.sys.Fs.read(dest)?
+    require(bytes.len()==960*540*4,"Incorrect decoded frame size")?
+    move bytes
+}
+
+priv fn load_png(mut sh:ui.Window,path:str) -> Vec<u8>
+    needs {std.sys.Fs,ui.WindowHost} fails {std.sys.IoError} {
+    let img=studio.Display {}
+    require(img.load(mut sh,path),"Bloodshot PNG is unreadable")?
+    defer img.close(mut sh)
+    require(img.w==960 && img.h==540,"Incorrect still dimensions")?
+    img.pixels.clone()
+}
+
+/// Mean absolute channel error over a horizontal portion of a frame.
+priv fn difference(a:[u8],b:[u8],x0:u64=0,x1:u64=960) -> f64 {
+    if a.len()!=960*540*4 || b.len()!=a.len() {return 255.0}
+    let sum:u64=0
+    for y in 0..540 {
+        for x in x0..x1 {
+            let pos=(y*960+x)*4
+            for ch in 0..3 {
+                let l=a[pos+ch].to_u64()
+                let r=b[pos+ch].to_u64()
+                sum+=if l>r {l-r} else {r-l}
+            }
+        }
+    }
+    sum.to_f64()/((x1-x0)*540*3).to_f64()
+}
+
+priv fn compare_frame(title:str,a:[u8],b:[u8],limit:f64)
+    needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let mae=difference(a,b)
+    std.sys.Stdio.eprintln("$title · RGB mean absolute error $mae")
+    require(mae<limit,"$title differs from reference by $mae")?
+}
+
+priv fn pcm(path:str,dest:str) -> Vec<u8>
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let _=decode("ffmpeg",[
+        "-nostdin","-v","error","-xerror","-y","-i",path.clone(),"-map","0:a:0","-ac","2",
+        "-ar","48000","-f","s16le",dest.clone()
+    ])?
+    std.sys.Fs.read(dest)?
+}
+
+priv fn rms(data:[u8],first:u64,last:u64) -> f64 {
+    // 48,000 stereo sample pairs per second at 60 frames per second.
+    let lo=first*800*4
+    let hi=last*800*4
+    if hi>data.len() || hi<=lo {return -1.0}
+    let sum:f64=0.0
+    let i=lo
+    while i<hi {
+        let word=std.bytes.load_u16_le(data,i).to_f64()
+        let sample=if word>=32768.0 {word-65536.0} else {word}
+        sum+=sample*sample
+        i+=2
+    }
+    std.f64.sqrt(2.0*sum/(hi-lo).to_f64())
+}
+
+priv fn streams(report:str,frames:u64) -> bool fails {std.json.Bad} {
+    let rows=std.json.Cursor.new(report).field("streams")?
+    let found_video=false
+    let found_audio=false
+    while rows.next_elem()? is .Some(row) {
+        let kind=row.field("codec_type")?.as_str()?
+        if kind=="video" {
+            found_video=row.field("codec_name")?.as_str()?=="h264" &&
+                row.field("r_frame_rate")?.as_str()?=="60/1" &&
+                row.field("width")?.as_u64()?==960 && row.field("height")?.as_u64()?==540 &&
+                row.field("nb_read_frames")?.as_str()?=="$frames"
+        }
+        if kind=="audio" {
+            found_audio=row.field("codec_name")?.as_str()?=="aac" &&
+                row.field("sample_rate")?.as_str()?=="48000" && row.field("channels")?.as_u64()?==2
+        }
+    }
+    found_video && found_audio
+}
+
+priv fn delivery(movie:str,bed:str,frames:u64)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let report=decode("ffprobe",[
+        "-v","error","-count_frames","-show_entries",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,sample_rate,channels,duration",
+        "-of","json",movie.clone()
+    ])?
+    std.sys.Fs.write_atomic("evidence/streams.json",report)?
+    require(streams(report,frames) ?? false,"Unexpected decoded stream metadata")?
+    let audio=pcm(movie,"evidence/delivery.pcm")?
+    let reference=pcm(bed,"evidence/source.pcm")?
+    let expected=frames*800
+    let pairs=audio.len()/4
+    std.sys.Stdio.eprintln("$pairs decoded stereo samples per channel · expected $expected")
+    require(pairs+1024>=expected && pairs<=expected+1024,"Audio duration differs by more than one AAC block")?
+    let silence=rms(audio.view_of(),0,18)
+    let signal=rms(audio.view_of(),48,500)
+    let source=rms(reference.view_of(),24,476)
+    let tail=rms(audio.view_of(),760,788)
+    require(source>20.0 && signal>10.0,"Silent or incomplete soundtrack")?
+    let ratio=signal/source
+    std.sys.Stdio.eprintln("Level ratio $ratio · RMS before $silence · during $signal · after $tail")
+    require(silence>=0.0 && tail>=0.0 && silence<signal*0.01 && tail<signal*0.01,"Audio outside the soundtrack clip")?
+    require(ratio>0.34 && ratio<0.46,"Export lost the selected 40% level")?
+}
+
+priv fn exercise(mut s:studio.Studio,mut sh:ui.Window,pin:str,skate:str,bed:str,baseline:bool)
+    needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let original=std.json.encode(s.project)
+    s.show_media=true
+    step(mut s,mut sh,"media-open",0,pin)?
+    let n=s.media.frames
+    require(n==412 && !s.media.cut.audio && s.media.cut.rate==60*s.media.cut.scale,"Expected silent 412-frame pinball loop")?
+    step(mut s,mut sh,"media-scrub",48)?
+    screenshot(mut s,mut sh,"01-pinball")?
+    let png=save(mut s,mut sh,"media-still",".png")?
+    let still=load_png(mut sh,png)?
+    let raw=decoded_frame(pin,48)?
+    compare_frame("Source vs still",raw.view_of(),still.view_of(),10.0)?
+    compare_frame("Source vs editor",raw.view_of(),s.media.monitor.pixels.view_of(),10.0)?
+    // Make a 24-frame child from the same footage without modifying the input.
+    step(mut s,mut sh,"media-scrub",23)?
+    step(mut s,mut sh,"media-trim-out")?
+    require(s.media.frames==24,"Trim end did not include the selected frame")?
+    let child=save(mut s,mut sh,"media-save",".json")?
+    step(mut s,mut sh,"media-undo")?
+    require(s.media.frames==n,"Trim undo lost frames")?
+    if baseline {return}
+    step(mut s,mut sh,"media-append",0,skate)?
+    require(s.media.frames==796 && s.media.cut.starts==[0u64,n],"Append did not preserve the two clip boundaries")?
+    step(mut s,mut sh,"media-scrub",n+24)?
+    let skate_frame=decoded_frame(skate,24)?
+    compare_frame("Append",skate_frame.view_of(),s.media.monitor.pixels.view_of(),10.0)?
+    screenshot(mut s,mut sh,"02-appended")?
+    step(mut s,mut sh,"media-scrub",24)?
+    step(mut s,mut sh,"media-overlay",0,skate)?
+    step(mut s,mut sh,"media-scrub",48)?
+    let overlay=s.media.layer
+    require(overlay>0 && s.media.frames==796 && s.media.cut.clips.len()==3,"Overlay is missing")?
+    let right=s.media.monitor.pixels.clone()
+    let l=difference(still.view_of(),right.view_of(),0,480)
+    let r=difference(still.view_of(),right.view_of(),480,960)
+    std.sys.Stdio.eprintln("Upper-right inset · left change $l · right change $r")
+    screenshot(mut s,mut sh,"03-inset")?
+    let inset_ok=r>1.0 && r>l*3.0
+    let inset=save(mut s,mut sh,"media-still",".png")?
+    let still_inset=load_png(mut sh,inset)?
+    std.sys.Stdio.eprintln("Inset preview vs PNG · ${difference(right.view_of(),still_inset.view_of())}")
+    step(mut s,mut sh,"media-position",2)?
+    let left=s.media.monitor.pixels.clone()
+    let moved_ok=difference(still.view_of(),left.view_of(),0,480)>1.0 &&
+        difference(still.view_of(),left.view_of(),480,960)<r*0.4
+    screenshot(mut s,mut sh,"03b-moved")?
+    step(mut s,mut sh,"media-scrub",24)?
+    step(mut s,mut sh,"media-bed",0,bed)?
+    let layer=s.media.layer
+    require(layer>0 && layer!=overlay && s.media.cut.audio && s.media.cut.clips.len()==4,"No independent audio layer")?
+    step(mut s,mut sh,"media-scrub",48)?
+    step(mut s,mut sh,"media-layer",layer)?
+    let full=std.json.encode(s.media.cut.clips)
+    step(mut s,mut sh,"media-gain",40)?
+    let quieter=std.json.encode(s.media.cut.clips)
+    let ok=false
+    for clip in s.media.cut.clips {
+        if clip.layer==layer && clip.audio && !clip.video && clip.at==24 && clip.gain==40 {ok=true}
+    }
+    require(ok && full!=quieter,"Gain did not update the soundtrack")?
+    step(mut s,mut sh,"media-undo")?
+    require(full==std.json.encode(s.media.cut.clips),"Undo did not restore the original sound layer")?
+    step(mut s,mut sh,"media-redo")?
+    require(quieter==std.json.encode(s.media.cut.clips),"Redo did not restore the gain")?
+    screenshot(mut s,mut sh,"04-layers")?
+    step(mut s,mut sh,"media-nest",0,child)?
+    require(s.media.frames==820 && s.media.cut.clips.len()==5,"Unexpected nested duration")?
+    let nested=false
+    for clip in s.media.cut.clips {if clip.nested && clip.layer==0 && clip.at==796 && clip.frames==24 {nested=true}}
+    require(nested,"Child cut did not remain nested")?
+    step(mut s,mut sh,"media-scrub",813)?
+    let child_frame=decoded_frame(pin,17)?
+    compare_frame("Nested source",child_frame.view_of(),s.media.monitor.pixels.view_of(),10.0)?
+    screenshot(mut s,mut sh,"05-nested")?
+    let outer=save(mut s,mut sh,"media-save",".json")?
+    let composition=std.json.encode(s.media.cut.clips)
+    studio.media_close(mut s,mut sh)
+    step(mut s,mut sh,"media-open",0,outer)?
+    require(s.media.frames==820 && composition==std.json.encode(s.media.cut.clips),"Saved sequence did not reopen intact")?
+    step(mut s,mut sh,"media-scrub",48)?
+    require(std.bytes.eq(left,s.media.monitor.pixels),"Reopening changed frame 48")?
+    let composed=save(mut s,mut sh,"media-still",".png")?
+    let composite=load_png(mut sh,composed)?
+    screenshot(mut s,mut sh,"06-reopened")?
+    let movie=save(mut s,mut sh,"media-export",".mp4")?
+    let exported=decoded_frame(movie,48)?
+    let ending=decoded_frame(movie,813)?
+    require(std.json.encode(s.project)==original,"The separate Studio project changed")?
+    screenshot(mut s,mut sh,"07-export")?
+    std.sys.Fs.write_atomic("evidence/outputs.txt","$child\n$outer\n$png\n$composed\n$movie\n")?
+    std.sys.Stdio.eprintln("MP4 vs PNG · ${difference(exported.view_of(),composite.view_of())} · MP4 vs nested source · ${difference(ending.view_of(),child_frame.view_of())}")
+    delivery(movie,bed,s.media.frames)?
+    compare_frame("MP4 vs composited PNG",exported.view_of(),composite.view_of(),10.0)?
+    compare_frame("MP4 vs nested source",ending.view_of(),child_frame.view_of(),10.0)?
+    compare_frame("Preview vs composited PNG",left.view_of(),composite.view_of(),4.0)?
+    compare_frame("Upper-right inset preview vs PNG",right.view_of(),still_inset.view_of(),4.0)?
+    require(inset_ok,"Picture-in-picture did not affect only the right-hand region")?
+    require(moved_ok,"Moving the inset did not restore the right-hand source")?
+}
+
+pub fn main() -> u8 {
+    provide {ui.WindowHost,studio.SoundHost,std.sys.Host} {
+        let args=std.os.args()
+        if args.len()<2 || !(std.sys.Fs.exists(".multimedia-proof") ?? false) {
+            std.sys.Stdio.eprintln("Run in an isolated root marked .multimedia-proof · multimedia_proof PINBALL SKATE [--baseline]")
+            return 2
+        }
+        let sh=ui.Window.open(1440.0,900.0,"Multimedia QA",.Dark,.Headless {scale:.Scale1x})
+        defer sh.close()
+        if !sh.is_open() {return 3}
+        let s=studio.init_studio(mut sh,true)
+        defer studio.close_images(mut s,mut sh)
+        defer studio.media_close(mut s,mut sh)
+        try {
+            std.sys.Fs.make_dir_all("evidence")?
+            std.sys.Fs.make_dir_all(".runtime")?
+            let pin=std.sys.Fs.resolve(args[0])?
+            let skate=std.sys.Fs.resolve(args[1])?
+            let bed=std.sys.Fs.resolve("assets/default.wav")?
+            let baseline=args.len()>2 && args[2]=="--baseline"
+            exercise(mut s,mut sh,pin,skate,bed,baseline)?
+            std.sys.Stdio.eprintln(if baseline {"PASS media baseline"} else {"PASS multimedia round trip"})
+            0
+        } catch {
+            std.sys.IoError {path,kind}=>{
+                std.sys.Stdio.eprintln("FAILED · $kind · $path")
+                4
+            }
+        }
+    }
+}

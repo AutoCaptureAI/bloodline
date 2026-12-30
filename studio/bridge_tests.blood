@@ -1,0 +1,105 @@
+namespace studio
+
+test "local film brief makes three editable shots in ten seconds without touching Premiere" {
+    let s=Studio {project:Project {name:"Test"},frame:0}
+    prepare_brief(mut s)
+    assert s.project.shots.is_empty() && !s.attach_frame
+    let old=snapshot(s)
+    let _=direct_at(mut s.project,0,s.prompt)
+    assert valid_project(s.project) && s.project.shots.len()==3 && total(s.project)==240
+    assert s.project.shots[2].title=="First Light"
+    commit(mut s,move old)
+    history(mut s,false)
+    assert s.project.shots.is_empty()
+    history(mut s,true)
+    assert s.project.shots.len()==3
+    s.remote=true
+    s.prompt=""
+    prepare_brief(mut s)
+    assert s.prompt.starts_with("Review") && !s.attach_frame && s.ai.id==0
+    s.prompt="keep me"
+    prepare_brief(mut s)
+    assert s.prompt=="keep me"
+}
+
+test "inspection routes only complete local requests and ignores stale replies" {
+    for bad in ["/bs shell","/bs probe; exit","/bs schema --unsafe","/bs catalog --help","/bs catalog bad\ninput"] {
+        assert tool_request(bad).is_none()
+    }
+    assert tool_request("/bs catalog motion blur") is .Some(q) && q.0==4 && q.1=="motion blur"
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        s.native.job=TaskInfo {id:77,kind:"tools",started:now_ms()}
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.write_text(".runtime/76.tools.reply","old")?
+        assert tool_poll(mut s) && s.native.job.id==77
+        std.sys.write_text(".runtime/77.tools.reply","ready")?
+        assert tool_poll(mut s) && s.native.job.id==0 && s.native.report=="ready"
+    }
+}
+
+test "Baku requires a complete matching plate and leaves project and film trust intact" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        let old=std.json.encode(s.project)
+        s.native.built=true
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.make_dir_all("exports/Baku-42")?
+        s.native.job=TaskInfo {id:41,kind:"baku",started:now_ms()}
+        std.sys.write_text(".runtime/41.plate","OK")?
+        assert baku_poll(mut s) && !s.plate.load
+        s.native.job=TaskInfo {id:42,kind:"baku",started:now_ms()}
+        assert baku_poll(mut s) && s.native.job.id==42
+        for name in ["edit.json","plate.exr","preview.png"] {std.sys.write_text("exports/Baku-42/$name","fixture")?}
+        std.sys.write_text(".runtime/42.plate","OK\n")?
+        assert baku_poll(mut s) && s.plate.load && s.plate.ready.ends_with("Baku-42")
+        assert s.native.built && std.json.encode(s.project)==old
+    }
+}
+
+test "Director prepares a new film for review without a provider call or project edit" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=Studio {project:initial()}
+        let previous=std.json.encode(s.project)
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        std.sys.Fs.write_atomic("native/FirstLight/film.blood","namespace bloodshot.custom_film\n")?
+        assert tool_direct(mut s,"/film A clockwork sunrise")
+        assert s.show_native && s.native.slug=="FirstLight" && s.native.tab=="source"
+        assert s.input.ends_with("A clockwork sunrise") && s.native.job.id==0 && !s.native.armed
+        assert std.json.encode(s.project)==previous
+        assert tool_direct(mut s,"open motion capture") && s.native.tab=="capture"
+        assert tool_direct(mut s,"/bs baku") && s.native.tab=="baku"
+        s.plate.frame=1048552
+        plate_action(mut s,"plate-count",24)
+        assert s.plate.frame==1048552 && s.plate.count==24
+        plate_action(mut s,"plate-count",25)
+        assert s.plate.count==24 && s.native.job.id==0 && !s.plate.browse
+        plate_action(mut s,"plate-first",0)
+        s.plate.edit="3"
+        finish_field(mut s,0)
+        plate_action(mut s,"plate-length",0)
+        s.plate.edit="125"
+        finish_field(mut s,0)
+        assert s.plate.frame==3 && s.plate.count==125
+        plate_action(mut s,"plate-length",0)
+        s.plate.edit="0"
+        finish_field(mut s,0)
+        assert s.plate.count==125 && s.plate.status!=""
+        assert !tool_direct(mut s,"Add a title called open baku")
+    }
+}
+
+test "animated plate rejects mismatched range, missing EXRs and missing review proxy" {
+    provide {std.sys.MemFs} {
+        let folder="preview/frozen/plate/plates"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/manifest.json",r#"{"range":[9,11],"frames":2}"#)?
+        std.sys.write_text("$folder/frame_0009.exr","one")?
+        assert !plate_range_ok("preview",9,2)
+        std.sys.write_text("$folder/frame_0010.exr","two")?
+        assert !plate_range_ok("preview",9,2)
+        std.sys.write_text("preview/review.mp4","movie")?
+        assert plate_range_ok("preview",9,2)
+        assert !plate_range_ok("preview",10,2) && !plate_range_ok("preview",9,3)
+    }
+}

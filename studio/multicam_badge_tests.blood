@@ -1,0 +1,73 @@
+namespace studio
+
+priv fn camera_status_fixture() -> Media {
+    let v=multicam_fixture()
+    v.multicam.angles[1].plate=Display {id:ui.ImageId {raw:1},w:640,h:360}
+    camera_test_frame(mut v,1)
+    move v
+}
+
+test "only a displayed camera reports preview age, independent of sync and pending seeks" {
+    let v=camera_status_fixture()
+    assert angle_shift(v,1)== -2 && camera_status(v,1)==""
+    v.multicam.pending=true
+    v.frame=11
+    assert camera_status(v,1)=="Preview 1f late"
+    v.playing=true
+    assert camera_status(v,1)==""
+    v.frame=12
+    assert camera_status(v,1)=="Preview 2f late"
+    v.frame=55
+    assert camera_status(v,1)=="Preview 45f late" && camera_status(v,0)==""
+    v.multicam.angles[1].ready=false
+    assert camera_status(v,1)==""
+    v.multicam.angles[1].ready=true
+    v.multicam.angles[1].duration=20
+    assert camera_status(v,1)==""
+    v.frame=10
+    v.multicam.angles[1].shown_source+=1
+    assert camera_status(v,1)=="Waiting"
+    v.multicam.angles[1].shown_source-=1
+    v.cut.revision+=1
+    assert camera_status(v,1)=="Waiting"
+    v.cut.revision-=1
+    v.frame=9
+    assert camera_status(v,1)=="Waiting"
+    v.frame=1
+    assert camera_status(v,1)==""
+}
+
+test "tile and live Program reserve disjoint header space for the same delayed camera" {
+    let v=camera_status_fixture()
+    v.playing=true
+    camera_take(mut v,1)
+    assert live_camera(v)==1
+    v.frame=55
+    for panel in [false,true] {
+        for width in [312.0f32,325.0,460.0] {
+            let sh=ui.Window.headless(.Dark)
+            let m=Mouse {}
+            let area=rr(0.0,0.0,width,320.0)
+            if panel {camera_program(v,mut sh,mut m,area,1)}
+            else {camera_tile(v,mut sh,mut m,area,1,true)}
+            let text=std.text.from_utf8_slice(sh.core.fb.text.view_of()) ?? ""
+            assert text.contains("Preview 45f late") && text.contains(if panel {"LIVE"} else {"PGM"})
+            for i in 0..sh.core.fb.runs.len() {
+                let a=std.simd.f32x4.to_array(sh.core.fb.runs[i].rect)
+                if a[1]>34.0 {continue}
+                assert a[0]>=0.0 && a[0]+a[2]<=width && a[1]>=0.0 && a[1]+a[3]<=34.0
+                for j in 0..i {
+                    let b=std.simd.f32x4.to_array(sh.core.fb.runs[j].rect)
+                    if b[1]<=34.0 {assert b[0]+b[2]<=a[0] || a[0]+a[2]<=b[0]}
+                }
+            }
+        }
+    }
+    // Outside a live pass Program gets its image from Record.
+    camera_discard(mut v,"")
+    let sh=ui.Window.headless(.Dark)
+    let m=Mouse {}
+    camera_program(v,mut sh,mut m,rr(0.0,0.0,325.0,320.0),1)
+    let labels=std.text.from_utf8_slice(sh.core.fb.text.view_of()) ?? ""
+    assert !labels.contains("late") && !labels.contains("Waiting")
+}

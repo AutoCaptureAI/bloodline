@@ -1,0 +1,140 @@
+namespace setup
+
+priv fn place(from: str, to: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    check_file(from)?
+    dir(std.path.parent(to) ?? ".")?
+    require(!std.sys.Fs.exists(to)?, "Unexpected file $to")?
+    std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+}
+
+// Export only committed upstream material. An artist's experiments, local
+// scripts and settings must never enter the bundle through a recursive copy.
+priv fn export_tree(repo: str, destination: str, args: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".tools")?, "export")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let archive = temp.join("source.tar")?
+    // Git for Windows can transform LF into CRLF during archive, even for a
+    // pinned tree whose files were checked out with LF on another volume.
+    let git: Vec<str> = ["-c", "core.autocrlf=false", "archive", "--format=tar", "--output=$archive"]
+    for arg in args { git.push(arg.clone()) }
+    let _ = in_folder(repo, "git.exe", git)?
+    dir(destination)?
+    let _ = in_folder(destination, "tar.exe", ["-xmf", archive.clone()])?
+}
+
+priv fn pack_reference(dest: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    export_tree(".engine", "$dest/.engine", [
+        SHOT, "--", "src", "assets", "docs", "skills/bloodshot", "scripts/bloodshot",
+        "scripts/farm/README.md", "scripts/performance/README.md",
+        "ARCHITECTURE.md", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md", "workspace.blood"
+    ])?
+    let skill = ".tools/blood/share/blood/skill"
+    // The compiler release substitutes its version into SKILL.md and
+    // generates the two signatures. Take these from the compiler install.
+    export_tree(".tools/src", "$dest/$skill", ["$BLOOD:skills/blood", "--", "examples", "references"])?
+    for file in ["SKILL.md", "std.sig", "pkg.sig", ".version"] {
+        place("$skill/$file", "$dest/$skill/$file")?
+    }
+    for file in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] {
+        place(".tools/blood/$file", "$dest/.tools/blood/$file")?
+    }
+    place("$DEPS/zlib-1.4/LICENSE", "$dest/notices/zlib.txt")?
+    let ff = if file("$DEPS/$FFMPEG/LICENSE.txt") { FFMPEG }
+             else { "ffmpeg-n8.1-latest-win64-gpl-shared-8.1" }
+    place("$DEPS/$ff/LICENSE.txt", "$dest/notices/FFmpeg.txt")?
+    for file in ["catalog.blood", "main.blood", "source.blood", "package.blood", "workspace.blood"] {
+        place("library/$file", "$dest/library/$file")?
+    }
+    let film = "film/bloodline.blood"
+    let deployed = ".engine/src/examples/flagship/bloodline.blood"
+    require(checksum(film)? == checksum(deployed)?, "Film changed. Rebuild with setup engine first.")?
+    place(film, "$dest/$film")?
+    place(film, "$dest/$deployed")?
+    for patch in ["compatibility/windows/cpu-trace.patch","compatibility/windows/gpu-trace.patch","compatibility/windows/bloodline_clouds.blood"] {
+        place(patch, "$dest/$patch")?
+    }
+    for module in ["cards","masks","masks_sample","medium","reveal","verify","direct","pick","warp"] {
+        let path="compatibility/windows/bloodline_$module.blood"
+        place(path,"$dest/$path")?
+    }
+    for name in ["windows-roadmap.md","windows-gaps.md","project.md", "director.md", "worker.md", "engine.md", "coverage.md", "setup.md", "modules.md", "regression.md", "plan.md","art/studio.png","art/studio-hd.png","art/identity.png","art/models.png","art/empty.png","art/stage.png","art/media-open.png","black-sun.txt","art/verified.png","art/media-cut.png"] {
+        if file("docs/$name") { place("docs/$name", "$dest/docs/$name")? }
+    }
+    if file("README.md") { place("README.md", "$dest/README.md")? }
+    for guide in ["docs/bloodshot-capabilities.md","docs/bloodshot-inventory.md","native/FirstLight/film.blood",
+        "native/ExposureStudy/film.blood","docs/windows-parity.md","compatibility/windows/bloodline_preview.blood"] {
+        if file(guide) {place(guide,"$dest/$guide")?}
+    }
+    for name in ["docs/trailer.md","docs/launch.srt","docs/art/launch.png","docs/art/premiere.png","docs/asset-sources.md"] {
+        if file(name) { place(name,"$dest/$name")? }
+    }
+    for name in ["Bloodline Premiere","Bloodline Launch"] {
+        let example="examples/$name/project.blood"
+        if file(example) {
+            place(example,"$dest/$example")?
+            place(example,"$dest/projects/$name/project.blood")?
+        }
+    }
+    std.sys.write_text("$dest/README.txt", std.text.join([
+        "Bloodline | Windows x64\n"
+        "Open Bloodline.exe in a writable folder. Keep all folders together."
+        "Projects are saved in projects/ and renders in exports/. Back up both before replacing this copy."
+        "Optional OpenCode integration requires a separate local installation.\n"
+        "Blood 0.0.23 and Bloodshot 0.1.1. See .tools/blood/ and .engine/ for upstream notices."
+        "Uses wgpu-native v29.0.1.1 (https://github.com/gfx-rs/wgpu-native/tree/v29.0.1.1),"
+        "zlib 1.4 and $ff. See notices/ and docs/setup.md."
+        "This is a private working copy. Review dependency and source distribution requirements before sharing.\n"
+    ], "\n"))?
+}
+
+priv fn check_bundle(dest: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    for skill in [".tools/blood/share/blood/skill/SKILL.md", ".engine/skills/bloodshot/SKILL.md"] {
+        if checksum(skill)? != checksum("$dest/$skill")? {
+            let source=read(skill)?
+            let packaged=read("$dest/$skill")?
+            require(skill.starts_with(".engine/") && identical_text(source,packaged), "Bundled skill differs from $skill")?
+            std.sys.Fs.write("$dest/$skill",std.sys.Fs.read(skill)?)?
+        }
+        require(checksum(skill)? == checksum("$dest/$skill")?, "Bundled skill differs from $skill")?
+    }
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".tools")?, "launch")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let screenshot = temp.join("studio.png")?
+    let app = std.sys.Fs.resolve("$dest/Bloodline.exe")?
+    let _ = in_folder(temp.path(), app, ["--screenshot", "studio", screenshot.clone()])?
+    require(std.sys.Fs.stat(screenshot)?.len > 128, "Editor screenshot failed")?
+    log("Opened the bundled editor headlessly from another directory.")
+    let index = std.sys.Fs.resolve("$dest/dist/library.exe")?
+    log(in_folder(dest, index, ["--check"])?)
+    smoke(dest)?
+}
+
+priv fn identical_text(source:str, packaged:str) -> bool {
+    source.replace("\r\n","\n")==packaged.replace("\r\n","\n")
+}
+
+test "archive accepts only Windows line-ending changes" {
+    assert identical_text("a\r\nb\r\n","a\nb\n")
+    assert !identical_text("a\r\nb\r\n","a\nB\n")
+    assert !identical_text("a\r\nb\r\n","a\nb")
+}
+
+priv fn portable()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let output = "dist/Bloodline"
+    let dest = "dist/Bloodline.staging"
+    require(!std.sys.Fs.exists(output)?, "Move the previous $output, including any projects, before packaging again.")?
+    require(!std.sys.Fs.exists(dest)?, "Inspect incomplete packaging at $dest before retrying.")?
+    doctor()?
+    dir(dest)?
+    for path in runtime_files() { place(path, "$dest/$path")? }
+    for folder in ["projects", "exports", ".runtime"] { dir("$dest/$folder")? }
+    pack_reference(dest)?
+    pack_shaders(dest)?
+    check_bundle(dest)?
+    std.sys.Fs.rename(dest, output)?
+    log("Private portable copy is ready in $output.")
+}

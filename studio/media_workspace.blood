@@ -1,0 +1,335 @@
+namespace studio
+
+priv fn media_name(path:str) -> str {
+    let name=std.path.file_name(path.replace("\\","/")) ?? path.clone()
+    if path.contains("/assets/") && name.len()>65 && name.byte(64)=='.' {
+        for i in 0..64u64 {
+            let c=name.byte(i)
+            if !(c>='a' && c<='f') && !(c>='0' && c<='9') {return move name}
+        }
+        return "Media · ${name[0..8]}…${name[60..]}"
+    }
+    move name
+}
+
+// Inserted snapshots retain their movie paths. Only linked picture layers
+// have an external cut as their source, including after a split or trim.
+priv fn media_linked(c:MediaClip) -> bool {
+    c.nested && c.layer>0 && c.video && c.path.lower().ends_with(".json")
+}
+
+priv fn media_has_links(cut:MediaCut) -> bool {
+    for clip in cut.clips {if media_linked(clip) {return true}}
+    false
+}
+
+priv fn media_gain(c:MediaClip,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    let silent=c.gain==0
+    icon_btn(mut sh,mut m,x+12.0,y,if silent {0xE74F} else {0xE767},"media-silence",
+        if silent {"Restore clip to 100%"} else {"Silence selected clip"},silent)
+    txt(mut sh,"Gain",x+33.0,y,w-149.0,12.0,SOFT,2)
+    let left=x+w-112.0
+    fill(mut sh,rr(left,y-13.0,112.0,26.0),BASE,6.0)
+    icon_btn(mut sh,mut m,left+13.0,y,0xE738,"media-gain-down","Reduce clip gain by 10%")
+    icon_btn(mut sh,mut m,left+99.0,y,0xE710,"media-gain-up","Increase clip gain by 10%")
+    let hot=hit(mut m,rr(left+28.0,y-13.0,56.0,26.0),"media-gain",100,"Reset clip gain to 100%")
+    txt(mut sh,"${c.gain}%",left+28.0,y,56.0,12.0,if hot {INK} else if silent {ACCENT} else {OKAY},4,1)
+}
+
+priv fn media_position(c:MediaClip,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    let captions=["Move to top left","Move to top right","Move to bottom left","Move to bottom right","Fit full frame"]
+    let order=[1u64,0,2,3,4]
+    let step=(w+4.0)/5.0
+    for j in 0..5u64 {
+        let id=order[j]
+        let box=rr(x+step*j.to_f32(),y-12.0,step-4.0,25.0)
+        let hot=hit(mut m,box,"media-position",id,captions[j])
+        let on=c.position==id
+        fill(mut sh,box,if on {0x3D304B} else if hot {HOVER} else {FIELD},5.0,if on {0xB895EC} else {LINE})
+        let a=box.x+box.w*0.5-9.0
+        let tint=if on {0xD6B9FF} else if hot {INK} else {SOFT}
+        fill(mut sh,rr(a,y-6.0,18.0,12.0),BASE,2.0,tint)
+        if id==4 {bar(mut sh,a+2.0,y-4.0,14.0,8.0,tint,1.0)}
+        else {
+            let dx:f32=if id==1 || id==2 {2.0} else {9.0}
+            bar(mut sh,a+dx,y+if id<=1 {-4.0} else {0.0},7.0,4.0,tint,1.0)
+        }
+    }
+}
+
+priv fn media_inspector(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,r.y,1.0,r.h,LINE)
+    if v.scopes.open {draw_scopes(v,mut sh,mut m,r);return}
+    if v.deliver_open {draw_delivery(v,mut sh,mut m,r);return}
+    if v.index_open {draw_event_index(v,mut sh,mut m,r);return}
+    if v.precision {draw_precision(v,mut sh,mut m,r);return}
+    let x=r.x+16.0
+    let w=r.w-32.0
+    let bottom=r.y+r.h
+    let dense=r.h<358.0
+    let delivery=if dense {bottom-96.0} else {bottom-116.0}
+    let y=r.y+18.0
+    let cut=v.cut
+    let rate=if cut.scale==1 {"${cut.rate} fps"} else {"${cut.rate}/${cut.scale} fps"}
+    let active=media_selected(v)
+    let title=if active.is_some() {"Clip"} else {"Gap"}
+    let lock_width=std.num.min(78.0,w-149.0)
+    if w>=271.0 {txt(mut sh,title,x,y,w-lock_width-151.0,14.0,INK,3)}
+    track_lock_button(v,mut sh,mut m,rr(x+w-148.0-lock_width,y-12.0,lock_width,25.0))
+    let status_color=if v.links_stale {GOLD} else {OKAY}
+    button(mut sh,mut m,rr(x+w-143.0,y-12.0,54.0,25.0),"Index","media-index",0,false,
+        "Find timeline events and source jumps   X")
+    button(mut sh,mut m,rr(x+w-84.0,y-12.0,71.0,25.0),"Trim tools","media-precision",0,false,
+        "Roll, slip, slide, ripple across tracks or relink sources   T")
+    bar(mut sh,x+w-7.0,y-3.0,6.0,6.0,status_color,3.0)
+    if active is .Some(i) {
+        let clip=cut.clips[i]
+        let file=media_name(clip.path)
+        // Keep the filename and Log targets clear of the first row, including its hover lift.
+        button(mut sh,mut m,rr(x+w-55.0,y+17.0,55.0,22.0),"Log","media-log",0,false,"Rate, flag and describe this source")
+        let over=hit(mut m,rr(x,y+17.0,w-60.0,22.0),"media-layer",v.layer,file)
+        txt(mut sh,file,x,y+28.0,w-60.0,12.5,if over {INK} else {SOFT},2)
+        let linked=media_linked(clip)
+        let kind=if linked {"Linked cut"} else if clip.nested {"Inserted cut"} else if !clip.video {"Soundtrack"} else if clip.layer==0 {"Picture"} else {"Overlay"}
+        let color=if linked {GOLD} else if !clip.video {OKAY} else if clip.layer==0 {SKY} else {0xD2B5FF}
+        txt(mut sh,kind,x,y+48.0,w-97.0,11.5,color,2)
+        txt(mut sh,"f${clip.offset+v.frame-clip.at}",x+w-95.0,y+48.0,95.0,11.5,SUB,4,2)
+        y+=61.0
+        bar(mut sh,x,y,w,1.0,LINE)
+        if clip.video && clip.layer>0 {
+            if !dense {y+=19.0;txt(mut sh,"Overlay position",x,y,w,12.0,SOFT,2)}
+            y+=21.0
+            media_position(clip,mut sh,mut m,x,y,w)
+            y+=13.0
+        }
+        if linked {
+            let tight=y+49.0>delivery
+            txt(mut sh,"Picture only · No child audio",x,y+if tight {10.0} else {17.0},w,12.0,SOFT,2)
+            txt(mut sh,"Use Refresh links after edits.",x,y+if tight {27.0} else {36.0},w,11.5,SUB)
+            y+=47.0
+        } else if clip.audio {media_gain(clip,mut sh,mut m,x,y+21.0,w);y+=36.0}
+        else if !dense {media_detail(mut sh,x,y+19.0,w,"Audio","None");y+=31.0}
+        if y+31.0<delivery {
+            media_detail(mut sh,x,y+18.0,w,"Clip length",movie_time(cut,clip.frames))
+            y+=31.0
+        }
+    } else {
+        txt(mut sh,"No clip at the playhead.",x,y+28.0,w,12.0,SOFT)
+        txt(mut sh,"Click a clip to edit it.",x,y+49.0,w,12.0,SUB)
+        y+=69.0
+    }
+    if y+56.0<delivery {
+        bar(mut sh,x,y+6.0,w,1.0,LINE)
+        let count=cut.clips.len()
+        txt(mut sh,"Sequence",x,y+27.0,w*0.5,13.5,INK,2)
+        txt(mut sh,if count==1 {"1 clip"} else {"$count clips"},x+w*0.5,y+27.0,w*0.5,12.0,SUB,2,2)
+        y+=27.0
+        let names=["Picture","Timebase","Duration","Frames","Video"]
+        let values=["${cut.width} × ${cut.height}",rate,movie_time(cut,v.frames),"${cut.frames}",cut.codec.clone()]
+        for i in 0..names.len() {
+            y+=24.0
+            if y>delivery-17.0 {break}
+            media_detail(mut sh,x,y,w,names[i],values[i])
+        }
+    }
+    let bh:f32=if dense {26.0} else {30.0}
+    let third=(w-10.0)/3.0
+    button(mut sh,mut m,rr(x,delivery,third,bh),"Save cut","media-save")
+    button(mut sh,mut m,rr(x+third+5.0,delivery,third,bh),"Collect","media-collect",0,false,
+        "Package this cut and original media into exports · Verify file hashes · 1 GiB limit")
+    button(mut sh,mut m,rr(x+2.0*third+10.0,delivery,third,bh),"PNG still","media-still")
+    let half=(w-6.0)*0.5
+    button(mut sh,mut m,rr(x,delivery+bh+6.0,half,bh+3.0),"Deliver…","media-deliver",0,false,
+        "Choose an output format   D")
+    button(mut sh,mut m,rr(x+half+6.0,delivery+bh+6.0,half,bh+3.0),
+        if v.busy && v.op=="export" {"Saving…"} else {"Export MP4"},"media-export",0,true,"Export H.264 MP4")
+    let anchor=bottom-if dense {17.0} else {24.0}
+    if v.offline!="" {
+        button(mut sh,mut m,rr(x,anchor-12.0,w-76.0,24.0),"Relink import…","media-reconnect")
+        button(mut sh,mut m,rr(x+w-71.0,anchor-12.0,71.0,24.0),"Dismiss","media-ignore-offline")
+    } else if cut.unused>0 && !media_has_links(cut) {
+        button(mut sh,mut m,rr(x,anchor-12.0,w-68.0,24.0),"Clean refs · ${cut.unused}","media-prune",0,false,
+            "Remove unused references from this cut · Keep all source files · Undo available")
+        if v.saved!="" {button(mut sh,mut m,rr(x+w-63.0,anchor-12.0,63.0,24.0),"Copy","media-copy",0,false,v.saved)}
+    } else if v.saved!="" {
+        let hot=hit(mut m,rr(x,anchor-13.0,w,26.0),"media-copy",0,"Copy full path · ${v.saved}")
+        symbol(mut sh,0xE8C8,x+8.0,anchor,12.0,if hot {INK} else {OKAY})
+        txt(mut sh,"Copy export path",x+28.0,anchor,w-29.0,12.0,if hot {INK} else {OKAY},2)
+    } else {txt(mut sh,"Outputs go to exports/",x,anchor,w,11.5,SUB,1,1)}
+}
+
+priv fn media_toolbar(v:Media,mut sh:ui.Window,mut m:Mouse,x:f32,cy:f32,right:f32) {
+    if v.trim.active {
+        if v.trim.moving {media_move_header(v,mut sh,x,cy,right);return}
+        let label=if v.trim.left {"Trim in"} else {"Trim out"}
+        let removed=v.trim.removed
+        let hint=if removed==0 {"Drag inward to shorten the clip"} else {"Release to trim · Esc cancels"}
+        let where=if v.layer==0 {"Ripple picture"} else {"Keep other layers in place"}
+        txt(mut sh,"$label    −$removed frames",x+6.0,cy,238.0,13.0,ACCENT,4)
+        txt(mut sh,where,x+248.0,cy,220.0,12.0,SOFT,2)
+        txt(mut sh,hint,right-274.0,cy,272.0,12.0,INK,2,2)
+        return
+    }
+    let enabled=media_can_edit(v)
+    let before=false
+    let after=false
+    let remove=false
+    if track_lock_mode(v,v.layer)==0 && media_selected(v) is .Some(i) {
+        let c=v.cut.clips[i]
+        before=v.frame>c.at
+        after=v.frame+1<c.at+c.frames
+        remove=c.layer>0 || v.cut.starts.len()>1
+    }
+    tl_button(mut sh,mut m,rr(x,cy-14.0,29.0,28.0),"media-undo","Undo media edit   Cmd+Z",0xE7A7,"",enabled && v.cut.undo)
+    tl_button(mut sh,mut m,rr(x+33.0,cy-14.0,29.0,28.0),"media-redo","Redo media edit   Cmd+Shift+Z",0xE7A6,"",enabled && v.cut.redo)
+    bar(mut sh,x+73.0,cy-9.0,1.0,18.0,LINE)
+    tl_button(mut sh,mut m,rr(x+83.0,cy-14.0,67.0,28.0),"media-split","Split the selected clip   S",0xE8C6,"Split",enabled && before)
+    tl_button(mut sh,mut m,rr(x+153.0,cy-14.0,81.0,28.0),"media-trim-in","Start at the playhead   I",0xE76C,"Trim in",enabled && before)
+    tl_button(mut sh,mut m,rr(x+236.0,cy-14.0,83.0,28.0),"media-trim-out","End on this frame   O",0xE76B,"Trim out",enabled && after)
+    tl_button(mut sh,mut m,rr(x+323.0,cy-14.0,85.0,28.0),"media-remove","Remove the selected clip   Delete",0xE74D,"Remove",enabled && remove)
+    let size=std.num.min(118.0,(right-x-429.0)/5.0)
+    let start=right-size*5.0
+    let labels=["Append","Overlay","Add audio","Insert cut","Link cut"]
+    let ops=["media-append","media-overlay","media-bed","media-nest","media-link"]
+    let icons=[0xE710u32,0xE8B5,0xE8D6,0xE8B7,0xE71B]
+    let hints=["Append another video at the end","Add picture-in-picture at the playhead",
+        "Add a soundtrack at the playhead","Append editable copies of the cut’s clips, including audio",
+        "Link picture at the playhead · Up to 4 cuts · Matching frame rate · Refresh after edits"]
+    for i in 0..5u64 {
+        let b=rr(start+size*i.to_f32()+3.0,cy-14.0,size-3.0,28.0)
+        let hot=enabled && hit(mut m,b,ops[i],if i==4 {4} else {0},hints[i])
+        fill(mut sh,b,if hot {HOVER} else {FIELD},5.0,if hot {FAINT} else {LINE})
+        let color=match i {0=>SKY,1=>0xCEB1FF,2=>OKAY,_=>GOLD}
+        let pad:f32=if size<95.0 {4.0} else {23.0}
+        if size>=95.0 {symbol(mut sh,icons[i],b.x+15.0,cy,12.0,if enabled {color} else {FAINT})}
+        txt(mut sh,labels[i],b.x+pad,cy,b.w-pad-4.0,12.0,if enabled {INK} else {SUB},2,1)
+    }
+}
+
+priv fn media_visible(v:Media) -> u64 {std.num.min(3,v.layers.len().saturating_sub(3*v.layer_page))}
+
+priv fn media_lane(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,layer:u64) {
+    let base=layer==0
+    let video=base
+    for c in v.cut.clips {if c.layer==layer {video=c.video;break}}
+    let active=layer==v.layer
+    let ink=if base {SKY} else if video {0xCEB1FF} else {OKAY}
+    let name=if base {"Picture"} else if video {"Overlay"} else {"Audio"}
+    let tag=if video {"V"} else {"A"}
+    let held=v.ripple_hold.contains(layer)
+    let control= !base && (v.precision || held)
+    let lock=track_lock_mode(v,layer)
+    let state=match lock {1=>"Position locked",2=>"Fully locked",_=>"Unlocked"}
+    let hot=hit(mut m,rr(r.x-116.0,r.y,if control || active {43.0} else {110.0},r.h),"media-layer",layer,
+        "Select $name layer $layer · $state   ↑ / ↓")
+    if hot || active {bar(mut sh,r.x-114.0,r.y,106.0,r.h,if hot {HOVER} else {FIELD},4.0)}
+    let tint=if lock==2 {ACCENT} else if lock==1 {GOLD} else {ink}
+    let badge=if control && lock!=0 {if lock==1 {" P"} else {" F"}} else {""}
+    txt(mut sh,"$tag${layer+1}$badge",r.x-111.0,r.y+r.h*0.5,38.0,11.5,tint,4)
+    if control {
+        let help=if held {"Let layer $layer follow ripple edits   H"} else {"Hold layer $layer in place during ripple edits   H"}
+        button(mut sh,mut m,rr(r.x-72.0,r.y+1.0,62.0,r.h-2.0),if held {"Held"} else {"Follow"},
+            "media-ripple-hold",layer,held,help)
+    } else if active {
+        track_lock_button(v,mut sh,mut m,rr(r.x-73.0,r.y+1.0,64.0,r.h-2.0))
+    } else {
+        let text=if lock==2 {"Full lock"} else if lock==1 {"Position"} else {name}
+        txt(mut sh,text,r.x-72.0,r.y+r.h*0.5,64.0,12.0,if lock!=0 {tint} else {SOFT},2)
+    }
+    fill(mut sh,r,BASE,4.0)
+    let hint=if v.trim.moving {
+        if v.trim.blocked {"Occupied · Release to cancel"} else {"Drop on this layer · Esc cancels"}
+    } else if v.trim.active {"Drag inward to trim · Esc cancels"}
+    else {"Click to select · Drag the ruler or mix to scrub"}
+    let _=hit(mut m,r,"media-scrub",layer,hint)
+    let span=media_span(v)
+    for index in 0..v.cut.clips.len() {
+        let c=v.cut.clips[index]
+        if c.layer!=layer {continue}
+        let at=media_projected_start(v,index)
+        if at>=v.first+span || at+c.frames<=v.first || (v.trim.active && index==v.trim.index && at!=c.at) {continue}
+        let first=std.num.max(v.first,at)
+        let last=std.num.min(v.first+span,at+c.frames)
+        let left=r.x+r.w*(first-v.first).to_f32()/span.to_f32()
+        let width=std.num.max(0.5,r.w*(last-first).to_f32()/span.to_f32()-1.5)
+        let on=active && v.frame>=c.at && v.frame<c.at+c.frames
+        let bg=if base {if on {0x304D74} else {0x23344C}} else if c.video {if on {0x513C66} else {0x352943}} else {if on {0x20534A} else {0x163D39}}
+        let grouped=base && v.slip_ids.contains(c.id)
+        let outline=if grouped {GOLD} else if on {ink} else if base {0x354D71} else if c.video {0x56446F} else {0x2D574F}
+        fill(mut sh,rr(left,r.y,width,r.h),bg,4.0,outline)
+        if grouped && width>8.0 {bar(mut sh,left+3.0,r.y+r.h-4.0,width-6.0,2.0,GOLD,1.0)}
+        if lock==0 && !v.trim.active && media_can_edit(v) && !c.id.is_empty() && width>=4.0 && (c.layer>0 || v.cut.starts.len()>1) {
+            let hint=if base {"Drag to reorder picture clips · , / . swap neighbors"} else {"Drag to move · , / . nudge by one frame"}
+            let hot=hit(mut m,rr(left,r.y,width,r.h),"media-move",index,hint)
+            if hot && !v.trim.active && width>22.0 {
+                bar(mut sh,left+width*0.5-6.0,r.y+3.0,12.0,2.0,ink,1.0)
+            }
+        }
+        if lock==0 && !v.trim.moving && on && width>=34.0 && c.frames>1 && media_can_edit(v) {
+            for side in 0..2u64 {
+                if side==0 && first!=c.at || side==1 && last!=c.at+c.frames {continue}
+                let op=if side==0 {"media-edge-in"} else {"media-edge-out"}
+                let ax=if side==0 {left} else {left+width-10.0}
+                let hot=hit(mut m,rr(ax,r.y,10.0,r.h),op,index,"Drag inward to trim · Esc cancels")
+                let color=if hot || m.drag==op {ACCENT} else {ink}
+                bar(mut sh,ax+3.0,r.y+5.0,3.0,r.h-10.0,color,1.5)
+            }
+        }
+        if v.trim.active && v.trim.index==index && v.trim.removed>0 {
+            let delta=std.num.min(width,v.trim.removed.to_f32()*r.w/span.to_f32())
+            let x=if v.trim.left {left} else {left+width-delta}
+            bar(mut sh,x,r.y,delta,r.h,0x4A252B,3.0)
+            bar(mut sh,if v.trim.left {x+delta-1.0} else {x},r.y,2.0,r.h,ACCENT)
+            continue
+        }
+        if width<44.0 {continue}
+        let file=media_name(c.path)
+        let tag=if media_linked(c) {"Link · "} else if c.nested {"Cut · "} else {""}
+        let detail=if c.audio {"${c.gain}%"} else {"${c.frames} f"}
+        let space:f32=if width>161.0 {66.0} else {8.0}
+        txt(mut sh,"$tag$file",left+10.0,r.y+r.h*0.5,width-space-11.0,11.8,if on {INK} else {0xDDDFEB},2)
+        if width>161.0 {txt(mut sh,detail,left+width-67.0,r.y+r.h*0.5,54.0,11.0,ink,4,2)}
+    }
+    media_ghost(v,mut sh,r,layer)
+}
+
+priv fn media_tracks(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,head:f32) {
+    let x=r.x
+    let y=r.y
+    let w=r.w
+    let visible=media_visible(v)
+    m.time_rail=r
+    if v.layers.len()>3 {
+        let pages=(v.layers.len()+2)/3
+        let prev=(v.layer_page+pages-1)%pages
+        let next=(v.layer_page+1)%pages
+        let _=hit(mut m,rr(x-111.0,y,27.0,27.0),"media-page",prev,"Previous layers")
+        let _=hit(mut m,rr(x-41.0,y,27.0,27.0),"media-page",next,"More layers")
+        symbol(mut sh,0xE76B,x-97.0,y+13.5,11.0,SOFT)
+        symbol(mut sh,0xE76C,x-27.0,y+13.5,11.0,SOFT)
+        txt(mut sh,"${v.layer_page+1}/$pages",x-83.0,y+13.5,41.0,11.0,SUB,4,1)
+    }
+    let _=hit(mut m,rr(x,y,w,30.0),"media-scrub",v.layer,"Scrub the selected layer")
+    let top=y+31.0
+    for i in 0..visible {
+        let layer=v.layers[v.layer_page*3+visible-i-1]
+        media_lane(v,mut sh,mut m,rr(x,top+30.0*i.to_f32(),w,26.0),layer)
+    }
+    let lane=top+visible.to_f32()*30.0
+    media_lane(v,mut sh,mut m,rr(x,lane,w,39.0),0)
+    let audio=lane+43.0
+    let cut=v.cut
+    txt(mut sh,"Mix",x-106.0,audio+14.0,34.0,11.5,if cut.audio {OKAY} else {FAINT},3)
+    txt(mut sh,if cut.audio {"Master"} else {"Silent"},x-72.0,audio+14.0,64.0,12.0,SOFT,2)
+    let mix=rr(x,audio,w,28.0)
+    fill(mut sh,mix,if cut.audio {0x143732} else {BASE},4.0)
+    let _=hit(mut m,mix,"media-scrub",v.layer,"Scrub the full mix")
+    if cut.audio && v.sound.peaks.is_empty() {
+        txt(mut sh,if v.sound.mix=="preparing" {"Preparing mix…"} else {"Sequence audio"},x+10.0,audio+14.0,w-20.0,11.0,OKAY,1)
+    }
+    draw_media_wave(v.sound,mut sh,x,audio+14.0,w,v.first,media_span(v),v.frames)
+    bar(mut sh,head-1.0,y+4.0,2.0,audio+30.0-y,ACCENT)
+    bar(mut sh,head-5.0,y+3.0,10.0,8.0,ACCENT,2.0)
+    tri(mut sh,head-5.0,y+10.0,head+5.0,y+10.0,head,y+15.0,ACCENT)
+}

@@ -1,0 +1,95 @@
+namespace mediakit
+
+priv fn canvas_export_op(op:str) -> bool {op=="canvas-fit" || op=="canvas-fill"}
+
+priv fn canvas_export_check(v:Version,j:Job) fails {std.sys.IoError} {
+    let c=v.info
+    let clean=Job {op:j.op.clone(),revision:v.rev,frame:j.frame,seq:j.seq,rate:c.rate,scale:c.scale,
+        value:j.value,duration:j.duration}
+    if !canvas_export_op(j.op) || v.rev==0 || c.revision!=v.rev || j.seq<=v.rev || j.seq>=2_000_000_000 ||
+        j.frame>=c.frames || c.rate==0 || c.scale==0 || !c.canvas_copy ||
+        std.json.encode(j)!=std.json.encode(clean) {
+        fail std.sys.io(.Invalid,"Review a new size at the current frame of a direct cut")
+    }
+}
+
+// A delivery copy has its own private history. It starts one Undo away
+// from this exact frame and revision, even if this cut is still unsaved.
+priv fn canvas_history(rt:Runtime,cut:Cut,move next:Version,j:Job) -> str
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let v=cut.current
+    let past=cut.past.clone()
+    past.push(Bookmark {rev:v.rev,hash:v.hash.clone(),frame:j.frame,layer:0,locks:lane_locks(v.info)})
+    let copy=Cut {current:move next,past:move past}
+    let data=encode_history(rt,copy,j)?
+    let .Ok(h)=try std.json.decode<SavedHistory>(data) else {fail std.sys.io(.Invalid,"Could not verify copy history")}
+    if h.past.is_empty() || h.past[0].hash!=v.hash || h.past[0].body!=portable_read(project(rt,v.rev))? {
+        fail std.sys.io(.Invalid,"The original cannot fit in the copy's undo history")
+    }
+    move data
+}
+
+priv fn write_canvas_export(rt:Runtime,cut:Cut,j:Job,source:str,dest:str,publish:str) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let v=cut.current
+    canvas_export_check(v,j)?
+    let original=portable_read(source)?
+    if original.len()>2_097_152 {fail std.sys.io(.Invalid,"The original exceeds the 2 MiB undo limit")}
+    let mode=if j.op=="canvas-fit" {"fit"} else {"fill"}
+    let body=canvas_copy(v,original,j.value,j.duration,mode)?
+    let temp=std.r#test.TempDir.new_in(rt.dir,"canvas")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path=temp.join("copy.json")?
+    std.sys.Fs.write_atomic(path,body)?
+    let report=invoke(rt,["validate",path.clone(),"--preflight"])?
+    let inspected=invoke(rt,["inspect",path.clone()])?
+    let plan=invoke(rt,["manifest",path.clone()])?
+    let next=read_version(j.seq,inspected,plan,j.frame)?
+    let doc=std.json.Cursor.new(report)
+    if !doc.field("ok")?.as_bool()? || doc.field("revision")?.as_str()?!=next.hash || next.hash==v.hash ||
+        next.info.width!=j.value || next.info.height!=j.duration || next.info.frames!=v.info.frames ||
+        next.info.rate!=v.info.rate || next.info.scale!=v.info.scale || next.names!=v.names || next.used!=v.used ||
+        next.info.starts!=v.info.starts || next.info.offsets!=v.info.offsets || next.info.source_ids!=v.info.source_ids ||
+        std.json.encode(next.info.logs)!=std.json.encode(v.info.logs) {
+        fail std.sys.io(.Invalid,"New size did not preserve the original edit")
+    }
+    verify_track_change(v,mut next,lane_locks(v.info))?
+    portable_save(rt,next,path,dest,publish)?
+    let restored=portable_open(portable_read(dest)?,publish)?
+    verify_canvas_copy(v,original,restored,j.value,j.duration,mode)?
+    let history=canvas_history(rt,cut,move next,j)?
+    if portable_read(source)?!=original {fail std.sys.io(.Invalid,"The original cut changed before saving")}
+    move history
+}
+
+// Do not allow the implicit default (contain) to replace an existing
+// centered crop during a clip rebuild. Protect mixed documents as well.
+priv fn check_canvas_edit(before:str,after:str) fails {std.json.Bad,std.sys.IoError} {
+    let rows=std.json.Cursor.new(before).field("clips")?
+    let covered=Set.new<str>()
+    let contained=Set.new<str>()
+    while rows.next_elem()? is .Some(r) {
+        if !r.bool_or("video",true)? {continue}
+        if r.str_or("fit","contain")?=="cover" {let _=covered.insert(r.field("id")?.as_str()?)}
+        else {let _=contained.insert(r.field("id")?.as_str()?)}
+    }
+    if covered.len()==0 {return}
+    let changed=std.json.Cursor.new(after).field("clips")?
+    while changed.next_elem()? is .Some(r) {
+        if !r.bool_or("video",true)? || r.field("track")?.as_u64()?!=0 {continue}
+        let id=r.field("id")?.as_str()?
+        let crop=r.str_or("fit","contain")?=="cover"
+        if (covered.contains(id) && !crop) || (contained.contains(id) && crop) ||
+            (!covered.contains(id) && !contained.contains(id) && (contained.len()>0 || !crop)) {
+            fail std.sys.io(.Invalid,"That operation would change the crop. Edit the original, then make a new Fill copy.")
+        }
+    }
+}
+
+priv fn canvas_has_fit(raw:str) -> bool fails {std.json.Bad} {
+    let rows=std.json.Cursor.new(raw).field("clips")?
+    while rows.next_elem()? is .Some(row) {
+        if row.opt_field("fit")?.is_some() {return true}
+    }
+    false
+}

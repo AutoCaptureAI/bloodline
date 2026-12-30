@@ -1,0 +1,144 @@
+namespace mediakit
+
+// These launch only the freshly compiled worker. An unexpected timeout,
+// missing program or crash cannot satisfy the expected rejection.
+priv fn negative_session() needs {std.sys.Fs,std.sys.Env,std.sys.Process} fails {std.sys.IoError} {
+    if (try runtime(845)).is_ok() {fail std.sys.io(.Invalid,"Accepted linked session")}
+    for mode in ["worker","monitor","multicam","monitor-range"] {
+        let cmd=std.sys.command(std.sys.Fs.resolve("mediakit")?)
+        cmd.args=["845"]
+        if mode=="monitor-range" {cmd.args=["845","monitor","1","0","1"]}
+        else if mode!="worker" {cmd.args.push(mode.clone());cmd.args.push("1")}
+        cmd.timeout_ns=3_000_000_000
+        let message=try {
+            let _=std.sys.Process.run(cmd)?
+            ""
+        } catch {
+            std.sys.Nonzero {output}=>output.stderr.trim()
+            _=>?
+        }
+        if message!="Cannot use a linked or missing Media session" ||
+            !std.sys.Fs.list("guard/media-845")?.is_empty() {
+            fail std.sys.io(.Invalid,"Unexpected linked session result · $mode · $message")
+        }
+    }
+}
+
+test "Native Media refuses linked state, traversal and unsafe publication and preserves detached sound on Insert" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_NEGATIVE_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("negative-media.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for path in [".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        for path in ["Reference.mov","mediakit"] {assert std.sys.Fs.lstat(path)?.kind==.File}
+        for path in [".runtime","guard","exports","fixture"] {assert (try std.sys.Fs.lstat(path)).is_err()}
+        for path in ["guard","guard/media-845","exports","fixture"] {std.sys.Fs.create_dir(path)?}
+        std.sys.Fs.symlink("guard",".runtime")?
+        negative_session()?
+        std.sys.Fs.remove(".runtime")?
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.symlink("../guard/media-845",".runtime/media-845")?
+        negative_session()?
+        std.sys.Fs.remove(".runtime/media-845")?
+        std.sys.Fs.create_dir(".runtime/media-845")?
+        std.sys.Stdio.eprintln("Rejected both symlinked roots in all four CLI modes without writing through either link.")
+
+        let rt=runtime(845)?
+        let source=std.path.join(rt.dir,"source")
+        let _=std.sys.Fs.copy_file("Reference.mov","fixture/Reference.mov")?
+        let original=std.sys.Fs.read_regular_bounded_nofollow("fixture/Reference.mov",2_000_000)?
+        std.sys.Fs.symlink("Reference.mov","fixture/redirect.mov")?
+        std.sys.Fs.symlink(".","fixture/shortcut")?
+        let body=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov"},"clips":[{"id":"voice","src":"src1","track":0,"at":0,"in":22,"duration":13,"gain_db":-3.875,"rect":[32,18,192,108]}]}"#
+        let rev=1u64
+        for bad in [
+            body.replace("Reference.mov","../Reference.mov")
+            body.replace("Reference.mov","redirect.mov")
+            body.replace("Reference.mov","shortcut/Reference.mov")
+            body.replace(r#""version":1"#,r#""version":1,"future":{"reel":"Original","notes":[1,2]}"#)
+            body.replace(r#""id":"voice""#,r#""id":"voice","unknown":{"tag":true}"#)
+            body.replace(r#""src1":"Reference.mov""#,r#""src1":"Reference.mov","src1":"Reference.mov""#)
+        ] {
+            assert bad!=body
+            let path=std.sys.Fs.resolve("fixture/bad-$rev.json")?
+            std.sys.Fs.write_atomic(path,bad)?
+            std.sys.Fs.write_atomic(source,path)?
+            let rejected=Cut{}
+            let failed:Option<()>=try change(rt,mut rejected,Job{seq:rev,op:"open"},false)
+            assert failed.is_none() && rejected.current.rev==0 && !std.sys.Fs.exists(project(rt,rev))?
+            assert portable_read(path)?==bad
+            rev+=1
+        }
+        std.sys.Stdio.eprintln("Rejected traversal, file and folder symlinks, unknown document and clip fields and duplicate media IDs. All six files unchanged.")
+
+        std.sys.Fs.write_atomic("fixture/child.json",body)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("fixture/child.json")?)?
+        let child=Cut{}
+        change(rt,mut child,Job{seq:10,op:"open"},false)?
+        change(rt,mut child,Job{seq:11,op:"detach-audio",revision:10,frame:2,clip_id:"voice"},false)?
+        let expected=child.current.info
+        assert expected.clips.len()==2 && !expected.clips[0].audio && expected.clips[1].audio
+        let link=std.path.join(std.sys.Fs.resolve("exports")?,"media-845-12.json")
+        let history=history_path(link)
+        std.sys.Fs.write_atomic(history,"unrelated save history")?
+        std.sys.Fs.symlink("absent.json",link)?
+        let blocked:Option<str>=try export_cut(rt,child,Job{seq:12,op:"save",revision:11},false)
+        assert blocked.is_none() && std.sys.Fs.lstat(link)?.kind==.Symlink
+        assert portable_read(history)?=="unrelated save history" && !std.sys.Fs.exists("exports/absent.json")?
+        std.sys.Fs.remove(link)?
+        let saved=export_cut(rt,child,Job{seq:13,op:"save",revision:11},false)?
+        std.sys.Stdio.eprintln("Dangling Save name refused, destination and history preserved. Detached child saved under a fresh name.")
+
+        let base=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","bl_picture_movie15":"Reference.mov"},"clips":[{"id":"leader","src":"src1","track":0,"at":0,"in":2,"duration":8,"audio":false}]}"#
+        std.sys.Fs.write_atomic("fixture/base.json",base)?
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("fixture/base.json")?)?
+        let parent=Cut{}
+        change(rt,mut parent,Job{seq:14,op:"open"},false)?
+        let old=parent.current.hash.clone()
+        change(rt,mut parent,Job{seq:15,op:"nest",revision:14,path:std.sys.Fs.resolve(saved)?},false)?
+        let info=parent.current.info
+        let hash=parent.current.hash.clone()
+        assert info.width==256 && info.height==144 && info.rate==24 && info.scale==1 && info.frames==21
+        assert info.clips.len()==3 && info.clips[0].id=="leader" && info.clips[0].frames==8
+        assert parent.current.sources.contains("bl_picture_movie15")
+        let project_data=portable_read(project(rt,15))?
+        let clips=std.json.Cursor.new(project_data).field("clips")?
+        for i in 0..2u64 {
+            let c=info.clips[i+1]
+            let prior=expected.clips[i]
+            assert c.nested && c.id.starts_with("nest16") && c.at==8 && c.frames==13 && c.offset==22
+            assert c.source_frames==prior.source_frames && c.path==prior.path && c.layer==prior.layer
+            assert c.audio==prior.audio && c.video==prior.video && c.gain==prior.gain && c.position==prior.position
+            let row=clips.index(i+1)?
+            let key=row.field("src")?.as_str()?
+            assert row.field("id")?.as_str()?==c.id
+            if i==0 {
+                assert key.starts_with("bl_picture_movie16") && !c.audio && c.video
+                let rect=row.field("rect")?.decode<Vec<u64>>()?
+                assert std.json.encode(rect)=="[32,18,192,108]"
+            } else {
+                assert key.starts_with("movie16") && c.audio && !c.video
+                assert row.field("gain_db")?.as_f64()?== -3.875
+            }
+        }
+        std.sys.Fs.write_atomic("fixture/wrong-size.json",body.replace("256,144","512,288"))?
+        let wrong=std.sys.Fs.resolve("fixture/wrong-size.json")?
+        let refused:Option<()>=try change(rt,mut parent,Job{seq:16,op:"nest",revision:15,path:wrong},false)
+        assert refused.is_none() && parent.current.hash==hash && !std.sys.Fs.exists(project(rt,16))?
+        change(rt,mut parent,Job{seq:17,op:"undo",revision:15},false)?
+        assert parent.current.hash==old
+        change(rt,mut parent,Job{seq:18,op:"redo",revision:17},false)?
+        assert parent.current.hash==hash
+        let movie=export_cut(rt,parent,Job{seq:19,op:"export",revision:18},false)?
+        assert std.sys.Fs.lstat(movie)?.len>0
+        assert portable_read("fixture/child.json")?==body && portable_read("fixture/base.json")?==base
+        let after=std.sys.Fs.read_regular_bounded_nofollow("fixture/Reference.mov",2_000_000)?
+        assert std.bytes.eq(original.view_of(),after.view_of())
+        std.sys.Stdio.eprintln("Insert retained detached sound, fractional gain, source offsets, rectangle and track geometry while avoiding the reserved alias. Mismatched canvas rejected. Undo and redo matched both revisions.")
+    }
+}

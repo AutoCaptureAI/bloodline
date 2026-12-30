@@ -1,0 +1,69 @@
+namespace mediakit
+
+priv fn camera_sound_fixture() -> (Version,Job) {
+    let bank:Vec<BankCamera>=[
+        BankCamera {path:"/media/a.mov",shift:0},
+        BankCamera {path:"/media/b.mov",shift: -5}
+    ]
+    let info=MediaCut {
+        revision:4,banked:true,primary:"/media/a.mov",cameras:["/media/a.mov","/media/b.mov"],
+        camera_offsets:[0,-5],frames:72,rate:24,scale:1,full_locks:[0],
+        clips:[
+            MediaClip {id:"anglepic_3_b",path:"/media/b.mov",frames:72,gain:0},
+            MediaClip {id:"mastercam_3",path:"/media/a.mov",frames:72,layer:1,video:false,audio:true},
+            MediaClip {id:"fx",path:"/media/other.wav",frames:72,layer:2,video:false,audio:true}
+        ]
+    }
+    let job=Job {op:"angle-sound",seq:5,revision:4,layer:1,frame:36,clip_id:"anglepic_3_b",
+        path:"/media/b.mov",rate:24,scale:1,value:31,bank:std.json.encode(bank)}
+    (Version {rev:4,info:move info},move job)
+}
+
+test "camera sound holds locked picture, allows its current movie and refuses stale or ambiguous choices" {
+    let (v,j)=camera_sound_fixture()
+    assert bank_request(v,j)?.len()==2
+    let bed=sound_master(v,j)?
+    assert angle_sound_id(v.info,bed,j)=="mastercam_part_r5_1"
+    for bad in [
+        Job {seq:3,..j.clone()},Job {revision:3,..j.clone()},Job {layer:0,..j.clone()},
+        Job {layer:2,..j.clone()},Job {layer:3,..j.clone()},Job {clip_id:bed.id.clone(),..j.clone()},
+        Job {value:36,..j.clone()},Job {rate:30,..j.clone()},Job {path:bed.path.clone(),value:36,..j.clone()},
+        Job {bank:"",..j.clone()},Job {bank:j.bank.replace("b.mov","c.mov"),..j.clone()},
+        Job {duration:16,..j.clone()},Job {delta:1,..j.clone()},Job {undo_cursor:11,..j.clone()},
+        Job {frame:72,..j.clone()},Job {route_sound:1,..j.clone()},Job {slip_ids:["id"],..j.clone()}
+    ] {assert (try bank_request(v,bad)).is_err()}
+    for mode in 0..13u64 {
+        let bad=v.clone()
+        match mode {
+            0=>bad.info.banked=false
+            1=>bad.info.position_locks=[1]
+            2=>bad.info.full_locks=[1]
+            3=>bad.info.clips[0].audio=true
+            4=>bad.info.clips[0].nested=true
+            5=>bad.info.clips[0].path="/media/c.mov"
+            6=>bad.info.clips[1].audio=false
+            7=>bad.info.clips[1].video=true
+            8=>bad.info.clips[1].id="ordinary_audio"
+            9=>bad.info.clips[1].gain=0
+            10=>bad.info.clips[1].path="/media/c.mov"
+            11=>bad.info.clips[2].id="mastercam_99"
+            _=>bad.info.clips.push(MediaClip {id:"mastercam_overlap",at:60,frames:12,layer:3,video:false,audio:true})
+        }
+        assert (try bank_request(bad,j)).is_err()
+    }
+}
+
+test "audio stream duration uses exact ticks with fractional clocks and rejects uncertain timing" {
+    let good=r#"{"streams":[{"time_base":"1/48000","start_pts":0,"duration_ts":144000}]}"#
+    assert angle_sound_capacity(good,24,1)?==72
+    assert angle_sound_capacity(good.replace("144000","143999"),24,1)?==71
+    assert angle_sound_capacity(good.replace("144000","2002"),24000,1001)?==1
+    assert angle_sound_capacity(good.replace("144000","2001"),24000,1001)?==0
+    assert angle_sound_capacity(good.replace("1/48000","2/96000"),24,1)?==72
+    for raw in [good.replace(":0,",":1,"),good.replace("1/48000","1/0"),good.replace("1/48000","0/1"),
+        good.replace("1/48000","1/1/1"),good.replace("144000","0"),good.replace("144000","-1"),
+        good.replace("start_pts","missing"),good.replace("duration_ts","missing"),r#"{"streams":[]}"#] {
+        let bad:Option<u64>=try angle_sound_capacity(raw,24,1)
+        assert bad.is_none()
+    }
+}

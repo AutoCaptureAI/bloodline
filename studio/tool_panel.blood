@@ -1,0 +1,222 @@
+namespace studio
+
+priv fn tool_label(i:u64)->str {
+    match i {0=>"probe",1=>"list",2=>"schema",3=>"diagnostics",4=>"catalog",_=>""}
+}
+
+priv fn tool_request(text:str)->Option<(u64,str)> {
+    let line=text.trim()
+    for i in 0u64..4 {
+        if line=="/bs ${tool_label(i)}" {return .Some((i,""))}
+    }
+    if line.starts_with("/bs catalog ") {
+        let q=line[12..].trim()
+        if q.len()==0 || q.len()>96 || q.starts_with("-") {return .None}
+        if q.contains("..") {return .None}
+        for c in q.chars() {
+            if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==32 || c==45 || c==46 || c==95) {return .None}
+        }
+        return .Some((4u64,q.clone()))
+    }
+    .None
+}
+
+priv fn tool_open(mut s:Studio) {
+    s.native.tab="tools"
+    s.native.armed=false
+    s.focus=""
+    s.dirty=true
+}
+
+priv fn tool_launch(mut s:Studio,i:u64,q:str) needs {std.sys.Process,std.sys.Fs} {
+    let action=tool_label(i)
+    if s.native.job.id!=0 || action=="" {return}
+    let task=next_task(mut s,"tools")
+    let id=task.id
+    let args:Vec<str>=["$id",action.clone()]
+    if i==4 {args.push(q.clone())}
+    if !project_directory(".runtime") || (std.sys.Fs.exists(".runtime/$id.tools.reply") ?? true) ||
+        !spawn_local("./mac/tools/inspect",move args,".runtime/$id.tools.log") {
+        native_status(mut s,"Could not launch the Bloodshot helper.",true)
+        return
+    }
+    s.native.job=move task
+    s.native.tab="report"
+    s.native.column=0
+    native_status(mut s,"Bloodshot · $action…")
+}
+
+priv fn tool_poll(mut s:Studio)->bool needs {std.sys.Fs} {
+    if creative_poll(mut s) {return true}
+    if s.native.job.kind!="tools" || s.native.job.id==0 {return false}
+    let id=s.native.job.id
+    let report=preview_text(".runtime/$id.tools.reply",65536) ?? ""
+    if report=="" && now_ms().saturating_sub(s.native.job.started)<45000 {return true}
+    s.native.job=TaskInfo {}
+    s.native.report=if report=="" {"Inspection timed out. See .runtime/$id.tools.log"} else {report.clone()}
+    s.native.column=0
+    s.native.report_scroll=0
+    notify(mut s,"Bloodshot · see Native films → Output")
+    s.dirty=true
+    true
+}
+
+priv fn lower_film_command(line:str)->str {
+    match line {
+        "/bs build"=>"build","/bs verify"=>"verify","/bs still"=>"still",
+        "/bs render"=>"render","/bs params"=>"params",_=>""
+    }
+}
+
+// Only explicit commands cross over from Media. All other slash searches
+// remain local to its command palette, including partial prefixes.
+priv fn film_command(line:str)->str {
+    for cmd in ["/film","/revise"] {
+        if !line.starts_with(cmd) {continue}
+        if line.len()==cmd.len() {return cmd.clone()}
+        match line.byte(cmd.len()) {9|10|13|32=>return cmd.clone(),_=>()}
+    }
+    ""
+}
+
+// Keep edits, questions and directions about existing footage in Studio.
+// Require an imperative followed by an explicitly new work or "from scratch".
+priv fn original_film(line:str)->bool {
+    if line.contains("?") || line.starts_with("/") || line.starts_with("\"") {return false}
+    let d=parse_direction(line.replace(":"," about ")) catch {DirectionError {..}=>return false}
+    let words=d.words.clone()
+    let count=words.len()
+    // Pad the two lookahead positions for the optional "from scratch".
+    for _ in 0..4 {words.push("")}
+    let i=if words[0]=="please" {1u64} else {0u64}
+    match words[i] {"make"|"create"|"draft"|"build"|"write"|"start"=>(),_=>return false}
+    i+=1
+    if words[i]=="me" || words[i]=="us" {i+=1}
+    if words[i]=="a" || words[i]=="an" {i+=1}
+    let fresh=false
+    while i<count {
+        let word=words[i]
+        match word {
+            "new"|"original"|"brand-new"|"bloodshot"=>{fresh=true}
+            "short"|"animated"|"3d"|"2d"|"cinematic"|"silent"|"second"|"seconds"=>()
+            "film"|"movie"|"animation"=>{
+                for held in ["clip","clips","footage","media","timeline","cut","existing","selected"] {
+                    if words.contains(held) {return false}
+                }
+                if words[i+1]=="from" {return words[i+2]=="scratch"}
+                if !fresh {return false}
+                match words[i+1] {
+                    ""|"about"|"of"|"where"|"featuring"|"in"|"with"|"called"|"titled"|"using"|"that"|"showing"|"set"|"for"=>return true
+                    _=>return false
+                }
+            }
+            _=>if direction_number(word).is_none() {return false}
+        }
+        i+=1
+    }
+    false
+}
+
+// Staging is local. The Native Film panel owns consent, generation and trust.
+priv fn stage_film(mut s:Studio,line:str,cmd:str,media:bool) needs {std.sys.Fs} {
+    if s.native.job.id!=0 || s.ai.id!=0 || s.media_job.id!=0 || s.media_job.submitting {
+        notify(mut s,"Finish the current job first.");return
+    }
+    let idea=line[cmd.len()..].trim()
+    if idea=="" {notify(mut s,"Use $cmd followed by your brief.");return}
+    let fresh=cmd!="/revise"
+    let slug=if fresh {"FirstLight"} else {s.native.slug.clone()}
+    let draft=if fresh {"$NEW_FILM_LEAD$idea"} else {idea.clone()}
+    if draft.len()>3000 {notify(mut s,"Shorten the film brief to fit 3,000 bytes including the draft instructions.");return}
+    let source=native_source(slug)
+    if source=="" || source.len()>131072 {
+        notify(mut s,if fresh {"Check the FirstLight starter film."} else {"Select a readable Native Film up to 128 KiB first."})
+        return
+    }
+    native_refresh(mut s,slug)
+    if s.native.slug!=slug || s.native.source!=source {notify(mut s,"Film changed. Review the source and try again.");return}
+    if media {
+        s.media.director.prompt=""
+        s.media.director.draft_scroll=0
+        s.media.director.attach=false
+        media_prompt_blur(mut s)
+    } else {catalog_clear(mut s)}
+    s.show_native=true
+    s.native.tab="source"
+    s.input=move draft
+    notify(mut s,if s.remote {"Review the brief and source before choosing Create draft."} else {"Choose a connected Director in Settings to create a draft."})
+}
+
+priv fn tool_direct(mut s:Studio,prompt:str) ->bool needs {std.sys.Fs,std.sys.Process} {
+    if review_direct(mut s,prompt) {return true}
+    if film_direct(mut s,prompt) {return true}
+    if creative_direct(mut s,prompt.trim()) {return true}
+    if delivery_direct(mut s,prompt) {return true}
+    let line=prompt.trim()
+    let cmd=film_command(line)
+    if cmd!="" || (s.remote && !s.show_media && !s.attach_frame && original_film(line)) {
+        stage_film(mut s,line,cmd,false)
+        return true
+    }
+    let local=match std.text.ascii_lower_str(line) {
+        "open baku"|"open blender plates"|"/bs baku"=>"baku"
+        "open video mocap"|"open motion capture"|"/bs mocap"=>"capture"
+        "open bloodshot tools"|"/bs tools"=>"tools"
+        _=>""
+    }
+    let film_action=match lower_film_command(line) {
+        "build"=>"native-build","verify"=>"native-verify","still"=>"native-still",
+        "render"=>"native-render","params"=>"native-params",_=>""
+    }
+    if local=="" && line!="/bs" && !line.starts_with("/bs ") {return false}
+    if s.native.job.id!=0 || s.ai.id!=0 {notify(mut s,"Finish the current job first.");return true}
+    let request=tool_request(line)
+    if local=="" && film_action=="" && line!="/bs" && request.is_none() {
+        notify(mut s,"Use /bs for local Bloodshot commands.")
+        return true
+    }
+    s.prompt=""
+    s.cursor=TextCursor {}
+    s.prompt_scroll=0
+    s.attach_frame=false
+    s.show_native=true
+    s.model_open=false
+    s.focus=""
+    native_refresh(mut s)
+    tool_open(mut s)
+    if film_action!="" {
+        s.native.tab="source"
+        if s.native.source=="" {notify(mut s,"Select a readable film first.");return true}
+        if film_action=="native-build" || !trusted_film(s.native) {
+            notify(mut s,"Review the source and confirm Build film before running it.")
+            return true
+        }
+        if film_action=="native-params" && s.native.params.loaded {s.native.tab="params";return true}
+        native_dispatch(mut s,film_action)
+        return true
+    }
+    if local!="" {s.native.tab=local.clone()}
+    if request is .Some(req) {tool_launch(mut s,req.0,req.1)}
+    true
+}
+
+priv fn tool_panel(mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+16.0
+    let w=r.w-32.0
+    let y=r.y+23.0
+    txt(mut sh,"Bloodshot tools",x,y,w-103.0,16.0,INK,3)
+    button(mut sh,mut m,rr(x+w-96.0,y-13.0,96.0,26.0),"Film source","native-tab",0)
+    txt(mut sh,"Run locally · Results appear in Output",x,y+31.0,w,12.0,SUB)
+    let names=["Engine capabilities","Available films","Project schema","Diagnostics"]
+    for i in 0u64..4 {
+        let top=y+58.0+i.to_f32()*49.0
+        button(mut sh,mut m,rr(x,top,w*0.53,34.0),names[i],"tool-run",i)
+        txt(mut sh,"/bs ${tool_label(i)}",x+w*0.56,top+17.0,w*0.44,12.0,SOFT,4)
+    }
+    bar(mut sh,x,y+268.0,w,1.0,LINE)
+    txt(mut sh,"Search from Director",x,y+296.0,w,14.0,INK,2)
+    txt(mut sh,"/bs catalog motion blur",x,y+323.0,w,13.0,GOLD,4)
+    txt(mut sh,"Current film · /bs params    /bs verify    /bs still    /bs render",x,y+379.0,w,12.0,SUB)
+    txt(mut sh,"Director · /film <brief>    /revise <brief>",x,y+352.0,w,12.0,SUB)
+    txt(mut sh,"Other tools · /bs baku    /bs mocap",x,y+406.0,w,12.0,SUB)
+}

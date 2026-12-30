@@ -1,0 +1,90 @@
+namespace setup
+
+priv fn live_plate_stream(mut stream:str) fails {Problem} {
+    let record=r#"extern uint64_t bloodshot_live_record(const uint8_t*,uint64_t,const uint8_t*,uint64_t,uint8_t*,uint64_t,uint8_t*,uint64_t);
+static inline bool bs_ep_read_record(const char *session,char **sock_out,char **tok_out,char *err,size_t cap) {
+    wchar_t base[BS_MEDIA_WIDE_MAX];
+    DWORD n=GetEnvironmentVariableW(L"BLOODSHOT_PLATE_RUNTIME_DIR",base,BS_MEDIA_WIDE_MAX);
+    bool use_home=!n;
+    if (use_home) n=GetEnvironmentVariableW(L"USERPROFILE",base,BS_MEDIA_WIDE_MAX);
+    char root[BS_MEDIA_PATH_MAX],path[BS_MEDIA_PATH_MAX];
+    if (!n || n>=BS_MEDIA_WIDE_MAX || !bs_media_utf8_from_wide(base,root,sizeof root) || !bl_plate_path(root))
+        return bs_ep_fail(err,cap,"Expected an absolute local stream-plate runtime directory");
+    int used=snprintf(path,sizeof path,"%s%s/sessions/%s.json",root,use_home?"/.stream-plate":"",session);
+    if (used<=0 || (size_t)used>=sizeof path) return bs_ep_fail(err,cap,"Session record path too long");
+    if (!bl_plate_path(path)) return bs_ep_fail(err,cap,"Missing or nonlocal BKU1 session directory");
+    int fd=bs_media_open_read_nofollow(path);
+    if (fd<0) return bs_ep_fail(err,cap,"Cannot open local BKU1 session record for '%s'",session);
+    BsMediaStat info={0};
+    bool ok=bs_media_fstat(fd,&info) && info.regular && info.size>0 && info.size<=65536;
+    uint8_t *raw=ok ? malloc(info.size) : NULL;
+    char *token=ok ? calloc(info.size+1,1) : NULL,*sock=calloc(108,1);
+    ok=raw && token && sock && bs_media_pread(fd,raw,info.size,0);
+    bs_media_close(fd);
+    ok=ok && bloodshot_live_record((const uint8_t*)session,strlen(session),raw,info.size,
+                                    (uint8_t*)sock,108,(uint8_t*)token,info.size+1) && bl_plate_path(sock);
+    free(raw);
+    if (!ok) {
+        free(sock);free(token);
+        return bs_ep_fail(err,cap,"Invalid local BKU1 SessionRecord for '%s'",session);
+    }
+    if (!*token) {free(token);token=NULL;}
+    *sock_out=sock; *tok_out=token;
+    return true;
+}
+
+static inline bool bs_ep_same_blend(const char *opened,const char *want) {
+    if (!want || !*want || !strcmp(opened,want)) return true;
+    BsMediaFileId a={0},b={0};
+    return bl_plate_path(opened) && bl_plate_path(want) && bs_media_identity(opened,&a) &&
+           bs_media_identity(want,&b) && a.device==b.device && a.inode==b.inode;
+}
+"#
+    plate_replace(mut stream,"// Extract one top-level string field","static inline bool bs_ep_stream_info(",record)?
+    host_change(mut stream,"!bs_ep_stat_of(","!bl_plate_path(s->stream_paths[pic]) || !bs_media_identity(")?
+    // No reply can publish partial results. Check the generation, camera
+    // digest, exact requested set and local regular-file identities first.
+    let need="    BsPwBuf pkt = {0};\n    bool ok = bs_pw_encode_render_seq("
+    let mark=r#"    uint8_t *wanted=calloc((size_t)n,1);
+    if (!wanted) {free(frames);free(sock);free(tok);return bs_ep_fail(err,cap,"Out of memory checking BKU1 frames");}
+    for (size_t k=0;k<need;k++) wanted[(int64_t)frames[k]-s->origin-(int64_t)first]=1;
+"#
+    host_change(mut stream,need,"$mark\n$need")?
+    let block=r#"    if (!ok) {free(wanted);return false;}
+    BsPwRenderSeqRep rep = {0};
+    ok = bs_pw_decode_render_seq(body, blen, &rep, err, cap);
+    free(body);
+    if (!ok) {free(wanted);return false;}
+    if (rep.producer_generation != s->fence_gen ||
+        (s->cam_digest && strcmp(rep.sequence_digest,s->cam_digest))) {
+        free(wanted);
+        bs_pw_render_seq_free(&rep);
+        return bs_ep_fail(err, cap, "stream-plate session '%s' changed while rendering", s->session);
+    }
+    ok=rep.frame_count==need && (uint64_t)rep.cached_count+rep.rendered_count==need;
+    for (size_t i=0;ok && i<rep.frame_count;i++) {
+        int64_t k=(int64_t)rep.frames[i].frame-s->origin-(int64_t)first;
+        const char *path=rep.frames[i].path;
+        BsMediaFileId id;
+        ok=k>=0 && (uint64_t)k<n && wanted[k] && strlen(path)<BS_MEDIA_PATH_MAX &&
+           bl_plate_path(path) && bs_media_identity(path,&id);
+        if (ok) wanted[k]=0;
+    }
+    free(wanted);
+    if (!ok) {
+        bs_pw_render_seq_free(&rep);
+        return bs_ep_fail(err,cap,"BKU1 returned inconsistent frames or a missing, linked or nonlocal EXR");
+    }
+    for (size_t i=0;i<rep.frame_count;i++) {
+        int64_t pic=(int64_t)rep.frames[i].frame-s->origin;
+        free(s->stream_paths[pic]);
+        s->stream_paths[pic]=rep.frames[i].path;
+        rep.frames[i].path=NULL;
+    }
+"#
+    plate_replace(mut stream,"    if (!ok) return false;\n    BsPwRenderSeqRep rep","    s->rendered_total +=",block)?
+    stream=stream.replace("strdup(dinfo.sequence_digest)","_strdup(dinfo.sequence_digest)")
+    require(stream.contains("s->fence_pid == pid && s->fence_gen == gen") &&
+        stream.contains("bs_ep_clear_stream_paths(s)") && !stream.contains("realpath("),
+        "Unexpected BKU1 freshness or file handling")?
+}

@@ -1,0 +1,194 @@
+namespace studio
+
+// Stage has one picture join at f24. All three outputs keep both shots,
+// their clock, the five camera assignments and the full Camera 1 sound bed.
+priv fn canvas_proof_size(v:Media,paths:Vec<str>,w:u64,h:u64) -> bool {
+    swap_proof_shape(v,paths,false,false) && v.cut.width==w && v.cut.height==h &&
+        v.cut.pixels_w==w && v.cut.pixels_h==h && v.monitor.w==w && v.monitor.h==h &&
+        v.monitor.pixels.len()==w*h*4 && !v.monitor.id.is_none()
+}
+
+priv fn canvas_proof_shot(mut s:Studio,mut sh:ui.Window,name:str) -> bool needs {ui.WindowHost} {
+    let m=Mouse {}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    sh.screenshot(".runtime/canvas-$name.png")
+}
+
+priv fn canvas_proof_field(mut s:Studio,mut sh:ui.Window,field:u64) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Fs} {
+    if !grid_press(mut s,mut sh,"media-canvas-field",field) || s.media.shape.edit!=field {return false}
+    for _ in 0..4u64 {
+        if (if field==1 {s.media.shape.width} else {s.media.shape.height})=="" {break}
+        join_key(mut s,mut sh,8)
+    }
+    let m=Mouse {}
+    for digit in [49i32,50,56] {
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,a:0,b:digit,mods:0,t_ns:std.perf.now_ns()})
+    }
+    join_key(mut s,mut sh,13)
+    s.media.shape.edit==0 && (if field==1 {s.media.shape.width} else {s.media.shape.height})=="128"
+}
+
+priv fn canvas_proof_panel(mut s:Studio,mut sh:ui.Window,first:bool) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Fs} {
+    if s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+    if !s.media.deliver_open && !grid_press(mut s,mut sh,"media-deliver",0) {return false}
+    if !grid_press(mut s,mut sh,"media-canvas-open",0) {return false}
+    let widths=["1080","1080","1920","2520"]
+    let heights=["1080","1920","1080","1080"]
+    if first {
+        for i in 0..4u64 {
+            if !grid_press(mut s,mut sh,"media-canvas-preset",i) || s.media.shape.width!=widths[i] ||
+                s.media.shape.height!=heights[i] {return false}
+        }
+    }
+    canvas_proof_field(mut s,mut sh,1) && canvas_proof_field(mut s,mut sh,2) &&
+        (first || canvas_proof_shot(mut s,mut sh,"panel")) &&
+        grid_press(mut s,mut sh,"media-canvas-review",0)
+}
+
+priv fn canvas_proof_create(mut s:Studio,mut sh:ui.Window,original:str,paths:Vec<str>,label:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !swap_proof_open(mut s,mut sh,original,paths,false,false) ||
+        !bank_wait(mut s,mut sh,"media-scrub",36) || !canvas_proof_size(s.media,paths,256,144) ||
+        s.media.frame!=36 || !grid_pixels(s.media.monitor,2,36) {return 10}
+    let prior=std.json.encode(s.media.cut)
+    let session=s.media.id
+    let saved=s.media.saved.clone()
+    let pixels=std.crypto.sha256(s.media.monitor.pixels)
+    if label=="manual" {
+        if !canvas_proof_panel(mut s,mut sh,true) || !s.media.director.review || !direction_matches(s) ||
+            !s.media.director.description.contains("Fit · 128 × 128") {return 11}
+        if !grid_press(mut s,mut sh,"media-director-cancel",0) || s.media.director.review ||
+            s.media.busy || s.media.saved!=saved || s.media.id!=session ||
+            std.json.encode(s.media.cut)!=prior || s.media.frame!=36 {return 12}
+        if !canvas_proof_panel(mut s,mut sh,false) {return 13}
+    } else {
+        if !s.media.director.open {media_action(mut s,mut sh,"media-director",0)}
+        s.media.director.prompt=if label=="fill" {"Fill a copy at 144x256"} else {"Fit a copy to 128x128"}
+        if !proof_step(mut s,mut sh,"media-director-send") {return 14}
+    }
+    let expected=if label=="fill" {"Fill · 144 × 256"} else {"Fit · 128 × 128"}
+    if !s.media.director.review || !direction_matches(s) || !s.media.director.description.contains(expected) ||
+        s.media.saved!=saved || s.media.id!=session || std.json.encode(s.media.cut)!=prior || s.media.frame!=36 ||
+        !canvas_proof_shot(mut s,mut sh,"$label-review") {return 15}
+    let start=now_ms()
+    if !grid_press(mut s,mut sh,"media-director-apply",0) || !bank_wait(mut s,mut sh) || s.media.director.error ||
+        s.media.director.review || s.media_job.submitting {return 16}
+    let file=s.media.saved.clone()
+    if file==saved || file==original || !file.starts_with("exports/media-") || !file.ends_with(".json") ||
+        file.contains("..") || read_local(file)=="" || s.media.id!=session || s.media.frame!=36 ||
+        std.json.encode(s.media.cut)!=prior || std.crypto.sha256(s.media.monitor.pixels)!=pixels ||
+        !put_local(".runtime/canvas-$label-cut",file) {return 17}
+    std.sys.Stdio.eprintln("$label · $expected · new cut in ${now_ms()-start}ms · unchanged session, cut and Record at f36")
+    0
+}
+
+// Sizes below the monitor cap must display at their own resolution. Sample
+// the two plate colors above the moving hand, both Fit bars and the f36 hand.
+priv fn canvas_proof_pixel(d:Display,f:u64,fill_frame:bool) -> bool {
+    let y=if fill_frame {20u64} else {34u64}
+    let i=(y*d.w+d.w/2)*4
+    let color:Vec<i64>=if f<24 {[168,40,49]} else {[18,200,223]}
+    for k in 0..3u64 {
+        let diff=d.pixels[i+k].to_i64()-color[k]
+        if diff< -24 || diff>24 {return false}
+        if !fill_frame && (d.pixels[(12*d.w+64)*4+k]>16 || d.pixels[(116*d.w+64)*4+k]>16) {return false}
+        let x=if fill_frame {69u64} else {63u64}
+        if f==36 && d.pixels[(d.h/2*d.w+x)*4+k]<195 {return false}
+    }
+    true
+}
+
+priv fn canvas_proof_monitor(mut s:Studio,mut sh:ui.Window,paths:Vec<str>,fill_frame:bool) -> str
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let w=if fill_frame {144u64} else {128u64}
+    let h=if fill_frame {256u64} else {128u64}
+    let key=""
+    for f in [0u64,23,24,71,36] {
+        if !bank_wait(mut s,mut sh,"media-scrub",f) || s.media.frame!=f ||
+            !canvas_proof_size(s.media,paths,w,h) || !canvas_proof_pixel(s.media.monitor,f,fill_frame) {return ""}
+        key.push(std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)))
+    }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(key)))
+}
+
+priv fn canvas_proof_restart(mut s:Studio,mut sh:ui.Window,file:str,paths:Vec<str>,label:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if !swap_proof_open(mut s,mut sh,file,paths,false,false) || !s.media.cut.undo || s.media.cut.redo {return 20}
+    let copy=read_local(file)
+    let fill_frame=label=="fill"
+    let hash=canvas_proof_monitor(mut s,mut sh,paths,fill_frame)
+    if hash=="" || !canvas_proof_shot(mut s,mut sh,"$label-reopen") {return 21}
+    if label=="manual" && !put_local(".runtime/canvas-frames",hash) {return 22}
+    if label=="local" && hash!=read_local(".runtime/canvas-frames") {return 23}
+    let bed=std.json.encode(s.media.cut.clips[2])
+    if !select_command(mut s,mut sh,"Undo",true) || s.media.frame!=36 || !s.media.cut.redo ||
+        !canvas_proof_size(s.media,paths,256,144) || !grid_pixels(s.media.monitor,2,36) ||
+        std.json.encode(s.media.cut.clips[2])!=bed {return 24}
+    if !select_command(mut s,mut sh,"Redo",true) || s.media.frame!=36 || !s.media.cut.undo || s.media.cut.redo ||
+        canvas_proof_monitor(mut s,mut sh,paths,fill_frame)!=hash || std.json.encode(s.media.cut.clips[2])!=bed {return 25}
+    let t=now_ms()
+    if !join_save(mut s,mut sh,"canvas-$label-master","master") || copy=="" || read_local(file)!=copy {return 26}
+    std.sys.Stdio.eprintln("$label · Undo to 256 × 144 f36 · Redo · Record $hash · ProRes in ${now_ms()-t}ms")
+    0
+}
+
+priv fn canvas_proof_one(mut sh:ui.Window,original:str,paths:Vec<str>,label:str,restart:bool) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.remote || s.provider!="offline" {return 6}
+    s.show_media=true
+    s.media.sound.muted=true
+    let code=if restart {
+        let file=read_local(".runtime/canvas-$label-cut").trim()
+        if file==original {return 7}
+        canvas_proof_restart(mut s,mut sh,file,paths,label)
+    } else {canvas_proof_create(mut s,mut sh,original,paths,label)}
+    if code!=0 {
+        std.sys.Stdio.eprintln("Canvas $label step $code · f${s.media.frame} · cut ${s.media.cut.width} × ${s.media.cut.height} · field ${s.media.shape.edit} ${s.media.shape.width} × ${s.media.shape.height} · ${s.media.err} ${s.media.director.description} ${s.media.director.answer}")
+    }
+    code
+}
+
+pub fn canvas_proof(mode:str) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if read_local(".runtime/precision-fixture").trim()!="clock-72" {return 2}
+    let original=read_local(".runtime/join-original").trim()
+    if !original.starts_with("exports/media-") || !original.ends_with(".json") || original.contains("..") {return 2}
+    let prior=read_local(original)
+    if prior=="" {return 2}
+    let paths:Vec<str>=[]
+    let hashes:Vec<str>=[]
+    for i in 1..=5u64 {
+        let path=std.sys.Fs.resolve("exports/Stage media/Camera $i.mov") ?? ""
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,4_000_000) else {return 3}
+        let digest=std.enc.hex_32(std.crypto.sha256(raw))
+        if hashes.contains(digest) || paths.contains(path) {return 4}
+        paths.push(move path)
+        hashes.push(move digest)
+    }
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Resize copy",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 5}
+    if mode!="canvas" && mode!="canvas-reopen" {return 2}
+    let outputs:Vec<str>=[]
+    for label in ["manual","local","fill"] {
+        let code=canvas_proof_one(mut sh,original,paths,label,mode=="canvas-reopen")
+        if code!=0 {return code}
+        let file=read_local(".runtime/canvas-$label-cut").trim()
+        if file==original || file=="" || outputs.contains(file) {return 27}
+        outputs.push(move file)
+        if read_local(original)!=prior {return 28}
+    }
+    if read_local(outputs[0])!=read_local(outputs[1]) || read_local(outputs[0])==read_local(outputs[2]) {return 29}
+    for i in 0..5u64 {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(paths[i],4_000_000) else {return 7}
+        if std.enc.hex_32(std.crypto.sha256(raw))!=hashes[i] {return 8}
+    }
+    std.sys.Stdio.eprintln("PASS · $mode · matching manual and Local square JSON · unchanged original cut and five Stage movies")
+    0
+}

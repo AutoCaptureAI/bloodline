@@ -1,0 +1,160 @@
+namespace mediakit
+
+// The marks refer to this revision's timeline, not to a path supplied by
+// the caller. delta is the In position measured from the sequence head.
+// value is zero or the explicit audio partner layer, as for a slide.
+priv fn smart_id(ids:Set<str>,kind:str,seq:u64,layer:u64) -> str {
+    let stem="smart_${kind}_${seq}_$layer"
+    if !ids.contains(stem) {return stem}
+    let n=1u64
+    while ids.contains("${stem}_$n") {n+=1}
+    "${stem}_$n"
+}
+
+// Duplicate through the host so the source alias, audio flags, gain and
+// placement survive. A linked recorder can have a different source In.
+priv fn smart_copy(mut plan:PrecisionPlan,ids:Set<str>,c:MediaClip,j:Job,skip:u64,layer:u64)
+    fails {std.sys.IoError} {
+    if c.offset>1_000_000_000 || skip>1_000_000_000-c.offset {
+        fail std.sys.io(.Invalid,"Source offset exceeds the timeline limit")
+    }
+    let id=smart_id(ids,"copy",j.seq,layer)
+    let copy=MediaClip {id:id.clone(),layer,offset:c.offset+skip,at:plan.focus,frames:j.duration,..c.clone()}
+    checked_source(copy)?
+    plan.ops.push("{\"op\":\"duplicate\",\"id\":${std.json.encode(c.id)},\"new_id\":\"$id\",\"at\":${plan.focus},\"track\":$layer}")
+    plan.ops.push("{\"op\":\"set\",\"id\":\"$id\",\"fields\":{\"in\":${copy.offset},\"duration\":${j.duration}}}")
+    plan.clips.push(move copy)
+}
+
+// Keep all surviving frames in place. If a clip covers both edges, give
+// the right piece its own ID before trimming the left piece. A clip left
+// with one contiguous piece keeps its original ID, whichever side survives.
+priv fn marked_replace(mut plan:PrecisionPlan,ids:Set<str>,c:MediaClip,j:Job)
+    fails {std.sys.IoError} {
+    let stop=c.at+c.frames
+    let first=j.frame
+    let end=first+j.duration
+    if (!routed(j) && c.layer!=0 && c.layer!=j.value) || stop<=first || c.at>=end {
+        plan.clips.push(c.clone())
+        return
+    }
+    if !routed(j) && c.layer!=0 && (!c.audio || c.video) {
+        fail std.sys.io(.Invalid,"Overwrite requires audio-only clips on the linked layer")
+    }
+    let id=std.json.encode(c.id)
+    if stop>end {
+        if c.offset>1_000_000_000 || end-c.at>1_000_000_000-c.offset {
+            fail std.sys.io(.Invalid,"Cannot preserve the source offset after this range")
+        }
+        let right=MediaClip {offset:c.offset+(end-c.at),at:end,frames:stop-end,..c.clone()}
+        if c.at<first {
+            right.id=smart_id(ids,"tail",j.seq,c.layer)
+            plan.ops.push("{\"op\":\"split\",\"id\":$id,\"at\":$end,\"new_id\":\"${right.id}\"}")
+        } else {
+            plan.ops.push("{\"op\":\"trim\",\"id\":$id,\"start\":$end,\"ripple\":false}")
+        }
+        plan.clips.push(move right)
+    }
+    if c.at<first {
+        plan.ops.push("{\"op\":\"trim\",\"id\":$id,\"end\":$first,\"ripple\":false}")
+        plan.clips.push(MediaClip {frames:first-c.at,..c.clone()})
+    } else if stop<=end {
+        plan.ops.push("{\"op\":\"remove\",\"id\":$id,\"ripple\":false}")
+    }
+}
+
+// Resolve source marks before touching any destination clip. In particular
+// a replacement may consume the original of its own new copy.
+priv fn smart_plan(cut:MediaCut,j:Job) -> PrecisionPlan fails {std.sys.IoError} {
+    validate_route(j)?
+    let snap=j.op=="smart-insert"
+    let insert=snap || j.op=="mark-insert"
+    let extend=insert && !routed(j)
+    let above=j.op=="mark-above"
+    if (!insert && !above && j.op!="mark-overwrite") || j.layer!=0 || j.seq<=j.revision || j.seq>=2_000_000_000 ||
+        j.revision==0 || j.revision!=cut.revision || j.frame>=cut.frames || j.value>65535 ||
+        !j.path.is_empty() || !j.ripple_hold.is_empty() || !j.slip_ids.is_empty() || !j.log_text.is_empty() ||
+        cut.cameras.len()>1 || j.rate!=cut.rate || j.scale!=cut.scale || j.rate==0 || j.scale==0 {
+        fail std.sys.io(.Invalid,"Use current marks on a direct picture cut")
+    }
+    if cut.frames>1_000_000_000 || j.delta<0 || j.delta>=cut.frames.to_i64() || j.duration==0 ||
+        (extend && j.duration>1_000_000_000-cut.frames) || (!extend && j.duration>cut.frames-j.frame) {
+        fail std.sys.io(.Invalid,"Mark a nonempty range within the timeline limit")
+    }
+    let ids=Set.new<str>()
+    for c in cut.clips {
+        if !media_key(c.id) || !ids.insert(c.id.clone()) || c.nested || linked_path(c.path) ||
+            c.id.starts_with("anglepic_") || c.id.starts_with("mastercam_") ||
+            c.layer>65535 || c.at>=cut.frames || c.frames==0 || c.frames>cut.frames-c.at {
+            fail std.sys.io(.Invalid,"Use direct clips with unique IDs for a marked edit")
+        }
+    }
+    let mark=j.delta.to_u64()
+    let picture=cut.clips[precision_index(cut,0,mark)?]
+    let skip=mark-picture.at
+    if picture.id!=j.clip_id || !picture.video || !local_media(picture.path,false) || j.duration>picture.frames-skip {
+        fail std.sys.io(.Invalid,"The marks must still lie on the same base picture")
+    }
+    let cursor=cut.clips[precision_index(cut,0,j.frame)?]
+    let end=cursor.at+cursor.frames
+    let at=if !snap {j.frame} else if j.frame-cursor.at<=end-j.frame {cursor.at} else {end}
+    let track=if above {level_after(cut)} else {0u64}
+    if above && (j.value!=0 || track>65535) {
+        fail std.sys.io(.Invalid,"Place on Top needs Audio link off and one available upper layer")
+    }
+    let plan=PrecisionPlan {frames:if extend {cut.frames+j.duration} else {cut.frames},focus:at}
+    if routed(j) {routed_copies(mut plan,ids,cut,picture,j,skip)?}
+    else {smart_copy(mut plan,ids,picture,j,skip,track)?}
+    if !routed(j) && j.value!=0 {
+        let audio=cut.clips[precision_index(cut,j.value,mark)?]
+        if audio.video || !audio.audio || !same_span(picture,audio) {
+            fail std.sys.io(.Invalid,"Match the marked picture and sound boundaries or turn off Audio link")
+        }
+        smart_copy(mut plan,ids,audio,j,skip,j.value)?
+    }
+    for c in cut.clips {
+        if above || (routed(j) && !route_target(j,c.layer)) {plan.clips.push(c.clone());continue}
+        if !insert {marked_replace(mut plan,ids,c,j)?;continue}
+        // Insert opens a gap in each addressed layer. The right part of each
+        // spanning clip resumes at the next source frame after the gap.
+        let stop=c.at+c.frames
+        if stop<=at {plan.clips.push(c.clone());continue}
+        let moved=c.clone()
+        if c.at<at {
+            if (snap && c.layer==0) || c.offset>1_000_000_000 || at-c.at>1_000_000_000-c.offset {
+                fail std.sys.io(.Invalid,"Cannot split this clip at the insertion point")
+            }
+            moved.id=smart_id(ids,"tail",j.seq,c.layer)
+            moved.at=at
+            moved.frames=stop-at
+            moved.offset+=at-c.at
+            plan.clips.push(MediaClip {frames:at-c.at,..c.clone()})
+            plan.ops.push("{\"op\":\"split\",\"id\":${std.json.encode(c.id)},\"at\":$at,\"new_id\":\"${moved.id}\"}")
+        }
+        moved.at+=j.duration
+        plan.ops.push("{\"op\":\"set\",\"id\":${std.json.encode(moved.id)},\"fields\":{\"at\":${moved.at}}}")
+        plan.clips.push(move moved)
+    }
+    order_clips(mut plan.clips)
+    move plan
+}
+
+priv fn smart_insert(v:Version,j:Job) -> (str,u64) fails {std.sys.IoError} {
+    if v.rev!=j.revision || !v.links.is_empty() {fail std.sys.io(.Invalid,"Use a current cut without child projects")}
+    let plan=smart_plan(v.info,j)?
+    ("[${std.text.join(plan.ops,",")}]",plan.focus)
+}
+
+priv fn verify_smart_insert(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    let plan=smart_plan(before,j)?
+    if before.rate!=after.rate || before.scale!=after.scale || before.width!=after.width ||
+        before.height!=after.height || after.frames!=plan.frames || after.frame!=plan.focus ||
+        after.clips.len()!=plan.clips.len() {
+        fail std.sys.io(.Invalid,"Unexpected marked edit geometry")
+    }
+    for i in 0..plan.clips.len() {
+        if std.json.encode(after.clips[i])!=std.json.encode(plan.clips[i]) {
+            fail std.sys.io(.Invalid,"A clip differs from the reviewed edit")
+        }
+    }
+}

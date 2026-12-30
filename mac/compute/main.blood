@@ -1,0 +1,133 @@
+namespace helios
+
+priv const USAGE:str="helios probe\nhelios media QUEUE MOVIE\nhelios review QUEUE VIDEO_KEY FIRST COUNT\nhelios frames|film QUEUE celadon|syzygy FIRST COUNT\nhelios work|serial|serve QUEUE PRIVATE_CACHE\nhelios status|check QUEUE\n"
+
+priv fn cli(a:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks}
+    fails {std.sys.IoError,Error} {
+    if a.is_empty() || a[0]=="help" {std.sys.Stdio.write_out(USAGE)?;return 0}
+    let mode=a[0]
+    if mode=="prepare-take" && a.len()==2 {
+        let id=number(a[1])?
+        try {take_prepare(id)?} catch {
+            e=>{
+                let dir=".runtime/take-$id"
+                if (std.sys.Fs.lstat(dir) ?? fail e).kind==.Dir {
+                    std.sys.Fs.write_atomic("$dir/failed","failed") ?? ()
+                }
+                fail e
+            }
+        }
+        return 0
+    }
+    if mode=="clear-local-render-cache" && a.len()==1 {
+        clear_renders()?
+        return 0
+    }
+    if mode=="quiet" && a.len()==2 {
+        let id=number(a[1])?
+        let dir=".runtime/quiet-$id"
+        try {quiet_driver(dir)?} catch {
+            e=>{
+                if (std.sys.Fs.lstat(dir) ?? fail e).kind==.Dir {
+                    std.sys.Fs.write_atomic("$dir/failed","stopped") ?? ()
+                }
+                fail e
+            }
+        }
+        return 0
+    }
+    if mode=="rehearse-cut" && a.len()==2 {
+        let id=number(a[1])?
+        let request=".runtime/compute-$id.request"
+        let raw=small_text(request)?
+        let s=std.json.decode<Selection>(raw) ?? fail problem("Malformed local selection")
+        review_timeline("$id",s,request,raw,true)?
+        return 0
+    }
+    if mode=="editor" && a.len()==2 {
+        let id=number(a[1])?
+        try {editor("$id")?} catch {
+            Error {message}=>{
+                let state=if message.contains("256 MiB") {"too_large"} else if message.contains("constant-rate") {"format"}
+                    else if message.contains("changed") {"changed"} else {"error"}
+                notice("$id",Notice {state,stamp:""})?
+                fail problem(message)
+            }
+            e=>{notice("$id",Notice {state:"error",stamp:""})?;fail e}
+        }
+        return 0
+    }
+    if mode=="probe" {
+        let t=tools()?
+        std.sys.Stdio.eprintln("Video encoder requested · ${t.encoder}")
+        if !t.smi.is_empty() {sample_gpu(t)}
+        let _=run(t.ffmpeg,["-nostdin","-v","error","-f","lavfi","-i","color=s=960x540:r=24",
+            "-frames:v","24","-an","-c:v",t.encoder.clone(),"-f","null","-"],t,20)?
+        std.sys.Stdio.eprintln("24-frame encoder check passed")
+        return 0
+    }
+    if a.len()<2 || a[1].is_empty() {fail problem(USAGE)}
+    let q=open_queue(a[1])?
+    if mode=="media" && a.len()==3 {
+        let cache=directory("target/helios-stage")?
+        let key=stage(q,cache,a[2],tools()?)?
+        std.sys.Stdio.write_out("$key\n")?
+        return 0
+    }
+    if (mode=="review" || mode=="frames" || mode=="film") && a.len()==5 {
+        let j=Job {kind:mode.clone(),source:a[2].clone(),first:number(a[3])?,count:number(a[4])?}
+        submit(q,j)?
+        return 0
+    }
+    if (mode=="status" || mode=="check") && a.len()==2 {
+        let pending=0u64
+        let jobs=requests(q)?
+        for job in jobs {
+            if std.sys.Fs.exists(path(q.results,job.id()))? {
+                let r=check_result(q,job,mode=="check")?
+                std.sys.Stdio.write_out("ready  ${job.kind}  ${r.backend}  ${r.elapsed_ms} ms  ${r.bytes} bytes  ${r.job}\n")?
+            } else {
+                pending+=1
+                std.sys.Stdio.write_out("pending  ${job.kind}  ${job.id()}\n")?
+            }
+        }
+        std.sys.Stdio.write_out("${jobs.len()-pending} of ${jobs.len()} complete\n")?
+        return if mode=="check" && (pending>0 || jobs.is_empty()) {1u8} else {0u8}
+    }
+    if (mode=="work" || mode=="serial" || mode=="serve") && a.len()==3 {
+        let cache=directory(a[2])?
+        if cache==q.root || cache==q.inputs || cache==q.requests || cache==q.results {fail problem("Use a separate local cache")}
+        let t=tools()?
+        let .Some(guard)=std.sys.Fs.try_lock_path(path(q.root,"worker"))? else {
+            fail problem("Another worker owns this queue")
+        }
+        defer guard.release()
+        let until=clock_ms()+28800000
+        let stop=path(q.root,"STOP")
+        let next_check=0u64
+        loop {
+            if std.sys.Fs.exists(stop)? || clock_ms()>=until {break}
+            // Keep the idle path to directory listings, even after hundreds
+            // of requests. Periodically revalidate existing receipts.
+            if clock_ms()<next_check && !has_pending(q)? {
+                std.sys.Clock.sleep(std.time.millis(1000))
+                continue
+            }
+            let size=work(q,cache,t,mode=="serial")?
+            if mode!="serve" {break}
+            next_check=clock_ms()+60000
+            if size==0 {std.sys.Clock.sleep(std.time.millis(1000))}
+        }
+        return 0
+    }
+    fail problem(USAGE)
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        try {cli(std.os.args())?} catch {
+            Error {message}=>{std.sys.Stdio.eprintln(message);1u8}
+            std.sys.IoError {path:p,kind:k,..}=>{std.sys.Stdio.eprintln("$p · $k");1u8}
+        }
+    }
+}

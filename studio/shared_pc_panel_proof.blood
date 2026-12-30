@@ -1,0 +1,95 @@
+namespace studio
+
+// This capture has no event loop, supervisor, preference loader or transport.
+// A labeled synthetic sample exercises the live layout at minimum size.
+priv fn pc_panel_proof() -> u8 needs {ui.WindowHost,std.sys.Fs} {
+    std.sys.Fs.make_dir_all(PROOF_DIR) catch {std.sys.IoError {..}=>return 1}
+    let small=pc_panel_capture(1000.0,660.0,"")
+    if small!=0 {return small}
+    pc_panel_capture(1240.0,745.0,"default-")
+}
+priv fn pc_panel_capture(w:f32,h:f32,prefix:str) -> u8 needs {ui.WindowHost,std.sys.Fs} {
+    let sh=ui.Window.open(w,h,"Bloodline · PC panel",.Dark,.Headless {scale:.Scale1x})
+    if !sh.is_open() {return 2}
+    defer sh.close()
+    let s=Studio {project:initial(),headless:true,settings_open:true}
+    let m=Mouse {}
+    s.shared.page=true
+    for scene in ["settings","add","remember","offline","waiting","rejected","connected","direct","running","returned","folder","background","fallback","forget"] {
+        if scene=="add" {s.pc.page=true}
+        if scene=="remember" {s.pc=DeskPC {paired:true}}
+        if scene=="offline" {shared_control(mut s,"shared-enable",0)}
+        if scene=="waiting" {s.pc=DeskPC {paired:true,want:true,auto:true,status:"Waiting to reconnect"}}
+        if scene=="rejected" {s.pc=DeskPC {paired:true,auto:true,status:"Authentication failed"}}
+        if scene=="connected" {
+            s.pc=DeskPC {paired:true,want:true,auto:true,active:1,online:true,status:"Connected",
+                cpu:23,gpu:61,ram:14803,total:32768,result:"Sample result · PC check passed"}
+            s.shared.load=SharedLoad {ram_mib:6890,cpu_percent:12,gpu_percent:34,sampled_ms:1}
+        }
+        s.compute_page=if scene=="direct" || scene=="running" || scene=="returned" {1u64} else if scene=="folder" {2u64} else {0u64}
+        if scene=="running" {s.pc.job=17;s.pc.status="Working";s.exchange=Exchange {ticket:17,link:1,status:"Rendering Celadon on Helios · 35s"}}
+        if scene=="returned" {s.pc.job=0;s.pc.status="Connected";s.exchange=Exchange {link:1,output:"celadon-17.mp4",status:"NVIDIA-wgpu · Celadon · 120 frames · 1080p60 · 112s"}}
+        if scene=="background" || scene=="fallback" {
+            s.compute_page=1
+            s.shared.sample_at=now_ms()+700
+            s.shared.load.power_known=true
+            s.shared.load.disk_mib=64000
+            s.shared.load.physical_mib=32768
+            s.shared.preset="Balanced"
+            s.quiet=QuietJob {id:123,first:230,count:120,started:now_ms().saturating_sub(74000),
+                status:"Mac and Helios rendering",progress:QuietProgress {phase:"render",mac:21,pc:39,hits:16,local_ms:1430,remote_ms:780}}
+            if scene=="fallback" {
+                s.quiet.peer_failed=true
+                s.quiet.status="Helios unavailable · Mac finishing remaining frames"
+                s.shared.load.display_awake=true
+                s.pc=DeskPC {paired:true,want:true,auto:true,status:"Waiting to reconnect"}
+                s.pc_renewal=pc_renewal_message(HELIOS_PAIR_END-86400)
+            }
+        }
+        if scene=="forget" {s.pc.confirm=true;s.quiet=QuietJob {}}
+        m.cells.clear()
+        begin_paint(mut sh,w,h)
+        txt(mut sh,"Bloodline    /    Studio settings",32.0,26.0,400.0,14.0,INK,2)
+        txt(mut sh,"Offline UI preview    ·    Simulated data",w-430.0,26.0,397.0,12.5,GOLD,1,2)
+        draw_preferences(s,mut sh,mut m,rr(0.0,52.0,w,h-78.0))
+        present(mut sh,true)
+        let required:Vec<str>=match scene {
+            "settings"=>["shared-pc-add"]
+            "add"=>["shared-pc-remember","shared-pc-back"]
+            "remember"|"offline"|"rejected"=>["shared-pc-connect","shared-pc-auto","shared-pc-forget"]
+            "waiting"=>["shared-pc-disconnect","shared-pc-auto","shared-pc-forget"]
+            "direct"=>["shared-direct","shared-pc-disconnect"]
+            "running"=>["shared-pc-disconnect"]
+            "returned"=>["shared-direct","shared-queue"]
+            "background"|"fallback"=>["native-open","shared-pc-disconnect"]
+            "folder"=>["shared-queue"]
+            "connected"=>["shared-pc-disconnect","shared-pc-auto","shared-pc-forget","shared-pc-check","shared-pc-scopes"]
+            _=>["shared-pc-forget-now","shared-pc-back"]
+        }
+        required.push("shared-page")
+        required.push("shared-section")
+        if s.compute_page==0 {required.push("shared-enable")}
+        if s.shared.enabled && s.compute_page==0 {
+            for action in ["shared-mode","shared-preset","shared-pause","shared-purge","shared-cancel"] {
+                required.push(action.clone())
+            }
+        }
+        for action in required {
+            let found=false
+            for cell in m.cells {if cell.action==action {found=true;break}}
+            if !found {return 7}
+        }
+        for cell in m.cells {
+            let box=cell.r
+            if box.x<0.0 || box.x+box.w>w || box.y<52.0 || box.y+box.h>h-26.0 {return 3}
+            m.x=box.x+box.w*0.5
+            m.y=box.y+box.h*0.5
+            let .Some(click)=mouse_cell(m) else {return 4}
+            if click.action!=cell.action || click.arg!=cell.arg {return 5}
+        }
+        m.x=0.0
+        m.y=0.0
+        if !sh.screenshot("$PROOF_DIR/pc-$prefix$scene.png") {return 6}
+    }
+    0
+}

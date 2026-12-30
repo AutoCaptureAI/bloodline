@@ -1,0 +1,73 @@
+namespace setup
+
+// The upstream project player samples each child only when its picture
+// changes. It resolves on its own canvas, then transfers a completed image.
+// The parent can reuse that snapshot across shutter taps and seeks.
+priv fn canvas_slots(mut host:str,reference:str,children:str) fails {Problem} {
+    let slots=host_section(reference,"enum { ChildMax = 4 };","static uint64_t fail(const char *msg)")?
+    host_change(mut slots,"bool drawn, ready, finished, high, grade;","bool drawn, ready, finished, high, grade, read_layer;")?
+    let old=host_section(host,"typedef struct {\n  WGPUDevice device;","int bloodline_exposing_plate(void)")?
+    require(old.contains("Routes routes;") && old.contains("FxInputs inputs;") && old.contains("exr_handle"),"Missing Windows routed canvas")?
+    host_change(mut host,old,slots)?
+    // Children have transparent canvases even on their base pass.
+    host_change(mut host,"return frame.film.active ||","return selected || frame.film.active ||")?
+    let release=host_section(reference,"static void drop_pictures(void)","static void reset(void)")?
+    host_change(mut host,"static void reset(void) {","${release}static void reset(void) {\n  drop_pictures();")?
+    let insert="static _Thread_local UiGpu *high;"
+    let methods=children.clone()
+    host_change(mut methods,"frame.armed","win.armed")?
+    host_change(mut host,insert,"$methods\n$insert")?
+    let barrier=host_section(reference,"  if (selected) return fail(\"a project precomp","  const float *ep = in.p;")?
+    host_change(mut host,"  const float *ep = in.p;","${barrier}  const float *ep = in.p;")?
+}
+
+priv fn canvas_snapshots(mut host:str,reference:str) fails {Problem} {
+    let start="  frame.film.traced = false;\n  frame.exr_handle = 0;"
+    host_change(mut host,start,"  frame.finished = frame.aborted = false;\n  memset(frame.links, 0, sizeof frame.links);\n$start")?
+    host_change(mut host,"  (void)ctx;\n  if (w != frame.w","  (void)ctx;\n  if (frame.aborted) return;\n  if (w != frame.w")?
+    let batch=host_section(reference,"uint64_t bloodshot_canvas_try_batch(","uint64_t bloodshot_canvas_arm_base(")?
+    // D3D12 already drew the background. Only the child image needs a
+    // dedicated pass so premultiplied transparency survives resampling.
+    let paper=host_section(batch,"  // Metal's dual-source vibrancy","  if (nm && !draw_child(")?
+    host_change(mut batch,paper,"  (void)quads;\n  (void)nq;\n")?
+    let arm="uint64_t bloodshot_canvas_arm_base("
+    host_change(mut host,arm,"$batch$arm")?
+    let resolve=host_section(reference,"  frame.finished = frame.ready;","uint64_t bloodshot_canvas_negative(")?
+    let boundary="  return 1;\n}\nextern uint64_t bloodshot_cinema_post_slice("
+    host_change(mut host,boundary,"${resolve}extern uint64_t bloodshot_cinema_post_slice(")?
+}
+
+priv fn windows_children(mut host:str,src:str,dest:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    for folder in ["linux","win","cli"] {
+        require(!std.text.eq_fold(std.sys.Fs.resolve("$dest/$folder")?,std.sys.Fs.resolve(".engine/src/$folder")?),
+            "Use a staged workspace for child canvases")?
+    }
+    let canvas=read("$src/linux/canvas.c")?.replace("\r\n","\n")
+    let children=read("$src/linux/children.h")?.replace("\r\n","\n")
+    let bridge=read("$dest/win/gpu.h")?.replace("\r\n","\n")
+    let geometry=read("$dest/linux/geometry.h")?.replace("\r\n","\n")
+    let stubs=read("$dest/linux/unsupported.c")?.replace("\r\n","\n")
+    // Probe the running compositor itself. An old install or a partially
+    // upgraded workspace can still use the original still-based fallback.
+    let runner=read("$dest/cli/project_render.blood")?.replace("\r\n","\n")
+    let entry="    let .Some(cmd) = parse_args(args) else {"
+    let capability="    if args.len()==1 && args[0]==\"--bloodline-capabilities\" {\n        if !bloodshot.write_stdout(\"bloodline.canvas/1 layers comp\") {return 1u8}\n        return 0u8\n    }"
+    host_change(mut runner,entry,"$capability\n$entry")?
+    canvas_slots(mut host,canvas,children)?
+    canvas_snapshots(mut host,canvas)?
+    // Match the UI shell's staging texture, queue and vertex jobs to the
+    // selected canvas. Device initialization stays lazy in win_ensure.
+    host_change(mut bridge,"static _Thread_local WinBridge win;",
+        "static _Thread_local WinBridge bridges[ChildMax+1];\n#define win (bridges[selected])")?
+    let single=host_section(geometry,"#ifdef _WIN32\nstatic _Thread_local Geometry","static void clear_jobs(")?
+    let drawings=host_section(single,"static _Thread_local Geometry drawings[","#endif")?
+    host_change(mut geometry,single,drawings)?
+    let disabled=host_section(stubs,"uint64_t bloodshot_canvas_try_batch(","uint64_t bloodshot_exr_plate_open_stream(")?
+    require(disabled.contains("bloodshot_canvas_select(") && disabled.contains("bloodshot_canvas_bind_child(") &&
+        disabled.contains("bloodshot_canvas_release_children("),"Unexpected Windows child canvas ABI")?
+    host_change(mut stubs,disabled,"")?
+    std.sys.write_text("$dest/linux/unsupported.c",stubs)?
+    std.sys.write_text("$dest/linux/geometry.h",geometry)?
+    std.sys.write_text("$dest/win/gpu.h",bridge)?
+    std.sys.write_text("$dest/cli/project_render.blood",runner)?
+}

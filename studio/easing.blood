@@ -1,0 +1,170 @@
+namespace studio
+
+/// A live bake can switch curves without adding more samples. Keep this in
+/// Studio only. Edits, undo and opening another project change the revision,
+/// so older samples become ordinary keys, even after a save and reopen.
+pub struct EaseSession {
+    revision: u64 = 0
+    shot: u64 = 0
+    param: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    pin_first: bool = false
+    pin_last: bool = false
+    action: str = ""
+    problem: str = ""
+}
+
+priv fn ease_label(action: str) -> str {
+    match action {
+        "ease-in" => "Ease In"
+        "ease-out" => "Ease Out"
+        "ease-both" => "Ease Both"
+        "ease-linear" => "Linear"
+        _ => ""
+    }
+}
+
+/// Select adjacent keys in one channel. At an exact key, prefer its
+/// outgoing segment. The last visible key can ease back to the one before.
+/// Clip a crossing segment to visible source frames, preserving both handles.
+priv fn ease_window(s: Studio, param: u64) -> EaseSession {
+    if param >= 8 { return EaseSession { problem: "Select a property" } }
+    if s.project.shots.is_empty() { return EaseSession { problem: "Add a shot" } }
+    let ix = index_of(s)
+    let sh = s.project.shots[ix]
+    let start = start_frame(s.project, ix)
+    if sh.span < 12 || sh.span > 1440 || sh.offset >= sh.span || sh.frames > sh.span - sh.offset ||
+        s.frame < start || s.frame - start >= sh.frames {
+        return EaseSession { problem: "Select a visible frame" }
+    }
+    let end = sh.offset + sh.frames - 1
+    let at = sh.offset + (s.frame - start)
+    let i = key_index(sh, at, param)
+    let exact = i < sh.keys.len() && sh.keys[i].param == param && sh.keys[i].frame == at
+    let outgoing = exact && at < end && i + 1 < sh.keys.len() && sh.keys[i+1].param == param
+    if s.ease.revision == s.revision && s.ease.shot == ix && s.ease.param == param &&
+        !s.ease.action.is_empty() && at >= s.ease.first &&
+        (at < s.ease.last || (at == s.ease.last && !outgoing)) {
+        return s.ease.clone()
+    }
+    if outgoing { i += 1 }
+    if i == 0 || i >= sh.keys.len() || sh.keys[i-1].param != param || sh.keys[i].param != param {
+        let k = key_index(sh, 0, param)
+        if k + 1 >= sh.keys.len() || sh.keys[k+1].param != param {
+            return EaseSession { problem: "Add two keys" }
+        }
+        return EaseSession { problem: "Move between keys" }
+    }
+    let a = sh.keys[i-1]
+    let b = sh.keys[i]
+    let first = std.num.max(a.frame, sh.offset)
+    let last = std.num.min(b.frame, end)
+    if first >= last || last - first < 2 { return EaseSession { problem: "Space keys farther apart" } }
+    if a.value == b.value { return EaseSession { problem: "Use different values" } }
+    EaseSession {
+        shot: ix, param, first, last,
+        pin_first: first != a.frame, pin_last: last != b.frame
+    }
+}
+
+priv fn ease_reason(w: EaseSession, action: str) -> str {
+    if !w.problem.is_empty() { return w.problem.clone() }
+    if action.is_empty() { return "" }
+    if ease_label(action).is_empty() { return "Unknown curve" }
+    if action == "ease-linear" && w.action.is_empty() { return "Already linear" }
+    if action == w.action { return "${ease_label(action)} already applied" }
+    // Smoothstep's only sample on a three-frame interval is the linear midpoint.
+    if action == "ease-both" && w.last - w.first < 3 { return "Ease Both needs four frames" }
+    ""
+}
+
+/// Ask with a channel number (0–7) and optionally a specific button action.
+pub fn can_ease(s: Studio, param: u64, action: str = "") -> bool {
+    ease_reason(ease_window(s, param), action).is_empty()
+}
+
+/// True only while the playhead points to this session's live bake.
+pub fn ease_active(s: Studio, param: u64, action: str) -> bool {
+    !action.is_empty() && ease_window(s, param).action == action
+}
+
+priv fn ease_range(s: Studio, w: EaseSession) -> str {
+    let start = start_frame(s.project, w.shot)
+    let offset = s.project.shots[w.shot].offset
+    "f${start + w.first - offset}–${start + w.last - offset}"
+}
+
+/// Short timeline frame range, or guidance when no interval can be edited.
+pub fn ease_summary(s: Studio, param: u64) -> str {
+    let w = ease_window(s, param)
+    if !w.problem.is_empty() { return w.problem.clone() }
+    ease_range(s, w)
+}
+
+priv fn ease_fraction(t: f64, action: str) -> f64 {
+    match action {
+        "ease-in" => t*t
+        "ease-out" => t*(2.0-t)
+        _ => t*t*(3.0-2.0*t)
+    }
+}
+
+/// The renderer and project reader already evaluate sorted linear keys.
+/// Round sample positions once, then evaluate at their actual frame times.
+/// Every preset uses the same grid, so replacement is a bounded upsert.
+priv fn ease_sample(mut shot: Shot, w: EaseSession, action: str) -> u64 {
+    let a = evaluated(shot, w.first, w.param)
+    let b = evaluated(shot, w.last, w.param)
+    let distance = w.last - w.first
+    let steps = std.num.min(8u64, distance)
+    let linear = action == "ease-linear"
+    if !linear {
+        if w.pin_first { set_key(mut shot, w.first, w.param, a) }
+        if w.pin_last { set_key(mut shot, w.last, w.param, b) }
+    }
+    for i in 1..steps {
+        let delta = (i*distance + steps/2)/steps
+        let frame = w.first + delta
+        if linear {
+            if has_key(shot, frame, w.param) { toggle_key(mut shot, frame, w.param, a) }
+        } else {
+            let t = delta.to_f64() / distance.to_f64()
+            let value = a + (b-a)*ease_fraction(t, action)
+            set_key(mut shot, frame, w.param, std.num.clamp(value, std.num.min(a,b), std.num.max(a,b)))
+        }
+    }
+    if linear {
+        if w.pin_first { toggle_key(mut shot, w.first, w.param, a) }
+        if w.pin_last { toggle_key(mut shot, w.last, w.param, b) }
+    }
+    steps - 1
+}
+
+/// Route ease-in, ease-out, ease-both or ease-linear here. Bake in one
+/// transaction so undo, autosave, verification and previews see a single edit.
+pub fn apply_ease(mut s: Studio, param: u64, action: str) {
+    if action.is_empty() || !valid_project(s.project) {
+        notify(mut s, "Cannot apply this curve")
+        return
+    }
+    let w = ease_window(s, param)
+    let reason = ease_reason(w, action)
+    if !reason.is_empty() { notify(mut s, reason); return }
+    let old = snapshot(s)
+    let rev = s.revision
+    let count = ease_sample(mut s.project.shots[w.shot], w, action)
+    commit(mut s, move old)
+    if rev == s.revision { return }
+    let label = "${field_name(param)} · ${ease_label(action)} · ${ease_range(s,w)}"
+    if action == "ease-linear" {
+        s.ease = EaseSession {}
+        notify(mut s, label)
+    } else {
+        w.revision = s.revision
+        w.action = action.clone()
+        s.ease = move w
+        let suffix = if count == 1 { "1 sample" } else { "$count samples" }
+        notify(mut s, "$label · $suffix")
+    }
+}

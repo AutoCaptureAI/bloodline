@@ -1,0 +1,124 @@
+namespace studio
+
+test "a live pass queued behind a retained Record seek freezes camera choices until switches completes" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=Studio {project:initial(),show_media:true,media:join_fixture()}
+        let dir=media_dir(s.media.id)
+        std.sys.Fs.make_dir_all(dir)?
+        s.media.frame=34
+        media_submit(mut s,"seek")
+        let seek=read_local("$dir/request")
+        assert s.media.busy && s.media.op=="seek" && s.media.seq==10
+        s.media.frame=35
+        assert camera_recording(s.media) && !live_picture(s.media)
+        camera_test_frame(mut s.media,1)
+        let identity=camera_identity(s.media)
+        let bank=camera_bank_wire(s.media)
+        let .Some(expected)=live_job(s.media) else {assert false;return}
+        assert expected.frame==35 && expected.seq==11 && expected.op=="switches" && expected.bank==bank
+        let wire=std.json.encode(expected)
+        multicam_end(mut s)
+        assert !camera_recording(s.media) && !s.media.playing
+        for queued in [true,false] {
+            assert s.media.busy && s.media.queued.is_some()==queued
+            media_action(mut s,mut sh,"media-cam-late",1)
+            assert camera_identity(s.media)==identity && s.media.multicam.angles[1].shift== -2
+            // Simulate a picker result delivered after the pass was stopped.
+            multicam_add(mut s,"/replacement.mov",1)
+            assert camera_identity(s.media)==identity && s.media.multicam.angles[1].path=="/camera 2.mov"
+            media_action(mut s,mut sh,"media-cam-cut",1)
+            assert camera_identity(s.media)==identity && camera_bank_wire(s.media)==bank
+            assert s.media.busy && s.media.frame==35 && !camera_recording(s.media)
+            if queued {
+                let .Some(job)=s.media.queued else {assert false;return}
+                assert std.json.encode(job)==wire && read_local("$dir/request")==seek
+                assert s.media.op=="seek" && s.media.seq==10
+                // An old frame is ignored while paused. The queued edit must
+                // win over the replacement Record seek on the following tick.
+                media_reply(mut s,mut sh,dir,"10\nFRAME 34")
+                assert !s.media.busy && s.media.need
+                media_tick(mut s,mut sh)
+            }
+            assert s.media.busy && s.media.op=="switches" && s.media.seq==11
+            assert s.media.queued.is_none() && read_local("$dir/request")==wire
+        }
+        let next=s.media.cut.clone()
+        next.revision=11
+        next.frame=35
+        next.banked=true
+        next.undo=true
+        next.starts=[0,12,24]
+        next.offsets=[3,10,24]
+        next.clips[0].frames=12
+        next.clips[0].audio=false
+        next.clips[0].gain=0
+        next.clips.push(MediaClip {id:"anglepic_live1_b",at:12,offset:10,frames:12,
+            path:"/camera 2.mov",video:true,gain:0})
+        next.clips.push(MediaClip {id:"mastercam_live1",layer:1,at:0,offset:3,frames:24,
+            path:"/wide.mov",audio:true,video:false})
+        assert put_local("$dir/current-11",std.json.encode(next))
+        media_reply(mut s,mut sh,dir,"11\nREADY")
+        assert s.media.err=="" && s.media.cut.revision==11 && s.media.frame==35 && !s.media.busy
+        assert s.media.queued.is_none() && camera_bank_wire(s.media)==bank
+        media_action(mut s,mut sh,"media-cam-late",1)
+        assert s.media.multicam.angles[1].shift== -1 && camera_bank_wire(s.media)!=bank
+        assert read_local("$dir/request")==wire && !s.media.busy && s.media.queued.is_none()
+    }
+}
+
+test "only original shots read ahead and the mailbox never presents a future picture" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial(),show_media:true,media:join_fixture()}
+        let dir=media_dir(s.media.id)
+        std.sys.Fs.make_dir_all(dir)?
+        s.media.frame=22
+        assert !record_ahead(s.media) && !record_seek_due(s.media)
+        s.media.frame=23
+        assert record_ahead(s.media) && !record_seek_due(s.media)
+        record_next(mut s)
+        let job=std.json.decode<MediaJob>(read_local("$dir/request"))?
+        assert job.frame==24 && job.op=="seek" && job.revision==7 && job.seq==10
+        assert s.media.frame==23 && s.media.seen!=24 && s.media.need
+        assert record_wait(s.media) && !record_ahead(s.media)
+        s.media.frame=24
+        assert !record_wait(s.media) && record_seek_due(s.media)
+        s.media.busy=false
+        assert !record_ahead(s.media)
+        record_presented(mut s.media,24,1000)
+        assert record_ahead(s.media) && !record_seek_due(s.media)
+        record_next(mut s)
+        assert s.media.next_record==25 && record_wait(s.media)
+        multicam_end(mut s)
+        assert !record_wait(s.media) && !record_ahead(s.media)
+        let .Some(next)=s.media.queued else {assert false;return}
+        assert next.op=="switches" && next.frame==24
+    }
+}
+
+test "Record read ahead yields to current demand, stopped transport and the last frame" {
+    let v=join_fixture()
+    v.frame=35
+    v.seen=34
+    assert !record_ahead(v)
+    v.seen=35
+    assert !record_ahead(v)
+    v.need=false
+    assert record_ahead(v)
+    v.prime_record=true
+    assert !record_ahead(v)
+    v.prime_record=false
+    v.playing=false
+    assert !record_ahead(v)
+    v.playing=true
+    v.frame=79
+    v.seen=79
+    assert !record_ahead(v)
+    v.frame=36
+    v.seen=36
+    camera_test_frame(mut v,1)
+    camera_take(mut v,1)
+    assert live_picture(v) && !record_ahead(v)
+    v.frame=79
+    assert !record_ahead(v)
+}

@@ -1,0 +1,269 @@
+namespace studio
+
+// A complete take is retained for short projects. Longer cuts use bounded
+// windows on the original project clock, with independent worker receipts.
+priv const FULL_TAKE:u64=1800
+priv const WINDOW_FRAMES:u64=288
+
+priv fn window_count(p:Project,first:u64) -> u64 {
+    let length=total(p)
+    if length<=FULL_TAKE {return 0}
+    std.num.min(WINDOW_FRAMES,length.saturating_sub(first))
+}
+priv fn preview_covers(s:Studio,f:u64) -> bool {
+    s.preview_id!=0 && (s.preview_count==0 || (f>=s.preview_first && f-s.preview_first<s.preview_count))
+}
+priv fn local_plate(s:Studio,f:u64) -> u64 {
+    if s.preview_count==0 {f} else {f.saturating_sub(s.preview_first)}
+}
+priv fn pending_first(s:Studio) -> u64 {
+    if s.batch.window==0 {0} else {s.batch.frame}
+}
+priv fn pending_frames(s:Studio) -> u64 {
+    if s.batch.window==0 {total(s.project)} else {s.batch.window}
+}
+priv fn pending_covers(s:Studio,f:u64) -> bool {
+    if s.batch.patch.id!=0 {return f<total(s.project)}
+    let start=pending_first(s)
+    f>=start && f-start<pending_frames(s)
+}
+priv fn install_window(mut s:Studio,move peaks:Vec<f32>) {
+    let first=pending_first(s)
+    let count=s.batch.window
+    s.preview_first=first
+    s.preview_count=count
+    s.patch=PreviewPatch {}
+    s.preview_id=s.batch.id
+    s.preview_slot=s.batch.slot
+    s.strip_slot=0
+    if count==0 {s.peaks=move peaks;return}
+    let n=total(s.project)
+    if s.peaks.len()!=n {s.peaks=Vec.filled<f32>(n,0.0)}
+    for i in 0..std.num.min(count,peaks.len()) {
+        if first+i<n {s.peaks[first+i]=peaks[i]}
+    }
+    s.need_frame=true
+}
+priv fn playable_end(s:Studio) -> u64 {
+    if s.preview_count==0 {total(s.project)} else {s.preview_first+s.preview_count}
+}
+// A shared playback starts on the complete independently verified Mac mix.
+// Range leases are local to this editor. Reserve each gap once, using the
+// same immutable revision, session, width and trace profile as the viewer.
+priv fn continuation_tag(s:Studio) -> str {
+    "continuation/${s.shared.session}/${s.preview_width}/${s.trace_mode}"
+}
+priv fn continuation_current(s:Studio,job:TaskInfo) -> bool {
+    job.id!=0 && job.window>0 && job.kind=="preview" && job.rev==s.revision &&
+        s.shared.enabled && s.shared.rev==s.revision && s.shared.width==s.preview_width &&
+        job.preview_inputs==continuation_tag(s)
+}
+priv fn continuation_covers(s:Studio,f:u64) -> bool {
+    if !s.shared.enabled {return false}
+    (f>=s.ahead.frame && f-s.ahead.frame<s.ahead.window && continuation_current(s,s.ahead)) ||
+    (f>=s.batch.frame && f-s.batch.frame<s.batch.window && continuation_current(s,s.batch))
+}
+
+// Both the immediate and the buffered handoff use the same lease check.
+// A traced take must have one proven renderer for the entire shot.
+priv fn continuation_accepted(s:Studio,job:TaskInfo) -> bool needs {std.sys.Fs} {
+    if !job.preview_inputs.starts_with("continuation/") {return true}
+    if !continuation_current(s,job) || job.slot>1 || job.window>tail_size(s.project,job.frame) {return false}
+    let ix=locate(s.project,job.frame)
+    if traced_shot(s.project.shots[ix]) {
+        if job.window!=s.project.shots[ix].frames || job.frame!=start_frame(s.project,ix) ||
+            trace_proof(job.id).starts_with("GPU + CPU") ||
+            preview_device("",s.trace_mode,job.id,true).is_none() {return false}
+    }
+    let lease=if job.slot==1 {".runtime/.receipts/range-1"} else {".runtime/.receipts/range"}
+    preview_proof(job.id,job.window,s.preview_width,lease).is_some()
+}
+
+// Never wait for a worker here. The ordinary buffer path takes ownership
+// if the producer has yet to finish. On a hit retain the running full WAV,
+// absolute clock and waveform instead of replaying the range's short WAV.
+priv fn continue_cached(mut s:Studio,frame:u64) -> bool needs {std.sys.Fs} {
+    if !s.playing || !s.shared.previewing || !s.shared.enabled || s.shared.audio_rev!=s.revision ||
+        s.shared.audio_id==0 || s.batch.id!=0 || frame>=total(s.project) {return false}
+    if range_cached(s,frame) {
+        s.preview_id=0
+        s.preview_first=0
+        s.preview_count=0
+        seek(mut s,frame)
+        return true
+    }
+    let j=s.ahead
+    if !continuation_current(s,j) || frame<j.frame || frame-j.frame>=j.window {return false}
+    let .Some(done)=preview_text(".runtime/${j.id}.done",4096) else {return false}
+    if !done.starts_with("OK ") || !continuation_accepted(s,j) {
+        abandon_next(mut s)
+        return false
+    }
+    seek(mut s,frame)
+    if !claim_next(mut s) {return false}
+    install_window(mut s,[])
+    s.batch=TaskInfo {}
+    s.progress=""
+    true
+}
+
+priv fn next_window(mut s:Studio,frame:u64) needs {std.sys.Fs,SoundHost} {
+    if s.shared.previewing && s.playing {
+        if continue_cached(mut s,frame) {return}
+        if s.shared.mode=="Windows Only" {
+            pause(mut s)
+            seek(mut s,frame)
+            s.shared.reason="Range unavailable · choose Mac Only"
+            notify(mut s,s.shared.reason.clone())
+            return
+        }
+        // The active extra job missed the deadline. Fence its result
+        // before entrusting this frame to the ordinary playback worker.
+        if s.shared.active.id!=0 {abort_range(mut s.shared)}
+        if !s.headless && s.worker && s.batch.id==0 && frame<total(s.project) {
+            if !continuation_covers(s,frame) {
+                abandon_next(mut s)
+                let ix=locate(s.project,frame)
+                let first=if traced_shot(s.project.shots[ix]) {start_frame(s.project,ix)} else {frame}
+                queue_window(mut s,first,continuation_size(s,first),true)
+            }
+            pause(mut s)
+            seek(mut s,frame)
+            if claim_next(mut s) {
+                s.auto_play=true
+                poll_batch(mut s)
+                return
+            }
+        }
+    }
+    pause(mut s)
+    seek(mut s,frame)
+    if playback_ready(mut s) {begin_play(mut s)}
+    else if s.auto_play {poll_batch(mut s)}
+}
+
+// Look ahead only while playing. The second worker slot keeps the previous
+// picture and the open soundtrack alive until we reach its last frame.
+priv fn abandon_next(mut s:Studio) needs {std.sys.Fs} {
+    if s.ahead.id==0 {return}
+    let path=".runtime/${s.ahead.id}"
+    if !(std.sys.Fs.exists("$path.done") ?? false) {let _=put_local("$path.cancel","cancel")}
+    s.ahead=TaskInfo {}
+}
+
+// Ordinary playback after a late handoff can cover several 2D shots.
+// Start a fresh local take at each traced shot and finish it in one job.
+priv fn tail_size(p:Project,first:u64) -> u64 {
+    if first>=total(p) {return 0}
+    let end=std.num.min(first+WINDOW_FRAMES,total(p))
+    for i in locate(p,first)..p.shots.len() {
+        let start=start_frame(p,i)
+        if start>=end {break}
+        if !traced_shot(p.shots[i]) {continue}
+        if start>first {return start-first}
+        if start<first || p.shots[i].frames>WINDOW_FRAMES {return 0}
+        return p.shots[i].frames
+    }
+    end-first
+}
+
+// Stop at the next cut, already-cached unit or scheduled peer range.
+// A project shorter than FULL_TAKE can still need a nonzero tail window.
+priv fn continuation_size(s:Studio,first:u64) -> u64 {
+    if first>=total(s.project) {return 0}
+    let ix=locate(s.project,first)
+    if traced_shot(s.project.shots[ix]) {return tail_size(s.project,first)}
+    let end=std.num.min(first+WINDOW_FRAMES,start_frame(s.project,ix+1))
+    let active=s.shared.active
+    for i in first..end {
+        if range_cached(s,i) || (active.id!=0 && active.rev==s.revision &&
+            i>=active.first && i-active.first<active.count) {return i-first}
+    }
+    end-first
+}
+
+priv fn look_ahead(mut s:Studio) needs {std.sys.Fs} {
+    let shared=s.shared.previewing
+    let tail=s.shared.enabled && s.preview_count>0 && s.preview_id!=0 && total(s.project)<=FULL_TAKE
+    if s.ahead.id>0 {
+        if s.ahead.rev!=s.revision || !s.worker ||
+            (s.ahead.preview_inputs.starts_with("continuation/") &&
+             (!s.playing || (!shared && !tail) || !continuation_current(s,s.ahead) || s.shared.paused ||
+              s.shared.suspended || s.shared.mode=="Windows Only")) {abandon_next(mut s)}
+        return
+    }
+    if !s.worker || !s.playing || s.preview_slot>1 || s.batch.id>0 {return}
+    let length=total(s.project)
+    if shared {
+        if s.headless || !s.shared.enabled || s.shared.paused || s.shared.suspended ||
+            s.shared.mode=="Windows Only" || s.shared.width!=s.preview_width ||
+            s.shared.rev!=s.revision || s.shared.audio_rev!=s.revision ||
+            s.shared.audio_id==0 || s.queued_export {return}
+        let first=if preview_covers(s,s.frame) {playable_end(s)} else {s.frame}
+        while first<length && range_cached(s,first) {first+=1}
+        if first==s.frame || first>=length {return}
+        // Let the supplemental worker fill its current shot first. The
+        // Mac starts immediately on an uncovered cut or an imminent miss.
+        if first-s.frame>12 && locate(s.project,first)==index_of(s) &&
+            !s.shared.failed && next_missing(s).0==first {return}
+        let count=continuation_size(s,first)
+        if count==0 {return}
+        let size=(count*s.preview_width*(s.preview_width*9/16)*4+SHARED_MIB-1)/SHARED_MIB
+        let cap=shared_limits(s.shared.preset,s.preview_width)
+        if !shared_pressure(s.shared.load,SharedPlan {},cap,size).is_empty() {return}
+        queue_window(mut s,first,count,true)
+        return
+    }
+    if s.preview_count==0 || s.preview_id==0 {return}
+    let first=playable_end(s)
+    if first>=length {return}
+    // After a late handoff the ordinary player owns this short project's
+    // range. Avoid window_count's whole-take sentinel on subsequent windows.
+    if tail {
+        if s.shared.paused || s.shared.suspended || s.shared.mode=="Windows Only" {return}
+        queue_window(mut s,first,tail_size(s.project,first),true)
+        return
+    }
+    queue_window(mut s,first,std.num.min(WINDOW_FRAMES,length-first),false)
+}
+
+priv fn queue_window(mut s:Studio,first:u64,frames:u64,shared:bool) needs {std.sys.Fs} {
+    if frames==0 || frames>WINDOW_FRAMES || frames>total(s.project).saturating_sub(first) ||
+        s.ahead.id!=0 || s.batch.id!=0 {return}
+    let task=next_task(mut s,"preview")
+    if shared {task.preview_inputs=continuation_tag(s)}
+    task.frame=first
+    task.window=frames
+    task.slot=if s.preview_slot==0 {1} else {0}
+    let path=".runtime/${task.id}"
+    let second=if task.slot==1 {"slot=1\n"} else {""}
+    let request="range\n$first\n${s.preview_width}\ntransient\ncount=$frames\n$second"
+    if put_local("$path.json",std.json.encode(s.project)) && put_local("$path.trace",s.trace_mode) &&
+        put_local("$path.job",request) {s.ahead=move task}
+    else {
+        pause_prefetch(mut s)
+        notify(mut s,"Could not prepare the next section. Check disk space.")
+    }
+}
+priv fn pause_prefetch(mut s:Studio) {
+    // Suppress retries on every UI tick after a failed write.
+    s.preview_slot=2
+}
+priv fn claim_next(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if s.batch.id!=0 || s.ahead.id==0 {return false}
+    let job=s.ahead
+    if job.preview_inputs.starts_with("continuation/") && !continuation_current(s,job) {
+        abandon_next(mut s)
+        return false
+    }
+    if job.rev!=s.revision || s.frame<job.frame || s.frame-job.frame>=job.window {
+        abandon_next(mut s)
+        return false
+    }
+    s.batch=job.clone()
+    s.ahead=TaskInfo {}
+    s.cached_frames=0
+    s.stream=PreviewStream {}
+    s.progress="Preparing ${tc(s.batch.frame)} – ${tc(s.batch.frame+s.batch.window)}"
+    true
+}

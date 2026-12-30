@@ -1,0 +1,198 @@
+namespace aspect
+
+// Drive the same mailbox as Studio. All ten workers have distinct IDs.
+@derive(std.Json)
+priv struct Request {
+    seq:u64, op:str, revision:u64, frame:u64
+}
+
+priv fn start(id:u64,source:str) -> std.sys.IoChild
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let dir=".runtime/media-$id"
+    std.sys.Fs.create_dir(dir)?
+    std.sys.Fs.write_atomic("$dir/source",std.sys.Fs.resolve(source)?)?
+    std.sys.Fs.write_atomic("$dir/proof","aspect")?
+    let cmd=std.sys.command(std.sys.Fs.resolve("dist/mediakit")?)
+    cmd.args=["$id"]
+    cmd.timeout_ns=55_000_000_000
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.File {path:"$dir/worker.log"},
+        own_group:true,reset_sigpipe:true})?
+}
+
+priv fn submit(id:u64,seq:u64,op:str,frame:u64,expect:str)
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let dir=".runtime/media-$id"
+    let job=Request {seq,op:op.clone(),revision:if seq==1 {0} else {1},frame}
+    std.sys.Fs.write_atomic("$dir/request",std.json.encode(job))?
+    let limit=std.sys.Clock.now()+25_000_000_000
+    loop {
+        let reply=std.sys.Fs.read_text("$dir/reply") ?? ""
+        if reply.starts_with("$seq\n") {
+            if expect=="ERROR Bloodshot probe" && reply.starts_with("$seq\n$expect · ") {
+                return
+            }
+            if reply=="$seq\n$expect" {return}
+            std.sys.Stdio.eprintln("$op expected $expect, got $reply")
+            std.sys.Stdio.eprintln(std.sys.Fs.read_text("$dir/worker.log") ?? "")
+            fail std.sys.io(.Invalid,"Unexpected Media reply")
+        }
+        if std.sys.Clock.now()>=limit || std.sys.Fs.exists("$dir/error")? {
+            std.sys.Stdio.eprintln(std.sys.Fs.read_text("$dir/worker.log") ?? "")
+            fail std.sys.io(.Invalid,"Media did not acknowledge $op")
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:2_000_000})
+    }
+}
+
+priv fn finish(mut child:std.sys.IoChild,id:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(".runtime/media-$id/stop","stop")?
+    assert child.wait_within(5_000_000_000)? is .Some(.Code {code:0})
+}
+
+priv fn reject(id:u64,path:str,expect:str)
+    needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let child=start(id,path)?
+    defer std.sys.IoChild.abort(move child)
+    submit(id,1,"open",0,expect)?
+    let dir=".runtime/media-$id"
+    assert !std.sys.Fs.exists("$dir/current-1")? && !std.sys.Fs.exists("$dir/plan-1.json")?
+    assert !std.sys.Fs.exists("$dir/frame.bgra")?
+    finish(mut child,id)?
+    std.sys.Stdio.eprintln("PASS · $path rejected before publishing a cut · $expect")
+}
+
+// Check the four corners in BGRA order. Test the entire scanline to reject
+// cropping, letterboxing, duplicated frames and horizontal or vertical flips.
+priv fn chart(data:[u8],w:u64,h:u64,n:u64) {
+    assert data.len()==w*h*4
+    let a=4*(4*w+4)
+    let b=4*(4*w+w-5)
+    let c=4*((h-5)*w+4)
+    let d=4*((h-5)*w+w-5)
+    assert data[a+2]>145 && data[a+1]<100 && data[a]<100
+    assert data[b+2]<100 && data[b+1]>135 && data[b]<100
+    assert data[c+2]<100 && data[c+1]<120 && data[c]>145
+    assert data[d+2]>160 && data[d+1]>135 && data[d]<100
+    for x in 0..w {
+        let p=4*(w*(h/2)+x)
+        let lit=data[p]>180 && data[p+1]>180 && data[p+2]>180
+        assert lit==(x>=14+4*n && x<20+4*n)
+    }
+}
+
+priv fn monitor(id:u64,w:u64,h:u64) -> Vec<str>
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad,std.Malformed} {
+    submit(id,1,"open",0,"READY")?
+    let dir=".runtime/media-$id"
+    let manifest=std.sys.Fs.read_text("$dir/current-1")?
+    let info=std.json.Cursor.new(manifest)
+    assert info.field("revision")?.as_u64()?==1 && info.field("frames")?.as_u64()?==12
+    assert info.field("width")?.as_u64()?==w && info.field("height")?.as_u64()?==h
+    assert info.field("pixels_w")?.as_u64()?==w && info.field("pixels_h")?.as_u64()?==h
+    assert info.field("rate")?.as_u64()?==24 && info.field("scale")?.as_u64()?==1
+    assert info.field("audio")?.as_bool()?
+    let hashes:Vec<str>=[]
+    for f in [0u64,6,11] {
+        submit(id,2+hashes.len(),"seek",f,"FRAME $f")?
+        let data=std.sys.Fs.read_regular_bounded_nofollow("$dir/frame.bgra",w*h*4)?
+        chart(data.view_of(),w,h,f)
+        hashes.push(std.enc.hex_32(std.crypto.sha256(data.view_of())))
+    }
+    move hashes
+}
+
+priv fn external(tool:str,move args:Vec<str>) -> str
+    needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command("/opt/homebrew/opt/ffmpeg-full/bin/$tool")
+    cmd.args=move args
+    cmd.timeout_ns=15_000_000_000
+    let r=std.sys.Process.run_status(cmd)?
+    if !(r.status is std.sys.Exit.Code {code:0u8}) {fail std.sys.io(.Invalid,r.stderr)}
+    r.stdout.trim()
+}
+
+// Some H.264 writers leave square-pixel SAR/DAR unstated. When present,
+// both fields must agree with the unscaled square-pixel chart.
+priv fn verify(movie:str,w:u64,h:u64,ratio:str)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let report=external("ffprobe",["-v","error","-of","json","-show_entries",
+        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio,avg_frame_rate,nb_frames,duration,sample_rate,channels",movie.clone()])?
+    let streams=std.json.Cursor.new(report).field("streams")?
+    let video=streams.index(0)?
+    let audio=streams.index(1)?
+    assert video.field("width")?.as_u64()?==w && video.field("height")?.as_u64()?==h
+    assert video.field("codec_name")?.as_str()?=="h264" && video.field("avg_frame_rate")?.as_str()?=="24/1"
+    assert video.field("nb_frames")?.as_str()?=="12" && video.field("duration")?.as_str()?=="0.500000"
+    let sar=try {video.field("sample_aspect_ratio")?.as_str()?} catch {std.json.Bad {..}=>"unstated"}
+    let dar=try {video.field("display_aspect_ratio")?.as_str()?} catch {std.json.Bad {..}=>"unstated"}
+    assert sar=="unstated" || sar=="1:1"
+    assert dar=="unstated" || dar==ratio
+    assert audio.field("codec_name")?.as_str()?=="aac" && audio.field("sample_rate")?.as_str()?=="48000"
+    assert audio.field("channels")?.as_u64()?==2 && audio.field("duration")?.as_str()?=="0.500000"
+    external("ffmpeg",["-v","error","-xerror","-n","-nostdin","-threads","1","-filter_threads","1",
+        "-i",movie.clone(),"-map","0:v:0","-pix_fmt","bgra","-threads","1","-f","rawvideo","$movie.bgra",
+        "-map","0:a:0","-c:a","pcm_s16le","-f","s16le","$movie.pcm"])?
+    let bytes=w*h*4
+    let pixels=std.sys.Fs.read_regular_bounded_nofollow("$movie.bgra",bytes*12)?
+    assert pixels.len()==bytes*12
+    for f in 0..12u64 {chart(pixels.view_of()[f*bytes..(f+1)*bytes],w,h,f)}
+    let pcm=std.sys.Fs.read_regular_bounded_nofollow("$movie.pcm",4*24000)?
+    assert pcm.len()==24000*4
+    let onset=[24000u64,24000]
+    for channel in 0..2u64 {
+        for i in 0..24000u64 {
+            let v=std.bytes.load_i16_le(pcm.view_of(),4*i+2*channel).to_i64()
+            if v>=328 || v<= -328 {onset[channel]=i;break}
+        }
+        assert onset[channel]>=11968 && onset[channel]<=12032
+    }
+    std.sys.Stdio.eprintln("PASS · ${w}×$h ($ratio) · SAR $sar · DAR $dar · save/reopen f0/6/11 identical · H.264 12/12 at 24 fps · all corners + scanlines match · stereo AAC 48k · ${pcm.len()/4} decoded pairs · L/R cue ${onset[0]}/${onset[1]}")
+}
+
+priv fn roundtrip(id:u64,w:u64,h:u64,ratio:str)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad,std.Malformed} {
+    let source="${w}x$h.mov"
+    std.sys.Stdio.eprintln("Opening $source")
+    let worker=start(id,source)?
+    defer std.sys.IoChild.abort(move worker)
+    let first=monitor(id,w,h)?
+    let project="exports/media-$id-5.json"
+    submit(id,5,"save",0,"SAVED $project")?
+    finish(mut worker,id)?
+    let again=id+1
+    let reopened=start(again,project)?
+    defer std.sys.IoChild.abort(move reopened)
+    let second=monitor(again,w,h)?
+    assert first==second
+    let movie="exports/media-$again-5.mp4"
+    submit(again,5,"export",0,"SAVED $movie")?
+    finish(mut reopened,again)?
+    verify(movie,w,h,ratio)?
+}
+
+@timeout(ms: 120000)
+test "Media intake, independent reopen and actual movie respect square, portrait, wide and custom even dimensions" {
+    provide {std.sys.Host} {
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        let root=std.sys.Fs.resolve(".")?
+        assert private!="" && (std.sys.Env.var("BLOODLINE_ASPECT_TEST_ROOT") ?? "")==root
+        assert (std.path.file_name(root) ?? "").starts_with("aspect.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp") && std.os.target_os()==1u8
+        for path in ["dist",".engine",".engine/target"] {assert std.sys.Fs.lstat(path)?.kind==.Dir}
+        for path in ["128x128.mov","90x160.mov","252x108.mov","214x132.mov","127x95.mov",
+            "dist/mediakit",".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed"] {
+            assert std.sys.Fs.lstat(path)?.kind==.File
+        }
+        for path in [".runtime","exports","broken.mov"] {assert !std.sys.Fs.exists(path)?}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.write_atomic("broken.mov","incomplete movie")?
+        reject(610,"127x95.mov","ERROR Use even video dimensions for H.264 export")?
+        reject(611,"broken.mov","ERROR Bloodshot probe")?
+        assert !std.sys.Fs.exists("exports")?
+        roundtrip(612,128,128,"1:1")?
+        roundtrip(614,90,160,"9:16")?
+        roundtrip(616,252,108,"7:3")?
+        roundtrip(618,214,132,"107:66")?
+        assert !std.sys.Fs.exists(".runtime/media-last.json")?
+    }
+}

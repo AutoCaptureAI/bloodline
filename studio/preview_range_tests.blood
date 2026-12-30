@@ -1,0 +1,41 @@
+namespace studio
+
+test "long playback requests the exact time slice without modifying project or export timing" {
+    provide {std.sys.MemFs} {
+        let s=cached_cut()?
+        s.project=Project {shots:[Shot {frames:1440,span:1440},Shot {frames:480,span:480}]}
+        assert valid_project(s.project)
+        let saved=std.json.encode(s.project)
+        seek(mut s,1916)
+        assert !playback_ready(mut s) && s.batch.id==43 && s.auto_play
+        assert read_local(".runtime/43.job")=="range\n1916\n640\ntransient\ncount=4\n"
+        assert read_local(".runtime/43.json")==saved
+        assert pending_frames(s)==4 && !pending_covers(s,1915) && pending_covers(s,1916)
+        install_window(mut s,[0.25,0.1,0.5,1.0])
+        assert s.preview_id==43 && s.preview_first==1916 && s.preview_count==4
+        assert local_plate(s,1919)==3 && preview_covers(s,1919) && !preview_covers(s,1920)
+        assert !preview_covers(s,1915) && s.peaks.len()==1920 && s.peaks[1918]==0.5
+        s.batch=TaskInfo {}
+        assert playback_ready(mut s)
+        seek(mut s,901)
+        assert !playback_ready(mut s) && s.batch.id==44 && pending_frames(s)==WINDOW_FRAMES
+        assert s.preview_id==0 && s.frame==901 && s.project.shots.len()==2
+        assert s.revision==1 && s.undo.is_empty() && s.saved && std.json.encode(s.project)==saved
+        assert ticket(s,"render",1920).starts_with("render\n901\n1920\ntransient\n")
+        install_window(mut s,[])
+        s.batch=TaskInfo {}
+        s.playing=true
+        look_ahead(mut s)
+        assert s.ahead.frame==1189 && s.ahead.slot==1 && s.preview_id==44
+        assert read_local(".runtime/45.job")=="range\n1189\n640\ntransient\ncount=288\nslot=1\n"
+        seek(mut s,1189)
+        assert claim_next(mut s) && s.batch.id==45 && s.ahead.id==0
+        install_window(mut s,[])
+        s.batch=TaskInfo {}
+        look_ahead(mut s)
+        assert s.ahead.slot==0 && s.ahead.frame==1477 && s.preview_slot==1
+        modified(mut s)
+        look_ahead(mut s)
+        assert s.ahead.id==0 && read_local(".runtime/46.cancel")=="cancel"
+    }
+}

@@ -1,0 +1,63 @@
+namespace mediakit
+
+test "mailbox skips identical stale and malformed bytes and accepts a same-length repair" {
+    let cache=""
+    let sequence=81u64
+    let raw=r#"{"op":"seek","seq":81,"frame":24}"#
+    let malformed=raw.replace("81","8x")
+    let older=raw.replace("81","79")
+    let repaired=raw.replace("81","82")
+    let repeated=raw.replace("24","25")
+    let reads=0u64
+    let accepted=0u64
+    for text in [raw.clone(),raw.clone(),repeated.clone(),older,malformed.clone(),malformed,repaired.clone()] {
+        assert text.len()==raw.len()
+        if changed_request(mut cache,text.clone()) is .Some(job) {
+            reads+=1
+            if job.seq>sequence {
+                assert text==repaired && job.seq==82 && job.frame==24
+                accepted+=1
+            }
+        }
+    }
+    assert reads==5 && accepted==1
+}
+
+test "mailbox compares the entire request including grouped IDs and keeps no state between waits" {
+    let cache=""
+    let j=Job {op:"slip",seq:9,revision:6,frame:11,clip_id:"a",delta:1,slip_ids:["a","b"]}
+    let first=std.json.encode(j)
+    let second=std.json.encode(Job {slip_ids:["a","c"],..j})
+    assert first.len()==second.len() && first!=second
+    assert changed_request(mut cache,first.clone()).is_some()
+    for i in 0..128u64 {assert changed_request(mut cache,first.clone()).is_none()}
+    let .Some(job)=changed_request(mut cache,second.clone()) else {assert false;return}
+    assert job.slip_ids==["a","c"]
+    assert changed_request(mut cache,first.clone()).is_some()
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        let rt=Runtime {root:"",target:"",dir:"session",id:1,env:[]}
+        std.sys.Fs.make_dir_all(rt.dir)?
+        std.sys.Fs.write_atomic("session/request",first)?
+        assert request(rt,8).seq==9 && request(rt,8).seq==9
+        assert std.sys.Clock.Test.reading()==0
+    }
+}
+
+test "unchanged request still yields to stop, heartbeat and timeout at the original poll intervals" {
+    provide {std.sys.MemFs,std.sys.Clock.Test} {
+        let rt=Runtime {root:"",target:"",dir:".runtime/media-1",id:1,env:[]}
+        std.sys.Fs.make_dir_all(rt.dir)?
+        std.sys.Fs.write_atomic(".runtime/media-1/request",std.json.encode(Job {seq:9,op:"seek",frame:2}))?
+        std.sys.Fs.write_atomic(".runtime/media-1/stop","close")?
+        assert request(rt,9).seq==0 && std.sys.Clock.Test.reading()==201_000_000
+        std.sys.Fs.remove(".runtime/media-1/stop")?
+        std.sys.Clock.Test.reset()
+        assert request(rt,9).seq==0 && std.sys.Clock.Test.reading()==90_084_000_000
+        std.sys.Clock.Test.reset()
+        std.sys.Fs.write_atomic(".runtime/heartbeat","first")?
+        assert request(rt,9).seq==0 && std.sys.Clock.Test.reading()==90_285_000_000
+        std.sys.Fs.write_atomic(".runtime/media-1/request",std.json.encode(Job {seq:10,op:"seek",frame:3}))?
+        let next=request(rt,9)
+        assert next.seq==10 && next.frame==3 && std.sys.Clock.Test.reading()==90_285_000_000
+    }
+}

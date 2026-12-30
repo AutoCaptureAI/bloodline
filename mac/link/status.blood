@@ -1,0 +1,19 @@
+namespace link
+// Standalone diagnostic verifies the public entry fails *as disabled* even
+// before it can consult pairing. No arguments, files, identities or endpoints.
+pub fn main() -> u8 {
+    provide {Offline,std.sys.Host} {
+        if MacTLS.enabled()!=0 || APPROVED_BUILD {return 2}
+        let blank=Pair {local:"",remote:"",port:0,client:"",peer:"",client_der:[],peer_der:[]}
+        let off=dispatch.Hello {client:"",peer:"",session:"",build:"",dependencies:""}
+        let channel=open(blank,off) catch {
+            Error.Disabled=>{
+                std.sys.Stdio.eprintln("Offline development build. Both transport gates are closed.")
+                return 0
+            }
+            other=>{std.sys.Stdio.eprintln("Unexpected gate error $other");return 3}
+        }
+        Link.close(move channel)
+        4
+    }
+}

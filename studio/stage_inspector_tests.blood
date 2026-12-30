@@ -1,0 +1,68 @@
+namespace studio
+
+priv fn stage_panel_fixture() -> Studio {
+    Studio {project:Project {shots:[Shot {scene:"stage",stage:StagePlan {parts:[Part {}]}}]}, frame:0}
+}
+
+test "stage selection stays local and editing a part uses project history" {
+    let s=stage_panel_fixture()
+    stage_action(mut s,"stage-toggle",0)
+    stage_action(mut s,"stage-page",1)
+    stage_action(mut s,"stage-remove",0)
+    assert s.stage_open && s.stage_page==1 && s.undo.is_empty()
+    stage_action(mut s,"stage-add",0)
+    assert s.part_index==1 && s.project.shots[0].stage.parts.len()==2
+    stage_action(mut s,"stage-shape",6)
+    stage_action(mut s,"stage-finish",2)
+    stage_action(mut s,"stage-color",5)
+    assert s.project.shots[0].stage.parts[0].shape=="box"
+    assert s.project.shots[0].stage.parts[1].shape=="torus"
+    assert s.project.shots[0].stage.parts[1].finish=="glass"
+    assert s.project.shots[0].stage.parts[1].color=="47C6A9"
+    stage_action(mut s,"stage-next",0)
+    assert s.part_index==0
+    stage_action(mut s,"stage-prev",0)
+    assert s.part_index==1
+    let before=std.json.encode(s.project)
+    stage_action(mut s,"stage-remove",0)
+    assert s.part_index==0 && s.project.shots[0].stage.parts.len()==1
+    history(mut s,false)
+    assert std.json.encode(s.project)==before && valid_project(s.project)
+    history(mut s,true)
+    assert s.project.shots[0].stage.parts.len()==1
+}
+
+test "stage transform and camera controls clamp to valid values" {
+    let s=stage_panel_fixture()
+    s.part_index=99
+    s.project.shots[0].stage.parts[0].x=19.99
+    s.project.shots[0].stage.parts[0].d=0.05
+    s.project.shots[0].stage.parts[0].spin=1439.0
+    s.project.shots[0].stage.elevation=73.0
+    s.project.shots[0].stage.orbit= -359.0
+    stage_action(mut s,"stage-inc",0)
+    stage_action(mut s,"stage-dec",5)
+    stage_action(mut s,"stage-inc",9)
+    stage_action(mut s,"stage-inc",14)
+    stage_action(mut s,"stage-dec",15)
+    stage_action(mut s,"stage-world",2)
+    assert s.part_index==0 && valid_project(s.project)
+    let plan=s.project.shots[0].stage
+    assert plan.parts[0].x==20.0 && plan.parts[0].d==0.02 && plan.parts[0].spin==1440.0
+    assert plan.world=="dusk" && plan.elevation==75.0 && plan.orbit== -360.0
+    assert stage_decimal(-0.05)=="−0.05" && stage_decimal(10.0)=="10"
+}
+
+test "stage actions reject invalid targets and never exceed the part budget" {
+    let s=stage_panel_fixture()
+    for i in 1..48u64 {s.project.shots[0].stage.parts.push(Part {yaw:i.to_f64()})}
+    stage_action(mut s,"stage-add",0)
+    stage_action(mut s,"stage-shape",7)
+    stage_action(mut s,"stage-finish",4)
+    stage_action(mut s,"stage-color",8)
+    stage_action(mut s,"stage-world",4)
+    assert s.project.shots[0].stage.parts.len()==48 && valid_project(s.project) && s.undo.is_empty()
+    s.project.shots[0].scene="summit"
+    stage_action(mut s,"stage-remove",0)
+    assert s.project.shots[0].stage.parts.len()==48 && s.undo.is_empty()
+}

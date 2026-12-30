@@ -1,0 +1,130 @@
+namespace bloodshot.stage
+
+// Four synchronized framings of a rotating orrery. The registration rail
+// and the scanline tick stay in image space, independent of the framing.
+priv const INK:u32=0x14182C
+priv const SHADE:u32=0x262B46
+
+priv fn dot(mut p:Vec<u32>,x:i32,y:i32,r:i32,paint:u32) {
+    for b in std.num.max(24i32,y-r)..std.num.min(144i32,y+r+1) {
+        for a in std.num.max(0i32,x-r)..std.num.min(256i32,x+r+1) {
+            if (a-x)*(a-x)+(b-y)*(b-y)<=r*r {p[(b*256+a).to_u64()]=paint}
+        }
+    }
+}
+
+priv fn numeral(mut p:Vec<u32>,cam:u64) {
+    let glyphs=[
+        [30u32,31,3,14,24,31,31]
+        [30u32,31,3,14,3,31,30]
+        [19u32,19,19,31,31,3,3]
+        [31u32,31,24,30,3,31,30]
+    ]
+    for y in 0..21u64 {
+        let bits=glyphs[cam-2][y/3]
+        for x in 0..15u64 {
+            if (bits & (16u32>>(x/3).to_u32()))!=0 {p[(y+1)*256+x+9]=INK}
+        }
+    }
+}
+
+priv fn dial(camera:u64,x:i32,y:i32,r:i32,tint:u32) -> Vec<u32> {
+    let p=Vec.filled<u32>(256*144,tint)
+    numeral(mut p,camera)
+    for b in 24..144i32 {
+        for a in 0..256i32 {
+            let u=a-x
+            let v=b-y
+            let d=u*u+v*v
+            let c=if b==24 || b==143 {INK}
+                else if d>r*r {
+                    if d<(r+2)*(r+2) || d>(r+9)*(r+9) && d<(r+10)*(r+10) {INK}
+                    else if u%24==0 && v%24==0 {SHADE} else {tint}
+                } else if d>(r-4)*(r-4) {tint}
+                else if d>(r-9)*(r-9) {INK}
+                else if d>(r-10)*(r-10) {tint}
+                else if d>(r*3/5)*(r*3/5) {SHADE}
+                else if d>(r*3/5-1)*(r*3/5-1) {tint}
+                else {INK}
+            p[(b*256+a).to_u64()]=c
+        }
+    }
+    for i in 0..36i32 {
+        let a=i.to_f32()*6.2831853/36.0
+        let z=(r-7).to_f32()
+        dot(mut p,x+(z*std.f32.cos(a)).to_i32(),y+(z*std.f32.sin(a)).to_i32(),if i%3==0 {2} else {1},tint)
+    }
+    move p
+}
+
+priv fn orbit(mut p:Vec<u32>,x:i32,y:i32,r:i32,tint:u32,frame:u64) {
+    let t=frame.to_f32()*6.2831853/72.0
+    let a=std.f32.cos(t)
+    let b=std.f32.sin(t)
+    let d=(r*3/5).to_f32()
+    let rad=r/7
+    for j in -r/3..r*3/5+1 {
+        dot(mut p,x+(j.to_f32()*a).to_i32(),y+(j.to_f32()*b).to_i32(),2,tint)
+    }
+    dot(mut p,x,y,rad+4,INK)
+    dot(mut p,x,y,rad,tint)
+    dot(mut p,x,y,rad/2,INK)
+    let cx=x+(d*a).to_i32()
+    let cy=y+(d*b).to_i32()
+    dot(mut p,cx,cy,rad+3,INK)
+    dot(mut p,cx,cy,rad,tint)
+    dot(mut p,cx-rad/3,cy-rad/3,rad/3,0xDDAC42)
+    let ex=cx+((rad+6).to_f32()*std.f32.cos(-4.0*t)).to_i32()
+    let ey=cy+((rad+6).to_f32()*std.f32.sin(-4.0*t)).to_i32()
+    dot(mut p,ex,ey,4,INK)
+    dot(mut p,ex,ey,2,0xDDAC42)
+}
+
+priv fn render(camera:u64,x:i32,y:i32,r:i32,tint:u32) -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    let background=dial(camera,x,y,r,tint)
+    let rgb=std.bytes.Bytes.with_capacity(256*144*72*3)
+    for frame in 0..72u64 {
+        let p=background.clone()
+        orbit(mut p,x,y,r,tint,frame)
+        let front=16+3*frame
+        for b in 0..144u64 {
+            for a in 0..256u64 {
+                let tick=a>=front && a<front+5 && b>=24 && b<120
+                let trail=a<front && b>=116 && b<120
+                // A neutral border prevents 4:2:0 chroma bleed at the tick.
+                let matte=b>=22 && b<122 && a<front+9 && (a+4>=front || b>=114)
+                let color=if tick || trail {0xebebebu32} else if matte {0x252525u32} else {p[b*256+a]}
+                rgb.push_byte((color>>16).to_u8())
+                rgb.push_byte(((color>>8)&255).to_u8())
+                rgb.push_byte((color&255).to_u8())
+            }
+        }
+    }
+    let tr=audio.sfx.Track.new(bloodshot.ms(3000),48000u32)
+    for k in 0..6u64 {
+        let at=250_000_000+500_000_000*k
+        match camera {
+            2=>tr.key_tick(at,-0.22,0.58)
+            3=>tr.mouse_click(at,0.28,0.56)
+            4=>tr.stamp_thunk(at,-0.15,0.48)
+            _=>tr.ticker_tick(at,1.93,0.55)
+        }
+    }
+    try {
+        std.sys.Fs.write("target/$camera.rgb",std.bytes.Bytes.into_vec(move rgb))?
+        bloodshot.write_wav_i16("target/$camera.wav",tr.master_clean(-23.0,-3.0))?
+        0u8
+    } catch {
+        std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1u8}
+        bloodshot.Error {detail,..}=>{std.sys.Stdio.eprintln(detail);2u8}
+    }
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        if render(2,133,82,48,0xFAA01A)!=0 {return 2}
+        if render(3,67,81,71,0x12C8DF)!=0 {return 3}
+        if render(4,180,105,87,0xD348B1)!=0 {return 4}
+        render(5,110,45,107,0x92D137)
+    }
+}

@@ -1,0 +1,56 @@
+namespace studio
+
+// Reuse the exact filmstrip sampling and downsampler with accepted RGBA
+// preview bytes. No second render or disk activity on the drawing thread.
+priv struct RangeTile {
+    slot:u64
+    pixels:Vec<u8>
+}
+
+priv fn range_tiles(mut result:RangePacket,cut:Project) {
+    if !shared_eligible(cut,.Filmstrip,result.first,result.frames.len(),result.width,result.remote) {return}
+    let ix=locate(cut,result.first)
+    let start=start_frame(cut,ix)
+    for j in 0..6u64 {
+        let f=start+(2*j+1)*cut.shots[ix].frames/12
+        if f<result.first || f-result.first>=result.frames.len() {continue}
+        let tile=strip_image(result.frames[f-result.first].view_of(),result.width,false)
+        result.tiles.push(RangeTile {slot:ix*6+j,pixels:move tile.pixels})
+    }
+}
+
+priv fn sync_range_tiles(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost} {
+    let last=s.shared.cache.len()
+    let epoch=if s.shared.enabled && s.shared.rev==s.revision && s.shared.width==s.preview_width &&
+        last>0 && s.project.shots.len()==20 {s.shared.cache[last-1].id} else {0u64}
+    if epoch==s.tile_epoch {return}
+    s.tile_epoch=epoch
+    if epoch==0 {
+        for pic in mut s.range_strips {pic.close(mut sh)}
+        s.range_strips.clear()
+        return
+    }
+    s.range_strips.reserve(120-s.range_strips.len())
+    while s.range_strips.len()<120 {s.range_strips.push(Display {})}
+    let keep:[bool;120]=[false;120]
+    for packet in s.shared.cache {
+        for tile in packet.tiles {
+            if tile.slot>=120 || tile.pixels.len()!=57600 {continue}
+            let path="verified/${packet.id}/tile-${tile.slot}"
+            if s.range_strips[tile.slot].path==path {keep[tile.slot]=true;continue}
+            let img=image.Image {w:160,h:90,pixels:tile.pixels.clone()}
+            keep[tile.slot]=display_frame(mut s.range_strips[tile.slot],mut sh,path,move img,.None,true)
+        }
+    }
+    for i in 0..120u64 {
+        if !keep[i] && !s.range_strips[i].id.is_none() {s.range_strips[i].close(mut sh)}
+    }
+}
+
+priv fn have_range_strip(s:Studio,ix:u64) -> bool {
+    if !s.shared.enabled || s.shared.rev!=s.revision || s.shared.width!=s.preview_width ||
+        ix>=20 || s.range_strips.len()!=120 || s.tile_epoch==0 || s.shared.cache.is_empty() ||
+        s.tile_epoch!=s.shared.cache[s.shared.cache.len()-1].id {return false}
+    for j in 0..6u64 {if s.range_strips[ix*6+j].id.is_none() {return false}}
+    true
+}

@@ -1,0 +1,125 @@
+namespace studio
+
+// Offline only. No PC supervisor, credentials or paired transport. Use a
+// separate local helper process for the real scene and proxy workloads.
+priv fn timeline_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,batch:bool) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sh=ui.Window.open(1360.0,846.0,"Timeline QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    s.show_media=true
+    let path=std.sys.Fs.resolve("../fixtures/edit.json") ?? return 4
+    media_import(mut s,path)
+    if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-open-proof",0)==0 {return 4}
+    if !timeline_shape(s.media) || s.media.cut.clips.len()!=34 || s.media.frames!=2256 {return 5}
+    let .Some(map)=timeline_bind(s.media) else {return 24}
+    let .Some(request)=cut_request(s.media,map) else {return 25}
+    if !put_local("$PROOF_DIR/cut-request.json",std.json.encode(request)) {return 26}
+    if !s.media.sound.muted {media_action(mut s,mut sh,"media-mute",0)}
+    if s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+    if batch {
+        shared_control(mut s,"shared-enable",0)
+        shared_control(mut s,"shared-preset",2)
+        if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",1776)==0 {return 6}
+        return preparation_proof(mut s,mut sh,mut m,jobs,returns)
+    }
+    let targets:Vec<u64>=[]
+    for base in [78u64,1464,1836,2043] {
+        for i in 0..12u64 {targets.push(base-6+i)}
+    }
+    let manual:Vec<str>=[]
+    let log="pass,frame,elapsed_ns,worker_seeks,ram_hits,sha256\n"
+    let summary="pass,count,worker_seeks,ram_hits,matched,p50_ns,p95_ns,max_ns\n"
+    for mode in ["off","cold","repeat"] {
+        if mode=="cold" {
+            shared_control(mut s,"shared-enable",0)
+            shared_control(mut s,"shared-preset",2)
+        }
+        let serial=s.media.seq
+        let hits=s.shared.footage.hits
+        let times:Vec<u64>=[]
+        for i in 0..targets.len() {
+            let at=targets[i]
+            let prior=s.media.seq
+            let before=s.shared.footage.hits
+            let elapsed=ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",at)
+            if elapsed==0 || s.media.seen!=at || s.media.sound.active || s.media.monitor.pixels.len()!=PLAY_BYTES {return 7}
+            let digest=dispatch.digest(s.media.monitor.pixels.view_of())
+            if mode=="off" {manual.push(digest.clone())} else if manual[i]!=digest {return 8}
+            times.push(elapsed)
+            log.push("$mode,$at,$elapsed,${s.media.seq-prior},${s.shared.footage.hits.saturating_sub(before)},$digest\n")
+        }
+        let reads=s.media.seq-serial
+        let found=s.shared.footage.hits.saturating_sub(hits)
+        summary.push("$mode,${times.len()},$reads,$found,${ahead_metrics(times)}\n")
+        std.sys.Stdio.eprintln("$mode · ${s.shared.footage.bytes} bytes · ${s.shared.footage.timeline_checked} · ${std.json.encode(s.shared.load)}")
+    }
+    std.sys.Stdio.eprintln(summary)
+    if !put_local("$PROOF_DIR/revisit.csv",log) || !put_local("$PROOF_DIR/revisit-summary.csv",summary) {return 9}
+    if !footage_matches(s.shared.footage,s.media) || s.shared.footage.hits<targets.len() {return 10}
+    0
+}
+
+priv fn preparation_proof(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
+    jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let folder=std.sys.Fs.resolve("../evidence/qa-queue") ?? return 11
+    if !project_directory(folder) {return 12}
+    s.exchange.folder=folder.clone()
+    s.settings_open=true
+    s.shared.page=true
+    s.compute_page=2
+    let rect=rr(0.0,0.0,1.0,1.0)
+    act(mut s,mut sh,mut m,"shared-prepare",0,rect)
+    if !s.preparation.reviewing || s.preparation.map.files.len()!=5 || s.exchange.ticket!=0 {
+        std.sys.Stdio.eprintln("Review failed ${s.exchange.status}")
+        return 13
+    }
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/review.png") {return 14}
+    act(mut s,mut sh,mut m,"shared-prepare",2,rect)
+    if preparation_busy(s.preparation) || s.exchange.ticket!=0 {return 15}
+    act(mut s,mut sh,mut m,"shared-prepare",0,rect)
+    act(mut s,mut sh,mut m,"shared-prepare",1,rect)
+    if !s.preparation.running || s.preparation.link!=0 {return 16}
+    let start=now_ms()
+    let first=true
+    let touched=false
+    let last=0u64
+    while s.preparation.running && now_ms()-start<150000 {
+        ahead_pump(mut s,mut sh,m,jobs,returns)
+        preparation_guard(mut s)
+        exchange_tick(mut s)
+        preparation_tick(mut s)
+        if s.preparation.ticket!=0 && last!=s.preparation.ticket {
+            last=s.preparation.ticket
+            let slot=s.preparation.slot
+            std.sys.Stdio.eprintln("source=$slot at=${s.media.frame} ticket=$last")
+            if first {
+                if slot!=2 {return 17}
+                draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+                if !sh.screenshot("$PROOF_DIR/running.png") {return 18}
+                first=false
+                s.settings_open=false
+                if ahead_action(mut s,mut sh,mut m,jobs,returns,"media-scrub",100)==0 {return 19}
+                touched=true
+            } else if s.preparation.ready.len()==1 && slot!=1 {return 20}
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    std.sys.Stdio.eprintln("${s.exchange.status} · elapsed ${now_ms()-start}ms")
+    if !touched || s.preparation.ready.len()!=5 || s.exchange.ticket!=0 || s.media.seen!=100 {return 21}
+    let log="slot,source_frames,encoder,changes,elapsed_ms,file\n"
+    for item in s.preparation.ready {
+        log.push("${item.slot},${s.preparation.map.lengths[item.slot]},${item.encoder},${item.cuts.len()},${item.elapsed},${item.name}\n")
+    }
+    if !put_local("$PROOF_DIR/prepared.csv",log) {return 22}
+    s.settings_open=true
+    draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+    if !sh.screenshot("$PROOF_DIR/complete.png") {return 23}
+    0
+}

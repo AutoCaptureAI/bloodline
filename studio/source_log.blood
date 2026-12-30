@@ -1,0 +1,71 @@
+namespace studio
+
+// Keep the editor and worker wire model identical. Only recognized fields
+// appear on the inspector receipt. Project edits retain other flat metadata.
+@derive(std.Json)
+pub struct SourceLog {
+    key:str=""
+    stars:i64= -1
+    favorite:bool=false
+    flag:bool=false
+    scene:str=""
+    shot:str=""
+    take:str=""
+    reel:str=""
+    camera:str=""
+    tags:Vec<str>=[]
+}
+
+priv fn log_text_ok(text:str) -> bool {
+    if text.len()>192 || text.trim()!=text {return false}
+    let count=0u64
+    for c in text.chars() {
+        count+=1
+        if count>64 || c<32 || (c>=127 && c<=159) || (c>=0x200b && c<=0x200f) ||
+            (c>=0x2028 && c<=0x202e) || (c>=0x2060 && c<=0x206f) || c==0xfeff {return false}
+    }
+    true
+}
+
+priv fn log_keyword(tags:Vec<str>,text:str) -> Option<u64> {
+    for i in 0..tags.len() {if std.text.eq_fold(tags[i],text) {return .Some(i)}}
+    .None
+}
+
+priv fn log_change(mut row:SourceLog,code:u64,text:str) -> str {
+    if code>17 || !log_text_ok(text) || (code<=10 && text!="") || (code>=16 && text=="") {
+        return "Use one short label, up to 64 characters"
+    }
+    let same="The source already has this value"
+    if code<=6 {
+        let stars=code.to_i64()-1
+        if row.stars==stars {return same}
+        row.stars=stars
+    } else if code<=8 {
+        if row.favorite==(code==7) {return same}
+        row.favorite=code==7
+    } else if code<=10 {
+        if row.flag==(code==9) {return same}
+        row.flag=code==9
+    } else if code<=15 {
+        let before=match code {11=>row.scene,12=>row.shot,13=>row.take,14=>row.reel,_=>row.camera}
+        if before==text {return same}
+        match code {
+            11=>row.scene=text.clone()
+            12=>row.shot=text.clone()
+            13=>row.take=text.clone()
+            14=>row.reel=text.clone()
+            _=>row.camera=text.clone()
+        }
+    } else if code==16 {
+        if log_keyword(row.tags,text).is_some() {return "Keyword already present"}
+        if row.tags.len()>=32 {return "Remove a keyword before adding another"}
+        row.tags.push(text.clone())
+    } else {
+        let .Some(i)=log_keyword(row.tags,text) else {return "This source has no matching keyword"}
+        let keep:Vec<str>=[]
+        for n in 0..row.tags.len() {if n!=i {keep.push(row.tags[n].clone())}}
+        row.tags=move keep
+    }
+    ""
+}

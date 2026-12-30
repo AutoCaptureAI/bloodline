@@ -1,0 +1,10 @@
+namespace studio
+
+// Keep host-specific binary names together. Capability checks, startup,
+// cache fingerprints and child launches must agree on the exact executable.
+priv const ACTIVE_WORKER:str="dist/worker"
+priv const ACTIVE_FILM:str=".engine/target/bloodline"
+priv const DIRECTOR_TOOL:str="dist/agent"
+priv const MEDIA_TOOL:str="dist/mediakit"
+priv const NATIVE_TOOL:str="dist/native"
+priv const BLOOD_TOOL:str=".tools/blood/bin/blood"

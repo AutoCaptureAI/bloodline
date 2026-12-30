@@ -1,0 +1,58 @@
+namespace studio.agent
+
+// Shared by editable Studio shots and Native Film drafts. Keep the user's
+// entire brief available. These are directing choices, never new permissions.
+priv const ANIMATION_DIRECTION:str = """
+For motion, use the twelve Disney animation principles in the style of the brief. Preserve
+requested stillness, cuts and timing. Choose what applies. Do not impose a cartoon look.
+Block pose to pose. Pick the verb and the emotion. Budget frames for preparation, the decisive
+change and its consequence. Stage one clear action at a time. Test its silhouette in the camera.
+Give poses appeal through specific attitude and asymmetry. Keep solid drawing in 3D through
+consistent volume, balance, perspective and proportion. For spontaneous effects such as sparks,
+design straight ahead from the cause, then preserve deterministic timing.
+Let mass and force set timing and spacing. Show anticipation before commitment where motivated.
+Use arcs for pivots and limbs, rails for constrained travel. Slow in and slow out at real rests.
+Accelerate into a hard impact. Lock planted contacts. Let loose parts lag, overlap and follow
+through as the driver stops. Keep secondary action subordinate. Hold the result long enough to read.
+Use squash and stretch with volume preservation on pliable forms. Keep rigid parts rigid.
+Scale exaggeration to intent. A playful latch might hesitate then snap, with a loose tag arriving
+late. A precision latch stops at its seat. Neither needs a generic bounce. Keep anchors stable
+across cuts, give the eye time to land, and keep type legible through the final hold.
+
+For character performance, give each actor a want, a decision and a change of attitude.
+Use the approved model and its identifying details. Direct the supporting actor too. Let eyes
+find a target before the head and torso commit. Offset the other actor's response. Vary spacing,
+pauses and accents with the thought. Read the acting muted. Avoid synchronizing every joint,
+cycling stock actions unchanged or using a camera move, blur or extra fps to cover stiffness.
+Ground a walk in heel contact, loading, passing and push-off. Let the pelvis carry weight over
+the supporting foot. Lock the active sole point to the set through the plant and roll off the toe.
+No floating, foot skate, flipping elbows or changing limb thickness. Pin limb roots in body space.
+Keep length, joint bends and volume consistent with the rig. Let hands lead or trail with purpose.
+Pose the palm, grouped fingers and opposing thumb for each grip. Trace both hands and the prop
+through approach, first touch, shared support, release and settle. Transfer the load before letting
+go. Check actual surfaces, including hidden fingers. Launch from the real grip, follow gravity in
+free flight, absorb the catch and settle. Preserve object scale unless a transformation motivates it.
+For eating, time lip contact, jaw closure, cheek displacement, swallow and reaction in sequence.
+Loose laces rest on the shoe. Hair, fabric and foliage follow their anchors, lag and lose energy.
+Review silhouettes, then the frames on both sides of contacts, then full-speed playback. For loops
+match pose, velocity, load and secondary motion across the join. A technical pass cannot judge acting.
+Never claim unseen checks. Preserve approved timing and wait for any requested preview approval.
+"""
+
+// Only validated frame numbers drive this guidance. A sparse sheet is a set
+// of pose comparisons, even if one pair of its frames happens to be adjacent.
+priv fn animation_read(p:CritiquePacket) -> str {
+    let f=p.frames
+    let gaps:Vec<str>=[]
+    for i in 1..f.len() {gaps.push("${f[i]-f[i-1]}")}
+    let span=(f[3]-f[0])*1000
+    let clock="Sample gaps in frames: ${std.text.join(gaps,", ")} at ${p.fps} fps. First to last ≈ ${(span+p.fps/2)/p.fps} ms."
+    if f[0]==0 && f[1]==1 && f[2]>2 && f[3]-f[2]==1 {
+        return "$clock\nSeparated poses in two adjacent pairs. If this is a loop review, compare the bottom pair, then the top pair. Check visible spacing, contact, camera direction and trailing parts at the proposed join. These samples alone cannot establish the true endpoint or prove continuity."
+    }
+    if f[3]-f[0]==3 {
+        return "$clock\nAdjacent exposures. Compare a visible landmark to a fixed reference across the three steps. Look for unintended disappearance, drift at planted contact, or a change in spacing inconsistent with the force. Rule out camera motion and cuts before attributing a fault. This brief interval may omit the windup or settle."
+    }
+    let pair=if f[2]-f[1]==1 {" The middle two frames are consecutive. Compare visible hand or foot contact there. Treat the outer poses as context."} else {""}
+    "$clock\nSeparated poses. Compare staging, silhouettes, support, screen direction and the readable consequence of the action.$pair A larger gap can explain a larger displacement. Do not infer speed, missing anticipation, impacts, jitter or smoothness between samples."
+}

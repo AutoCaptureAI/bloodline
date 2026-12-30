@@ -1,0 +1,104 @@
+namespace library
+
+// Named evidence applies only to the exact paths exercised by these films. Index presence says
+// nothing about a runtime dependency or Windows backend support.
+priv fn exercised(name:str) -> bool {
+    let keys:Vec<str>=["Camera3D.photograph","Mesh3D.cyclorama","Mesh3D.lathe","Mesh3D.panel",
+     "Mesh3D.ring","Mesh3D.slab","Mesh3D.sphere","FilmParams.parse","Seq.new",
+     "Transform3D.at","run_scene_cli","v3","ms","secs"]
+    keys.contains(name)
+}
+
+priv fn coverage(rows:[Entry]) -> str {
+    let out="Category\tFeature\tAvailable in Bloodshot\tAccessible in Bloodline\tDirector access\tVerified working\tWindows offload\tSource\n"
+    let seen:Set<str>=Set.new()
+    let duplicate:Set<str>=Set.new()
+    for item in rows {
+        let label=compact(item.label)
+        if seen.contains(label) {let _=duplicate.insert(label.clone())}
+        let _=seen.insert(label.clone())
+    }
+    for e in rows {
+        let kind=e.kind
+        let name=compact(e.label)
+        let access=if kind=="command" {"Library reference / CLI"} else if kind=="example" || kind=="guide" {
+            "Library reader"
+        } else {"Library / Native Film API candidate"}
+        let evidence="Untested"
+        if kind=="instrument" {
+            evidence="SFZ strict load and 48 kHz signal on one key"
+            access="Library > Copy load code > Native Film"
+        }
+        if kind=="example" {
+            access="Library > Edit a copy > Native Film"
+            evidence=if name=="Celadon" {"48 frames decoded at 720p24"} else if name=="Copper Relay" {"60 frames decoded at 720p24 with AAC"} else {"Untested"}
+        }
+        if kind=="function" {
+            let relay:Vec<str>=["audio.sfx.Track.new","audio.sfx.Track.add_harmonic_tick","audio.sfx.Track.add_anticipation_riser","audio.sfx.Track.master_clean","AudioClip.single","BeatGrid.new","BeatGrid.beat_ns","BeatGrid.beat_s","draw_panel_spec","draw_text_spec","exact_advance","flash","gpu.CinemaGrade.apple_dark","mix_color","ramp","write_wav_i16","Seq.beat","Seq.seek","Seq.compile_timeline","Stage.set_cinema_grade"]
+            let cup:Vec<str>=["FilmParams.float","FilmParams.time_ms","profile3d","ease_at","Scene3D.area_light","Scene3D.instance","Scene3D.begin"]
+            let instruments:Vec<str>=["audio.Buffer.silent","audio.Buffer.all_finite","load_sfz_bank","audio.SfzPlayer.new","audio.SfzPlayer.note_on","audio.SfzPlayer.render_stereo"]
+            if instruments.contains(name) {evidence="OrchestraCheck render";access="Native Film"}
+            if relay.contains(name) {evidence="Copper Relay render";access="Native Film"}
+            if cup.contains(name) {evidence="Celadon render";access="Native Film"}
+        }
+        if kind=="function" && exercised(name) {
+            evidence="First Light render"
+            access="Native Film"
+        }
+        let director=director_route(e,duplicate.contains(name))
+        out.push("${compact(e.category)}\t$name\tIndexed $kind\t$access\t$director\t$evidence\tDisabled\t${e.path}:${e.line}\n")
+    }
+    move out
+}
+// Match studio/native_agent.blood draft_reference on the serialized TSV fields.
+// Eligibility grants a review draft only. It implies neither execution nor QA.
+// Keep draft suggestions inside the same token restrictions as code review.
+priv fn draft_blocked(key:str)->bool {
+    for forbidden in ["unsafe","extern","foreign","ffi","import","include","require","service","layer",
+        "syscall","asm","comptime","embed","test","package","macro","thread","threadlocal","link",
+        "shell","spawn","spawn_io","command","exec","eval","read_file","write_file","write_wav_i16",
+        "open","load","save","remove","file","net","http","https","tcp","udp","socket","window",
+        "clipboard","desktop","malloc","bind","ptr","raw","libc","win32","windows","dlopen","export"] {
+        if key==forbidden {return true}
+    }
+    key.starts_with("write_") || key.starts_with("read_") || key.starts_with("load_") ||
+        key.starts_with("save_") || key.starts_with("render_") || (key.starts_with("run_") && key!="run_scene_cli")
+}
+
+priv fn draft_eligible(kind:str,name:str,signature:str) -> bool {
+    if (kind!="function" && kind!="type") || signature.len()>630 {return false}
+    if name.is_empty() || signature.trim().is_empty() {return false}
+    for part in name.split(".") {if draft_blocked(part.lower()) {return false}}
+    let initial=true
+    for c in name.chars() {
+        if c==46 && !initial {initial=true;continue}
+        if !(c==95 || (c>=65 && c<=90) || (c>=97 && c<=122) || (!initial && c>=48 && c<=57)) {return false}
+        initial=false
+    }
+    if initial {return false}
+    let skipped:Vec<str>=["Stage.card","Stage.stream_plate","ExrPlateSource.open_stream","ExrPlateSource.open_pattern","LensCards.expose"]
+    if skipped.contains(name) {return false}
+    let allowed:Vec<str>=["run_scene_cli","FilmParams.finish","FilmParams.apply_cli_overrides"]
+    !signature.contains("std.sys.") || allowed.contains(name)
+}
+
+priv fn director_route(e:Entry,qualified:bool) -> str {
+    let name=compact(e.label)
+    let target=if qualified {"${compact(e.category)}::$name"} else {name.clone()}
+    let lookup="/find $target (exact Library lookup)"
+    if name.len()<=128 && compact(e.category).len()<=128 && draft_eligible(e.kind,name,compact(e.signature)) {
+        return "$lookup | /use $target (Native Film draft setup)"
+    }
+    if e.kind=="instrument" {return "$lookup | /use $target (instrument WAV preview)"}
+    if e.kind=="command" {
+        if name=="bloodshot list" || name=="bloodshot probe" || name=="project schema" {
+            return "$lookup | /use $target (read-only command)"
+        }
+        for action in ["verify","frame","render","params"] {
+            if name=="bloodshot $action" {return "$lookup | /use $target (selected trusted Native Film only)"}
+        }
+        if name=="bloodshot build" {return "$lookup | /use $target (open source for manual build approval)"}
+        if name=="bloodshot catalog" {return "$lookup | /use $target (Tools panel)"}
+    }
+    "$lookup | /use $target (source reference only)"
+}

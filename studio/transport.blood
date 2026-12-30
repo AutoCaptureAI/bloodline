@@ -1,0 +1,88 @@
+namespace studio
+
+priv const TRANSPORT_LEASE:str=".runtime/.receipts/transport"
+
+priv fn transport_same(stamp:PreviewStamp,path:str) -> bool needs {std.sys.Fs} {
+    let .Some(current)=preview_stamp(path,stamp.slot) else {return false}
+    current.len==stamp.len && current.time==stamp.time && current.inode==stamp.inode
+}
+
+/// The transport lease contains only file stamps. It cannot specify a path.
+/// Unknown files, changed pictures, and the original take are left alone.
+priv fn transport_retire(pack:PreviewReceipt) needs {std.sys.Fs} {
+    if pack.id==0 || pack.files.len()>1800 {return}
+    let id=pack.id
+    let base=".runtime/$id"
+    let folder="$base/transport"
+    if !project_directory(base) || !project_directory(folder) {return}
+    for i in 0..pack.files.len() {
+        let stamp=pack.files[i]
+        let path="$folder/$i.jpg"
+        if stamp.slot==i && transport_same(stamp,path) {std.sys.Fs.remove(path) ?? ()}
+    }
+    // Fs.remove is nonrecursive. The worker may have already retired the take.
+    std.sys.Fs.remove(folder) ?? ()
+    std.sys.Fs.remove(base) ?? ()
+}
+
+priv fn transport_one(path:str,target:str,source:PreviewStamp) -> Option<PreviewStamp> needs {std.sys.Fs} {
+    if !transport_same(source,path) {return .None}
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(path,3686400) else {return .None}
+    if data.len()!=3686400 {return .None}
+    let frame=read_plate(path,std.bytes.Bytes.into_vec(move data))?
+    let .Ok(jpeg)=try image.jpeg_encode(frame,93) else {return .None}
+    if !transport_same(source,path) {return .None}
+    if (try std.sys.Fs.lstat(target)) is .Ok(old) && !(old.kind is .File) {return .None}
+    if (try std.sys.Fs.write_atomic(target,jpeg)).is_err() {return .None}
+    let out=preview_stamp(target,source.slot-100)?
+    if out.len!=jpeg.len() || out.time<source.time {return .None}
+    .Some(out)
+}
+
+/// Optional 4:4:4 playback proxies. A failed or interrupted pass does not
+/// modify any producer-owned files. The full-size BGRA take is authoritative.
+pub fn build_transport(id:u64,frames:u64) -> u8 needs {std.sys.Fs,std.sys.Clock} {
+    let .Some(proof)=preview_proof(id,frames,1280) else {return 2}
+    let base=".runtime/$id"
+    let status=preview_text("$base.done",4096) ?? ""
+    if !status.starts_with("OK Preview · $frames frames · 24 fps · 1280 × 720") {return 3}
+    let .Ok(receipt)=try std.json.decode<PreviewReceipt>(proof) else {return 4}
+    let start=receipt.files.len().saturating_sub(frames)
+    let .Some(active)=preview_stamp(PREVIEW_RECEIPT,0) else {return 5}
+    // A previous writer may still be finishing one frame of a retired take.
+    // Wait briefly for its lease, then recheck that our receipt is current.
+    let timeout=std.time.Duration {ns:2000000000}
+    let lock=std.sys.Fs.lock_path_within("$TRANSPORT_LEASE.lock",timeout) catch {std.sys.IoError {..}=>return 6}
+    defer std.sys.Fs.Lock.release(move lock)
+    if (preview_text(PREVIEW_RECEIPT,262144) ?? "")!=proof {return 5}
+    let folder="$base/transport"
+    if !project_directory(folder) && (try std.sys.Fs.create_dir(folder)).is_err() {return 7}
+    if !project_directory(folder) {return 7}
+    let pack=PreviewReceipt {id,files:[]}
+    let prior=preview_text(TRANSPORT_LEASE,262144) ?? ""
+    if (try std.json.decode<PreviewReceipt>(prior)) is .Ok(previous) {
+        if previous.id!=id {transport_retire(previous)}
+        else if previous.files.len()<=frames {pack=previous.clone()}
+    }
+    for i in 0..frames {
+        let target="$folder/$i.jpg"
+        let source=receipt.files[start+i]
+        if source.slot!=100+i || !project_directory(base) || !project_directory(folder) ||
+            !transport_same(active,PREVIEW_RECEIPT) {
+            // A new edit may replace the raw take at any point. Keep the
+            // last few generated names available to the next cleanup pass.
+            if !pack.files.is_empty() {let _=put_local(TRANSPORT_LEASE,std.json.encode(pack))}
+            return 5
+        }
+        if i<pack.files.len() && pack.files[i].slot==i && pack.files[i].time>=source.time &&
+            transport_same(pack.files[i],target) {continue}
+        let .Some(stamp)=transport_one("$base/$i.bgra",target,source) else {
+            if !pack.files.is_empty() {let _=put_local(TRANSPORT_LEASE,std.json.encode(pack))}
+            return 8
+        }
+        if i<pack.files.len() {pack.files[i]=move stamp} else {pack.files.push(move stamp)}
+        if i%64==63 && !put_local(TRANSPORT_LEASE,std.json.encode(pack)) {return 9}
+    }
+    if !transport_same(active,PREVIEW_RECEIPT) || !put_local(TRANSPORT_LEASE,std.json.encode(pack)) {return 9}
+    0
+}

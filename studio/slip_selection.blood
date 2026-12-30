@@ -1,0 +1,49 @@
+namespace studio
+
+// Keep the selection local. Only the ordered list captured at apply time
+// crosses the worker mailbox. Providers receive a count, never clip IDs.
+priv fn slip_selection(v:Media,n:u64) -> Vec<str> {
+    if n<2 || n>64 || v.layer!=0 {return []}
+    let .Some(first)=media_selected(v) else {return []}
+    let ids:Vec<str>=[]
+    for i in first..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        if c.layer!=0 {break}
+        ids.push(c.id.clone())
+        if ids.len()==n {return move ids}
+    }
+    []
+}
+
+priv fn slip_selection_warning(v:Media,n:u64) -> str {
+    if n==1 {return if v.slip_ids.is_empty() {"No active clip group"} else {""}}
+    if v.layer!=0 {return "Select the first clip on the base picture"}
+    let ids=slip_selection(v,n)
+    if ids.len()!=n {return "Choose $n adjacent clips starting at the playhead"}
+    let preview=group_slip(v,CutProposal {op:"slip",frame:v.frame},ids)
+    preview.error
+}
+
+priv fn adjust_slip_group(mut s:Studio,action:str) needs {std.sys.Fs} {
+    let count=std.num.max(1u64,s.media.slip_ids.len())
+    if action=="media-group-more" && count>=64 {notify(mut s,"Select up to 64 picture clips");return}
+    let n=if action=="media-group-clear" {1u64} else if action=="media-group-less" {
+        std.num.max(1u64,count-1)
+    } else {count+1}
+    let p=CutProposal {op:"group-size",frame:s.media.frame,layer:s.media.layer,value:n.to_i64()}
+    let reason=cut_apply(mut s,p)
+    if reason!="" {notify(mut s,reason)}
+    else {notify(mut s,tool_description(p))}
+}
+
+priv fn draw_slip_selection(v:Media,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32,h:f32) {
+    let n=v.slip_ids.len()
+    let label=if n==0 {"Slip / Slide"} else {"$n clips · Clear"}
+    let cw=std.num.min(56.0,w*0.22)
+    if n==0 {txt(mut sh,label,x,y+h*0.5,w-2.0*cw-10.0,12.5,SOFT,2)}
+    else {
+        button(mut sh,mut m,rr(x,y,w-2.0*cw-10.0,h),label,"media-group-clear",0,true,"Clear this slip and slide selection")
+    }
+    button(mut sh,mut m,rr(x+w-2.0*cw-5.0,y,cw,h),"−","media-group-less",0,false,"Select fewer clips from the playhead   Shift G")
+    button(mut sh,mut m,rr(x+w-cw,y,cw,h),"+","media-group-more",0,false,"Select more clips from the playhead   G")
+}

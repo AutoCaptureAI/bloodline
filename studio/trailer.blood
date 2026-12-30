@@ -1,0 +1,203 @@
+/// Build the first cut through the editor's typed project path. Once saved,
+/// edits made in the studio take precedence. No regeneration over local work.
+namespace studio.trailer
+
+priv fn shot(scene:str,name:str,n:u64,palette:str="mono",title:str="",volume:f64=72.0) -> studio.Shot {
+    studio.Shot {scene:scene.clone(),name:name.clone(),frames:n,span:n,
+        palette:palette.clone(),title:title.clone(),light:80.0,haze:22.0,
+        drift:50.0,sun_x:50.0,sun_y:50.0,volume}
+}
+priv fn move_lens(move s:studio.Shot,start:f64,end:f64) -> studio.Shot {
+    s.keys=[
+        studio.Automation {frame:0,param:2,value:start},
+        studio.Automation {frame:s.span-1,param:2,value:end}
+    ]
+    move s
+}
+/// A twisting stack of milled blades. Every band, lamp and
+/// segment stays editable in Stage. All dimensions are in scene coordinates.
+priv fn turbine() -> studio.StagePlan {
+    let plan=studio.StagePlan {world:"void",yaw:-39.0,orbit:61.0,elevation:14.0,
+        lamps:[
+            studio.Lamp {color:"F1F5FF",x:-3.5,y:4.3,z:1.6,width:1.14,height:4.7,power:151.0},
+            studio.Lamp {color:"FF2513",x:2.7,y:1.8,z:-1.8,width:2.2,height:4.7,power:218.0},
+            studio.Lamp {color:"CEDFFF",x:1.9,y:5.1,z:-2.0,width:3.8,height:0.86,power:165.0},
+            studio.Lamp {color:"FF5832",x:-3.1,y:0.25,z:-2.1,width:1.3,height:2.4,power:124.0}
+        ],
+        parts:[
+            studio.Part {shape:"cylinder",color:"FF3618",w:0.14,h:2.88,d:0.14,glow:1.75,roughness:0.11},
+            studio.Part {shape:"ring",color:"E3DADE",w:3.6,h:0.046,d:3.6,pitch:53.0,roll:29.0,spin:63.0,roughness:0.085},
+            studio.Part {shape:"ring",color:"FF2C17",w:3.26,h:0.03,d:3.26,pitch:53.0,roll:29.0,spin:63.0,glow:1.24,roughness:0.13}
+        ]}
+    for i in 0..22u64 {
+        let t=i.to_f64()/21.0
+        let y=0.245+2.71*t
+        let width=1.81+0.78*std.f64.sin(t*3.14159)
+        let az=230.0*t
+        let spin=183.0-132.0*t
+        plan.parts.push(studio.Part {shape:"box",color:"C4C6CB",w:width,h:0.098,d:0.42,y:y,yaw:az,spin:spin,roughness:0.135})
+        plan.parts.push(studio.Part {shape:"box",color:"FF2911",w:width+0.008,h:0.023,d:0.427,y:y,yaw:az,spin:spin,roughness:0.13,glow:1.4})
+    }
+    move plan
+}
+
+pub fn launch_cut() -> studio.Project {
+    let macro=shot("optic","Focus",72,"ember","",77.0)
+    macro.drift=23.0
+    let glass=shot("stage","Helix",60,"ember","",82.0)
+    glass.stage=turbine()
+    glass.haze=0.0
+    let key=shot("pulse","Retime",90,"rose","Keyframe",75.0)
+    key.sun_y=43.0
+    key.drift=28.0
+    key.keys=[studio.Automation {frame:0,param:2,value:94.0},studio.Automation {frame:42,param:2,value:141.0}]
+    let p=studio.Project {name:"Bloodline Launch",shots:[
+        move_lens(macro,169.0,120.0),
+        move_lens(shot("optic","Twelve blades",96,"ice","",80.0),102.0,91.0),
+        move_lens(shot("pulse","Ignition",84,"ember","BLOODLINE",90.0),78.0,124.0),
+        shot("interface","The reveal",96,"mono","Bloodline Launch"),
+        shot("optic","Exploded view",84,"rose","",84.0),
+        shot("interface","Direction",96,"ember","Direct the shot.",73.0),
+        shot("interface","Edit",96,"ember","project.blood"),
+        move_lens(shot("optic","Aperture",102,"jade","",92.0),94.0,136.0),
+        shot("interface","Materials",78,"jade","Shape it in 3D."),
+        move_lens(glass,195.0,98.0),
+        shot("interface","Keyframes",114,"ice","Key every move."),
+        key,
+        shot("interface","The cut",114,"rose","Cut your footage."),
+        shot("interface","Save",114,"jade","project.blood"),
+        shot("interface","Diff",108,"ice","project.blood"),
+        shot("interface","Delivery",96,"mono","Verify and render."),
+        move_lens(shot("pulse","Convergence",30,"rose","",93.0),116.0,84.0),
+        shot("type","Source",66,"ember","WRITTEN IN BLOOD",95.0),
+        shot("signature","Bloodline",84,"mono","Made in Bloodline. Powered by Bloodshot.",100.0),
+        shot("emo","Emonad",96,"rose","Built by The Emonad Foundation",94.0)
+    ]}
+    let start:u64=0
+    for i in 0..p.shots.len() {
+        p.shots[i].narration=start+1
+        start+=p.shots[i].frames
+    }
+    move p
+}
+/// Exercise Open on a scratch installation only. Use the native worker and
+/// actual verified playhead frames for release captures.
+priv fn review() -> u8 needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    if studio.read_local(".launch-check").trim()!="isolated" {return 8}
+    let sh=ui.Window.open(1520.0,920.0,"Bloodline",.Dark,.Headless {scale:.Scale1x})
+    if !sh.is_open() {return 9}
+    defer sh.close()
+    let s=studio.init_studio(mut sh,false)
+    defer studio.close_images(mut s,mut sh)
+    let m=studio.Mouse {}
+    for i in 0..s.projects.len() {
+        if s.projects[i]=="Bloodline Launch" {studio.act(mut s,mut sh,mut m,"open",i,ui.Rect.zero());break}
+    }
+    if s.project.name!="Bloodline Launch" || studio.total(s.project)!=1776 {return 10}
+    studio.launch(mut s)
+    defer {let _=studio.put_local(".runtime/worker.stop","${s.worker_session}")}
+    for frame in [227u64,286,117,312,700,849,1021,1270,1575,1649,1744] {
+        studio.seek(mut s,frame)
+        let start=studio.now_ms()
+        loop {
+            studio.watch_worker(mut s)
+            studio.tick(mut s,mut sh,m)
+            if s.checked==s.revision && s.verdict=="CLEAN" && s.shown_rev==s.revision && s.shown_frame==frame && !s.peaks.is_empty() {break}
+            if !s.worker || s.verdict=="Review" || studio.now_ms()-start>85000 {
+                std.sys.Stdio.eprintln("Launch review failed at $frame · ${s.verdict} · ${s.status} · ${s.frame_error}")
+                return 11
+            }
+            std.sys.Clock.sleep(std.time.Duration {ns:18_000_000})
+        }
+        s.headless=true
+        studio.draw_studio(mut s,mut sh,mut m,1520.0,920.0)
+        if !sh.screenshot("review-$frame.png") {return 12}
+        if frame==849 {
+            s.stage_open=true
+            studio.draw_studio(mut s,mut sh,mut m,1520.0,920.0)
+            if !sh.screenshot("helix-stage.png") {return 12}
+            s.stage_open=false
+        }
+        s.headless=false
+        std.sys.Stdio.eprintln("CLEAN · frame $frame")
+    }
+    0
+}
+/// Measure the cached picture path with a native headless window. Do not
+/// start transport, open a sound device, or write into the user's session.
+pub fn benchmark(name:str) -> u8 needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env} {
+    let .Some(p)=studio.load_project(name) else {return 3}
+    if studio.total(p)!=1776 {return 4}
+    let sh=ui.Window.open(1360.0,846.0,"Bloodline",.Dark,.Headless {scale:.Scale1x})
+    if !sh.is_open() {return 9}
+    defer sh.close()
+    let s=studio.init_studio(mut sh,true)
+    defer studio.close_images(mut s,mut sh)
+    s.project=p.clone()
+    s.trace_mode=studio.startup_trace_mode()
+    s.preview_width=studio.startup_preview_width()
+    s.render_fps=studio.default_render_fps(s.project)
+    s.panel="shots"
+    s.worker=true
+    let m=studio.Mouse {}
+    let start=std.time.wall_ns()
+    if !studio.restore_preview(mut s) || s.peaks.len()!=1776 {return 10}
+    let restore_ms=(std.time.wall_ns()-start)/1000000
+    s.playing=true
+    let times:Vec<u64>=[]
+    let sum:u64=0
+    let misses:u64=0
+    for f in 0..240u64 {
+        let t=std.time.wall_ns()
+        let frame=if f<120 {f+600} else {f+900}
+        studio.seek(mut s,frame)
+        if !studio.playback_plate(mut s.poster,mut sh,".runtime/${s.preview_id}/$frame.bgra",s.preview_width) {return 11}
+        s.shown_rev=s.revision
+        s.shown_frame=frame
+        if !s.playing {studio.update_strip(mut s,mut sh,s.preview_width)}
+        studio.draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        let elapsed=(std.time.wall_ns()-t).to_u64()/1000
+        times.push(elapsed)
+        sum+=elapsed
+        if elapsed>41666 {misses+=1}
+    }
+    times.sort()
+    std.sys.Stdio.eprintln("Restore ${restore_ms} ms · 240 cached draws · mean ${sum/240} us · p95 ${times[227]} us · worst ${times[239]} us · $misses over 41.67 ms")
+    0
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,ui.WindowHost,studio.SoundHost} {
+        let args = std.os.args()
+        if args.len()==1 && args[0]=="--review" {return review()}
+        if args.len()==1 && args[0]=="--bench-preview" {return benchmark("Bloodline Launch")}
+        if args.len()==2 && args[0]=="--index-preview" {
+            let id=std.num.parse_u64(args[1]) ?? 0
+            let .Some(current)=studio.load_project("Bloodline Launch") else {return 3}
+            let encoded=std.json.encode(current)
+            if id==0 || encoded!=studio.read_local(".runtime/trailer/cut.json") {return 7}
+            if !studio.read_local(".runtime/$id.done").starts_with("OK Preview") {return 8}
+            if !studio.remember_preview(current,id,studio.startup_trace_mode(),studio.startup_preview_width()) {return 9}
+            return 0
+        }
+        let p=launch_cut()
+        if args.len()==1 && args[0]=="--create" {
+            if studio.project_name_taken(studio.list_projects(),p.name) || !studio.save_project(p) {return 2}
+        }
+        let .Some(cut)=studio.load_project(p.name) else { return 3 }
+        if !studio.valid_project(cut) {return 4}
+        std.sys.Fs.make_dir_all(".runtime/trailer") ?? return 5
+        std.sys.Fs.write_atomic(".runtime/trailer/cut.json",std.json.encode(cut)) ?? return 6
+        0
+    }
+}
+test "Launch cut is a normal editable project that round trips" {
+    let cut=launch_cut()
+    assert studio.valid_project(cut)
+    let text=studio.project_source(cut)
+    let .Some(p)=studio.parse_project(text) else {assert false;return}
+    assert p.shots.len()==20 && studio.total(p)==1776
+    assert studio.project_source(p)==text
+    assert p.shots[17].title=="WRITTEN IN BLOOD"
+    assert p.shots[19].narration==1681
+}

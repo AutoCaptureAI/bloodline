@@ -1,0 +1,145 @@
+namespace studio
+
+// The overview borrows the actual playhead, timeline span and accepted cut.
+// It never owns a second cursor, selection, player or undo transaction.
+priv fn overview_height(v:Media) -> f32 {
+    if v.id!=0 && v.frames>0 && v.frames<=1_000_000_000 && v.frames==v.cut.frames &&
+        v.cut.revision!=0 && v.frame<v.frames && media_span(v)<v.frames {28.0} else {0.0}
+}
+
+priv fn overview_stamp(v:Media) -> str {
+    "media-overview/${v.id}/${v.cut.revision}/${v.frames}/${media_span(v)}/${v.layer}"
+}
+
+priv fn overview_frame(frames:u64,area:ui.Rect,x:f32) -> u64 {
+    if frames<=1 || area.w<=1.0 || x<=area.x {return 0}
+    // Keep both end frames reachable even on a billion-frame assembly.
+    if x>=area.x+area.w-1.0 {return frames-1}
+    let ratio=(x-area.x).to_f64()/area.w.to_f64()
+    std.num.min(frames-1,(ratio*frames.to_f64()).to_u64())
+}
+
+priv fn overview_allowed(s:Studio) -> bool {
+    let v=s.media
+    s.show_media && !s.show_native && !s.settings_open && !s.model_open &&
+        (s.focus=="" || s.focus=="media-prompt" || s.focus=="media-path") &&
+        media_can_edit(v) && !v.trim.active && !v.multicam.open && !v.browse &&
+        !v.links_stale && !v.director.pending && !v.director.review && !s.media_job.submitting &&
+        !v.shuttle.active && overview_height(v)>0.0
+}
+
+priv fn overview_event(mut s:Studio,mut m:Mouse,ev:ui.engine.HostEvent) -> bool {
+    let kind=ev.kind
+    if m.drag.starts_with("media-overview/") {
+        let lost=kind==ui.engine.EV_BLUR || kind==ui.engine.EV_RESIZE || kind==ui.engine.EV_QUIT
+        if lost || (kind==ui.engine.EV_KEY && ev.a==27) || !overview_allowed(s) ||
+            m.drag!=overview_stamp(s.media) {
+            m.drag=""
+            s.dirty=true
+            return !lost && (kind==ui.engine.EV_MOVE || kind==ui.engine.EV_UP || kind==ui.engine.EV_KEY)
+        }
+        if kind!=ui.engine.EV_MOVE && kind!=ui.engine.EV_UP {return true}
+    } else if kind!=ui.engine.EV_DOWN || m.drag!="" || !s.show_media ||
+        s.settings_open || s.model_open || s.show_native {return false}
+    m.x=ev.a.to_f32()/16.0
+    m.y=ev.b.to_f32()/16.0
+    if kind==ui.engine.EV_DOWN {
+        let .Some(c)=mouse_cell(m) else {return false}
+        if !c.action.starts_with("media-overview/") {return false}
+        if !overview_allowed(s) || c.action!=overview_stamp(s.media) || c.r.w<=1.0 {return true}
+        m.drag=c.action.clone()
+        m.area=c.r
+        if s.focus!="" {media_prompt_blur(mut s)}
+        s.media.director.attach=false
+    }
+    let frame=overview_frame(s.media.frames,m.area,m.x)
+    media_seek(mut s.media,frame)
+    media_follow(mut s.media,true)
+    if kind==ui.engine.EV_UP {m.drag=""}
+    s.dirty=true
+    true
+}
+
+priv fn overview_x(r:ui.Rect,frames:u64,frame:u64) -> f32 {
+    if frames==0 {return r.x}
+    r.x+r.w*(std.num.min(frames,frame).to_f64()/frames.to_f64()).to_f32()
+}
+
+priv fn overview_window(v:Media,r:ui.Rect) -> ui.Rect {
+    let span=media_span(v)
+    if v.frames==0 || span==v.frames {return r}
+    let first=std.num.min(v.first,v.frames-span)
+    let left=overview_x(r,v.frames,first)
+    let right=overview_x(r,v.frames,first+span)
+    // A very short span must remain visible at both extremes of a long cut.
+    let width=std.num.min(r.w,std.num.max(4.0,right-left))
+    let start=std.num.clamp((left+right-width)*0.5,r.x,r.x+r.w-width)
+    rr(start,r.y,width,r.h)
+}
+
+// Coalesce densely packed edits into at most 192 marks. Search the sorted
+// picture starts for the next occupied interval, preserving isolated cuts.
+priv fn overview_cuts(v:Media,mut sh:ui.Window,r:ui.Rect) {
+    let count=v.cut.starts.len()
+    let index=1u64
+    let last=r.x
+    let cells=std.num.max(1,std.num.min(192,(r.w/3.0).to_u64()))
+    for k in 0..cells {
+        if index>=count {break}
+        let edge=(k+1)*v.frames
+        if v.cut.starts[index]>=v.frames || v.cut.starts[index]*cells>=edge {continue}
+        let x=overview_x(r,v.frames,v.cut.starts[index])
+        if x>=last+2.0 && x+1.0<r.x+r.w {
+            bar(mut sh,x,r.y,1.0,r.h,0x11151D)
+            last=x
+        }
+        index+=1
+        if index>=count || v.cut.starts[index]>=v.frames || v.cut.starts[index]*cells>=edge {continue}
+        let hi=count
+        while index<hi {
+            let mid=index+(hi-index)/2
+            if v.cut.starts[mid]>=v.frames || v.cut.starts[mid]*cells>=edge {hi=mid}
+            else {index=mid+1}
+        }
+    }
+}
+
+priv fn overview_mix(peaks:Vec<u64>,mut sh:ui.Window,r:ui.Rect,muted:bool) {
+    if peaks.is_empty() || peaks.len()>65_536 {return}
+    let n=std.num.max(1,std.num.min(240,(r.w/3.0).to_u64()))
+    let step=r.w/n.to_f32()
+    for i in 0..n {
+        let peak=mix_peak(peaks,i,i+1,n)
+        if peak==0 {continue}
+        let h=std.num.clamp(9.0*std.f32.sqrt(peak.to_f32()/32768.0),1.0,9.0)
+        bar(mut sh,r.x+i.to_f32()*step,r.y+r.h-h,step-1.0,h,if muted {FAINT} else {0x529F95})
+    }
+}
+
+priv fn draw_overview(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if overview_height(v)==0.0 || r.h<26.0 || r.w<202.0 {return}
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,r.y,r.w,1.0,LINE)
+    let rail=rr(r.x+122.0,r.y+6.0,r.w-144.0,16.0)
+    let window=overview_window(v,rail)
+    let area=rr(rail.x,r.y,rail.w,r.h)
+    let end=v.first+media_span(v)-1
+    let hint="Full cut · Detail f${v.first}–$end · Drag to center the timeline"
+    let hot=hit(mut m,area,overview_stamp(v),0,hint) || m.drag.starts_with("media-overview/")
+    txt(mut sh,"Overview",r.x+16.0,r.y+14.0,89.0,12.0,if hot {INK} else {SOFT},2)
+    fill(mut sh,rail,0x2D3648,3.0)
+    fill(mut sh,window,if hot {0x45699B} else {0x39547F},2.0)
+    overview_cuts(v,mut sh,rail)
+    if v.cut.audio {
+        if !v.sound.overview.is_empty() {overview_mix(v.sound.overview,mut sh,rail,v.sound.muted)}
+        else if v.sound.peak_first==0 && v.sound.peak_end==v.frames {
+            overview_mix(v.sound.peaks,mut sh,rail,v.sound.muted)
+        }
+    }
+    let ink=if hot {INK} else {SKY}
+    for y in [rail.y-1.0,rail.y+rail.h] {bar(mut sh,window.x,y,window.w,1.0,ink)}
+    for x in [window.x,window.x+window.w-2.0] {bar(mut sh,x,rail.y,2.0,rail.h,ink)}
+    let head=overview_x(rail,v.frames,v.frame)
+    bar(mut sh,head-1.0,r.y+3.0,2.0,22.0,ACCENT)
+    bar(mut sh,head-3.0,r.y+2.0,6.0,4.0,ACCENT,1.0)
+}

@@ -1,0 +1,200 @@
+namespace mediakit
+
+// A transient project normally starts at zero. At 30000/1001, a frame is
+// 8008/5 samples. Starting on another fifth changes the rounding of every
+// edit in that project. Keep a small silent lead, then discard it in PCM.
+priv struct MonitorClock {
+    lead:u64=0
+    skip:u64=0
+    program:u64=0
+    stored:u64=0
+    master:u64=0
+    adjustments:Map<str,i64>=Map.new()
+}
+
+// Validated rates are at least 1 fps, with limbs <= 1e9. Frame offsets
+// below are at most 2e9. Split the product before converting to samples.
+priv fn monitor_sample(rate:u64,scale:u64,frame:u64,ceiling:bool=false) -> u64 {
+    let ticks=frame*scale
+    let part=ticks%rate*48000
+    let sample=ticks/rate*48000+part/rate
+    let rem=part%rate
+    if ceiling {return if rem==0 {sample} else {sample+1}}
+    if rem*2>rate || (rem*2==rate && sample%2!=0) {sample+1} else {sample}
+}
+
+// The zero count denotes a whole-cut request only at frame zero. Reject an
+// invalid range before looking up a cache entry that could share its name.
+priv fn monitor_range_ok(first:u64,count:u64) -> bool {
+    first<=1_000_000_000 && count<=1_000_000_000-first && (count>0 || first==0)
+}
+
+priv fn monitor_clock_ok(rate:u64,scale:u64,first:u64,count:u64) -> bool {
+    monitor_range_ok(first,count) && scale>0 && scale<=1_000_000_000 &&
+        rate>=scale && rate<=1_000_000_000 && rate<=240*scale && count*scale<=32*rate
+}
+
+priv fn monitor_phase(rate:u64,scale:u64,first:u64,count:u64) -> MonitorClock fails {std.sys.IoError} {
+    if !monitor_clock_ok(rate,scale,first,count) {
+        fail std.sys.io(.Invalid,"Invalid monitor period")
+    }
+    let period=rate/clock_gcd(rate,48000*scale)
+    if first==0 || count==0 || period==1 {return MonitorClock {}}
+    // An even denominator can encounter half-samples. Two cycles preserve
+    // the integer parity needed by round-to-even at those boundaries.
+    let cycle=if period%2==0 {period*2} else {period}
+    let lead=first%cycle
+    // Retain the original bounded renderer for unusual clocks whose
+    // repetition would exceed a second of lead or the 32-second master.
+    if lead*scale>rate || (count+lead)*scale>32*rate {return MonitorClock {}}
+    let skip=monitor_sample(rate,scale,lead)
+    let program=monitor_sample(rate,scale,first+count)-monitor_sample(rate,scale,first)
+    let master=monitor_sample(rate,scale,lead+count,true)
+    let stored=std.num.max(program,monitor_sample(rate,scale,count,true))
+    if skip+program>master || master>32*48000 || program==0 || stored>program+1 {
+        fail std.sys.io(.Invalid,"Unexpected monitor sample span")
+    }
+    MonitorClock {lead,skip,program,master,stored}
+}
+
+// The original mix can be in the middle of a source run at the first frame.
+// Carry its absolute source position through the clipped in-point. Contiguous
+// splits with identical source, lane and gain share the same audio clock.
+priv fn monitor_offsets(mut clock:MonitorClock,info:MediaCut,raw:str,first:u64,count:u64)
+    fails {std.sys.IoError,std.json.Bad} {
+    if !monitor_clock_ok(info.rate,info.scale,first,count) || count==0 || info.clips.is_empty() ||
+        info.clips.len()!=info.source_ids.len() || first+count>info.frames || info.frames>1_000_000_000 {
+        fail std.sys.io(.Invalid,"Invalid monitor clip list")
+    }
+    let indexes:Map<str,u64>=Map.new()
+    for i in 0..info.clips.len() {
+        let c=info.clips[i]
+        if c.at>=info.frames || c.frames==0 || c.frames>info.frames-c.at || c.offset>1_000_000_000 ||
+            c.id.is_empty() || indexes.contains(c.id) || info.source_ids[i].is_empty() {
+            fail std.sys.io(.Invalid,"Invalid monitor source bounds")
+        }
+        if i>0 {
+            let prev=info.clips[i-1]
+            if prev.layer>c.layer || (prev.layer==c.layer && prev.at+prev.frames>c.at) {
+                fail std.sys.io(.Invalid,"Invalid monitor clip order")
+            }
+        }
+        indexes.insert(c.id.clone(),i)
+    }
+    let rows=std.json.Cursor.new(raw).field("clips")?
+    let gains:Map<str,f64>=Map.new()
+    let seen=Set.new<str>()
+    while rows.next_elem()? is .Some(row) {
+        let id=row.field("id")?.as_str()?
+        let .Some(i)=indexes.lookup(id) else {fail std.sys.io(.Invalid,"Unknown monitor clip")}
+        let c=info.clips[i]
+        if !seen.insert(id.clone()) || row.field("src")?.as_str()?!=info.source_ids[i] ||
+            row.field("track")?.as_u64()?!=c.layer || row.field("at")?.as_u64()?!=c.at ||
+            row.field("in")?.as_u64()?!=c.offset || row.field("duration")?.as_u64()?!=c.frames {
+            fail std.sys.io(.Invalid,"Monitor timing and cut disagree")
+        }
+        if row.bool_or("audio",true)? {
+            let gain=row.f64_or("gain_db",0.0)?
+            if !std.f64.is_finite(gain) || gain< -120.0 || gain>6.0206 {
+                fail std.sys.io(.Invalid,"Invalid monitor gain")
+            }
+            gains.insert(id.clone(),gain)
+        }
+    }
+    if seen.len()!=info.clips.len() {fail std.sys.io(.Invalid,"Incomplete monitor timing")}
+    let adjustment=0i64
+    let previous=false
+    let prior_gain=0.0f64
+    for i in 0..info.clips.len() {
+        let c=info.clips[i]
+        let gain=gains.lookup(c.id)
+        if !c.audio || gain.is_none() {previous=false;continue}
+        let level=gain ?? 0.0
+        let joined=false
+        if previous && prior_gain==level {
+            let prev=info.clips[i-1]
+            joined=prev.layer==c.layer && info.source_ids[i-1]==info.source_ids[i] &&
+                prev.at+prev.frames==c.at && prev.offset+prev.frames==c.offset
+        }
+        if !joined {
+            adjustment=0
+            if c.at<first {
+                let desired=monitor_sample(info.rate,info.scale,c.offset)+
+                    monitor_sample(info.rate,info.scale,first)-monitor_sample(info.rate,info.scale,c.at)
+                let local=monitor_sample(info.rate,info.scale,c.offset+(first-c.at))
+                adjustment=desired.to_i64()-local.to_i64()
+            }
+        }
+        if adjustment!=0 && c.at<first+count && c.at+c.frames>first {
+            clock.adjustments.insert(c.id.clone(),adjustment)
+        }
+        previous=true
+        prior_gain=level
+    }
+}
+
+priv fn monitor_plan(rt:Runtime,raw:str,rev:u64,first:u64,count:u64) -> MonitorClock
+    needs {std.sys.Fs} fails {std.sys.IoError,std.json.Bad} {
+    if !monitor_range_ok(first,count) {fail std.sys.io(.Invalid,"Invalid monitor range")}
+    if first==0 {return MonitorClock {}}
+    let rate_text=std.json.Cursor.new(raw).field("rate")?.as_str()?
+    let parts=rate_text.split("/")
+    if parts.len()>2 {fail std.sys.io(.Invalid,"Invalid monitor rate")}
+    let rate=number(parts.get(0) ?? "")
+    let scale=if parts.len()==1 {1u64} else {number(parts.get(1) ?? "")}
+    let clock=monitor_phase(rate,scale,first,count)?
+    if clock.program==0 {return move clock}
+    let body=portable_read(std.path.join(rt.dir,"current-$rev"))?
+    let info=std.json.decode<MediaCut>(body)?
+    if info.revision!=rev || info.rate==0 || info.scale==0 || info.rate>1_000_000_000 ||
+        info.scale>1_000_000_000 || info.rate*scale!=rate*info.scale {
+        fail std.sys.io(.Invalid,"Monitor clock and revision disagree")
+    }
+    monitor_offsets(mut clock,info,raw,first,count)?
+    move clock
+}
+
+// mix_header walks padded RIFF chunks and verifies stereo 24-bit LPCM,
+// the declared sample rate, exact byte counts and a final data chunk.
+// Build a fresh canonical header to avoid retaining obsolete cue positions.
+priv fn monitor_trim(data:[u8],clock:MonitorClock) -> std.bytes.Bytes fails {std.sys.IoError} {
+    if clock.master==0 || clock.master>32*48000 || clock.skip>=clock.master ||
+        clock.program==0 || clock.program>clock.master-clock.skip || clock.stored<clock.program ||
+        clock.stored>clock.program+1 || !mix_header(data,data.len(),clock.master) {
+        fail std.sys.io(.Invalid,"Unexpected monitor WAV")
+    }
+    let start=data.len()-(clock.master-clock.skip)*6
+    let out=std.bytes.Bytes.with_capacity(44+clock.stored*6)
+    out.push_str("RIFF")
+    out.push_u32_le((36+clock.stored*6).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(288000)
+    out.push_u16_le(6)
+    out.push_u16_le(24)
+    out.push_str("data")
+    out.push_u32_le((clock.stored*6).to_u32())
+    out.push_bytes(data[start..start+clock.program*6])
+    if clock.stored>clock.program {out.push_bytes(b"\0\0\0\0\0\0")}
+    move out
+}
+
+priv fn monitor_window(rt:Runtime,source:str,path:str,clock:MonitorClock) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    if clock.lead==0 {return monitor_bounce(rt,source,path)?}
+    let temp=std.r#test.TempDir.new_in(rt.dir,"monitor")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let master=temp.join("master.wav")?
+    if !monitor_master(rt,source,master)? {return "quiet"}
+    let data=std.sys.Fs.read_regular_bounded_nofollow(master,10_000_000)?
+    let out=monitor_trim(data.view_of(),clock)?
+    let peaks=envelope(out.view_of())
+    if peaks.is_empty() {fail std.sys.io(.Invalid,"Invalid monitor PCM after trim")}
+    let stage=temp.join("window.wav")?
+    std.sys.Fs.write_atomic(stage,out.view_of())?
+    publish_result(stage,path)?
+    std.json.encode(peaks)
+}

@@ -1,0 +1,125 @@
+namespace studio
+
+// A review contains only video. Never drop picture operations to make a
+// timeline eligible. Support the exact native 1080p24 identity transform.
+@derive(std.Json, Copy)
+priv struct CutInterval {slot:u64,first:u64,count:u64}
+@derive(std.Json)
+priv struct CutRequest {files:Vec<str>,stamps:Vec<str>,lengths:Vec<u64>,pieces:Vec<CutInterval>}
+
+priv fn cut_fields(mut object:std.json.Cursor,keys:Vec<str>) -> bool fails {std.json.Bad} {
+    let seen=Set.new<str>()
+    while object.next_field()? is .Some(field) {
+        let name=field.key_str()?
+        if !keys.contains(name) || !seen.insert(move name) {return false}
+    }
+    seen.len()==keys.len()
+}
+
+priv fn cut_identity(text:str) -> bool fails {std.json.Bad} {
+    let root=std.json.Cursor.new(text)
+    if !cut_fields(mut root,["width","height","rate_num","rate_den","start","end","codec","quality",
+        "shutter_deg","shutter_samples","files","images","groups","clips"])? {return false}
+    let doc=std.json.Cursor.new(text)
+    if doc.field("shutter_deg")?.as_u64()?!=0 || doc.field("shutter_samples")?.as_u64()?!=1 {return false}
+    let rows=doc.field("clips")?
+    let names=["tx","ty","scale_x","scale_y","rotation","opacity","anchor_x","anchor_y"]
+    let values=["0.0","0.0","1.0","1.0","0.0","1.0","960.0","540.0"]
+    while rows.next_elem()? is .Some(row) {
+        let keys=std.json.Cursor.new(row.raw()?)
+        if !cut_fields(mut keys,["id","image","exr_seq","parent","pin","file","at","duration","source_in",
+            "speed_num","speed_den","rect","crop","opacity","blend","effects","curves"])? ||
+            row.field("blend")?.as_str()?!="normal" || row.field("opacity")?.as_u64()?!=1 ||
+            !std.bytes.eq(row.field("rect")?.raw()?,"[0.0, 0.0, 1920.0, 1080.0]") ||
+            !std.bytes.eq(row.field("crop")?.raw()?,"[0, 0, 0, 0]") {return false}
+        let curves=row.field("curves")?
+        for i in 0..names.len() {
+            let .Some(curve)=curves.next_elem()? else {return false}
+            let expected="{\"name\": \"${names[i]}\", \"keys\": [{\"at\": 0, \"value\": ${values[i]}, \"ease\": \"linear\"}]}"
+            if !std.bytes.eq(curve.raw()?,expected) {return false}
+        }
+        if curves.next_elem()?.is_some() {return false}
+    }
+    true
+}
+
+// Merge adjacent intervals from the same movie, then split at the worker's
+// 240-frame cap. Edits, reordered clips and trims retain source order.
+priv fn cut_intervals(v:Media,map:TimelineSources) -> Vec<CutInterval> {
+    if !timeline_matches(map,v) || v.frames>7200 || v.cut.width!=1920 ||
+        v.cut.height!=1080 || v.cut.rate!=24 || v.cut.scale!=1 {return []}
+    let out:Vec<CutInterval>=[]
+    for i in 0..map.indices.len() {
+        let row=v.cut.clips[i]
+        let slot=map.indices[i]
+        let first=row.offset
+        let left=row.frames
+        while left!=0 {
+            if !out.is_empty() {
+                let k=out.len()-1
+                if out[k].slot==slot && out[k].first+out[k].count==first && out[k].count<240 {
+                    let n=std.num.min(240u64-out[k].count,left)
+                    out[k].count+=n
+                    first+=n
+                    left-=n
+                    continue
+                }
+            }
+            if out.len()>=64 {return []}
+            let count=std.num.min(240u64,left)
+            out.push(CutInterval {slot,first,count})
+            first+=count
+            left-=count
+        }
+    }
+    move out
+}
+
+priv fn cut_request(v:Media,map:TimelineSources) -> Option<ExchangeClip> needs {std.sys.Fs} {
+    let pieces=cut_intervals(v,map)
+    if pieces.is_empty() || !timeline_fresh(map) {return .None}
+    let file=record_plan_path(v.id,v.cut.revision)
+    let plan=pilot_stamp(file,1)?
+    let text=preview_text(file,131072)?
+    let direct=ImportClock {timeline:map.clone(),rate:24,scale:1,width:1920,height:1080,
+        starts:v.cut.starts.clone(),offsets:v.cut.offsets.clone()}
+    let q=ForecastJob {path:v.cut.primary.clone(),length:v.frames,w:960,h:540,direct:move direct,
+        stamps:[map.stamps[0].clone(),plan.clone(),pilot_stamp(FORECAST_RENDER,2)?]}
+    if !forecast_manifest(text,q) || !(cut_identity(text) ?? false) || !pilot_same(plan,file,1) {return .None}
+    let stamps:Vec<str>=[]
+    for i in 0..map.files.len() {stamps.push(exchange_stamp(map.files[i],map.stamps[i]))}
+    let source=std.json.encode(CutRequest {files:map.files.clone(),lengths:map.lengths.clone(),stamps:move stamps,pieces:move pieces})
+    let req=ExchangeClip {folder:"@timeline",stamp:dispatch.digest(source),source:move source,first:0,count:v.frames,frames:v.frames}
+    if std.json.encode(req).len()>16384 {return .None}
+    .Some(move req)
+}
+
+priv fn preparation_fresh(p:CutPreparation) -> bool needs {std.sys.Fs} {
+    if p.render {
+        let .Some(stamp)=p.plan else {return false}
+        if !pilot_same(stamp,record_plan_path(p.owner,p.revision),1) {return false}
+    }
+    timeline_fresh(p.map)
+}
+
+priv fn cut_accounted(x:Exchange,pieces:u64,reused:u64) -> bool {
+    if pieces==0 || pieces>64 || reused>pieces || pieces-reused!=x.issued || x.credited!=x.issued ||
+        x.refused || x.waiting {return false}
+    if x.issued==0 {!x.checked && !x.sent} else {x.checked && x.sent}
+}
+
+priv fn cut_advance(mut s:Studio,r:ExchangeReply) -> bool {
+    let x=s.exchange
+    let p=s.preparation
+    if !p.render || !p.running || p.ticket!=x.ticket || x.ticket==0 || x.link==0 ||
+        x.refused || r.stamp!=x.stamp || !r.cuts.is_empty() || !r.encoder.is_empty() {return false}
+    let index=std.num.parse_u64(r.name) ?? return false
+    if index>=p.pieces || r.name!="$index" {return false}
+    if index<x.issued {return true}
+    if index!=x.issued {return false}
+    if s.pc.job!=0 {return true}
+    s.exchange.waiting=true
+    s.exchange.status="Helios · encoding missing range ${index+1}"
+    s.dirty=true
+    true
+}

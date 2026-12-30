@@ -1,0 +1,57 @@
+namespace studio
+
+test "documentary monitor preserves short cuts and covers fractional-rate hours with bounded windows" {
+    let short=MediaCut {rate:24,frames:2160}
+    let once=mix_window(short,1500)
+    assert once.first==0 && once.next==0 && once.end==2160
+    for fps in [24000u64,30000,60000] {
+        let cut=MediaCut {rate:fps,scale:1001,frames:4*3600*fps/1001+3}
+        let start:u64=0
+        loop {
+            let item=mix_window(cut,start)
+            assert item.first==start && item.end<=cut.frames
+            assert (item.end-start)*cut.scale<=18*fps
+            assert (item.end-start)*cut.scale>=2*fps
+            if item.next==0 {assert item.end==cut.frames;break}
+            assert item.next>start && item.next<item.end
+            assert mix_window(cut,item.next).first==item.next
+            start=item.next
+        }
+        assert mix_window(cut,cut.frames-1).first==start
+    }
+}
+
+test "documentary monitor absorbs a two-frame tail and seeks by absolute sample position" {
+    let cut=MediaCut {rate:24,frames:6*384+2}
+    let last=mix_window(cut,cut.frames-1)
+    assert last.first==5*384 && last.end==cut.frames && last.next==0
+    let v=Media {cut,base:4*384,started:10000}
+    v.sound.current=last.clone()
+    assert mix_sample(v,26000)==0
+    assert mix_sample(v,26013)==624
+    v.cut=MediaCut {rate:30000,scale:1001,frames:900000}
+    v.base=600000
+    v.sound.current=mix_window(v.cut,v.base)
+    assert media_offset(v.cut,v.base)==960960000
+    assert mix_sample(v,10031)==960960000+31*48-media_offset(v.cut,v.sound.current.first)
+}
+
+test "documentary monitor keeps visited peaks in timeline coordinates and accepts silent intervals" {
+    provide {std.sys.MemFs} {
+        let s=Studio {project:initial()}
+        s.media.frames=81920
+        s.media.sound.mix="preparing"
+        s.media.sound.path="first"
+        s.media.sound.current=MediaMixWindow {first:100,end:120,next:118}
+        std.sys.Fs.write_atomic("first.ready","[4096,8192]")?
+        poll_mix(mut s,100)
+        assert s.media.sound.mix=="ready" && s.media.sound.overview.len()==8192
+        assert mix_peak(s.media.sound.overview,100,120,81920)==8192
+        assert mix_peak(s.media.sound.overview,120,400,81920)==0
+        select_mix(mut s.media.sound,MediaMixWindow {first:118,end:138,next:136,path:"second"})
+        std.sys.Fs.write_atomic("second.ready","quiet")?
+        poll_mix(mut s,200)
+        assert s.media.sound.mix=="quiet" && s.media.sound.peak_first==118
+        assert s.media.sound.overview[10]==4096 && s.media.sound.overview[11]==8192
+    }
+}

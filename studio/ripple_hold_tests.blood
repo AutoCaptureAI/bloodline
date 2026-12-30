@@ -1,0 +1,62 @@
+namespace studio
+
+test "ripple holds in the lane and Local commands share a reviewed edit and expire older plans" {
+    provide {std.sys.MemFs} {
+        let manual=precision_session()
+        let local=precision_session()
+        manual.media_job=direction_snapshot(manual)
+        toggle_ripple_hold(mut manual,3)
+        assert manual.media.ripple_hold.contains(3) && !direction_matches(manual)
+        assert manual.media.sync_layer==0 && manual.media.layer==0 && manual.media.queued.is_none()
+        assert media_shortcut(104,false,false)=="media-ripple-hold" && media_shortcut(104,true,false)==""
+        let .Some(hold)=cut_local("Hold layer 3",local.media) else {assert false;return}
+        local.media.busy=false
+        local.media.director.open=true
+        local.media_job=direction_snapshot(local)
+        direction_intent(mut local,hold)
+        assert local.media.director.review && local.media.ripple_hold.is_empty()
+        direction_commit(mut local)
+        assert local.media.ripple_hold.contains(3) && !local.media_job.submitting
+        local.media.busy=true
+        let .Some(p)=cut_local("Ripple in here",local.media) else {assert false;return}
+        assert cut_description(local.media,p).contains("hold L3")
+        assert cut_context(local.media).contains("\"ripple_hold\":[3]")
+        assert cut_apply(mut local,p)==""
+        precision_action(mut manual,"media-precision-in",0)
+        let .Some(a)=manual.media.queued else {assert false;return}
+        let .Some(b)=local.media.queued else {assert false;return}
+        assert std.json.encode(a)==std.json.encode(b) && a.ripple_hold.contains(3)
+        assert a.value==0 && a.revision==5 && a.delta==0
+    }
+}
+
+test "holding valid tracks never clips a tail and applies to ripple alone" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        for prompt in ["Hold layer 0","Hold layer -1","Hold layer 3 and save","Follow layer 1000000001"] {
+            assert cut_local(prompt,s.media).is_none()
+        }
+        for prompt in ["Hold layer 9","Follow layer 3"] {
+            let .Some(invalid)=cut_local(prompt,s.media) else {assert false;return}
+            assert cut_apply(mut s,invalid)!=""
+        }
+        s.media.layer=3
+        toggle_ripple_hold(mut s,0)
+        s.media.layer=0
+        s.media.cut.clips[3].frames=20
+        for prompt in ["Ripple in here","Ripple out here"] {
+            let .Some(p)=cut_local(prompt,s.media) else {assert false;return}
+            assert cut_apply(mut s,p).contains("Held layer 3") && s.media.queued.is_none()
+        }
+        assert media_edit_warning(s.media,"trim-out").contains("Held layer 3")
+        let .Some(follow)=cut_local("Follow layer 3",s.media) else {assert false;return}
+        assert cut_apply(mut s,follow)=="" && s.media.ripple_hold.is_empty()
+        toggle_ripple_hold(mut s,3)
+        precision_action(mut s,"media-precision-slip",1)
+        let .Some(job)=s.media.queued else {assert false;return}
+        assert job.op=="slip" && job.ripple_hold.is_empty()
+        s.media.cut.clips[3].layer=6
+        media_ready(mut s.media)
+        assert s.media.ripple_hold.is_empty()
+    }
+}

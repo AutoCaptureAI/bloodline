@@ -1,0 +1,118 @@
+namespace studio
+
+priv fn pc_toggle(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,label:str,action:str,on:bool,tip:str) {
+    let hover=hit(mut m,r,action,0,tip)
+    fill(mut sh,r,if hover {HOVER} else {FIELD},7.0,if on {0x34594F} else {LINE})
+    txt(mut sh,label,r.x+11.0,r.y+r.h*0.5,r.w-56.0,12.0,INK,2)
+    let x=r.x+r.w-39.0
+    let y=r.y+r.h*0.5
+    bar(mut sh,x,y-8.0,30.0,16.0,if on {OKAY} else {FAINT},8.0)
+    bar(mut sh,x+(if on {16.0} else {2.0}),y-6.0,12.0,12.0,if on {BASE} else {INK},6.0)
+}
+priv fn pc_gib(mib:u64) -> str {
+    if mib>16777216 {return "—"}
+    let n=(mib*10+512)/1024
+    "${n/10}.${n%10}"
+}
+priv fn pc_stats(p:DeskPC) -> str {
+    let ram=if p.total==0 || p.ram>p.total {"—"} else {"${pc_gib(p.ram)} / ${pc_gib(p.total)} GiB free"}
+    "CPU  ${usage(p.cpu)}      GPU  ${usage(p.gpu)}      RAM  $ram"
+}
+priv fn pc_heading(mut sh:ui.Window,x:f32,y:f32,label:str,tint:u32) {
+    fill(mut sh,rr(x,y-16.0,34.0,32.0),FIELD,7.0)
+    // Draw the monitor directly, including on installations without the icon font.
+    fill(mut sh,rr(x+8.0,y-8.0,18.0,13.0),FIELD,2.5,tint)
+    bar(mut sh,x+16.0,y+4.0,2.0,3.0,tint)
+    bar(mut sh,x+12.0,y+7.0,10.0,1.0,tint)
+    txt(mut sh,label,x+46.0,y,375.0,17.0,INK,2)
+}
+priv fn pc_invite(p:DeskPC,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    if p.page {
+        pc_heading(mut sh,x,y+34.0,"Add Helios 18",SKY)
+        txt(mut sh,"Home LAN only   ·   Helios 360edcc2   /   Mac 5fd00f5d",x+390.0,y+34.0,w-390.0,12.5,SOFT,1,2)
+        txt(mut sh,"1    Open Bloodline Helios on Windows. Choose Auto-connect while open or connect manually.",x,y+73.0,w,13.5,INK)
+        txt(mut sh,"2    Remember this PC, then choose Auto connect or Connect. Keychain may ask for approval.",x,y+99.0,w,13.5,INK)
+        txt(mut sh,"Only this paired Helios can connect. Auto connect starts off. Your footage stays on this Mac by default.",x,y+126.0,w,12.5,SOFT)
+        txt(mut sh,p.result,x,y+165.0,w-306.0,12.5,GOLD)
+        button(mut sh,mut m,rr(x+w-272.0,y+148.0,102.0,34.0),"Cancel","shared-pc-back")
+        button(mut sh,mut m,rr(x+w-160.0,y+148.0,160.0,34.0),"Remember PC","shared-pc-remember",0,true,"Save this PC on the Mac without connecting")
+        return
+    }
+    pc_heading(mut sh,x,y+37.0,"Windows PC",SKY)
+    txt(mut sh,"Add your paired Helios 18",x,y+81.0,w,19.0,INK,2)
+    txt(mut sh,"See CPU, GPU and memory use, run a PC check or send paused frames for Media Scopes.",x,y+109.0,w,13.5,SOFT)
+    txt(mut sh,"Home LAN only. Adding a PC never starts a connection or sends footage.",x,y+162.0,w-155.0,12.5,SUB)
+    button(mut sh,mut m,rr(x+w-140.0,y+144.0,140.0,36.0),"Add PC","shared-pc-add",0,true,"Review the paired PC and connection options")
+}
+priv fn pc_remembered(p:DeskPC,renewal:str,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    let live=p.online && p.active!=0 && p.want
+    let busy=p.want || p.active!=0
+    let tint=if live {OKAY} else if busy {GOLD} else {SUB}
+    pc_heading(mut sh,x,y+34.0,"Helios 18",tint)
+    bar(mut sh,x+152.0,y+30.0,8.0,8.0,tint,4.0)
+    let status=if !p.want && p.active!=0 {"Disconnecting"} else {p.status.clone()}
+    txt(mut sh,status,x+169.0,y+34.0,if live {330.0} else {w-170.0},13.0,tint,2)
+    if live {txt(mut sh,if p.job!=0 {"Counters resume after this job"} else {pc_stats(p)},x+w-340.0,y+34.0,340.0,12.5,SOFT,1,2)}
+    if p.confirm {
+        txt(mut sh,"Forget Helios 18 on this Mac?",x,y+78.0,w,17.0,INK,2)
+        txt(mut sh,"Disconnect and remove the saved choice. Keychain and Windows settings stay unchanged.",x,y+110.0,w,13.0,SOFT)
+        button(mut sh,mut m,rr(x+w-265.0,y+144.0,110.0,34.0),"Cancel","shared-pc-back")
+        button(mut sh,mut m,rr(x+w-145.0,y+144.0,145.0,34.0),"Forget PC","shared-pc-forget-now",0,true)
+        return
+    }
+    let sub=if live {"Optional this session · Send paused RGBA frames up to 960 × 540 to Helios RAM while Media Scopes are open."}
+        else if p.auto && !busy {"Auto connect stopped. Check the message above before choosing Connect."}
+        else {"In Bloodline Helios on Windows, choose Auto-connect while open. Keychain may ask for approval."}
+    txt(mut sh,sub,x,y+71.0,w,13.0,SOFT)
+    let label=if p.job!=0 {"Helios is busy · Disconnect stops the job."} else if p.checking || p.check {"Running PC check…"} else if !p.result.is_empty() {p.result.clone()}
+        else if live {"Run PC check to test Helios without sending footage."}
+        else {"No footage is sent when you connect."}
+    txt(mut sh,label,x,y+100.0,w-330.0,13.0,if p.result.is_empty() {SOFT} else {INK},1)
+    let hint=if p.auto {"Disconnect turns off Auto connect here."} else {"Auto connect starts now and on launch."}
+    txt(mut sh,if renewal.is_empty() {hint.clone()} else {renewal.clone()},
+        x+w-321.0,y+100.0,321.0,12.5,if !renewal.is_empty() {GOLD} else if p.auto {OKAY} else {SUB},1,2)
+    bar(mut sh,x,y+122.0,w,1.0,LINE)
+    if busy {
+        button(mut sh,mut m,rr(x,y+141.0,119.0,35.0),"Disconnect","shared-pc-disconnect",0,false,"Stop PC work and turn off Auto connect")
+    } else {
+        button(mut sh,mut m,rr(x,y+141.0,119.0,35.0),"Connect","shared-pc-connect",0,true,"Ask the paired PC to connect over your home LAN")
+    }
+    pc_toggle(mut sh,mut m,rr(x+128.0,y+141.0,154.0,35.0),"Auto connect","shared-pc-auto",p.auto,"Keep the paired PC connected while both apps are open. Windows Stop ends retries there.")
+    if live {
+        pc_toggle(mut sh,mut m,rr(x+291.0,y+141.0,192.0,35.0),"Send paused frames","shared-pc-scopes",p.scopes,"Only this connection. Media Scopes can send the paused image to Helios.")
+        if !p.check && !p.checking && p.job==0 {
+            button(mut sh,mut m,rr(x+492.0,y+141.0,142.0,35.0),"Run PC check","shared-pc-check",0,true,"Ask Helios to do a verified calculation without sending a frame")
+        }
+    }
+    button(mut sh,mut m,rr(x+w-90.0,y+141.0,90.0,35.0),"Forget","shared-pc-forget",0,false,"Remove this PC from Bloodline")
+}
+priv fn pc_top(s:Studio,mut sh:ui.Window,mut m:Mouse,l:f32,t:f32,row:f32) {
+    let lane=s.shared
+    let x=l+22.0
+    let w=row-44.0
+    fill(mut sh,rr(l,t,row,198.0),0x101116,11.0,LINE)
+    // Retain the two special diagnostic states for the isolated proofs.
+    if lane.simulation {
+        pc_heading(mut sh,x,t+34.0,"Offline test on this Mac",GOLD)
+        txt(mut sh,"No Windows connection. All test work runs on this computer.",x,t+73.0,w,13.0,SOFT)
+        for i in 0..7u64 {
+            let fault=fault_name(i)
+            let slot=w/7.0
+            button(mut sh,mut m,rr(x+slot*i.to_f32(),t+93.0,slot-7.0,32.0),if i==0 {"normal"} else {fault.clone()},"shared-fault",i,lane.fault==fault)
+        }
+        button(mut sh,mut m,rr(x,t+144.0,145.0,32.0),"Stop test peer","shared-test")
+        button(mut sh,mut m,rr(x+155.0,t+144.0,150.0,32.0),"Revoke test peer","shared-revoke")
+    } else if helios_build() || (lane.helios.issued && !lane.helios.ended) {
+        pc_heading(mut sh,x,t+34.0,"Afterburn Clarity",GOLD)
+        txt(mut sh,lane.helios.message,x,t+74.0,w,14.0,INK,2)
+        txt(mut sh,"One approved session. Editing and exports stay on this Mac. Results are held for review.",x,t+105.0,w,13.0,SOFT)
+        if lane.helios.issued && !lane.helios.ended {
+            button(mut sh,mut m,rr(x,t+143.0,140.0,34.0),"Disconnect","shared-stop-link")
+        }
+    } else if !s.headless && (DESK_ROOT.is_empty() || DESK_IMAGE.is_empty()) {
+        pc_heading(mut sh,x,t+34.0,"Local rendering",GOLD)
+        txt(mut sh,"PC pairing is unavailable in this build.",x,t+74.0,w,14.0,INK)
+        txt(mut sh,"You can edit, preview and export on this Mac.",x,t+105.0,w,13.0,SOFT)
+    } else if s.pc.paired {pc_remembered(s.pc,s.pc_renewal,mut sh,mut m,x,t,w)}
+    else {pc_invite(s.pc,mut sh,mut m,x,t,w)}
+}

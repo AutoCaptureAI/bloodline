@@ -1,0 +1,44 @@
+namespace studio
+
+// The previous cut is data. Parse it without running source, and reserve
+// a fresh directory before writing. Never repair either original in place.
+priv fn restore_previous(name:str, copy:str) -> bool needs {std.sys.Fs} {
+    if !valid_project_name(name) || !valid_project_name(copy) || std.text.eq_fold(name,copy) {return false}
+    let dir="projects/$name"
+    if !project_directory("projects") || !exact_entry("projects",name) ||
+        !project_directory(dir) || !exact_entry(dir,"project.previous") ||
+        !exact_entry("projects",copy) {return false}
+    let .Some(cut)=read_cut("$dir/project.previous") else {return false}
+    if cut.name!=name {return false}
+    cut.name=copy.clone()
+    if !valid_project(cut) {return false}
+    let source=project_source(cut)
+    if source.len()>CUT_LIMIT {return false}
+    let dest="projects/$copy"
+    try {
+        std.sys.Fs.create_dir_mode(dest,448)?
+        std.sys.Fs.write_atomic("$dest/project.blood",source)?
+        true
+    } catch {std.sys.IoError {..}=>false}
+}
+
+priv fn recover_project(args:Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    if args.len()!=3 {
+        std.sys.Stdio.eprintln("Usage: Bloodline --recover-project <project> <new name>")
+        return 2
+    }
+    if !project_directory(".runtime") {return 3}
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/editor") catch {
+        std.sys.IoError {..}=>return 3
+    } else {
+        std.sys.Stdio.eprintln("Close this editor before recovering a project.")
+        return 3
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if !restore_previous(args[1],args[2]) {
+        std.sys.Stdio.eprintln("Could not restore. Check project.previous, folder permissions and the new project name.")
+        return 4
+    }
+    std.sys.Stdio.write_out("Recovered projects/${args[2]}/project.blood\n") ?? ()
+    0
+}

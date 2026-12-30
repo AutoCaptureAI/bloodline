@@ -1,0 +1,6 @@
+Package {
+    name: "stage_verify"
+    entry: "stage_verify.main"
+    toolchain: "0.0.23"
+    caps: [.Fs,.Stdio,.Env]
+}

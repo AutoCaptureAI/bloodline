@@ -1,0 +1,114 @@
+namespace setup
+
+// Bring the pinned Bloodshot plate bank, sampling and exposure over intact.
+// The Windows host already ships the linear EXR codec, file identity helpers
+// and external video upload path. Only the isolated Native Film build
+// stages the BKU1 transport and its Blood SessionRecord decoder.
+priv fn plate_replace(mut text:str, first:str, boundary:str, replacement:str) fails {Problem} {
+    let old=host_section(text,first,boundary)?
+    host_change(mut text,old,replacement)?
+}
+
+priv fn plate_locks(mut text:str) fails {Problem} {
+    require(text.contains("pthread_mutex_lock(&g_ep_mu)") && text.contains("pthread_mutex_unlock(&g_ep_mu)"),
+        "Missing plate lock pair")?
+    text=text.replace("pthread_mutex_lock(&g_ep_mu)", "AcquireSRWLockExclusive(&g_ep_mu)")
+    text=text.replace("pthread_mutex_unlock(&g_ep_mu)", "ReleaseSRWLockExclusive(&g_ep_mu)")
+}
+
+priv fn plate_core(mut core:str,ranges:str,live:bool=false) fails {Problem} {
+    // Retain the include guard, replace POSIX identity with the same Win32
+    // identity used for dirty reloads in Bloodshot's linear sequence cache.
+    plate_replace(mut core,"#if !defined(_WIN32)","enum {",
+        "#if defined(_WIN32)\n#include \"win/media_shared.h\"\n#include \"mac/linear_exr.h\"\n#include <math.h>\n#include <stdarg.h>\n")?
+    plate_replace(mut core,"typedef struct {\n    int64_t dev,","typedef struct {\n    bool alive;",
+        "typedef BsMediaFileId BsEpStat;\n")?
+    plate_replace(mut core,"static inline bool bs_ep_stat_of(","static inline bool bs_ep_color_ok(","")?
+    core=core.replace("bs_ep_stat_of(", "bs_media_identity(")
+    core=core.replace("char path[PATH_MAX]", "char path[BS_MEDIA_PATH_MAX]")
+    host_change(mut core,"static pthread_mutex_t g_ep_mu = PTHREAD_MUTEX_INITIALIZER;",
+        "static SRWLOCK g_ep_mu = SRWLOCK_INIT;")?
+    let guard=host_section(ranges,"static bool seq_range_ok(","static bool seq_resolve(")?
+    host_change(mut core,"static inline uint64_t bs_ep_open_seq(","$guard\nstatic inline uint64_t bs_ep_open_seq(")?
+    host_change(mut core,"kind > BS_EP_STREAM_FD", "kind > BS_EP_LIST || (kind == BS_EP_PATTERN && !seq_range_ok(origin, count))")?
+    host_change(mut core,"ok = text[0] == '/';","ok = bs_media_path_is_absolute(text);")?
+    host_change(mut core,"count > 0 && text[0] == '/'","count > 0 && bs_media_path_is_absolute(text)")?
+    host_change(mut core,"text[st] != '/'","!bs_media_path_is_absolute_n(text + st, plen)")?
+    plate_replace(mut core,"    } else if (kind == BS_EP_STREAM_FD) {","    if (!ok) { bs_ep_free_slot(s);","    }\n")?
+    if live {
+        live_plate_core(mut core)?
+    } else {
+        plate_replace(mut core,"static inline uint64_t bs_ep_open_stream(","static inline void bs_ep_close(","")?
+        host_change(mut core,"#include \"exr_plate_stream.h\"","")?
+        plate_replace(mut core,"    if (ok && s->kind == BS_EP_STREAM_DIRECT)","    pthread_mutex_unlock(&g_ep_mu);",
+            "    (void)first; (void)hint_w; (void)hint_h;\n")?
+        plate_replace(mut core,"    if (s->kind == BS_EP_STREAM_FD) {","        int len = -1;",
+            "    (void)hint_w; (void)hint_h;\n    {\n")?
+    }
+    plate_locks(mut core)?
+    require(!core.contains("pthread_") && !core.contains("bs_plate_fetch(") && core.contains("bs_ep_stream_materialize_locked(")==live,
+        "Unexpected Unix dependencies in the staged EXR sequence reader")?
+}
+
+priv fn plate_source(mut source:str,video:str,live:bool=false) fails {Problem} {
+    let upload=host_section(video,"#define bs_linux_error bs_media_error","#else")?
+    plate_replace(mut source,"extern uint64_t bs_linux_error(","extern uint64_t bloodshot_canvas_4x_image(",upload)?
+    host_change(mut source,"bloodshot_canvas_4x_image(uint64_t, uint64_t,", "bloodshot_canvas_4x_image(uint64_t, uint32_t,")?
+    host_change(mut source,"blood_linux_image(host,", "bs_host_image(host,")?
+    if !live {plate_replace(mut source,"uint64_t bloodshot_exr_plate_open_stream(","void bloodshot_exr_plate_close(","")?}
+    plate_locks(mut source)?
+}
+
+priv fn plate_canvas(mut host:str,reference:str) fails {Problem} {
+    let fields=host_section(reference,"  uint64_t exr_handle,","  WGPUTexture pending;")?
+    host_change(mut host,"  Negative film;","  Negative film;\n$fields")?
+    host_change(mut host,"  frame.film.traced = false;\n  frame.params.flags = blur ?",
+        "  frame.film.traced = false;\n  frame.exr_handle = 0;\n  frame.params.flags = blur ?")?
+    let submit=host_section(reference,"uint64_t bloodshot_canvas_exr_plate(","uint64_t bloodshot_canvas_scene3d(")?
+    host_change(mut host,"uint64_t bloodshot_canvas_scene3d(","$submit\nuint64_t bloodshot_canvas_scene3d(")?
+    let expose=host_section(reference,"  if (!error && frame.exr_handle) {","  const bool posted = use_high")?
+    expose=expose.replace("      free(staged_rects);\n","").replace("    free(staged_rects);\n","")
+    host_change(mut expose,"w, h, flags, frame.params.weight, backdrop", "w, h, frame.params.flags, frame.params.weight, backdrop")?
+    plate_replace(mut host,"  const char *plate_error = bs_expose(","  const uint32_t prev_w = frame.w, prev_h = frame.h;",
+        "  float *backdrop = NULL;\n  const char *error = NULL;\n$expose")?
+}
+
+// exFAT can reject FileAttributeTagInfo for normal files. Query the same open
+// handle with the API already used by the Windows EXR cache. Retain both
+// OPEN_REPARSE_POINT and the explicit no-follow check on the opened object.
+priv fn plate_file_guard(mut media:str) fails {Problem} {
+    let old=host_section(media,"    FILE_ATTRIBUTE_TAG_INFO tag;","      bs_media_close(fd);")?
+    require(old.contains("GetFileInformationByHandleEx(h, FileAttributeTagInfo") &&
+        old.contains("FILE_ATTRIBUTE_REPARSE_POINT") && media.contains("if (nofollow) flags |= FILE_FLAG_OPEN_REPARSE_POINT;"),
+        "Unexpected Bloodshot EXR read guard")?
+    let guard="    BY_HANDLE_FILE_INFORMATION tag;\n    if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &tag) ||\n        (tag.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {\n"
+    host_change(mut media,old,guard)?
+}
+
+priv fn windows_plates(mut host:str,src:str,dest:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let media=read("$dest/win/media_shared.h")?.replace("\r\n","\n")
+    plate_file_guard(mut media)?
+    let core=read("$src/exr_plate_core.h")?.replace("\r\n","\n")
+    let source=read("$src/linux/exr_plate.c")?.replace("\r\n","\n")
+    let unsupported=read("$dest/linux/unsupported.c")?.replace("\r\n","\n")
+    let manifest=read("$dest/package.blood")?
+    let live=std.sys.Fs.exists("$dest/host/io/bloodline_live.blood")?
+    plate_core(mut core, read("$src/linux/linear_seq_internal.h")?.replace("\r\n","\n"),live)?
+    plate_source(mut source, read("$src/linux/video.c")?.replace("\r\n","\n"),live)?
+    plate_canvas(mut host, read("$src/linux/canvas.c")?.replace("\r\n","\n"))?
+    if live {
+        // Preserve the ABI declaration at the child-canvas section boundary.
+        let decl=host_section(unsupported,"uint64_t bloodshot_exr_plate_open_stream("," { return 0; }")?
+        plate_replace(mut unsupported,"uint64_t bloodshot_exr_plate_open_seq(","#endif","$decl;\n")?
+    } else {
+        plate_replace(mut unsupported,"uint64_t bloodshot_exr_plate_open_seq(","uint64_t bloodshot_exr_plate_open_stream(","")?
+        plate_replace(mut unsupported,"void bloodshot_exr_plate_close(","#endif","")?
+    }
+    host_change(mut manifest,"\"linux/exr_decode.c\", \"linux/unsupported.c\"",
+        "\"linux/exr_decode.c\", \"linux/exr_plate.c\", \"linux/unsupported.c\"")?
+    std.sys.write_text("$dest/win/media_shared.h",media)?
+    std.sys.write_text("$dest/exr_plate_core.h",core)?
+    std.sys.write_text("$dest/linux/exr_plate.c",source)?
+    std.sys.write_text("$dest/linux/unsupported.c",unsupported)?
+    std.sys.write_text("$dest/package.blood",manifest)?
+}

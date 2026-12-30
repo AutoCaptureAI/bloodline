@@ -1,0 +1,192 @@
+namespace setup
+
+priv fn local_build() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(base) = std.sys.Env.var_non_empty("LOCALAPPDATA") else {
+        fail Problem { detail: "LOCALAPPDATA is missing" }
+    }
+    let build = "$base/Bloodline/build"
+    dir(build)?
+    std.sys.Fs.resolve(build)?
+}
+
+// The upstream script emits a file local to this checkout. Read four quoted
+// values as data only. No command substitutions or shell interpretation.
+priv fn setting(script: str, key: str) -> str fails { Problem } {
+    let prefix = "$$env:$key"
+    for line in script.lines() {
+        let fields = line.split("'")
+        if fields.len() == 3 && fields[0].trim().ends_with("=") {
+            let key_part = fields[0].trim()
+            if key_part[0..key_part.len() - 1].trim() == prefix {
+                return fields[1].clone()
+            }
+        }
+    }
+    fail Problem { detail: "Missing $key in $HOST/env.ps1. Run setup fetch." }
+}
+
+priv fn reserved(key: str, engine: bool) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    if lower.starts_with("blood_") || lower.starts_with("bloodshot_") { return true }
+    if !engine { return false }
+    match lower {
+        "path" | "include" | "lib" | "cc" | "cxx" | "cpath" | "library_path" |
+        "wgpu_home" => true
+        _ => false
+    }
+}
+
+priv fn compiler_env(engine: bool) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let env: Vec<str> = []
+    for item in std.sys.Env.vars() {
+        if !reserved(item.0, engine) { env.push("${item.0}=${item.1}") }
+    }
+    let build = local_build()?
+    env.push("BLOOD_CACHE_DIR=$build/cache")
+    env.push("BLOOD_TOOLCHAIN=local")
+    if engine {
+        let script = read("$HOST/env.ps1")?
+        let host = std.sys.Fs.resolve(HOST)?
+        let root = std.sys.Fs.resolve(".engine")?
+        let path = std.sys.Env.var("PATH") ?? ""
+        let keys: Vec<str> = ["CC", "CXX", "INCLUDE", "LIB"]
+        for key in keys {
+            let value = setting(script, key)?
+            if key == "INCLUDE" || key == "LIB" {
+                require(value.starts_with(host), "Native host moved. Re-run setup fetch in the new checkout.")?
+            }
+            env.push("$key=$value")
+        }
+        env.push("PATH=$host\\bin;$path")
+        env.push("BLOOD_BIN=$host\\bin\\blood.exe")
+        env.push("BLOOD_STD_STORE=$host\\std-store")
+        env.push("CPATH=$host\\include")
+        env.push("LIBRARY_PATH=$host\\lib")
+        env.push("WGPU_HOME=$host")
+        env.push("BLOODSHOT_NATIVE_ROOT=$root")
+    }
+    env
+}
+
+priv fn compile(folder: str, args: Vec<str>, engine: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let exe = if engine { "$HOST/bin/blood.exe" } else { COMPILER }
+    check_file(exe)?
+    let cmd = std.sys.command(std.sys.Fs.resolve(exe)?)
+    cmd.cwd = std.sys.Fs.resolve(folder)?
+    cmd.args = args.clone()
+    cmd.env = .Some(compiler_env(engine)?)
+    log("[$folder] blood ${std.text.join(args, " ")}")
+    let msg = run(cmd)?
+    if !msg.is_empty() { log(msg) }
+}
+
+// Blood 0.0.23 needs file identity and locking for linking. Use a local NTFS
+// path even when the working tree lives on an exFAT drive.
+priv fn link_binary(folder: str, entry: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let build = "${local_build()?}/$folder"
+    dir(build)?
+    let target = "$build/$name.exe"
+    compile(folder, ["build", entry.clone(), "-o", target.clone()], folder == ".engine")?
+    move target
+}
+
+priv fn binary(folder: str, entry: str, name: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let destination = if folder == ".engine" { ".engine/target" } else { "dist" }
+    publish(link_binary(folder, entry, name)?, "$destination/$name.exe")?
+}
+
+priv fn publish(target: str, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { check_file(path)? }
+    let bytes = std.sys.Fs.read(target)?
+    require(bytes.len() > 2 && bytes[0] == 'M' && bytes[1] == 'Z', "Invalid Windows executable $target")?
+    std.sys.Fs.write(path, bytes)?
+    log("Published $path")
+}
+
+priv fn build_engine()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    stage_engine()?
+    check_file("$HOST/env.ps1")?
+    let target = build_trace(false)?
+    stage_film()?
+    publish(target, ".engine/target/bloodline.exe")?
+}
+
+priv fn build_tools()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    stage_engine()?
+    check_file("$HOST/env.ps1")?
+    publish(build_project_target()?, ".engine/target/project_render.exe")?
+    publish("${local_build()?}/.engine/project.exe", ".engine/target/project.exe")?
+    binary(".engine", "bloodshot.qa_cli.main", "qa")?
+    binary(".engine", "bloodshot.probe_cli.main", "probe")?
+    binary(".engine", "tools.catalog.main", "tool-catalog")?
+    binary(".engine", "bloodshot.track_points.main", "track_points")?
+    binary(".engine", "bloodshot.measure_cli.main", "measure")?
+    let target = "${local_build()?}/.engine/project_varispeed.exe"
+    let cmd = std.sys.command(setting(read("$HOST/env.ps1")?, "CC")?)
+    cmd.cwd = std.sys.Fs.resolve(".engine")?
+    cmd.env = .Some(compiler_env(true)?)
+    cmd.args = ["-std=c23", "-Wall", "-Wextra", "-Werror", "-O3", "scripts/project/varispeed.c",
+                "--rtlib=compiler-rt", "-o", target.clone()]
+    let _ = run(cmd)?
+    publish(target, ".engine/target/project_varispeed.exe")?
+}
+
+/// Seed only untouched workspaces. Never replace an artist's revision or a
+/// project directory whose contents no longer parse.
+priv fn seed_examples() needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for name in ["Bloodline Premiere","Bloodline Launch"] {
+        let src="examples/$name/project.blood"
+        let dest="projects/$name"
+        if file(src) && !std.sys.Fs.exists(dest)? {
+            dir(dest)?
+            std.sys.Fs.write_atomic("$dest/project.blood",std.sys.Fs.read(src)?)?
+        }
+    }
+}
+
+priv fn build_editor()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ResourceHost } fails { Problem, std.sys.IoError } {
+    stage_studio()?
+    dir("dist")?
+    dir("assets")?
+    dir("projects")?
+    seed_examples()?
+    dir("exports")?
+    dir(".runtime")?
+    binary("worker", "worker.main", "worker")?
+    binary("mediakit", "mediakit.main", "mediakit")?
+    binary("studio", "studio.agent.main", "agent")?
+    binary("setup", "setup.native_jobs.main", "native")?
+    publish(link_binary("setup","setup.main","studio-setup")?, "dist/setup.exe")?
+    binary("library", "library.main", "library")?
+    if file(".engine/workspace.blood") {
+        let index = std.sys.Fs.resolve("dist/library.exe")?
+        log(in_folder(".", index, ["--index"])?)
+        log(in_folder(".", index, ["--check"])?)
+    }
+    publish_editor(link_binary("studio", "studio.main", "Bloodline")?, "Bloodline.exe")?
+}
+
+priv fn run_tests()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    stage_studio()?
+    let packages: Vec<str> = ["setup", "worker", "mediakit", "library", "studio"]
+    for folder in packages {
+        compile(folder, ["check"], false)?
+        // Positional targets are test names in Blood 0.0.23. Filter on the
+        // package namespace to leave the vendored UI workspace out of scope.
+        for item in std.sys.Fs.list(folder)? {
+            if item.name.ends_with("_tests.blood") {
+                compile(folder, ["test", "-k", "$folder."], false)?
+                break
+            }
+        }
+    }
+}

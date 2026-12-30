@@ -1,0 +1,15 @@
+namespace setup
+
+test "Native masks share cloud staging guards and keep unmasked dispatch unchanged" {
+    let audit = "    bloodline_cloud_check(scene.geometry, st.stage.scene3d)?"
+    let capture = "    let ok = if current.spheres.windows_count > 0 {\n        bloodline_cloud_submit(scene.geometry, current)?\n    }"
+    let repeated = "$audit\n$audit"
+    assert (try masks_hooks(mut repeated,mut capture)).is_err()
+    masks_hooks(mut audit,mut capture)?
+    assert audit.contains("bloodline_masks_validate(scene.geometry, st.stage.scene3d)?")
+    assert capture.contains("bloodline_masks_active(current)")
+    assert capture.contains("bloodline_masks_submit(scene.geometry, current)?")
+    assert capture.contains("else if current.spheres.windows_count > 0")
+    assert capture.contains("bloodline_cloud_submit(scene.geometry, current)?")
+    assert (try masks_hooks(mut audit,mut capture)).is_err()
+}

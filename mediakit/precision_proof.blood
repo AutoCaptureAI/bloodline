@@ -1,0 +1,143 @@
+namespace mediakit
+
+// CPU integration entry. Build with blood build mediakit.precision_proof.main.
+// Run only in a fresh scratch directory with the three Media host binaries in
+// .engine/target and the tests/timecode_fixture.blood media in exports/Clock media.
+priv fn precision_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Clock media/Reference.mov","sync":"Clock media/Cues.wav"},"clips":[
+    {"id":"A","src":"src1","track":0,"at":0,"in":2,"duration":16,"audio":false},
+    {"id":"B","src":"src1","track":0,"at":16,"in":20,"duration":16,"audio":false},
+    {"id":"C","src":"src1","track":0,"at":32,"in":42,"duration":16,"audio":false},
+    {"id":"D","src":"sync","track":4,"at":0,"in":2,"duration":16,"video":false,"audio":true},
+    {"id":"E","src":"sync","track":4,"at":16,"in":20,"duration":16,"video":false,"audio":true},
+    {"id":"F","src":"sync","track":4,"at":32,"in":42,"duration":16,"video":false,"audio":true},
+    {"id":"bed","src":"sync","track":6,"at":0,"in":0,"duration":48,"video":false,"audio":true,"gain_db":-120}
+    ]}"#
+}
+
+priv fn confirm_sync(cut:MediaCut,at:u64,offset:u64,duration:u64,frames:u64) fails {std.sys.IoError} {
+    if cut.frames!=frames || cut.clips.len()<7 || cut.clips[1].id!="B" ||
+        cut.clips[1].at!=at || cut.clips[1].offset!=offset || cut.clips[1].frames!=duration {
+        fail std.sys.io(.Invalid,"Unexpected timing on B")
+    }
+    for i in 0..3u64 {
+        let pic=cut.clips[i]
+        let wav=cut.clips[i+3]
+        if pic.source_frames!=72 || wav.source_frames!=72 || pic.gain!=0 || wav.gain!=100 ||
+            wav.video || !wav.audio || !same_span(pic,wav) || pic.offset!=wav.offset {
+            fail std.sys.io(.Invalid,"Lost external audio sync at ${pic.id}")
+        }
+    }
+}
+
+// Decode the delivered file independently of Bloodshot. The clock source has
+// exactly five white pixels on its middle scanline at x = 16 + 3 * source.
+// Measure both AAC channels against the first sample of the matching frame.
+priv fn confirm_delivery(dir:str,movie:str) needs {std.sys.Process,std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","gray","-threads","1","-f","rawvideo","$dir/decoded.gray",
+        "-map","0:a:0","-acodec","pcm_s16le","-f","s16le","$dir/decoded.pcm"]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Decode failed · ${output.stderr}")
+        _=>?
+    }
+    let luma=std.sys.Fs.read_regular_bounded_nofollow("$dir/decoded.gray",43*256*144)?
+    let pcm=std.sys.Fs.read_regular_bounded_nofollow("$dir/decoded.pcm",43*2000*4)?
+    if luma.len()!=43*256*144 || pcm.len()!=43*2000*4 {fail std.sys.io(.Invalid,"Decoded length mismatch")}
+    for frame in 0..43u64 {
+        let src=if frame<15 {frame+2} else if frame<28 {frame+8} else {frame+15}
+        let start=16+3*src
+        for x in 0..256u64 {
+            let bright=luma.view_of()[(frame*144+72)*256+x]>195
+            if bright!=(x>=start && x<start+5) {
+                fail std.sys.io(.Invalid,"Tick mismatch at f$frame, expected source f$src")
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("43/43 decoded tick positions match · 86000 stereo sample pairs")
+    for frame in [16u64,33] {
+        let sample=frame*2000
+        for channel in 0..2u64 {
+            let first=for i in sample-2000..sample+2000 {
+                let value=std.bytes.load_i16_le(pcm.view_of(),i*4+channel*2)
+                if value>327 || value< -327 {break i}
+            } else {sample+2000}
+            if first+32<sample || first>sample+32 {fail std.sys.io(.Invalid,"Decoded cue missed f$frame")}
+            std.sys.Stdio.eprintln("Decoded cue f$frame · channel $channel crosses −40 dBFS at sample $first")
+        }
+    }
+}
+
+priv fn sync_exercise() needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let doc="exports/Precision.json"
+    if std.sys.Fs.exists(".runtime")? || std.sys.Fs.exists(doc)? ||
+        !std.sys.Fs.exists("exports/Clock media/Reference.mov")? || !std.sys.Fs.exists("exports/Clock media/Cues.wav")? {
+        fail std.sys.io(.Invalid,"Use a fresh scratch folder with the clock fixtures")
+    }
+    std.sys.Fs.make_dir_all(".runtime/media-17")?
+    let rt=runtime(17)?
+    std.sys.Fs.write_atomic(doc,precision_fixture())?
+    std.sys.Fs.write_atomic(".runtime/media-17/source",std.sys.Fs.resolve(doc)?)?
+    std.sys.Fs.write_atomic(".runtime/media-17/proof","precision")?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    confirm_sync(cut.current.info,16,20,16,48)?
+    let job=Job {clip_id:"B",value:4,rate:24,scale:1,frame:19}
+    let steps=[
+        Job {seq:2,revision:1,op:"roll",delta:2,..job.clone()},
+        Job {seq:3,revision:2,op:"slip",delta:1,..job.clone()},
+        Job {seq:4,revision:3,op:"slide",delta: -1,..job.clone()},
+        Job {seq:5,revision:4,op:"ripple-in",frame:17,value:0,..job.clone()},
+        Job {seq:6,revision:5,op:"ripple-out",frame:27,value:0,..job}
+    ]
+    for step in steps {
+        change(rt,mut cut,step,false)?
+        let state=cut.current.info
+        match step.seq {
+            2=>confirm_sync(state,16,20,18,48)?
+            3=>confirm_sync(state,16,21,18,48)?
+            4=>confirm_sync(state,15,21,18,48)?
+            5=>confirm_sync(state,15,23,16,46)?
+            _=>confirm_sync(state,15,23,13,43)?
+        }
+        let b=state.clips[1]
+        std.sys.Stdio.eprintln("${step.op} · ${state.frames} frames · B and E at ${b.at} from ${b.offset} for ${b.frames} · f${state.frame}")
+    }
+    let state=cut.current.info
+    if state.clips.len()!=9 || state.clips[6].frames!=15 ||
+        state.clips[7].at!=15 || state.clips[7].offset!=17 || state.clips[7].frames!=13 ||
+        state.clips[8].at!=28 || state.clips[8].offset!=33 || state.clips[8].frames!=15 {
+        fail std.sys.io(.Invalid,"All-track ripple changed the surviving bed")
+    }
+    let source=project(rt,6)
+    let peaks=monitor_bounce(rt,source,std.path.join(rt.dir,"master.wav"))?
+    let bins=std.json.decode<Vec<u64>>(peaks)?
+    if bins.len()!=1024 {fail std.sys.io(.Invalid,"Missing audio monitor")}
+    for frame in [16u64,33] {
+        let expected=frame*2000
+        let first=for i in (frame-1)*1024/43..bins.len() {
+            if bins[i]>256 {break i}
+        } else {bins.len()}
+        let sample=first*86000/1024
+        if sample>expected+100 || sample+100<expected {fail std.sys.io(.Invalid,"Audio monitor missed cue f$frame")}
+        std.sys.Stdio.eprintln("Cue f$frame · first active 1024-bin interval starts at sample $sample · expected $expected")
+    }
+    let saved=export_cut(rt,cut,Job {seq:7,revision:6,op:"save",frame:16},false)?
+    let movie=export_cut(rt,cut,Job {seq:8,revision:6,op:"export"},false)?
+    std.sys.Stdio.eprintln("Saved $saved · exported $movie")
+    confirm_delivery(rt.dir,movie)?
+}
+
+pub fn prove_precision() -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    try {
+        sync_exercise()?
+        0u8
+    } catch {
+        std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1u8}
+        std.json.Bad {..}=>{std.sys.Stdio.eprintln("Invalid project or host JSON");2u8}
+    }
+}

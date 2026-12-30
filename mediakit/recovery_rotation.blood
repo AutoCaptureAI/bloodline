@@ -1,0 +1,57 @@
+namespace mediakit
+
+// Rotate only when a different cut is about to publish its first edit.
+// Opening a file, refreshing, and further edits in this session never
+// displace both recovery points. Every restored file is preflighted again.
+priv fn preserve_previous_cut(rt:Runtime,audit:bool,rev:u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let stem=if audit {".runtime/media-proof"} else {".runtime/media"}
+    let last="$stem-last.json"
+    if !std.sys.Fs.exists(last)? {return}
+    let old=std.sys.Fs.read_regular_bounded_nofollow(last,16_777_216)?
+    let current=std.sys.Fs.read_regular_bounded_nofollow(project(rt,rev),16_777_216)?
+    if std.bytes.eq(old.view_of(),current.view_of()) || old.is_empty() {return}
+    // A torn or malformed last document must not displace the only
+    // remaining good recovery point. Validate the actual bytes copied,
+    // allowing offline references so a disconnected drive loses no edits.
+    let raw=std.text.from_utf8_slice(old.view_of()) ?? ""
+    let checked:Option<SavedCut>=try saved_cut(raw,true)
+    if checked is .None {return}
+    std.sys.Fs.write_atomic("$stem-prior.json",old.view_of())?
+}
+
+priv fn rotation_fixture(n:u64) -> str {
+    let raw=r#"{"version":1,"size":[640,360],"rate":"24","media":{"src1":"/Movies/saved.mp4"},"clips":[{"id":"main","src":"src1","track":0,"at":0,"in":0,"duration":24}]}"#
+    raw.replace("\"duration\":24","\"duration\":$n")
+}
+
+test "recovery rotation retains the previous distinct edit and isolates audit snapshots" {
+    provide {std.sys.MemFs} {
+        let rt=Runtime {dir:".runtime",root:"",env:[],target:"",id:1}
+        std.sys.Fs.make_dir_all(rt.dir)?
+        std.sys.Fs.write_atomic(".runtime/media-last.json",rotation_fixture(12))?
+        std.sys.Fs.write_atomic(project(rt,5),rotation_fixture(13))?
+        preserve_previous_cut(rt,true,5)?
+        assert !std.sys.Fs.exists(".runtime/media-prior.json")?
+        std.sys.Fs.write_atomic(".runtime/media-proof-last.json",rotation_fixture(14))?
+        preserve_previous_cut(rt,true,5)?
+        assert std.sys.Fs.read_text(".runtime/media-proof-prior.json")?==rotation_fixture(14)
+        preserve_previous_cut(rt,false,5)?
+        std.sys.Fs.write_atomic(".runtime/media-last.json",rotation_fixture(13))?
+        preserve_previous_cut(rt,false,5)?
+        assert std.sys.Fs.read_text(".runtime/media-prior.json")?==rotation_fixture(12)
+    }
+}
+test "recovery rotation never promotes unreadable projects over a surviving prior" {
+    provide {std.sys.MemFs} {
+        let rt=Runtime {dir:".runtime",root:"",env:[],target:"",id:1}
+        std.sys.Fs.make_dir_all(rt.dir)?
+        let good=rotation_fixture(20)
+        std.sys.Fs.write_atomic(".runtime/media-prior.json",good)?
+        std.sys.Fs.write_atomic(project(rt,3),good)?
+        for bad in ["{","{}","$good$good",good.replace("640,360","641,360"),rotation_fixture(0)] {
+            std.sys.Fs.write_atomic(".runtime/media-last.json",bad)?
+            preserve_previous_cut(rt,false,3)?
+            assert std.sys.Fs.read_text(".runtime/media-prior.json")?==good
+        }
+    }
+}

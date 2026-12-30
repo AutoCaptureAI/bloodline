@@ -1,0 +1,81 @@
+namespace studio
+
+priv fn quiet_time(ms:u64) -> str {
+    let secs=(ms+999)/1000
+    if secs<60 {return "${secs}s"}
+    if secs<3600 {return "${secs/60}m ${secs%60}s"}
+    "${secs/3600}h ${secs/60%60}m"
+}
+
+// Use only verified fresh frames and wall time since the start of this job.
+// Do not extrapolate old throughput after a failure, or include final encode.
+priv fn quiet_eta(q:QuietJob,t:u64) -> str {
+    let r=q.progress
+    let fresh=r.mac+r.pc
+    if q.paused || q.peer_failed || r.failed || q.count>240 || q.started==0 ||
+        t<=q.started || t-q.started>28800000 || fresh<3 || fresh+r.hits>=q.count ||
+        (r.phase!="render" && r.phase!="peer") || (r.count!=0 && r.pc==0) {return ""}
+    let ms=(t-q.started)*(q.count-fresh-r.hits)/fresh
+    if ms<1000 {return "Frames left · <1s"}
+    "Frames left · ~${quiet_time(ms)}"
+}
+
+priv fn quiet_rate(ms:u64) -> str {
+    if ms==0 || ms>60000 {return "—"}
+    if ms<1000 {return "${ms} ms/frame"}
+    let n=(ms+50)/100
+    "${n/10}.${n%10} s/frame"
+}
+
+priv fn quiet_meter(q:QuietJob,mut sh:ui.Window,x:f32,y:f32,w:f32,h:f32) {
+    let r=q.progress
+    bar(mut sh,x,y,w,h,LINE)
+    if q.count==0 || r.hits+r.mac+r.pc>q.count {return}
+    let step=w/q.count.to_f32()
+    if r.mac>0 {bar(mut sh,x,y,r.mac.to_f32()*step,h,SKY)}
+    if r.pc>0 {bar(mut sh,x+r.mac.to_f32()*step,y,r.pc.to_f32()*step,h,OKAY)}
+    if r.hits>0 {bar(mut sh,x+(r.mac+r.pc).to_f32()*step,y,r.hits.to_f32()*step,h,SUB)}
+}
+
+priv fn quiet_load_note(s:Studio,t:u64) -> str {
+    let l=s.shared.load
+    if s.shared.paused || s.quiet.paused {return "Paused"}
+    if s.playing || s.media.playing {return "Mac yielding to playback"}
+    if s.shared.sample_at==0 || l.sampled_ms==0 || t.saturating_sub(s.shared.sample_at)>2300 {return "Waiting for a fresh sample"}
+    if l.disk_mib<4096 {return "Low disk space"}
+    if l.thermal>0 {return "Mac cooling down"}
+    if l.battery || l.low_power || !l.power_known {return "Waiting for AC power and normal power mode"}
+    if l.ram_mib<4096 {return "Waiting for free memory"}
+    if s.shared.mode=="Windows Only" {return "Windows Only · Mac checks and encodes"}
+    if quiet_display_pressure(l) {return "Display held awake · Mac waiting for capacity"}
+    if l.display_awake {return "Display held awake · longer Mac breaks"}
+    if s.quiet.rest_until>t {return "Mac cooling down"}
+    "Mac CPU ${usage(l.cpu_percent)}    GPU ${usage(l.gpu_percent)}    ·    ${s.shared.preset}"
+}
+
+priv fn quiet_dashboard(s:Studio,mut sh:ui.Window,mut m:Mouse,l:f32,t:f32,w:f32) {
+    let q=s.quiet
+    let r=q.progress
+    let at=now_ms()
+    let x=l+21.0
+    let row=w-42.0
+    let done=r.mac+r.pc+r.hits
+    let eta=if s.shared.paused {""} else {quiet_eta(q,at)}
+    fill(mut sh,rr(l,t,w,204.0),0x101116,11.0,LINE)
+    txt(mut sh,"Native Film    /    ${q.first}–${q.first+q.count-1}",x,t+29.0,row-365.0,17.0,INK,2)
+    txt(mut sh,"$done / ${q.count} frames     ·     ${quiet_time(at.saturating_sub(q.started))} elapsed",x+row-354.0,t+29.0,354.0,13.0,INK,2,2)
+    quiet_meter(q,mut sh,x,t+54.0,row,6.0)
+    let col=row/3.0
+    txt(mut sh,"Mac    ${r.mac}",x,t+88.0,col,15.0,SKY,2)
+    txt(mut sh,"Helios    ${r.pc}",x+col,t+88.0,col,15.0,OKAY,2)
+    txt(mut sh,"Reused    ${r.hits}",x+col*2.0,t+88.0,col,15.0,SOFT,2)
+    txt(mut sh,quiet_rate(r.local_ms),x,t+112.0,col,12.5,SOFT)
+    txt(mut sh,if r.remote_ms==0 {"—"} else {"${quiet_rate(r.remote_ms)} incl. transfer"},x+col,t+112.0,col,12.5,SOFT)
+    txt(mut sh,"Verified frame cache",x+col*2.0,t+112.0,col,12.5,SOFT)
+    bar(mut sh,x,t+133.0,row,1.0,LINE)
+    txt(mut sh,q.status,x,t+155.0,row,13.5,if q.peer_failed {GOLD} else {INK},2)
+    txt(mut sh,quiet_load_note(s,at),x,t+180.0,row-195.0,12.5,SOFT)
+    txt(mut sh,eta,x+row-190.0,t+180.0,190.0,12.5,INK,2,2)
+    txt(mut sh,"Times reflect this render. Final encoding runs on the Mac.",l+2.0,t+238.0,w-178.0,12.5,SOFT)
+    button(mut sh,mut m,rr(l+w-166.0,t+219.0,166.0,36.0),"View render","native-open",0,true,"Open Native Film to pause or stop")
+}

@@ -1,0 +1,140 @@
+namespace worker
+
+/// The manifest contains no paths. Only the numeric .runtime namespace and
+/// this closed suffix table are eligible. Leave externally changed files alone.
+@derive(std.Json, Copy)
+priv struct Stamp {
+    slot: u64
+    len: u64
+    time: i64
+    inode: u64
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    id: u64
+    files: Vec<Stamp>
+}
+
+priv const RAW_SLOT: u64 = 100
+
+priv fn artifact(id: u64, slot: u64) -> Option<str> {
+    let prefix = base(id)
+    match slot {
+        0 => .Some("$prefix.done")
+        1 => .Some("$prefix.png")
+        2 => .Some("$prefix.wav")
+        3 => .Some("$prefix.jsonreport")
+        4 => .Some("$prefix.stdout")
+        5 => .Some("$prefix.stderr")
+        6 => .Some("$prefix.bgra")
+        7 => .Some("$prefix.device")
+        _ => if slot >= RAW_SLOT && slot < RAW_SLOT + MAX_PREVIEW {
+            .Some("$prefix/${slot - RAW_SLOT}.bgra")
+        } else { .None }
+    }
+}
+
+priv fn fingerprint(path: str, slot: u64) -> Option<Stamp> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(stat.kind is .File) { return .None }
+    .Some(Stamp { slot, len: stat.len, time: stat.modified.ns, inode: stat.inode })
+}
+
+priv fn collect(mut receipt: Receipt, slot: u64) needs { std.sys.Fs } {
+    let .Some(path) = artifact(receipt.id, slot) else { return }
+    if fingerprint(path, slot) is .Some(entry) { receipt.files.push(entry) }
+}
+
+priv fn unchanged(recorded: Stamp, actual: Stamp) -> bool {
+    actual.inode == recorded.inode && actual.time == recorded.time && actual.len == recorded.len
+}
+
+/// Only a fourth-line transient opt-in can release an editor-owned request.
+/// Its stamp lives in memory only. A disk receipt cannot name a JSON input.
+priv fn track_input(mut j: Job) needs { std.sys.Fs } {
+    if j.transient { j.trace_stamp = fingerprint("${base(j.id)}.trace", 0) }
+    if j.transient && fingerprint("${base(j.id)}.json", 0) is .Some(stamp) {
+        j.input_len = stamp.len
+        j.input_time = stamp.time
+        j.input_inode = stamp.inode
+    }
+}
+
+priv fn release_input(j: Job) needs { std.sys.Fs } {
+    if j.transient && j.trace_stamp is .Some(stamp) {
+        let sidecar = "${base(j.id)}.trace"
+        if fingerprint(sidecar, 0) is .Some(now) && unchanged(stamp, now) { remove_file(sidecar) }
+    }
+    if !j.transient || j.input_len == std.u64.MAX { return }
+    let before = Stamp { slot: 0, len: j.input_len, time: j.input_time, inode: j.input_inode }
+    let path = "${base(j.id)}.json"
+    if fingerprint(path, 0) is .Some(now) && unchanged(before, now) { remove_file(path) }
+}
+
+priv fn retire(receipt: Receipt) needs { std.sys.Fs } {
+    let dir = base(receipt.id)
+    let allow_frames = try { std.sys.Fs.stat(dir)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    let frames = false
+    for recorded in receipt.files {
+        if recorded.slot >= RAW_SLOT {
+            if !allow_frames { continue }
+            frames = true
+        }
+        let .Some(path) = artifact(receipt.id, recorded.slot) else { continue }
+        let .Some(actual) = fingerprint(path, recorded.slot) else { continue }
+        if unchanged(recorded, actual) {
+            remove_file(path)
+        }
+    }
+    // Fs.remove accepts only a file or empty directory. Never traverse children.
+    if frames { remove_file(dir) }
+}
+
+priv fn replace_receipt(slot: str, entry: Receipt) needs { std.sys.Fs } {
+    let old = read_log(slot)
+    if !old.is_empty() {
+        let decoded = try std.json.decode<Receipt>(old)
+        if decoded is .Ok(previous) && previous.id != entry.id { retire(previous) }
+    }
+    std.sys.Fs.write_atomic(slot, std.json.encode(entry)) ?? ()
+}
+
+priv fn preview_receipt(id: u64, frames: u64, published: bool = true) -> Receipt needs { std.sys.Fs } {
+    let receipt = Receipt { id, files: [] }
+    collect(mut receipt, 2)
+    if published { collect(mut receipt, 7) }
+    for i in 0..frames { collect(mut receipt, RAW_SLOT + i) }
+    receipt
+}
+
+priv fn discard_preview(id: u64, frames: u64) needs { std.sys.Fs } {
+    retire(preview_receipt(id, frames, false))
+    let dir = base(id)
+    if (try std.sys.Fs.stat(dir)) is .Ok(info) && info.kind is .Dir { remove_file(dir) }
+}
+
+priv fn record_preview(id: u64, frames: u64) needs { std.sys.Fs } {
+    replace_receipt(".runtime/.receipts/preview", preview_receipt(id, frames))
+}
+
+/// Each lane owns an independent fixed ring. No lease ever names a project,
+/// source snapshot, render, contact sheet, externally saved still or delivery log.
+priv fn record_receipt(j: Job, success: bool = true, overview_published:bool=false) needs { std.sys.Fs } {
+    release_input(j)
+    let lane = if interactive(j) { "screen" } else if j.op == .Stop { "invalid" } else { "batch" }
+    let cursor = ".runtime/.receipts/$lane"
+    let i = (number(read_log(cursor)) ?? 0) % 96
+    let receipt = Receipt { id: j.id, files: [] }
+    collect(mut receipt, 0)
+    if success {
+        if picture_op(j.op) && j.op != .Preview && j.op != .Range { collect(mut receipt, 7) }
+        if j.op == .Still { collect(mut receipt, 1) }
+        if j.op == .Scrub { collect(mut receipt, 6) }
+        if (j.op is .Verify | .Params | .Layout | .Scout) || (j.op==.Wave && j.overview && overview_published) {
+            collect(mut receipt, 3)
+        }
+    }
+    replace_receipt("$cursor-$i", receipt)
+    std.sys.Fs.write_atomic(cursor, "${(i + 1) % 96}") ?? ()
+}

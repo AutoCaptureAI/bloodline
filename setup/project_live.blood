@@ -1,0 +1,135 @@
+namespace setup
+
+// Project CLI only, in the private renderer workspace after windows_live_plates
+// and patch_canvas. Never touch the studio film, upstream checkout or the
+// user's JSON. Keep the pinned project client + SessionRecord parser and use
+// the same local-only, deadline-bound socket implementation as Native Film.
+priv fn windows_project_live(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let src="$stage/src"
+    let project="$src/project"
+    let helper="$project/media/bloodline_project_live.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(src)?,std.sys.Fs.resolve(".engine/src")?) &&
+        std.sys.Fs.exists("$src/host/io/bloodline_live.blood")? && !std.sys.Fs.exists(helper)?,
+        "Project stream plates require an isolated Windows live-plate stage")?
+    let host=read("$src/linux/exr_plate.c")?.replace("\r\n","\n")
+    let service=read("$src/host/ffi/service.blood")?.replace("\r\n","\n")
+    let wire=read("$project/media/plate_wire.blood")?.replace("\r\n","\n")
+    let freeze=read("$project/media/plate_freeze.blood")?.replace("\r\n","\n")
+    let take=read("$project/media/take.blood")?.replace("\r\n","\n")
+    let render=read("$project/cli/cli_render.blood")?.replace("\r\n","\n")
+    let logic=read("compatibility/windows/bloodline_project_live.blood")?
+    require(host.contains("#include \"../exr_plate_core.h\""),"Missing Windows EXR plate host")?
+    host.push(project_live_glue())
+    let anchor="    fn exr_plate_open_stream("
+    let extra=r#"    fn bl_plate_file(path:[u8],regular:u64) -> u64 = "bloodshot_project_local"
+    fn bl_plate_wire(path:[u8],packet:[u8],id:u32,expect:u32,timeout:u64,mut reply:[u8]) -> i64 = "bloodshot_project_rpc"
+"#
+    host_change(mut service,anchor,"$extra\n$anchor")?
+    host_change(mut wire,"priv fn proj_bw_read_record(session: str) -> ProjBwRecord\n    needs { std.sys.Fs, std.sys.Env }",
+        "priv fn proj_bw_read_record(session: str) -> ProjBwRecord\n    needs { std.sys.Fs, std.sys.Env, Host }")?
+    plate_replace(mut wire,"    let fd = try { std.sys.Fs.open(path, .Read)? }","    if raw.len() >= 3u64 && raw[0]",r#"    if Host.bl_plate_file(path,1)==0 {
+        fail proj_bw_session_error("Expected a regular local BKU1 session record", "NOT_FOUND", session)
+    }
+    let data=try { std.sys.Fs.read_regular_bounded_nofollow(path,65536)? } catch {
+        std.sys.IoError {..} => fail proj_bw_session_error("Invalid BKU1 record","PROTOCOL_ERROR",session)
+    }
+    let raw=data.view_of().to_vec()
+"#)?
+    plate_replace(mut wire,"    let fd64 = proj_os_unix_connect(","/// Query 0x0f SessionInfo",r#"    let reply=Vec.filled(PROJ_BW_MAX_FRAME_BYTES,0u8)
+    let n=Host.bl_plate_wire(record.socket_path,packet.view_of(),req_id.to_u32(),expect_op.to_u32(),
+        connect_ms.to_u64(),mut reply)
+    if n<0 {
+        let message=std.text.from_utf8_slice(reply.view_of()[0..(-n).to_u64()]) ?? "Local BKU1 request failed"
+        fail proj_bw_session_error(message,"CONNECTION_ERROR",name)
+    }
+    proj_bw_decode_reply(expect_op,reply.view_of()[0..n.to_u64()],.Some(name.clone()))?
+}
+
+"#)?
+    let check="priv fn proj_bi_check_plate(raw: PJson, expected_bytes: Option<u64>) -> str\n    needs { std.sys.Fs }"
+    host_change(mut freeze,check,check.replace("std.sys.Fs","std.sys.Fs, Host"))?
+    host_change(mut freeze,"path_s.len() > 0u64 && path_s.byte(0u64) == 47u8",
+        "Host.bl_plate_file(path_s,1)!=0 && proj_ascii_lower(proj_sv_suffix(path_s))==\".exr\"")?
+    // Relative take entries still require strict POSIX spelling. Canonical
+    // paths returned by Fs.resolve have native drive and separator syntax.
+    let within="priv fn proj_tk_within(base: str, path: str) -> bool {"
+    host_change(mut take,within,r#"priv fn proj_tk_within(base: str, path: str) -> bool {
+    return bl_tk_within(base.replace("\\","/"),path.replace("\\","/"))
+}
+priv fn bl_tk_within(base: str, path: str) -> bool {"#)?
+    require(take.split("std.path.parent(path)").len()==4,"Unexpected take parent paths")?
+    take=take.replace("std.path.parent(path)","std.path.parent_in(std.path.host_flavor(),path)")
+    take=take.replace("std.path.file_name(","std.path.file_name_in(std.path.host_flavor(),")
+    host_change(mut freeze,"std.path.parent(path)","std.path.parent_in(std.path.host_flavor(),path)")?
+    let entry="    if sequence {\n        let seq_res = proj_exrs_render("
+    host_change(mut render,entry,"    let bl_live=proj_cr_has_stream_plate(val.media.view_of())\n    if bl_live {\n        bl_project_live(mut val.media)?\n    }\n$entry")?
+    // Keep atomic publication on the destination drive, including when
+    // the producer, project and result directories live on different drives.
+    host_change(mut render,"let parent = proj_sv_parent(out)",
+        "let parent = if bl_live {std.path.parent_in(std.path.host_flavor(),out) ?? \".\"} else {proj_sv_parent(out)}")?
+    project_live_import(project,mut render)?
+    std.sys.write_text("$src/host/ffi/service.blood",service)?
+    std.sys.write_text("$src/linux/exr_plate.c",host)?
+    std.sys.write_text("$project/media/plate_wire.blood",wire)?
+    std.sys.write_text("$project/media/plate_freeze.blood",freeze)?
+    std.sys.write_text("$project/media/take.blood",take)?
+    std.sys.write_text("$project/cli/cli_render.blood",render)?
+    std.sys.write_text(helper,logic)?
+}
+
+// A freeze must be usable without a producer. Compute relative links with
+// Windows drive semantics and serialize forward slashes in the portable edit.
+// Resolve each EXR manifest relative to the edit, then its pattern relative
+// to the manifest, independently of where project.exe was launched.
+priv fn project_live_import(project:str,mut render:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let compose=read("$project/media/take_compose.blood")?.replace("\r\n","\n")
+    let manifest=read("$project/media/exr_input.blood")?.replace("\r\n","\n")
+    let plan=read("$project/doc/manifest_ext.blood")?.replace("\r\n","\n")
+    host_change(mut compose,"let rel = proj_sv_relpath(target, base)",
+        r#"let rel = std.path.relative_in(std.path.host_flavor(),base,target).replace("\\","/")
+    proj_require(!rel.is_empty() && !is_absolute_path(rel),"out","Save the edit and take on the same drive")?"#)?
+    host_change(mut compose,"let out = proj_output_path(out_raw)",
+        r#"let out = proj_output_path(out_raw).replace("\\","/")"#)?
+    host_change(mut manifest,"std.path.parent(path)","std.path.parent_in(std.path.host_flavor(),path)")?
+    host_change(mut plan,"std.path.parent(pat)","std.path.parent_in(std.path.host_flavor(),pat)")?
+    host_change(mut plan,"std.path.file_name(pat)","std.path.file_name_in(std.path.host_flavor(),pat)")?
+    host_change(mut render,"let base_dir = proj_sv_parent(path)",
+        "let base_dir = std.path.parent_in(std.path.host_flavor(),path) ?? \".\"")?
+    std.sys.write_text("$project/media/take_compose.blood",compose)?
+    std.sys.write_text("$project/media/exr_input.blood",manifest)?
+    std.sys.write_text("$project/doc/manifest_ext.blood",plan)?
+}
+
+// A slice ABI shim only. The pinned BKU1 envelope codec, error frames,
+// heartbeat checks, AF_UNIX path restrictions and timeout cover all calls.
+priv fn project_live_glue()->str {
+    r#"
+uint64_t bloodshot_project_local(const uint8_t *path,uint64_t n,uint64_t regular) {
+    char local[BS_MEDIA_PATH_MAX];
+    if (!path || !n || n>=sizeof local || memchr(path,0,n)) return 0;
+    memcpy(local,path,n); local[n]=0;
+    BsMediaFileId id={0};
+    return bl_plate_path(local) && (!regular || bs_media_identity(local,&id));
+}
+int64_t bloodshot_project_rpc(const uint8_t *path,uint64_t n,const uint8_t *packet,uint64_t len,
+                              uint32_t id,uint32_t op,uint64_t timeout,uint8_t *reply,uint64_t cap) {
+    char local[108],error[1024]="Invalid BKU1 request";
+    if (path && n && n<sizeof local && !memchr(path,0,n) && packet && len && op<=255) {
+        memcpy(local,path,n); local[n]=0;
+        BsPwBuf request={.data=(uint8_t *)packet,.len=len,.cap=len};
+        uint8_t *body=NULL; size_t count=0;
+        if (bs_pw_roundtrip(local,&request,id,(uint8_t)op,timeout,&body,&count,error,sizeof error)) {
+            if (count<=cap) {
+                if (count) memcpy(reply,body,count);
+                free(body); return (int64_t)count;
+            }
+            free(body);
+            snprintf(error,sizeof error,"BKU1 response exceeds project limit");
+        }
+    }
+    size_t m=strlen(error); if (m>cap) m=(size_t)cap;
+    if (m) memcpy(reply,error,m);
+    return -(int64_t)m;
+}
+"#
+}

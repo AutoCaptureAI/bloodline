@@ -1,0 +1,69 @@
+/// Capture only the native Media workspace. Build studio.launch_media.main and
+/// run it in a dedicated staging directory containing a .launch-capture file
+/// with the text launch-media, the normal media tools and Bloodline branding.
+/// Usage: launch_media.exe SOURCE.mp4 FRAME [DISPLAY_NAME.mp4]
+namespace studio.launch_media
+
+priv fn step(mut s:studio.Studio,mut sh:ui.Window,action:str,frame:u64=0) -> bool
+    needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    studio.media_action(mut s,mut sh,action,frame)
+    let begin=studio.now_ms()
+    loop {
+        studio.media_tick(mut s,mut sh)
+        if !s.media.err.is_empty() || studio.now_ms()-begin>90_000 {
+            std.sys.Stdio.eprintln("$action · ${s.media.err}")
+            return false
+        }
+        if !s.media.busy && !s.media.need {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:12_000_000})
+    }
+    std.sys.Stdio.eprintln("$action · f${s.media.frame} of ${s.media.frames} · ${s.media.cut.starts.len()} clips")
+    !s.media.monitor.id.is_none() && s.media.seen==s.media.frame &&
+        (action!="media-scrub" || s.media.frame==frame)
+}
+
+pub fn main() -> u8 {
+    provide {ui.WindowHost,studio.SoundHost,std.sys.Host} {
+        let args=std.os.args()
+        if args.len()<2 || args.len()>3 || studio.read_local(".launch-capture").trim()!="launch-media" ||
+            (std.sys.Fs.exists(".runtime/current") ?? true) || (std.sys.Fs.exists(".git") ?? true) {
+            std.sys.Stdio.eprintln("Use a private capture directory and supply SOURCE.mp4 FRAME [DISPLAY_NAME.mp4]")
+            return 1
+        }
+        let path=std.sys.Fs.resolve(args[0]) ?? ""
+        let frame=std.num.parse_u64(args[1]) ?? std.u64.MAX
+        let display=std.path.file_name((args.get_cloned(2) ?? args[0].clone()).replace("\\","/")) ?? ""
+        if path.is_empty() || frame==std.u64.MAX || display.len()<=4 || !display.lower().ends_with(".mp4") {return 2}
+        let sh=ui.Window.open(1360.0,846.0,"Media",.Dark,.Headless {scale:.Retina2x})
+        defer sh.close()
+        if !sh.is_open() {return 3}
+        let s=studio.init_studio(mut sh,true)
+        defer studio.close_images(mut s,mut sh)
+        defer studio.media_close(mut s,mut sh)
+        s.project=studio.Project {name:display[0..display.len()-4].clone()}
+        s.show_media=true
+        s.focus="media-path"
+        s.input=move path
+        if !step(mut s,mut sh,"media-open") {return 4}
+        let n=s.media.frames
+        if n<6 || frame>=n {return 5}
+        // Preserve the source timebase and every frame. Keep the selected
+        // frame within the middle segment when it is away from either edge.
+        let a=if frame<=n/6 || frame>=n-n/6 {n/3} else {frame*2/3}
+        let b=if frame<=n/6 || frame>=n-n/6 {n*2/3} else {frame+(n-frame)/3}
+        if !step(mut s,mut sh,"media-scrub",a) || !step(mut s,mut sh,"media-split") ||
+           !step(mut s,mut sh,"media-scrub",b) || !step(mut s,mut sh,"media-split") ||
+           !step(mut s,mut sh,"media-scrub",frame) {return 6}
+        if s.media.frames!=n || s.media.cut.starts.len()!=3 || s.media.cut.starts[1]!=a ||
+            s.media.cut.starts[2]!=b || !s.media.autosaved {return 7}
+        // The UI displays only the basename. The imported source and recovery
+        // manifest retain the actual path in the private directory.
+        s.media.path=display.clone()
+        s.media.cut.path=display.clone()
+        let m=studio.Mouse {}
+        studio.draw_studio(mut s,mut sh,mut m,1360.0,846.0)
+        std.sys.Fs.make_dir_all("assets/film") ?? ()
+        if !sh.screenshot("assets/film/media.png") {return 8}
+        0
+    }
+}

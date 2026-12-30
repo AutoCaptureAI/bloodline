@@ -1,0 +1,197 @@
+namespace studio
+
+// The worker still owns the 16 MiB last/prior documents and live undo.
+// Five independently replaceable slots need no mutable head pointer.
+// A damaged slot cannot invalidate the other recovery points.
+priv const CUT_SLOTS:u64=5
+priv const AUTOSAVE_LIMIT:u64=2_097_152
+priv const CUT_SERIAL_MAX:u64=999999999999999
+priv struct CutStamp {
+    path:str=""
+    source:str=""
+    digest:str=""
+    generation:u64=0
+    revision:u64=0
+}
+priv struct CutJournal {
+    latest:CutStamp=CutStamp {}
+    prior:CutStamp=CutStamp {}
+    pending:CutStamp=CutStamp {}
+    versions:Vec<CutStamp>=[]
+    rejected:Vec<str>=[]
+    open:bool=false
+    selected:u64=0
+    wrote:bool=false
+    paused:bool=false
+}
+priv fn cut_slot(proof:bool,i:u64) -> str {
+    if proof {".runtime/media-proof-version-$i.bcv"} else {".runtime/media-version-$i.bcv"}
+}
+priv fn cut_sha(body:[u8]) -> str {std.enc.hex_32(std.crypto.sha256(body))}
+priv fn read_cut_bytes(path:str,max:u64) -> Option<str> needs {std.sys.Fs} {
+    if !project_directory(".runtime") {return .None}
+    let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(path,max) else {return .None}
+    if b.is_empty() {return .None}
+    (try b.to_str()).ok()
+}
+priv fn cut_prefix(path:str,serial:u64,rev:u64,body:str) -> str {
+    let k="BL1 $serial $rev ${body.len()}"
+    let hash=std.crypto.Sha256.new()
+    hash.update("$path\n$k\n")
+    hash.update(body)
+    "$k ${std.enc.hex_32(hash.finish())}\n"
+}
+priv fn cut_record(path:str,raw:str) -> Option<(CutStamp,str)> {
+    let .Ok(n)=try raw.find("\n") else {return .None}
+    if n>128 || raw.len()<=n+1 || raw.len()>n+1+AUTOSAVE_LIMIT {return .None}
+    let fields=raw[0..n].clone().split(" ")
+    if fields.len()!=5 {return .None}
+    let serial=std.num.parse_u64(fields[1]) ?? 0
+    let rev=std.num.parse_u64(fields[2]) ?? 0
+    if serial==0 || serial>CUT_SERIAL_MAX || rev==0 {return .None}
+    let body=raw[n+1..raw.len()]
+    if cut_prefix(path,serial,rev,body)!=raw[0..n+1] {return .None}
+    let movie=recovery_movie(body) ?? ""
+    if movie.is_empty() {return .None}
+    .Some((CutStamp {path:path.clone(),source:move movie,digest:cut_sha(body),generation:serial,revision:rev},body.clone()))
+}
+priv fn read_version_slot(path:str) -> Option<(CutStamp,str)> needs {std.sys.Fs} {
+    cut_record(path,read_cut_bytes(path,AUTOSAVE_LIMIT+129)?)
+}
+priv fn stamp_matches(a:CutStamp,b:CutStamp) -> bool {
+    !a.digest.is_empty() && a.digest==b.digest && a.generation==b.generation &&
+        a.path==b.path && a.source==b.source && a.revision==b.revision
+}
+priv fn insert_stamp(mut versions:Vec<CutStamp>,stamp:CutStamp) {
+    let i=0u64
+    while i<versions.len() && versions[i].generation>stamp.generation {i+=1}
+    versions.insert(i,stamp.clone()) ?? ()
+}
+priv fn scan_slots(proof:bool) -> Vec<CutStamp> needs {std.sys.Fs} {
+    let slots:Vec<CutStamp>=[]
+    for i in 0..CUT_SLOTS {
+        if read_version_slot(cut_slot(proof,i)) is .Some(record) {
+            insert_stamp(mut slots,record.0)
+        }
+    }
+    move slots
+}
+// Never replace an unreadable, linked or externally changed slot. Prefer
+// unused space, then the oldest known valid slot, preserving the newest.
+priv fn journal_target(proof:bool,versions:Vec<CutStamp>) -> str needs {std.sys.Fs} {
+    for i in 0..CUT_SLOTS {
+        let path=cut_slot(proof,i)
+        if (try std.sys.Fs.lstat(path)) is .Err(std.sys.IoError {kind:.NotFound,..}) {return path.clone()}
+    }
+    if versions.len()<2 {return ""}
+    let old=versions[versions.len()-1]
+    let .Some(record)=read_version_slot(old.path) else {return ""}
+    if stamp_matches(old,record.0) {old.path.clone()} else {""}
+}
+priv fn append_version(proof:bool,mut j:CutJournal,rev:u64,body:str) -> bool needs {std.sys.Fs} {
+    if !project_directory(".runtime") || rev==0 || body.is_empty() || body.len()>AUTOSAVE_LIMIT {return false}
+    let generation=if j.versions.is_empty() {1u64} else {j.versions[0].generation+1}
+    if generation>CUT_SERIAL_MAX {return false}
+    let path=journal_target(proof,j.versions)
+    if path.is_empty() {return false}
+    let data=cut_prefix(path,generation,rev,body)
+    data.push(body)
+    let .Some(record)=cut_record(path,data) else {return false}
+    if (try std.sys.Fs.write_atomic(path,data)) is .Err {return false}
+    let .Some(check)=read_cut_bytes(path,AUTOSAVE_LIMIT+129) else {return false}
+    if check!=data {return false}
+    let entries:Vec<CutStamp>=[record.0.clone()]
+    for row in j.versions {if row.path!=path && entries.len()<CUT_SLOTS {entries.push(row.clone())}}
+    j.versions=move entries
+    true
+}
+
+priv fn source_present(path:str) -> bool needs {std.sys.Fs} {
+    if path.is_empty() {return false}
+    let .Ok(info)=try std.sys.Fs.lstat(path) else {return false}
+    info.kind==.File && info.len>0
+}
+priv fn legacy_stamp(path:str) -> CutStamp needs {std.sys.Fs} {
+    let .Some(raw)=read_cut_bytes(path,16_777_216) else {return CutStamp {}}
+    let movie=recovery_movie(raw) ?? ""
+    if !source_present(movie) {return CutStamp {}}
+    CutStamp {source:move movie,digest:cut_sha(raw),path:path.clone()}
+}
+priv fn read_checkpoint(row:CutStamp) -> Option<str> needs {std.sys.Fs} {
+    if row.digest=="" || !source_present(row.source) {return .None}
+    if row.generation!=0 {
+        let record=read_version_slot(row.path)?
+        if !stamp_matches(row,record.0) {return .None}
+        return .Some(record.1.clone())
+    }
+    let raw=read_cut_bytes(row.path,16_777_216)?
+    if cut_sha(raw)!=row.digest || (recovery_movie(raw) ?? "")!=row.source {return .None}
+    .Some(move raw)
+}
+priv fn read_journal(s:Studio) -> CutJournal needs {std.sys.Fs} {
+    let j=CutJournal {latest:legacy_stamp(recovery_file(s)),prior:legacy_stamp(previous_file(s)),
+        versions:scan_slots(s.headless)}
+    if j.latest.digest=="" {
+        for v in j.versions {
+            if source_present(v.source) {j.latest=v.clone();break}
+        }
+        if j.latest.digest=="" {j.latest=j.prior.clone()}
+    }
+    move j
+}
+
+// Only the empty editor lacks a Versions panel. After a rejected worker
+// preflight, offer one other pinned copy. Never issue an automatic open,
+// retry a failed digest under another name or replace an active session.
+priv fn offer_next_backup(mut v:Media) -> bool needs {std.sys.Fs} {
+    if v.id!=0 || !v.restoring || v.pending==0 || v.op!="open" ||
+        !stamp_matches(v.journal.pending,v.journal.latest) {return false}
+    let failed=v.journal.pending.digest.clone()
+    if v.journal.rejected.contains(failed) {return false}
+    v.journal.rejected.push(move failed)
+    let next=CutStamp {}
+    for row in v.journal.versions {
+        if !v.journal.rejected.contains(row.digest) && read_checkpoint(row) is .Some {
+            next=row.clone()
+            break
+        }
+    }
+    if next.digest=="" && !v.journal.rejected.contains(v.journal.prior.digest) &&
+        read_checkpoint(v.journal.prior) is .Some {
+        next=v.journal.prior.clone()
+    }
+    if next.digest=="" {return false}
+    v.recovery=next.source.clone()
+    v.journal.latest=move next
+    true
+}
+
+// Only an acknowledged edit, undo or redo reaches this point. Match the
+// worker's accepted cut against its independent atomic recovery copy.
+priv fn record_checkpoint(mut s:Studio,dir:str,rev:u64) needs {std.sys.Fs} {
+    if !s.media.journal.wrote {
+        let prior=legacy_stamp(previous_file(s))
+        s.media.prior_available=prior.digest!=""
+        s.media.journal.prior=move prior
+        s.media.journal.wrote=true
+    }
+    s.media.journal.selected=0
+    s.media.journal.open=false
+    s.media.journal.paused=true
+    s.media.recovery_unverified=true
+    let path=recovery_file(s)
+    let latest=legacy_stamp(path)
+    if latest.digest=="" || dir!=media_dir(s.media.id) || !project_directory(dir) {return}
+    let .Some(body)=read_cut_bytes("$dir/cut-$rev.json",AUTOSAVE_LIMIT) else {
+        if cut_digest("$dir/cut-$rev.json")==latest.digest {
+            s.media.journal.latest=move latest
+            s.media.recovery_unverified=false
+        }
+        return
+    }
+    if cut_sha(body)!=latest.digest {return}
+    s.media.journal.latest=move latest
+    s.media.recovery_unverified=false
+    let ok=append_version(s.headless,mut s.media.journal,rev,body)
+    s.media.journal.paused=!ok
+}

@@ -1,0 +1,252 @@
+namespace canvas_verify
+
+// Expected geometry from the original Stage films. No project or output
+// metadata enters this calculation. Coordinates are pixel edges.
+@derive(Copy)
+priv struct Shape {
+    w:u64
+    h:u64
+    scaled_w:u64
+    scaled_h:u64
+    top:u64
+    removed:u64
+}
+
+priv fn shape(size:str,mode:str) -> Option<Shape> {
+    let parts=size.split("x")
+    if parts.len()!=2 || (mode!="fit" && mode!="fill") {return .None}
+    let w=std.num.parse_u64(parts[0]) ?? 0
+    let h=std.num.parse_u64(parts[1]) ?? 0
+    if size!="${w}x$h" || w<128 || h<96 || w>512 || h>512 || w%2!=0 || h%2!=0 ||
+        w*9>=h*16 {return .None}
+    let sw=if mode=="fit" {w} else {(h*16+4)/9}
+    let sh=if mode=="fill" {h} else {(w*9+8)/16}
+    .Some(Shape {w,h,scaled_w:sw,scaled_h:sh,top:(h-sh)/2,removed:(sw-w+1)/2})
+}
+
+priv fn diff(a:u64,b:u64) -> u64 {if a>b {a-b} else {b-a}}
+
+// Return the visible part of the five-source-pixel marker in 1/256 px.
+// Clipping can legitimately hide it at the beginning or end of a Fill.
+priv fn bounds(s:Shape,f:u64) -> (u64,u64) {
+    let a=16+3*f
+    let x=s.removed*256
+    (std.num.min(s.w*256,(a*s.scaled_w).saturating_sub(x)),
+        std.num.min(s.w*256,((a+5)*s.scaled_w).saturating_sub(x)))
+}
+
+priv fn light(rgb:[u8],i:u64) -> u64 {
+    rgb[i].to_u64()+2*rgb[i+1].to_u64()+rgb[i+2].to_u64()
+}
+
+priv fn band_error(s:Shape,rgb:[u8]) -> u64 {
+    let bad=0u64
+    let end=s.top+s.scaled_h
+    for y in 0..s.h {
+        if y+2<s.top || y>=end+2 {
+            for x in 0..s.w {
+                if light(rgb,3*(y*s.w+x))>48 {bad+=1}
+            }
+        }
+    }
+    for x in [s.w/4,s.w/2,s.w*3/4] {
+        // Probe both sides of each matte edge, avoiding the camera 3
+        // registration rail's very last dark row.
+        if (s.top>0 && light(rgb,3*((s.top-1)*s.w+x))>104) ||
+            (end<s.h && light(rgb,3*(end*s.w+x))>104) ||
+            light(rgb,3*(s.top*s.w+x))<140 || light(rgb,3*((end-3)*s.w+x))<80 {bad+=1}
+    }
+    bad
+}
+
+priv fn identity(s:Shape,rgb:[u8],f:u64) -> u64 {
+    let expected:[u64;3]=if f<24 {[168,40,49]} else {[18,200,223]}
+    let y=s.top+s.scaled_h/12
+    let error=0u64
+    for x in [s.w/4,s.w/2,s.w*3/4] {
+        let i=3*(s.w*y+x)
+        for k in 0..3 {error=std.num.max(error,diff(rgb[i+k].to_u64(),expected[k]))}
+    }
+    error
+}
+
+@derive(Copy)
+priv struct Marker {
+    count:u64=0
+    first:u64=0
+    end:u64=0
+    shift:u64=0
+    invalid:bool=false
+}
+
+priv fn marker(s:Shape,rgb:[u8],f:u64,y:u64) -> Marker {
+    let m=Marker {}
+    let (lo,hi)=bounds(s,f)
+    for x in 0..s.w {
+        // Resizing changes channel values at the marker edges. The weighted
+        // brightness still distinguishes white from the cyan camera field.
+        if light(rgb,3*(y*s.w+x))<768 {continue}
+        if m.count==0 {m.first=x}
+        m.end=x+1
+        m.count+=1
+    }
+    if m.count==0 {m.invalid=hi>lo;return m}
+    m.shift=diff((m.first+m.end)*128,(lo+hi)/2)
+    m.invalid=hi==lo || m.end-m.first!=m.count || m.shift>128 ||
+        diff(m.first*256,lo)>256 || diff(m.end*256,hi)>256
+    m
+}
+
+priv fn upright(s:Shape,rgb:[u8],m:Marker) -> bool {
+    if m.count<2 {return true}
+    let x=(m.first+m.end-1)/2
+    let begin=s.h
+    let end=0u64
+    for y in s.top..s.top+s.scaled_h {
+        if light(rgb,3*(y*s.w+x))>=768 {begin=std.num.min(begin,y);end=y+1}
+    }
+    diff(begin*6,s.top*6+s.scaled_h)<=9 && diff(end*6,s.top*6+5*s.scaled_h)<=9
+}
+
+priv fn audio(before:[u8],after:[u8]) -> bool needs {std.sys.Stdio} {
+    let changed=[0u64,0]
+    for ch in 0..2u64 {
+        for sample in 0..144000u64 {
+            let i=sample*6+ch*3
+            if before[i]!=after[i] || before[i+1]!=after[i+1] || before[i+2]!=after[i+2] {
+                if changed[ch]==0 {std.sys.Stdio.eprintln("Channel ${ch+1} first changed sample $sample")}
+                changed[ch]+=1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Stereo PCM24 · ${changed[0]} left and ${changed[1]} right differences over 144000 pairs")
+    changed[0]==0 && changed[1]==0
+}
+
+priv fn verify(s:Shape,before:[u8],after:[u8],rgb:[u8]) -> u8 needs {std.sys.Stdio} {
+    let stride=s.w*s.h*3
+    if rgb.len()!=stride*72 || before.len()!=144000*6 || after.len()!=before.len() ||
+        std.enc.hex_32(std.crypto.sha256(before))!="648915cb70f177637c34dc659ea332fbb5b76412258be89ca1c1c819d3594ed2" {
+        std.sys.Stdio.eprintln("Expected 72 RGB24 frames, two raw PCM24 stereo tracks and the pinned Stage Camera 1 reference")
+        return 2
+    }
+    let errors=0u64
+    let trace=0u64
+    let absent=0u64
+    let partial=0u64
+    let worst=0u64
+    let largest=0u64
+    let vertical=0u64
+    for f in 0..72u64 {
+        let pixels=rgb[f*stride..(f+1)*stride]
+        let e=identity(s,pixels,f)
+        let band=band_error(s,pixels)
+        let (lo,hi)=bounds(s,f)
+        let bad=false
+        for y in [s.top+s.scaled_h/3,s.top+s.scaled_h/2,s.top+s.scaled_h*2/3] {
+            let m=marker(s,pixels,f,y)
+            if m.invalid {
+                if errors<4 {std.sys.Stdio.eprintln("f$f y$y · expected [$lo,$hi) in 1/256 px · measured [${m.first},${m.end}) px")}
+                bad=true
+            }
+            if m.count!=0 {worst=std.num.max(worst,m.shift)}
+            if y==s.top+s.scaled_h/2 && m.count>=2 {
+                vertical+=1
+                if !upright(s,pixels,m) {
+                    if errors<4 {std.sys.Stdio.eprintln("f$f · incorrect marker height")}
+                    bad=true
+                }
+            }
+        }
+        if hi==lo {absent+=1} else if hi-lo<5*s.scaled_w {partial+=1} else {trace+=1}
+        largest=std.num.max(largest,e)
+        if e>20 || band!=0 {
+            if errors<4 {std.sys.Stdio.eprintln("f$f · signature error $e · $band failed edge or bar samples")}
+            bad=true
+        }
+        if bad {errors+=1}
+    }
+    std.sys.Stdio.eprintln("${s.w}×${s.h} · scaled ${s.scaled_w}×${s.scaled_h} · top ${s.top} · left crop ${s.removed}")
+    std.sys.Stdio.eprintln("72 frames · camera 1→3 at f24 · max RGB error $largest · $trace visible, $partial clipped, $absent outside · $vertical height checks · max center error $worst/256 px · $errors failed frames")
+    let held=audio(before,after)
+    if errors!=0 || trace==0 || vertical==0 {return 3}
+    if !held {return 4}
+    std.sys.Stdio.eprintln("PASS · Stage frame geometry and original sound")
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=5 {
+            std.sys.Stdio.eprintln("canvas-verify WIDTHxHEIGHT fit|fill before.s24 output.s24 output.rgb")
+            return 1
+        }
+        let .Some(s)=shape(args[0],args[1]) else {return 1}
+        let reference=std.sys.Fs.read_regular_bounded_nofollow(args[2],864000)?
+        let mix=std.sys.Fs.read_regular_bounded_nofollow(args[3],864000)?
+        let pixels=std.sys.Fs.read_regular_bounded_nofollow(args[4],s.w*s.h*72*3)?
+        verify(s,reference.view_of(),mix.view_of(),pixels.view_of())
+    }
+}
+
+test "Stage shape rejects malformed dimensions, unsafe allocation and unspecified framing" {
+    for size in ["256x144","99x128","0128x128","128x129","128x1024","144x","144x144x1",
+        "0x0","18446744073709551615x128"] {assert shape(size,"fit").is_none()}
+    assert shape("144x144","stretch").is_none()
+    let .Some(square)=shape("128x128","fit") else {assert false;return}
+    assert square.top==28 && square.scaled_h==72 && square.removed==0
+    let .Some(vertical)=shape("144x256","fit") else {assert false;return}
+    assert vertical.top==87 && vertical.scaled_h==81
+    let .Some(custom)=shape("180x120","fit") else {assert false;return}
+    assert custom.top==9 && custom.scaled_h==101
+}
+
+test "Fill retains the true center and distinguishes absent and partly clipped ticks" {
+    let .Some(s)=shape("144x144","fill") else {assert false;return}
+    assert s.removed==56 && s.scaled_w==256 && s.scaled_h==144
+    assert bounds(s,11)==(0u64,0u64) && bounds(s,12)==(0u64,256u64)
+    assert bounds(s,36)==(68u64*256,73u64*256)
+    assert bounds(s,61)==(143u64*256,144u64*256) && bounds(s,62)==(144u64*256,144u64*256)
+    let .Some(vertical)=shape("144x256","fill") else {assert false;return}
+    assert vertical.removed==156 && vertical.scaled_w==455
+    assert bounds(vertical,22)==(0u64,0u64)
+    assert bounds(vertical,23)==(0u64,1014u64)
+}
+
+test "a one-pixel shift, broken shaft, missing edge and wrong identity are detectable" {
+    let .Some(s)=shape("144x144","fill") else {assert false;return}
+    let image=Vec.filled<u8>(144*144*3,0)
+    for y in 24..120u64 {
+        for x in 68..73u64 {
+            for k in 0..3 {image[3*(y*s.w+x)+k]=235}
+        }
+    }
+    let good=marker(s,image.view_of(),36,72)
+    assert !good.invalid && good.count==5 && good.shift==0 && upright(s,image.view_of(),good)
+    assert identity(s,image.view_of(),36)>20
+    for y in 24..28u64 {for k in 0..3 {image[3*(y*s.w+70)+k]=0}}
+    assert !upright(s,image.view_of(),good)
+    for k in 0..3 {image[3*(72*s.w+70)+k]=0}
+    assert marker(s,image.view_of(),36,72).invalid
+    for k in 0..3 {
+        image[3*(72*s.w+70)+k]=235
+        image[3*(72*s.w+68)+k]=0
+        image[3*(72*s.w+73)+k]=235
+    }
+    assert marker(s,image.view_of(),36,72).invalid
+    assert marker(s,image.view_of(),12,0).invalid
+    assert !marker(s,image.view_of(),11,0).invalid
+}
+
+test "an added matte pixel or a missing active line invalidates Fit" {
+    let .Some(s)=shape("128x128","fit") else {assert false;return}
+    let image=Vec.filled<u8>(s.w*s.h*3,0)
+    for i in (28*128*3u64)..(100*128*3u64) {image[i]=64}
+    assert band_error(s,image.view_of())==0
+    image[12]=255
+    assert band_error(s,image.view_of())==1
+    image[12]=0
+    for i in 0..3 {image[3*(s.top*s.w+s.w/2)+i]=0}
+    assert band_error(s,image.view_of())==1
+}

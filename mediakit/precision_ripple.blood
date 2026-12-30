@@ -1,0 +1,91 @@
+namespace mediakit
+
+priv fn validate_ripple_use(j:Job) fails {std.sys.IoError} {
+    if !j.ripple_hold.is_empty() && j.op!="ripple-in" && j.op!="ripple-out" {
+        fail std.sys.io(.Invalid,"Only ripple trims can hold layers in place")
+    }
+}
+
+// Check the entire layer, including clips after the playhead. A held clip
+// must fit without shortening, splitting or extending the base picture.
+priv fn ripple_holds(cut:MediaCut,j:Job,frames:u64) -> Set<u64> fails {std.sys.IoError} {
+    let held=Set.new<u64>()
+    if j.ripple_hold.is_empty() {return move held}
+    if j.ripple_hold.len()>cut.clips.len() {fail std.sys.io(.Invalid,"Check the list of held layers")}
+    for layer in j.ripple_hold {
+        if layer==0 {fail std.sys.io(.Invalid,"The base picture must ripple")}
+        if !held.insert(layer) {fail std.sys.io(.Invalid,"Layer $layer was held twice")}
+    }
+    let found=Set.new<u64>()
+    for c in cut.clips {
+        if !held.contains(c.layer) {continue}
+        if c.at>=frames || c.frames>frames-c.at {
+            fail std.sys.io(.Invalid,"Held layer ${c.layer} would extend past the new end of the cut")
+        }
+        let _=found.insert(c.layer)
+    }
+    for layer in j.ripple_hold {
+        if !found.contains(layer) {fail std.sys.io(.Invalid,"Held layer $layer is missing from this cut")}
+    }
+    move held
+}
+
+// One half-open lift per affected track. The host splits spanning clips at
+// the end of the lifted range. Keep the original ID on the surviving left
+// piece and preserve the editor's reserved prefixes on the right piece.
+priv fn ripple_id(c:MediaClip,seq:u64,ids:Set<str>) -> str {
+    let prefix=if c.nested {"nestpart"} else if c.id.starts_with("mastercam_") {"mastercam_part"}
+        else if c.id.starts_with("anglepic_") {"anglepic_part"} else {"part"}
+    let stem="${prefix}_r${seq}_${c.layer}"
+    if !ids.contains(stem) {return stem}
+    let n=1u64
+    while ids.contains("${stem}_$n") {n+=1}
+    "${stem}_$n"
+}
+
+priv fn ripple_plan(cut:MediaCut,j:Job,target:MediaClip) -> PrecisionPlan fails {std.sys.IoError} {
+    if (j.op!="ripple-in" && j.op!="ripple-out") || j.layer!=0 || j.value!=0 || j.delta!=0 {
+        fail std.sys.io(.Invalid,"Ripple from a frame on the base picture")
+    }
+    let head=j.op=="ripple-in"
+    let start=if head {target.at} else {j.frame+1}
+    let end=if head {j.frame} else {target.at+target.frames}
+    if start>=end {fail std.sys.io(.Invalid,"This edit already ends at the selected boundary")}
+    let removed=end-start
+    let plan=PrecisionPlan {frames:cut.frames-removed,focus:if head {target.at} else {j.frame}}
+    let held=ripple_holds(cut,j,plan.frames)?
+    let ids=Set.new<str>()
+    for c in cut.clips {let _=ids.insert(c.id.clone())}
+    let previous:Option<u64>=.None
+    for c in cut.clips {
+        let stop=c.at+c.frames
+        if stop<=start || held.contains(c.layer) {
+            plan.clips.push(c.clone())
+            continue
+        }
+        let split=c.at<start && stop>end
+        let right=if split {ripple_id(c,j.seq,ids)} else {c.id.clone()}
+        // There can be only one spanning clip on a nonoverlapping track,
+        // and it must be the first clip reaching into the lifted range.
+        if !(previous is .Some(track) && track==c.layer) {
+            let suffix=if split {",\"right_id\":${std.json.encode(right)}"} else {""}
+            plan.ops.push("{\"op\":\"lift\",\"track\":${c.layer},\"start\":$start,\"end\":$end,\"ripple\":true$suffix}")
+            previous=.Some(c.layer)
+        }
+        if c.at>=end {
+            plan.clips.push(MediaClip {at:c.at-removed,..c})
+            continue
+        }
+        if c.at<start {
+            plan.clips.push(MediaClip {frames:start-c.at,..c.clone()})
+        }
+        if stop>end {
+            let offset=c.offset+(end-c.at)
+            if offset>1_000_000_000 {fail std.sys.io(.Invalid,"Ripple exceeds the source offset limit on ${c.id}")}
+            plan.clips.push(MediaClip {id:right,at:start,offset,frames:stop-end,..c})
+        } else if c.at>=start && linked_path(c.path) {
+            fail std.sys.io(.Invalid,"Detach linked cut ${c.id} before removing its entire span")
+        }
+    }
+    move plan
+}

@@ -1,0 +1,210 @@
+namespace studio
+
+/// The film supplies typed JSON. Convert each literal to its CLI spelling
+/// once, retaining both the author's default and the value without overrides.
+@derive(std.Json)
+priv struct NativeParam {
+    name:str
+    domain:str = "all"
+    @std.Json(rename:"type") kind:str
+    @std.Json(rename:"default",raw:true) initial:str
+    @std.Json(raw:true) value:str
+    @std.Json(raw:true) min:str = "null"
+    @std.Json(raw:true) max:str = "null"
+    choices:Vec<str> = []
+    unit:str = ""
+    help:str = ""
+}
+
+@derive(std.Json)
+priv struct ParamSchema {params:Vec<NativeParam>}
+
+priv struct NativeSettings {
+    loaded:bool = false
+    items:Vec<NativeParam> = []
+    original:Vec<str> = []
+    offset:u64 = 0
+    frame:u64 = 0
+    frames:u64 = 0
+    drag_index:u64 = 1025
+    drag_frame:u64 = 0
+    drag_value:str = ""
+}
+
+priv fn native_numeric(p:NativeParam) -> bool {
+    p.kind=="float" || p.kind=="integer" || p.kind=="time"
+}
+
+priv fn native_clean_frames(reply:str) -> u64 {
+    let prefix="OK CLEAN · "
+    if !reply.starts_with(prefix) {return 0}
+    let rest=reply[prefix.len()..reply.len()].clone()
+    let parts=rest.split(" ")
+    if parts.len()<2 || parts[1]!="frames" {return 0}
+    let count=std.num.parse_u64(parts[0]) ?? 0
+    if count<=4294967296 {count} else {0}
+}
+
+// Match the worker's argument limits. Text may address files and is
+// intentionally read-only. No authored value is interpreted as a switch.
+priv fn native_editable(p:NativeParam) -> bool {
+    if p.kind=="text" || p.name.is_empty() || p.name.len()>64 {return false}
+    for k in 0..p.name.len() {
+        let c=p.name.byte(k)
+        if !std.text.is_ascii_alpha(c) && c!='_' && (k==0 || ((c<'0' || c>'9') && c!='.' && c!='-')) {return false}
+    }
+    true
+}
+
+priv fn native_argument(text:str) -> bool {
+    if text.is_empty() || text.len()>192 || text.trim()!=text {return false}
+    for k in 0..text.len() {
+        let c=text.byte(k)
+        if !std.text.is_ascii_alpha(c) && (c<'0' || c>'9') && c!='_' && c!='+' && c!='.' && c!=',' &&
+            c!=' ' && c!='#' && c!='[' && c!=']' && c!='-' {return false}
+    }
+    true
+}
+
+priv fn native_float(raw:str) -> Option<f64> {
+    let .Ok(v)=try std.num.parse_f64(raw) else {return .None}
+    if !std.f64.is_finite(v) {return .None}
+    .Some(v)
+}
+
+priv fn native_in_range(p:NativeParam,text:str) -> bool {
+    let .Some(lo)=native_float(p.min) else {return false}
+    let .Some(hi)=native_float(p.max) else {return false}
+    let .Some(v)=native_float(text) else {return false}
+    v>=lo && v<=hi
+}
+
+priv fn native_value_ok(p:NativeParam,text:str) -> bool {
+    match p.kind {
+        "float"=>native_in_range(p,text)
+        "integer"=>{
+            let v:Option<i64>=try std.num.parse_i64(text)
+            let lo:Option<i64>=try std.num.parse_i64(p.min)
+            let hi:Option<i64>=try std.num.parse_i64(p.max)
+            let .Some(n)=v else {return false}
+            let .Some(a)=lo else {return false}
+            let .Some(b)=hi else {return false}
+            n>=a && n<=b
+        }
+        "time"|"text"=>{
+            let n=if p.kind=="time" {
+                if text.starts_with("+") || text.starts_with("-") {return false}
+                let v:Option<u64>=try std.num.parse_u64(text)
+                let .Some(n)=v else {return false}
+                n
+            } else {text.len()}
+            let lo:Option<u64>=try std.num.parse_u64(p.min)
+            let hi:Option<u64>=try std.num.parse_u64(p.max)
+            let .Some(a)=lo else {return false}
+            let .Some(b)=hi else {return false}
+            n>=a && n<=b
+        }
+        "bool"=>text=="true" || text=="false"
+        "choice"=>p.choices.contains(text)
+        "color"=>{
+            if (text.len()!=7 && text.len()!=9) || !text.starts_with("#") {return false}
+            let rgba:[u8;4]=[0;4]
+            (try std.enc.hex_decode(text[1..text.len()],mut rgba)).is_ok()
+        }
+        "vec3"=>{
+            let body=if text.starts_with("[") && text.ends_with("]") {text[1..text.len()-1].clone()} else {text.clone()}
+            let parts=body.split(",")
+            if parts.len()!=3 {return false}
+            for val in parts {if !native_in_range(p,val.trim()) {return false}}
+            true
+        }
+        _=>false
+    }
+}
+
+priv fn native_parameters(raw:str) -> Option<NativeSettings> {
+    let .Ok(schema)=try std.json.decode<ParamSchema>(raw) else {return .None}
+    if schema.params.len()>1024 {return .None}
+    let page=NativeSettings {loaded:true}
+    for row in schema.params {
+        let p=row.clone()
+        if p.name.is_empty() || p.name.len()>512 || p.name.contains("=") || p.choices.len()>1024 {return .None}
+        for ch in p.name.chars() {if ch<32 || ch==127 {return .None}}
+        for other in page.items {if other.name==p.name {return .None}}
+        if p.kind=="choice" || p.kind=="color" || p.kind=="text" {
+            let .Ok(def)=try std.json.decode<str>(p.initial) else {return .None}
+            let .Ok(val)=try std.json.decode<str>(p.value) else {return .None}
+            p.initial=move def
+            p.value=move val
+        }
+        if !native_value_ok(p,p.initial) || !native_value_ok(p,p.value) {return .None}
+        page.original.push(p.value.clone())
+        page.items.push(move p)
+    }
+    .Some(move page)
+}
+
+priv fn native_values(page:NativeSettings) -> Vec<str> {
+    let out:Vec<str>=[]
+    for i in 0..page.items.len() {
+        let p=page.items[i]
+        if p.value==page.original[i] {continue}
+        let suffix=if p.kind=="time" {"ms"} else {""}
+        out.push("${p.name}=${p.value}$suffix")
+    }
+    move out
+}
+
+priv fn native_clear_check(mut n:NativeView) {
+    n.take=ReadyTake {}
+    n.range_open=false
+    n.range_peer=false
+    n.clean=false
+    n.clean_source=""
+    n.clean_values=""
+}
+
+priv fn native_forget(mut n:NativeView) {
+    n.review=VisualReview {}
+    n.review_next=ReviewRequest {}
+    n.range_text=""
+    n.mac_movie=""
+    n.remote_movie=""
+    native_clear_check(mut n)
+    n.operation=[]
+    n.repair=""
+    n.armed=false
+    n.built=false
+    n.trusted_source=""
+    n.trusted_binary=.None
+    n.params=NativeSettings {}
+    n.movie=""
+    n.still=""
+    n.meter=NativeMeter {}
+}
+
+priv fn native_change(mut n:NativeView) {
+    n.review=VisualReview {}
+    n.review_next=ReviewRequest {}
+    n.mac_movie=""
+    n.remote_movie=""
+    native_clear_check(mut n)
+    n.movie=""
+    n.still=""
+    n.meter=NativeMeter {}
+    n.params.frame=0
+    n.params.frames=0
+    n.report="Values changed. Verify this take before rendering."
+    n.report_scroll=0
+}
+
+priv fn native_set(mut n:NativeView,i:u64,text:str) -> bool {
+    if !n.built || n.armed || n.job.id!=0 || !n.params.loaded || i>=n.params.items.len() {return false}
+    if !native_editable(n.params.items[i]) || !native_value_ok(n.params.items[i],text) ||
+        (text!=n.params.original[i] && !native_argument(text)) {return false}
+    if n.params.items[i].value!=text {
+        n.params.items[i].value=text.clone()
+        native_change(mut n)
+    }
+    true
+}

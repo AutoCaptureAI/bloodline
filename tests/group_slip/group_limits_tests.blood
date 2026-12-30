@@ -1,0 +1,50 @@
+namespace mediakit
+
+test "group slip at both source limits keeps picture and recorder sound together across undo and redo" {
+    provide {std.sys.Host} {
+        let doc="exports/GroupSlip.json"
+        let rt=group_host_session(51,doc,precision_fixture())?
+        let cut=Cut {}
+        change(rt,mut cut,Job {seq:1,op:"open"},false)?
+        let initial_hash=cut.current.hash.clone()
+        let original=std.json.encode(cut.current.info.clips)
+        let active=portable_read(project(rt,1))?
+        let j=Job {op:"slip",slip_ids:["B","C"],clip_id:"C",value:4,rate:24,scale:1,frame:34,revision:1,seq:4,delta:14}
+        for bad in [Job {seq:2,delta: -21,..j.clone()},Job {seq:3,delta:15,..j.clone()}] {
+            let ok:Option<()>=try change(rt,mut cut,bad,false)
+            assert ok.is_none() && cut.current.rev==1 && cut.past.is_empty() && cut.future.is_empty()
+            assert !std.sys.Fs.exists(project(rt,bad.seq))? && !std.sys.Fs.exists(".runtime/media-proof-last.json")?
+        }
+        change(rt,mut cut,j,false)?
+        assert cut.current.rev==4 && cut.past.len()==1 && cut.future.is_empty()
+        let after=std.json.encode(cut.current.info.clips)
+        let edited_hash=cut.current.hash.clone()
+        assert edited_hash!=initial_hash
+        let offsets:Vec<u64>=[]
+        for c in cut.current.info.clips {offsets.push(c.offset)}
+        assert offsets==[2u64,34,56,2,34,56,0] && cut.current.info.frame==34
+        assert cut.current.info.frames==48 && cut.current.info.undo && !cut.current.info.redo
+        std.sys.Stdio.eprintln("Refused -21 and +15 without recovery or history. +14 applied once at revision 4, offsets=${std.json.encode(offsets)}")
+        let undo=Job {op:"undo",revision:4,seq:5,frame:34}
+        change(rt,mut cut,undo,false)?
+        assert cut.past.is_empty() && cut.future.len()==1 && std.json.encode(cut.current.info.clips)==original
+        assert cut.current.rev==5 && cut.current.info.frame==34 && cut.current.hash==initial_hash
+        let recovery=portable_read(".runtime/media-proof-last.json")?
+        for bad in [Job {seq:6,..j.clone()},Job {seq:7,revision:5,slip_ids:["C","C"],..j.clone()}] {
+            let ok:Option<()>=try change(rt,mut cut,bad,false)
+            assert ok.is_none() && cut.current.rev==5 && cut.past.is_empty() && cut.future.len()==1
+            assert !std.sys.Fs.exists(project(rt,bad.seq))? && portable_read(".runtime/media-proof-last.json")?==recovery
+        }
+        change(rt,mut cut,Job {op:"redo",revision:5,seq:8,frame:34},false)?
+        assert cut.current.rev==8 && cut.past.len()==1 && cut.future.is_empty() && std.json.encode(cut.current.info.clips)==after
+        assert cut.current.hash==edited_hash
+        change(rt,mut cut,Job {op:"undo",revision:8,seq:9,frame:34},false)?
+        change(rt,mut cut,Job {seq:10,revision:9,delta: -20,..j},false)?
+        offsets.clear()
+        for c in cut.current.info.clips {offsets.push(c.offset)}
+        assert offsets==[2u64,0,22,2,0,22,0] && cut.current.info.frame==34 && cut.past.len()==1 && cut.future.is_empty()
+        assert portable_read(project(rt,1))?==active && portable_read(doc)?==precision_fixture()
+        assert !std.sys.Fs.exists(".runtime/media-last.json")?
+        std.sys.Stdio.eprintln("Undo and redo restored revision hashes. Stale and duplicate requests preserved redo. -20 passed, offsets=${std.json.encode(offsets)}")
+    }
+}

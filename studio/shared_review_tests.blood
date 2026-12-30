@@ -1,0 +1,140 @@
+namespace studio
+
+priv fn gate_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(media_dir(17))?
+    Studio {project:initial(),serial:900,show_media:true,
+        media:Media {id:17,seq:7,cut:MediaCut {revision:7,frames:24}}}
+}
+
+// Supply a command to the real editor serializer without running MediaKit.
+priv fn gate_submit(mut s:Studio,op:str) -> u64 needs {std.sys.Fs} {
+    let seq=s.media.seq+1
+    s.media.busy=false
+    media_send(mut s,MediaJob {op:op.clone(),seq,revision:s.media.cut.revision,frame:0})
+    let raw=read_local("${media_dir(s.media.id)}/request")
+    let .Ok(sent)=try std.json.decode<MediaJob>(raw) else {return 9999}
+    if !s.media.busy || sent.op!=op || sent.seq!=seq {return 9999}
+    sent.review_epoch
+}
+
+test "Review opt-in is explicit, bound to the real mailbox, and never applies to master or stills" {
+    provide {std.sys.MemFs} {
+        let s=gate_fixture()?
+        let path=review_marker(17)
+        assert !s.shared.enabled && gate_submit(mut s,"export")==0 && !std.sys.Fs.exists(path)?
+        shared_control(mut s,"shared-enable",0)
+        assert gate_submit(mut s,"master")==0 && gate_submit(mut s,"still")==0 && !std.sys.Fs.exists(path)?
+        let epoch=gate_submit(mut s,"export")
+        assert epoch==11 && read_local(path)=="11" && review_matches_gate(s.media.review_gate)
+        assert gate_submit(mut s,"export")==epoch && gate_submit(mut s,"seek")==0
+        shared_control(mut s,"shared-enable",0)
+        sync_review_gate(mut s)
+        assert !std.sys.Fs.exists(path)? && s.media.review_gate.owner==0 && gate_submit(mut s,"export")==0
+        shared_control(mut s,"shared-enable",0)
+        assert gate_submit(mut s,"export")==15 && read_local(path)=="15"
+        retire_review(mut s.media)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "Review purge retires the generation even when a seek resumes in the same UI turn" {
+    provide {std.sys.MemFs} {
+        let s=gate_fixture()?
+        shared_control(mut s,"shared-enable",0)
+        let initial_epoch=gate_submit(mut s,"export")
+        assert initial_epoch==8
+        for op in ["shared-purge","shared-cancel","shared-pause","shared-disconnect","shared-stop-link"] {
+            let before=s.media.review_gate.epoch
+            shared_control(mut s,op,0)
+            if s.shared.paused {shared_control(mut s,"shared-pause",0)}
+            s.shared.suspended=false
+            sync_review_gate(mut s)
+            assert !std.sys.Fs.exists(review_marker(17))?
+            let fresh=gate_submit(mut s,"export")
+            assert fresh==s.media.seq && fresh>before
+        }
+        shared_control(mut s,"shared-purge",0)
+        assert gate_submit(mut s,"export")==0 && !std.sys.Fs.exists(review_marker(17))?
+        s.shared.suspended=false
+        shared_control(mut s,"shared-revoke",0)
+        assert gate_submit(mut s,"export")==0
+    }
+}
+
+test "Review uses actual dispatch time policy and drops eligibility when the media owner changes" {
+    provide {std.sys.MemFs} {
+        let s=gate_fixture()?
+        shared_control(mut s,"shared-enable",0)
+        assert gate_submit(mut s,"export")==8
+        media_submit(mut s,"export")
+        let .Some(waiting)=s.media.queued.clone() else {assert false;return}
+        assert waiting.review_epoch==0
+        shared_control(mut s,"shared-enable",0)
+        s.media.queued=.None
+        s.media.busy=false
+        media_send(mut s,waiting)
+        let wire=std.json.decode<MediaJob>(read_local(".runtime/media-17/request"))?
+        assert wire.seq==9 && wire.review_epoch==0 && !std.sys.Fs.exists(review_marker(17))?
+        shared_control(mut s,"shared-enable",0)
+        assert gate_submit(mut s,"export")==10
+        s.media.pending=18
+        sync_review_gate(mut s)
+        assert !std.sys.Fs.exists(review_marker(17))?
+        s.media.id=18
+        s.media.pending=0
+        std.sys.Fs.make_dir_all(media_dir(18))?
+        assert gate_submit(mut s,"export")==11 && read_local(review_marker(18))=="11"
+    }
+}
+
+test "Review declines replaced markers and linked paths and never removes unrelated files" {
+    provide {std.sys.MemFs} {
+        let s=gate_fixture()?
+        shared_control(mut s,"shared-enable",0)
+        let path=review_marker(17)
+        std.sys.Fs.write_atomic("outside","private")?
+        std.sys.Fs.symlink("../../outside",path)?
+        assert gate_submit(mut s,"export")==0 && read_local("outside")=="private"
+        assert std.sys.Fs.lstat(path)?.kind!=.File
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write_atomic(path,"99")?
+        assert gate_submit(mut s,"export")==0 && read_local(path)=="99"
+        std.sys.Fs.remove(path)?
+        assert gate_submit(mut s,"export")==10
+        std.sys.Fs.write_atomic(path,"replacement")?
+        assert !review_matches_gate(s.media.review_gate)
+        shared_control(mut s,"shared-enable",0)
+        sync_review_gate(mut s)
+        assert read_local(path)=="replacement" && gate_submit(mut s,"export")==0
+        shared_control(mut s,"shared-enable",0)
+        assert gate_submit(mut s,"export")==0
+        std.sys.Fs.make_dir_all("other")?
+        std.sys.Fs.symlink("../other",media_dir(18))?
+        s.media.id=18
+        assert review_export_epoch(mut s,18,47)==0 && !std.sys.Fs.exists("other/review-active")?
+    }
+}
+
+test "Review never opts in an unsupported lane, stale request or unavailable cut" {
+    provide {std.sys.MemFs} {
+        let s=gate_fixture()?
+        shared_control(mut s,"shared-enable",0)
+        assert review_permitted(s) && review_export_epoch(mut s,17,7)==0
+        assert review_export_epoch(mut s,18,8)==0
+        s.shared.mode="Windows Only"
+        assert !review_permitted(s)
+        s.shared.mode="Mac Only"
+        assert review_permitted(s)
+        s.shared.simulation=true
+        assert !review_permitted(s)
+        s.shared.simulation=false
+        s.shared.paused=true
+        assert !review_permitted(s)
+        s.shared.paused=false
+        s.media.links_stale=true
+        assert !review_permitted(s)
+        s.media.links_stale=false
+        s.media.offline="missing"
+        assert !review_permitted(s) && !std.sys.Fs.exists(review_marker(17))?
+    }
+}

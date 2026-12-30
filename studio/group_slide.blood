@@ -1,0 +1,89 @@
+namespace studio
+
+priv struct GroupSlide {
+    start:u64=0
+    end:u64=0
+    earlier:u64=0
+    later:u64=0
+    error:str=""
+}
+
+// The group moves as one block. Its internal edits and source ranges stay
+// fixed. Only the exterior sources supply handles, including linked sound.
+priv fn group_slide(v:Media,p:CutProposal) -> GroupSlide {
+    let n=v.slip_ids.len()
+    if p.op!="slide" || p.layer!=0 || v.layer!=0 || v.frame!=p.frame ||
+        v.id==0 || v.cut.revision==0 || v.links_stale || !valid_edit_rate(v.cut) ||
+        v.frames!=v.cut.frames || v.frames>1_000_000_000 || p.frame>=v.frames {
+        return GroupSlide {error:"Choose a picture in the current selection to slide"}
+    }
+    if p.value==0 || p.value< -10000 || p.value>10000 {
+        return GroupSlide {error:"Slide by 1 to 10000 frames in either direction"}
+    }
+    if n<2 || n>64 {return GroupSlide {error:"Select 2 to 64 touching picture clips"}}
+    if !boundary_lane(v,0) {return GroupSlide {error:"Check overlapping or invalid picture clips"}}
+    let linked=v.sync_layer!=0
+    if linked && (v.sync_layer>65535 || !v.layers.contains(v.sync_layer) || !boundary_lane(v,v.sync_layer)) {
+        return GroupSlide {error:"Check the linked audio edits on L${v.sync_layer}"}
+    }
+    let .Some(cursor)=cut_target(v,p) else {return GroupSlide {error:"No picture at the playhead"}}
+    let first=v.cut.clips.len()
+    for i in 0..v.cut.clips.len() {
+        if v.cut.clips[i].layer==0 && v.cut.clips[i].id==v.slip_ids[0] {first=i;break}
+    }
+    if first==0 || v.cut.clips.len()-first<=n {
+        return GroupSlide {error:"Slide needs clips on both sides of the group"}
+    }
+    if cursor<first || cursor-first>=n {
+        return GroupSlide {error:"Include the playhead in the selected picture clips"}
+    }
+    let positions:Map<str,u64>=Map.new()
+    let lanes=if linked {2u64} else {1u64}
+    let earlier=10000u64
+    let later=10000u64
+    let start=v.cut.clips[first].at
+    let end=v.cut.clips[first+n].at
+    for side in 0..lanes {
+        let head=first-1
+        let at=v.cut.clips[head].at
+        if side==1 {
+            let .Some(sound)=cut_target(v,CutProposal {layer:v.sync_layer,frame:at}) else {
+                return GroupSlide {error:"Include the preceding audio clip on L${v.sync_layer}"}
+            }
+            head=sound
+        }
+        let role=if side==0 {"Picture"} else {"Linked audio"}
+        if v.cut.clips.len()-head<n+2 {return GroupSlide {error:"$role needs both exterior clips"}}
+        for k in 0..n+2 {
+            let i=head+k
+            let c=v.cut.clips[i]
+            if side==0 {
+                if c.layer!=0 || !c.video || c.at!=at || (k>0 && k<=n && c.id!=v.slip_ids[k-1]) {
+                    return GroupSlide {error:"Select touching pictures and both exterior cuts at f$at"}
+                }
+            } else if c.layer!=v.sync_layer || c.video || !c.audio || c.at!=at || c.frames!=v.cut.clips[first-1+k].frames {
+                return GroupSlide {error:"Match linked audio to picture at f$at"}
+            }
+            if !group_slip_id(c.id) || positions.contains(c.id) || c.nested || c.path.lower().ends_with(".json") ||
+                c.id.starts_with("anglepic_") || c.id.starts_with("mastercam_") || !alignment_range(v,c) {
+                return GroupSlide {error:"Check the direct $role source and handles at f$at"}
+            }
+            positions.insert(c.id.clone(),i)
+            at+=c.frames
+        }
+        let left=v.cut.clips[head]
+        let right=v.cut.clips[head+n+1]
+        earlier=std.num.min(earlier,std.num.min(left.frames-1,right.offset))
+        later=std.num.min(later,std.num.min(right.frames-1,1_000_000_000u64-right.offset))
+        later=std.num.min(later,left.source_frames-left.offset-left.frames)
+    }
+    for i in 0..v.cut.clips.len() {
+        if positions.lookup(v.cut.clips[i].id) is .Some(row) && row!=i {
+            return GroupSlide {error:"Repeated clip ID for the edit at f${v.cut.clips[row].at}"}
+        }
+    }
+    if p.value< -earlier.to_i64() || p.value>later.to_i64() {
+        return GroupSlide {earlier,later,error:"Group slide available · ${earlier}f earlier or ${later}f later"}
+    }
+    GroupSlide {start:(start.to_i64()+p.value).to_u64(),end:(end.to_i64()+p.value).to_u64()-1,earlier,later}
+}

@@ -1,0 +1,66 @@
+namespace vectors
+
+// Run from the isolated Bloodline root. The same JSON is available on each
+// host. Never take file names from the channel or the command line.
+priv fn original() -> str needs {std.sys.Fs} {
+    for name in ["mac/pilot/project.json","nodeworker/premiere.json"] {
+        let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(name,65536) else {continue}
+        if dispatch.digest(b.view_of())=="08761d2705918e2f7a6b330936f09aa4eb350a66dc728bffadaaa013828bb5d3" {
+            return b.to_str() ?? ""
+        }
+    }
+    ""
+}
+
+priv fn generate(base:str) -> Option<str> {
+    let h=dispatch.Hello {client:dispatch.digest("test-client"),peer:dispatch.digest("test-worker"),
+        session:dispatch.digest("test-session"),build:dispatch.digest("test-renderer"),
+        dependencies:dispatch.digest("test-dependencies")}
+    let a=dispatch.Ticket {session:h.session.clone(),peer:h.peer.clone(),job:42,revision:7,first:1500,
+        count:24,backend:"wgpu-vulkan",build:h.build.clone(),dependencies:h.dependencies.clone()}
+    let b=dispatch.Ticket {job:43,revision:8,first:887,count:3,..a.clone()}
+    let trimmed=base.replace(r#""name":"Convergence","scene":"pulse","frames":30,"offset":0,"#,
+        r#""name":"Convergence","scene":"pulse","frames":24,"offset":6,"#)
+    let rose=base.replace(r#""title":"Key every move.","palette":"ice""#,
+        r#""title":"Key every move.","palette":"rose""#)
+    let .Some(r1)=dispatch.make_request(trimmed,a) else {return .None}
+    let .Some(r2)=dispatch.make_request(rose,b) else {return .None}
+    if dispatch.reconstruct(r1,base)!=.Some(trimmed.clone()) ||
+        dispatch.reconstruct(r2,base)!=.Some(rose.clone()) {return .None}
+    // Simulated frames only. Byte i mod 4 == 0 encodes the relative
+    // frame number, all remaining bytes are 255. No renderer is invoked.
+    let hashes:Vec<str>=[]
+    let pixels=Vec.filled<u8>(921600,255)
+    for i in 0..24u64 {
+        for j in 0..230400u64 {pixels[j*4]=i.to_u8()}
+        let .Some(hash)=dispatch.frame_hash(pixels.view_of(),640) else {return .None}
+        hashes.push(move hash)
+    }
+    let .Some(complete)=dispatch.receipt(r1,hashes) else {return .None}
+    if !dispatch.preflight(r1,complete) || !dispatch.accept(r1,complete,hashes) {return .None}
+    let lines:Vec<str>=[
+        dispatch.hello(h) ?? "",dispatch.ready(h) ?? "",r1.clone(),
+        dispatch.control(r1,"accepted") ?? "",complete.clone(),dispatch.control(r1,"end") ?? "",
+        r2.clone(),dispatch.control(r2,"accepted") ?? "",dispatch.control(r2,"cancel") ?? "",
+        dispatch.control(r2,"cancelled") ?? "",dispatch.control(r2,"rejected") ?? "",
+        dispatch.control(r2,"failed") ?? ""
+    ]
+    let output=""
+    for line in lines {
+        if dispatch.frame(line).is_none() {return .None}
+        output.push(line)
+        output.push("\n")
+    }
+    .Some(move output)
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let .Some(out)=generate(original()) else {
+            std.sys.Stdio.eprintln("Expected pinned Premiere worker JSON in the Bloodline root")
+            return 2
+        }
+        if (try std.sys.Stdio.write_out(out)) is .Err {return 3}
+        0
+    }
+}

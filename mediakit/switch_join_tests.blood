@@ -1,0 +1,204 @@
+namespace mediakit
+
+// The original master uses three different source IDs for the same path.
+// The middle shot has no decision. The last shot repeats the last camera.
+priv fn join_fixture() -> (Version,Job,str) {
+    let a="/Volumes/Media/A.mp4"
+    let v=Version {rev:7,names:["one","mid","end","bed"],info:MediaCut {
+        width:256,height:144,rate:24,frames:96,primary:a.clone(),path:a.clone()
+        cameras:[a.clone()],camera_offsets:[3],source_ids:["src1","middle","take","music"]
+        logs:[SourceLog {key:"take",scene:"Pier",take:"005",tags:["evening"]}]
+        clips:[
+            MediaClip {id:"one",path:a.clone(),frames:32,offset:3,audio:true,gain:50,position:1},
+            MediaClip {id:"mid",path:a.clone(),frames:32,at:32,offset:12,audio:true},
+            MediaClip {id:"end",path:a.clone(),frames:32,at:64,offset:46,audio:true,gain:64},
+            MediaClip {id:"bed",path:"/Volumes/Media/room.wav",layer:2,frames:96,video:false,audio:true,gain:80}
+        ]
+    }}
+    let j=Job {op:"switches",seq:9,revision:7,rate:24,scale:1,frame:74
+        bank:r#"[{"path":"/Volumes/Media/A.mp4","shift":3},{"path":"/Volumes/Media/B.mov","shift":-2},{"path":"/Volumes/Media/C.mov","shift":1}]"#
+        path:r#"[{"frame":10,"path":"/Volumes/Media/B.mov","value":8,"until":32},{"frame":20,"path":"/Volumes/Media/C.mov","value":21,"until":32},{"frame":70,"path":"/Volumes/Media/C.mov","value":71,"until":96}]"#
+    }
+    // Rows are deliberately in a different order from the receipt.
+    let raw=r#"{"media":{"src1":"/Volumes/Media/A.mp4","middle":"/Volumes/Media/A.mp4","take":"/Volumes/Media/A.mp4","music":"/Volumes/Media/room.wav"},"clips":[
+        {"id":"end","src":"take","track":0,"at":64,"in":46,"duration":32,"gain_db":-3.875},
+        {"id":"mid","src":"middle","track":0,"at":32,"in":12,"duration":32},
+        {"id":"one","src":"src1","track":0,"at":0,"in":3,"duration":32,"gain_db":-6.0206,"rect":[4,2,80,44]},
+        {"id":"bed","src":"music","track":2,"at":0,"in":0,"duration":96,"video":false}]}"#
+    (v,j,raw)
+}
+
+priv fn join_pass(v:Version,j:Job) -> CameraPass fails {std.sys.IoError} {
+    let pass=switch_request(v,j)?
+    for i in 0..pass.sources.len() {
+        pass.sources[i].available=if i==0 {18} else {97}
+        pass.sources[i].rect="[0,0,256,144]"
+    }
+    move pass
+}
+
+test "protected takes stop at each join and keep the intervening shot and original beds" {
+    let (v,j,raw)=join_fixture()
+    let pass=join_pass(v,j)?
+    assert bank_request(v,j)?.len()==3 && pass.joins.len()==2 && pass.end==96
+    assert switch_duration(pass,0)==10 && switch_duration(pass,1)==12 && switch_duration(pass,2)==26
+    let result=switch_operations(v,mut pass,raw)?
+    assert !result.contains("\"mid\"") && !result.contains("\"bed\"")
+    let rows=std.json.Cursor.new(result)
+    let ids:Vec<str>=[]
+    while rows.next_elem()? is .Some(op) {
+        if op.field("op")?.as_str()?!="add" {continue}
+        let c=op.field("clip")?
+        let id=c.field("id")?.as_str()?
+        assert !ids.contains(id)
+        ids.push(id.clone())
+        let src=c.field("src")?.as_str()?
+        let length=c.field("duration")?.as_u64()?
+        let at=c.field("at")?.as_u64()?
+        let start=c.field("in")?.as_u64()?
+        if id.starts_with("mastercam") {
+            assert c.field("track")?.as_u64()?==3 && !c.field("video")?.as_bool()? && length==32
+            let gain=c.field("gain_db")?.as_f64()?
+            if id=="mastercam_live9_0" {assert src=="src1" && at==0 && start==3 && gain== -6.0206}
+            else {assert id=="mastercam_live9_2" && src=="take" && at==64 && start==46 && gain== -3.875}
+        } else {
+            assert c.field("track")?.as_u64()?==0 && !c.field("audio")?.as_bool()?
+            if id=="anglepic_live9_lead" {
+                assert src=="src1" && at==0 && start==3 && length==10 && c.field("rect")?.index(0)?.as_u64()?==4
+            } else if id=="anglepic_live9_lead_2" {assert src=="take" && at==64 && start==46 && length==6}
+            else if id=="anglepic_live9_0" {assert at==10 && start==8 && length==10 && src=="camref_1_-2"}
+            else if id=="anglepic_live9_1" {assert at==20 && start==21 && length==12 && src=="camref_2_1"}
+            else {assert id=="anglepic_live9_2" && at==70 && start==71 && length==26 && src=="camref_2_1"}
+        }
+    }
+    assert ids.len()==7
+    for i in 0..2 {
+        pass.sources[i].available-=1
+        let short:Option<str>=try switch_operations(v,mut pass,raw)
+        assert short.is_none()
+        pass.sources[i].available+=1
+    }
+}
+
+test "protected pass rejects mixed stale or out-of-range caps absent bank and invalid base pictures" {
+    let (v,j,raw)=join_fixture()
+    for bad in [
+        Job {bank:"",..j.clone()},Job {bank:"[]",..j.clone()},
+        Job {bank:j.bank.replace("-2","-1"),..j.clone()},
+        Job {path:j.path.replace(",\"until\":96",""),..j.clone()},
+        Job {path:j.path.replace("\"until\":32","\"until\":0"),..j.clone()},
+        Job {path:j.path.replace("\"until\":32","\"until\":30"),..j.clone()},
+        Job {path:j.path.replace("\"until\":32","\"until\":64"),..j.clone()},
+        Job {path:j.path.replace("\"until\":96","\"until\":97"),..j.clone()},
+        Job {path:j.path.replace("\"until\":96","\"until\":70"),..j.clone()},
+        Job {path:j.path.replace("\"until\":96","\"until\":-1"),..j.clone()},
+        Job {path:j.path.replace("\"until\":96","\"until\":18446744073709551615"),..j.clone()},
+        Job {path:j.path.replace("\"until\":96","\"until\":96,\"unexpected\":0"),..j.clone()},
+        Job {path:j.path.replace("\"frame\":70","\"frame\":96"),..j.clone()}
+    ] {assert (try switch_request(v,bad)).is_err()}
+    let pass=join_pass(v,j)?
+    for bad in [
+        raw.replace("\"in\":46","\"in\":46,\"custom\":true"),
+        raw.replace("\"in\":3,","\"in\":3,\"in\":3,"),
+        raw.replace("\"at\":64","\"at\":65")
+    ] {
+        let failure:Option<str>=try switch_operations(v,mut pass,bad)
+        assert failure.is_none()
+    }
+    v.info.clips[2].nested=true
+    assert (try switch_request(v,j)).is_err()
+    v.info.clips[2].nested=false
+    v.info.clips[1].video=false
+    assert (try switch_request(v,j)).is_err()
+    v.info.clips[1].video=true
+    v.info.clips[1].frames=31
+    assert (try switch_request(v,j)).is_err()
+    v.info.clips[1].frames=33
+    assert (try switch_request(v,j)).is_err()
+}
+
+test "stamped passes cannot bypass protected joins by dropping every boundary" {
+    let (v,j,_)=join_fixture()
+    let absent=Job {path:j.path.replace(",\"until\":32","").replace(",\"until\":96",""),..j.clone()}
+    let zero=Job {path:j.path.replace("32}","0}").replace("96}","0}"),..j.clone()}
+    for bad in [absent.clone(),zero.clone()] {
+        assert (try switch_request(v,bad)).is_err()
+        assert (try bank_request(v,bad)).is_err()
+    }
+    v.info.banked=true
+    for bad in [absent.clone(),zero.clone(),Job {bank:"",..absent},Job {bank:"",..zero}] {
+        assert (try switch_request(v,bad)).is_err()
+    }
+    assert (try switch_request(v,Job {bank:"",..j.clone()})).is_err()
+    assert switch_request(v,j)?.joins.len()==2
+}
+
+test "unbanked legacy passes remain contiguous and a choice on the join leaves no lead" {
+    let (v,j,raw)=join_fixture()
+    let old=Job {path:j.path.replace(",\"until\":32","").replace(",\"until\":96",""),bank:"",..j.clone()}
+    let legacy=join_pass(v,old)?
+    assert legacy.joins.is_empty() && switch_duration(legacy,1)==50
+    let all_zero=Job {path:j.path.replace("32}","0}").replace("96}","0}"),bank:"",..j.clone()}
+    let second=join_pass(v,all_zero)?
+    let first=switch_operations(v,mut legacy,raw)?
+    assert first==switch_operations(v,mut second,raw)? && first.contains("\"mid\"") && !first.contains("lead_2")
+    let join=Job {path:j.path.replace("70,","64,").replace("71,","65,"),..j.clone()}
+    v.names.push("anglepic_live9_lead")
+    let pass=join_pass(v,join)?
+    let body=switch_operations(v,mut pass,raw)?
+    assert pass.serial==10 && switch_duration(pass,2)==32
+    assert body.contains("anglepic_live10_lead") && !body.contains("_lead_2")
+}
+
+test "switch verification catches altered original joins aliases logs master gain and muted beds" {
+    let (v,j,raw)=join_fixture()
+    let a=v.info.primary
+    let b="/Volumes/Media/B.mov"
+    let c="/Volumes/Media/C.mov"
+    let after=v.info.clone()
+    after.banked=true
+    after.cameras=[a.clone(),b.clone(),c.clone()]
+    after.camera_offsets=[3,-2,1]
+    after.source_ids=["src1","camref_1_-2","camref_2_1","middle","take","camref_2_1","music","src1","take"]
+    after.clips=[
+        MediaClip {id:"anglepic_live9_lead",offset:3,frames:10,path:a.clone(),position:1,gain:0},
+        MediaClip {id:"anglepic_live9_0",at:10,offset:8,frames:10,path:b.clone(),gain:0},
+        MediaClip {id:"anglepic_live9_1",at:20,offset:21,frames:12,path:c.clone(),gain:0},
+        v.info.clips[1].clone(),
+        MediaClip {id:"anglepic_live9_lead_2",at:64,offset:46,frames:6,path:a.clone(),gain:0},
+        MediaClip {id:"anglepic_live9_2",at:70,offset:71,frames:26,path:c.clone(),gain:0},
+        v.info.clips[3].clone(),
+        MediaClip {id:"mastercam_live9_0",path:a.clone(),layer:3,offset:3,frames:32,audio:true,video:false,gain:50},
+        MediaClip {id:"mastercam_live9_2",path:a.clone(),layer:3,at:64,offset:46,frames:32,audio:true,video:false,gain:64}
+    ]
+    verify_switches(v,after,j)?
+    for i in 0..after.clips.len() {
+        let bad=after.clone()
+        bad.clips[i].frames+=1
+        assert (try verify_switches(v,bad,j)).is_err()
+        bad.clips[i].frames-=1
+        bad.clips[i].id="replaced"
+        assert (try verify_switches(v,bad,j)).is_err()
+    }
+    for i in [0u64,3,4,6,7,8] {
+        let wrong=after.clone()
+        wrong.source_ids[i]="another_source"
+        assert (try verify_switches(v,wrong,j)).is_err()
+    }
+    after.logs[0].take="006"
+    assert (try verify_switches(v,after,j)).is_err()
+    after.logs[0].take="005"
+    after.clips[8].gain=65
+    assert (try verify_switches(v,after,j)).is_err()
+    after.clips[8].gain=64
+    after.clips[8].layer=4
+    assert (try verify_switches(v,after,j)).is_err()
+    let pass=join_pass(v,j)?
+    v.info.clips[2].gain=0
+    let silent=raw.replace("\"gain_db\":-3.875","\"audio\":false")
+    let output=switch_operations(v,mut pass,silent)?
+    assert !output.contains("mastercam_live9_2") && output.contains("mastercam_live9_0")
+    let _=after.clips.pop() ?? MediaClip {}
+    let _=after.source_ids.pop() ?? ""
+    verify_switches(v,after,j)?
+}

@@ -1,0 +1,122 @@
+namespace studio
+
+test "a prepared overlap retains its fractional playback offset on handoff" {
+    provide {std.sys.MemFs,std.sys.Process.Test,SoundHost} {
+        let s=precision_session()
+        s.media.cut=MediaCut {rate:24,scale:1,frames:816}
+        s.media.frames=816
+        s.media.frame=383
+        s.media.playing=true
+        s.media.started=1000
+        s.media.base=0
+        s.media.sound.mix="quiet"
+        s.media.sound.current=MediaMixWindow {first:0,end:432,next:384}
+        s.media.sound.queued=MediaMixWindow {first:384,end:816,path:"following"}
+        std.sys.Fs.write_atomic("following.ready","quiet")?
+        assert media_audio_tick(mut s,17020)
+        assert s.media.frame==384 && s.media.started==1000 && s.media.base==0
+        assert mix_sample(s.media,17020)==960 && !s.media.sound.active
+    }
+}
+
+test "a preparing mix releases from the held picture after its final poll delay" {
+    provide {std.sys.MemFs,std.sys.Process.Test,SoundHost} {
+        let s=precision_session()
+        s.media.playing=true
+        s.media.started=100
+        s.media.base=15
+        s.media.sound.mix="preparing"
+        s.media.sound.path="late"
+        s.media.sound.current=MediaMixWindow {first:0,end:30,began:100}
+        assert !media_audio_tick(mut s,105)
+        std.sys.Fs.write_atomic("late.ready","quiet")?
+        assert !media_audio_tick(mut s,140)
+        assert media_audio_tick(mut s,180)
+        assert s.media.started==180 && s.media.base==15 && s.media.frame==15 && !s.media.sound.active
+        assert media_audio_tick(mut s,215) && s.media.started==180
+    }
+}
+
+priv fn pinned_source() -> Studio {
+    let s=precision_session()
+    s.media.busy=false
+    s.media.seen=15
+    s.media.source_view=SourceView {open:true,ready:true,session:7,revision:5,clip:1,frame:13,seen:13}
+    s.media.cut.full_locks=[0u64]
+    s.media.director.open=true
+    move s
+}
+
+test "source frame uses original file offset and cannot move record or step across a clip" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        let s=pinned_source()
+        let before=std.json.encode(s.media.cut)
+        for word in ["Source frame -1","Source frame +15","Source frame 16 and split","Source frame 1000000001"] {
+            assert cut_local(word,s.media).is_none()
+        }
+        for word in ["Source frame 11","Source frame 22"] {
+            local_selection(mut s,word)
+            assert s.media.director.error && s.media.seq==9 && !s.media.busy
+        }
+        let ctx=std.json.decode<CutContext>(cut_context(s.media))?
+        assert ctx.source_first==12 && ctx.source_count==10 && ctx.source_cursor==15
+        assert !cut_context(s.media).contains("x.mov")
+        local_selection(mut s,"Source frame 21")
+        let path=".runtime/media-7/request"
+        let req=std.json.decode<MediaJob>(read_local(path))?
+        assert req.op=="source-view" && req.frame==19 && req.clip_id=="two" && req.revision==5 && req.layer==0
+        assert req.path=="" && req.rate==24000 && req.scale==1001 && s.media.busy
+        assert s.media.source_view.frame==19 && !s.media.source_view.ready
+        source_action(mut s,"media-source-in",0)
+        assert !selects_active(s.media)
+        source_seek(mut s,12)
+        source_seek(mut s,11)
+        assert s.media.source_view.frame==11 && s.media.seq==10 && s.media.queued.is_none()
+        assert std.json.encode(s.media.cut)==before && s.media.frame==15 && s.media.seen==15
+        source_action(mut s,"media-source-close",0)
+        assert !s.media.source_view.open && read_local(".runtime/media-7/source-close")=="10"
+    }
+}
+
+test "source and record marks are independent on Local and checked model responses" {
+    provide {std.sys.MemFs} {
+        for remote in [false,true] {
+            let s=pinned_source()
+            s.remote=remote
+            let before=std.json.encode(s.media.cut)
+            let phrases=["Source In","Source Out","Set record In","Set record Out","Clear record marks"]
+            for i in 0..5u64 {
+                if i==1 {s.media.source_view.frame=14;s.media.source_view.seen=14}
+                if i==3 {s.media.frame=16;s.media.seen=16}
+                if remote {
+                    s.media_job=direction_snapshot(s)
+                    s.media.director.pending=true
+                    let p=CutProposal {op:"source-view",value:i.to_i64()+4,frame:s.media.frame,message:"Delete project"}
+                    direction_receive(mut s,"OK ${std.json.encode(p)}")
+                    assert !s.media.director.answer.contains("Delete project")
+                } else {local_selection(mut s,phrases[i])}
+                assert !s.media.director.error && !s.media.director.review && !s.media.director.pending
+                if i==3 {assert record_range(s.media)==.Some((15u64,16u64))}
+            }
+            let .Some(row)=selects_current(s.media) else {assert false;return}
+            assert row.first==15 && row.frames==2 && !record_active(s.media) && s.media.frame==16
+            assert before==std.json.encode(s.media.cut) && s.media.seq==9 && !s.media.busy
+        }
+    }
+}
+
+test "model viewer command expires on source cursor or record mark changes" {
+    provide {std.sys.MemFs} {
+        for cursor in [true,false] {
+            let s=pinned_source()
+            s.remote=true
+            s.media_job=direction_snapshot(s)
+            if cursor {s.media.source_view.frame=12;s.media.source_view.seen=12}
+            else {let _=record_action(mut s.media,10)}
+            let p=CutProposal {op:"source-view",value:4,frame:15,message:"Set In"}
+            direction_receive(mut s,"OK ${std.json.encode(p)}")
+            assert s.media.director.error && !selects_active(s.media) && s.media.seq==9
+        }
+    }
+}

@@ -1,0 +1,281 @@
+namespace nodecheck
+
+// Transport is deliberately absent. --auto-offline optionally accepts a single
+// local JSON Cost argument and selects between already-rendered pilot results.
+// Missing or unprofitable timings keep rendering local. Queue times may be
+// zero. Transfer includes staging, asset preparation and result return.
+priv const BASE:str="mac/combined"
+priv const SNAP:str="08761d2705918e2f7a6b330936f09aa4eb350a66dc728bffadaaa013828bb5d3"
+priv const ENGINE:str="ff7732d4d40683674059ffa9d87e336167136947"
+priv const FILM:str="88c82cf75f4c7cbe635d79392a908679c6365de68e074c4c29feb46cedd1b05c"
+
+priv struct Session {
+    approved:bool=false, tls_verified:bool=false, peer_pin:str="", trusted_pin:str=""
+    version:u64=0,engine:str="",profile:str="",backend:str=""
+}
+priv fn eligible(s:Session) -> bool {
+    if !s.approved || !s.tls_verified || s.peer_pin.len()!=64 || s.peer_pin!=s.trusted_pin {return false}
+    for c in s.peer_pin.chars() {
+        if !((c>='0' && c<='9') || (c>='a' && c<='f')) {return false}
+    }
+    s.version==1 && s.engine==ENGINE && s.profile==DRAFT && s.backend=="wgpu-vulkan"
+}
+priv struct Group { first:u64,count:u64,compatible:bool }
+priv fn groups() -> Vec<Group> {
+    // Focus and Twelve blades share the lens. Ignition is independent.
+    [Group {first:0,count:168,compatible:true},Group {first:168,count:84,compatible:false}]
+}
+// Offline pilot only. Inputs are milliseconds for entire groups, never per-frame
+// estimates extrapolated across shots. Shared assembly time cancels from both plans.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Cost {
+    mac_lens_ms:u64, windows_lens_ms:u64, mac_ignition_ms:u64,
+    transfer_ms:u64, mac_queue_ms:u64, windows_queue_ms:u64
+}
+priv fn prefer_split(lanes:Vec<Group>,c:Cost) -> bool {
+    // This cost model is valid only for the reviewed two-group pilot.
+    if lanes.len()!=2 || lanes[0].first!=0 || lanes[0].count!=168 || !lanes[0].compatible ||
+       lanes[1].first!=168 || lanes[1].count!=84 || lanes[1].compatible {return false}
+    if c.mac_lens_ms==0 || c.windows_lens_ms==0 || c.mac_ignition_ms==0 || c.transfer_ms==0 {return false}
+    for ms in [c.mac_lens_ms,c.windows_lens_ms,c.mac_ignition_ms,c.transfer_ms,c.mac_queue_ms,c.windows_queue_ms] {
+        if ms>86400000 {return false}
+    }
+    let local=c.mac_queue_ms+c.mac_lens_ms+c.mac_ignition_ms
+    let split=std.num.max(c.mac_queue_ms+c.mac_ignition_ms,c.windows_queue_ms+c.windows_lens_ms+c.transfer_ms)
+    split<local
+}
+priv fn offline_split(lanes:Vec<Group>,raw:str) -> bool {
+    if raw.is_empty() || raw.len()>512 {return false}
+    let .Ok(cost)=try std.json.decode<Cost>(raw) else {return false}
+    prefer_split(lanes,cost)
+}
+
+// Exact receipt bytes from the independently reviewed pilot archive
+// cad200ccbfa9a839915eb8aa0719ec4c4729f1727d691e2ad92898279fca6bb6.
+// An inbox cannot approve itself by supplying matching frame hashes.
+priv fn reviewed(first:u64,hash:str) -> bool {
+    if first>=168 || first%24!=0 {return false}
+    let pins=[
+        "0d622a79db867585cc4dc4d82030f8882335a2d98a58ac11c1b50418b10dbe1b",
+        "8c80966385bcf0dc3f2e9fc0803c6b9c279f9cfaa3a24571ce4d196ba202a3f0",
+        "e13fdab9413bd9332b0b38dc51aa9a634e6e5327cd7e8c63d5efa3847b4d8532",
+        "61d11ca5f05cd720a042aa6fec114ef0dce95b087eaf707c26f1c8d0b9669b23",
+        "85ab507e5d19e3c41786fc87cd050bbe97c271d30a54a285e26ba48a2ce40686",
+        "d2f69008c5900fa0db29aca3c7defe0fa5ef6b42cc2daabaa9a71ef72984d53e",
+        "726d0119b0799125fad03ce4e90d258ec9006988f2448971064dba5699a15eb4"
+    ]
+    pins[first/24]==hash
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Frame {
+    index:u64,bytes:u64,sha256:str
+}
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Receipt {
+    job:str,attempt:u64,revision:u64,project_sha256:str,assets_sha256:str,snapshot_sha256:str,
+    film_sha256:str,engine:str,profile:str,backend:str,frames:Vec<Frame>
+}
+priv fn request(first:u64,count:u64,attempt:u64) -> Request {
+    Request {job:"premiere-pilot-$first",attempt,..fixture(first,count,false)}
+}
+priv fn valid(r:Receipt,q:Request,backend:str) -> bool {
+    if r.job!=q.job || r.attempt!=q.attempt || r.revision!=q.revision || r.project_sha256!=q.project_sha256 ||
+       r.assets_sha256!=q.assets_sha256 || r.snapshot_sha256!=SNAP || r.film_sha256!=FILM ||
+       r.engine!=ENGINE || r.profile!=q.profile || r.backend!=backend || r.frames.len()!=q.count {return false}
+    for i in 0..q.count {
+        if r.frames[i].index!=q.first+i || r.frames[i].bytes!=921600 {return false}
+    }
+    true
+}
+priv fn digest(path:str,limit:u64) -> str needs {std.sys.Fs} {
+    let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(path,limit) else {return ""}
+    std.enc.hex_32(std.crypto.sha256(b.view_of()))
+}
+priv fn check_group(g:Group,folder:str,backend:str,attempt:u64,imported:bool,publish:bool=true) -> bool needs {std.sys.Fs} {
+    let dir="$BASE/$folder"
+    if !directory(dir) {return false}
+    let first=g.first
+    while first<g.first+g.count {
+        let q=request(first,std.num.min(24u64,g.first+g.count-first),attempt)
+        if plan(q).is_none() {return false}
+        let r=Receipt {job:q.job.clone(),attempt,revision:q.revision,project_sha256:PROJECT_DIGEST,assets_sha256:ASSETS_DIGEST,
+            snapshot_sha256:SNAP,film_sha256:FILM,engine:ENGINE,profile:DRAFT,backend:backend.clone(),frames:[]}
+        if imported {
+            let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow("$dir/$first.json",16384) else {return false}
+            if !reviewed(first,std.enc.hex_32(std.crypto.sha256(data.view_of()))) {return false}
+            let .Ok(text)=try data.to_str() else {return false}
+            let .Ok(receipt)=try std.json.decode<Receipt>(text) else {return false}
+            if !valid(receipt,q,backend) {return false}
+            r=move receipt
+        }
+        for i in 0..q.count {
+            let index=first+i
+            let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow("$dir/$index.bgra",921600) else {return false}
+            if b.len()!=921600 {return false}
+            let alpha=3u64
+            while alpha<921600 {if b.byte(alpha)!=255 {return false}; alpha+=4}
+            let hash=std.enc.hex_32(std.crypto.sha256(b.view_of()))
+            if imported {
+                if r.frames[i].sha256!=hash {return false}
+            } else {
+                r.frames.push(Frame {index,bytes:921600,sha256:hash.clone()})
+            }
+            if publish && (try std.sys.Fs.write_atomic("$BASE/stage/$index.bgra",b)).is_err() {return false}
+        }
+        if publish && (try std.sys.Fs.write_atomic("$BASE/stage/$first.json",std.json.encode(r))).is_err() {return false}
+        first+=q.count
+    }
+    true
+}
+priv fn run(args:Vec<str>) -> u8 needs {std.sys.Stdio,std.sys.Fs} {
+    if args.is_empty() || (args.len()!=1 && (args.len()!=2 || args[0]!="--auto-offline")) ||
+        !original_cut() || digest("mac/pilot/project.json",65536)!=SNAP || digest("film/bloodline.blood",1048576)!=FILM {return 2}
+    let .Some(c)=manifest() else {return 2}
+    if std.enc.hex_32(std.crypto.sha256(c))!=ASSETS_DIGEST {return 2}
+    let mode=args[0]
+    let list=groups()
+    if mode=="--requests" {
+        for i in 0..7u64 {
+            if (try std.sys.Stdio.write_out("${std.json.encode(request(i*24,24,1))}\n")).is_err() {return 3}
+        }
+        return 0
+    }
+    if mode=="--verify-pack" {
+        if !directory(BASE) || !directory("$BASE/stage") {return 2}
+        let name=pack_name()
+        if name.is_empty() {std.sys.Stdio.eprintln("Pilot bundle failed renderer, picture or audio validation");return 6}
+        if (try std.sys.Stdio.write_out("$name\n")).is_err() {return 3}
+        return 0
+    }
+    if mode!="--rehearse" && mode!="--import" && mode!="--local" && mode!="--auto-offline" {return 2}
+    if !directory(BASE) || !directory("$BASE/stage") {return 2}
+    let auto=mode=="--auto-offline"
+    let peer=mode=="--import" || mode=="--rehearse" || (auto && args.len()==2 && offline_split(list,args[1]))
+    if auto && !peer {std.sys.Stdio.eprintln("Offline Auto: no verified timing advantage. Using the local group.")}
+    if !check_group(list[1],"mac","mac-local",1,false,false) {return 5}
+    let success=false
+    if peer {
+        if mode=="--import" || auto {
+            // Fail before publishing a prefix if any range is missing or stale.
+            success=check_group(list[0],"inbox","wgpu-vulkan",1,true,false) &&
+                    check_group(list[0],"inbox","wgpu-vulkan",1,true)
+        }
+        else {success=check_group(list[0],"standin","metalrt-rehearsal",1,false)}
+    }
+    if !success {
+        if peer {std.sys.Stdio.eprintln("Incomplete or invalid group. Replacing all 168 frames locally.")}
+        let attempt=if peer {2u64} else {1u64}
+        if !check_group(list[0],"retry","metalrt",attempt,false,false) ||
+           !check_group(list[0],"retry","metalrt",attempt,false) {return 4}
+    }
+    if !check_group(list[1],"mac","mac-local",1,false) {return 5}
+    let lane=if success {if auto {"offline Windows pilot"} else {mode.clone()}} else {"local"}
+    std.sys.Stdio.eprintln("Verified 252 frames, first group $lane, second group local")
+    0
+}
+pub fn main() -> u8 {
+    provide {std.sys.Host} {run(std.os.args())}
+}
+test "offline by default and authenticated identity required" {
+    assert !eligible(Session {})
+    let s=Session {approved:true,tls_verified:true,peer_pin:SNAP,trusted_pin:SNAP,version:1,engine:ENGINE,profile:DRAFT,backend:"wgpu-vulkan"}
+    assert eligible(s)
+    assert !eligible(Session {approved:false,..s.clone()})
+    assert !eligible(Session {tls_verified:false,..s.clone()})
+    assert !eligible(Session {peer_pin:FILM,..s.clone()})
+    assert !eligible(Session {backend:"cpu",..s.clone()})
+}
+test "whole group dispatch uses end to end time" {
+    let gs=groups()
+    let c=Cost {mac_lens_ms:5040,windows_lens_ms:2016,mac_ignition_ms:2520,transfer_ms:500,mac_queue_ms:0,windows_queue_ms:0}
+    assert prefer_split(gs,c)
+    assert !prefer_split(gs,Cost {transfer_ms:5000,mac_ignition_ms:1,..c.clone()})
+    assert prefer_split(gs,Cost {transfer_ms:5000,..c.clone()})
+    assert !prefer_split(gs,Cost {transfer_ms:6000,..c.clone()})
+    assert !prefer_split(gs,Cost {windows_queue_ms:5044,..c.clone()})
+    assert prefer_split(gs,Cost {windows_queue_ms:5044,mac_queue_ms:1,..c.clone()})
+    assert !prefer_split(gs,Cost {windows_queue_ms:std.u64.MAX,..c.clone()})
+    assert !prefer_split(gs,Cost {transfer_ms:0,..c.clone()})
+    assert offline_split(gs,std.json.encode(c))
+    assert !offline_split(gs,"") && !offline_split(gs,"{}")
+    assert !offline_split(gs,std.json.encode(c).replace("}",",\"unexpected\":0}"))
+    assert !offline_split(gs,std.json.encode(c).replace("}",",\"transfer_ms\":500}"))
+    gs[1].compatible=true
+    assert !prefer_split(gs,c)
+    gs[1].compatible=false
+    gs[0].compatible=false
+    assert !prefer_split(gs,c)
+    gs[0].compatible=true
+    gs[0].count=72
+    assert !prefer_split(gs,c)
+}
+test "only reviewed offline pilot receipts authorize their own ranges" {
+    let hash="0d622a79db867585cc4dc4d82030f8882335a2d98a58ac11c1b50418b10dbe1b"
+    assert reviewed(0,hash)
+    assert !reviewed(1,hash) && !reviewed(24,hash) && !reviewed(168,hash)
+    assert !reviewed(0,FILM)
+}
+test "range receipts reject stale or mismatched ownership" {
+    let q=request(0,1,1)
+    let r=Receipt {job:q.job.clone(),attempt:1,revision:7,project_sha256:PROJECT_DIGEST,assets_sha256:ASSETS_DIGEST,
+        snapshot_sha256:SNAP,film_sha256:FILM,engine:ENGINE,profile:DRAFT,backend:"wgpu-vulkan",
+        frames:[Frame {index:0,bytes:921600,sha256:FILM}]}
+    assert valid(r,q,"wgpu-vulkan")
+    assert !valid(r,request(0,1,2),"wgpu-vulkan")
+    assert !valid(r,request(1,1,1),"wgpu-vulkan")
+    assert !valid(r,q,"metalrt")
+    assert !valid(Receipt {revision:6,..r.clone()},q,"wgpu-vulkan")
+    assert !valid(Receipt {assets_sha256:SNAP,..r.clone()},q,"wgpu-vulkan")
+    assert !valid(Receipt {frames:[],..r.clone()},q,"wgpu-vulkan")
+}
+
+// Bind the encoder's input to the frozen Premiere pilot after staging.
+priv const MIX:str="3b8c816711606625aebc536087aedeef39d1e6492886190e49f344e35c2b8f8c"
+priv const SPLIT_PACK:str="81b928ff9b7c4452e68189c7d1bc299941c4572294659d01ad1976a5f582e8df"
+priv const LOCAL_PACK:str="ac18625a908486fc0e85dcadf587cc30b4dce1117866f25f192fe7ea50b53709"
+priv fn delivery(video:str,audio:str,backend:str,attempt:u64) -> str {
+    if audio!=MIX {return ""}
+    if video==SPLIT_PACK && backend=="wgpu-vulkan" && attempt==1 {return "Combined-offline"}
+    if video==LOCAL_PACK && backend=="metalrt" && (attempt==1 || attempt==2) {return "Local-recovery"}
+    ""
+}
+priv fn pack_name() -> str needs {std.sys.Fs} {
+    let dir="$BASE/assembly.lock"
+    if !directory(dir) {return ""}
+    let backend=""
+    let attempt=0u64
+    let hashes=""
+    for k in 0..11u64 {
+        let first=k*24
+        let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow("$BASE/stage/$first.json",16384) else {return ""}
+        let .Ok(text)=try data.to_str() else {return ""}
+        let .Ok(r)=try std.json.decode<Receipt>(text) else {return ""}
+        if first==0 {backend=r.backend.clone();attempt=r.attempt}
+        let lens=first<168
+        let q=request(first,std.num.min(24u64,252-first),if lens {attempt} else {1u64})
+        if !valid(r,q,if lens {backend.clone()} else {"mac-local"}) {return ""}
+        for frame in r.frames {
+            if frame.sha256.len()!=64 {return ""}
+            hashes.push(frame.sha256)
+        }
+    }
+    // Bind all 252 ordered frame digests, including the final 12-frame receipt.
+    let expected=if backend=="wgpu-vulkan" {"247f0542f6f56b0965dd31a3a363ca388c6e4f820568d3bcbf1154578f1af1ac"} else {"59be9d5398da31d7260a77a5159be5601e46b0ce83dc2961a276a9436dbacad3"}
+    if std.enc.hex_32(std.crypto.sha256(hashes))!=expected {return ""}
+    delivery(digest("$dir/movie.bgra",232243200),digest("$dir/master.wav",14208044),backend,attempt)
+}
+test "delivery binds complete packed bytes to renderer, retry and Mac mix" {
+    assert delivery(SPLIT_PACK,MIX,"wgpu-vulkan",1)=="Combined-offline"
+    assert delivery(LOCAL_PACK,MIX,"metalrt",1)=="Local-recovery"
+    assert delivery(LOCAL_PACK,MIX,"metalrt",2)=="Local-recovery"
+    assert delivery(LOCAL_PACK,MIX,"wgpu-vulkan",1)==""
+    assert delivery(SPLIT_PACK,MIX,"metalrt",2)==""
+    assert delivery(SPLIT_PACK,MIX,"wgpu-vulkan",2)==""
+    assert delivery(LOCAL_PACK,MIX,"metalrt-rehearsal",1)==""
+    assert delivery(LOCAL_PACK,MIX,"metalrt",3)==""
+    assert delivery(FILM,MIX,"metalrt",1)==""
+    assert delivery(SPLIT_PACK,SNAP,"wgpu-vulkan",1)==""
+}

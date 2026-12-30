@@ -1,0 +1,110 @@
+namespace mediakit
+
+priv fn switch_trim_fixture() -> (Version,Job) fails {std.sys.IoError} {
+    let v=slip_fixture()?
+    let c=v.info.clone()
+    c.primary="/show/A.mov"
+    c.banked=true
+    c.cameras=["/show/B.mov","/show/A.mov"]
+    c.camera_offsets=[-1,1]
+    c.full_locks=[4]
+    for i in 0..3 {
+        c.clips[i].path=c.cameras[i%2].clone()
+        c.clips[i].canvas_fill=true
+        if i>0 {c.clips[i].gain=0;c.clips[i].audio=false}
+    }
+    v.info=move c
+    let j=Job {op:"camera-roll-preview",rate:24000,scale:1001,frame:20,seq:18,revision:17,
+        clip_id:"two",path:"three",delta:1,bank:r#"[{"path":"/show/B.mov","shift":-1},{"path":"/show/A.mov","shift":1}]"#}
+    (move v,move j)
+}
+
+test "camera roll selects both edges, uses edited source clocks and returns the new outgoing frame" {
+    let (v,j)=switch_trim_fixture()?
+    let before=std.json.encode(v.info)
+    for f in [19u64,20] {
+        for delta in [-4i64,1,4] {
+            let wire=Job {frame:f,delta,..j.clone()}
+            let review=slip_review(v,wire)?
+            let edit=switch_roll_job(v,Job {op:"camera-roll",..wire})?
+            let at=(20i64+delta).to_u64()
+            assert review.camera_roll && edit.frame==19 && edit.path=="" && edit.value==0 && edit.bank==""
+            assert std.json.encode(edit)==std.json.encode(review.edit) && review.ops==precision_edit(v,edit)?.0
+            assert review.frames[1]==.Some(at-1) && review.frames[2]==.Some(at) && review.focus==at-1
+            let result=precision_plan(v.info,edit)?
+            assert result.clips[1].offset==5 && result.clips[2].offset==at-16 && result.clips[2].at==at
+        }
+    }
+    assert before==std.json.encode(v.info)
+    v.info.clips[1].frames=19
+    v.info.clips[1].source_frames=30
+    v.info.clips[2].at=29
+    v.info.clips[2].frames=1
+    assert slip_review(v,Job {frame:29,delta: -1,..j})?.focus==27
+}
+
+test "a middle one-frame clip resolves the preceding switch even with a valid next neighbor" {
+    let (v,j)=switch_trim_fixture()?
+    v.info.clips[0].audio=false
+    v.info.clips[0].gain=0
+    v.info.clips[0].frames=19
+    v.info.clips[0].source_frames=28
+    v.info.clips[1].at=19
+    v.info.clips[1].frames=1
+    assert (try slip_review(v,Job {frame:19,..j.clone()})).is_err()
+    let p=slip_review(v,Job {frame:19,clip_id:"one",path:"two",delta: -1,..j})?
+    assert p.frames[1]==.Some(17) && p.frames[2]==.Some(18)
+}
+
+test "camera trims reject wrong clips, non-boundaries, stale setup, holds and unrelated payloads" {
+    let (v,j)=switch_trim_fixture()?
+    for bad in [Job {frame:18,..j.clone()},Job {frame:21,..j.clone()},Job {frame:30,..j.clone()},
+        Job {delta:0,..j.clone()},Job {delta: -10001,..j.clone()},Job {delta:10001,..j.clone()},
+        Job {clip_id:"one",..j.clone()},Job {path:"one",..j.clone()},Job {path:"/show/B.mov",..j.clone()},
+        Job {revision:16,..j.clone()},Job {seq:17,..j.clone()},Job {rate:48000,scale:2002,..j.clone()},
+        Job {bank:"",..j.clone()},Job {bank:j.bank.replace("-1","0"),..j.clone()},
+        Job {bank:j.bank.replace("B.mov","b.mov"),..j.clone()},Job {layer:4,..j.clone()},
+        Job {value:4,..j.clone()},Job {ripple_hold:[4],..j.clone()},Job {slip_ids:["a","b"],..j.clone()},
+        Job {duration:2,..j.clone()},Job {undo_cursor:2,..j.clone()},Job {log_text:"x",..j.clone()},
+        Job {route_picture:2,..j.clone()},Job {group_slide:true,..j.clone()}] {
+        assert (try slip_review(v,bad)).is_err()
+        assert (try switch_roll_job(v,Job {op:"camera-roll",..bad})).is_err()
+    }
+    for delta in [-5i64,5] {assert (try slip_review(v,Job {delta,..j.clone()})).is_err()}
+    for bad in [MediaClip {audio:true,..v.info.clips[2].clone()},MediaClip {gain:1,..v.info.clips[2].clone()},
+        MediaClip {path:"/show/A.mov",..v.info.clips[2].clone()},MediaClip {path:"/show/Other.mov",..v.info.clips[2].clone()},
+        MediaClip {canvas_fill:false,..v.info.clips[2].clone()},MediaClip {nested:true,..v.info.clips[2].clone()}] {
+        let changed=v.clone()
+        changed.info.clips[2]=bad.clone()
+        assert (try slip_review(changed,j)).is_err()
+    }
+    v.info.clips[3].video=true
+    assert (try slip_review(v,j)).is_err()
+    v.info.clips[3].video=false
+    v.info.position_locks=[0]
+    assert (try slip_review(v,j)).is_err()
+    v.info.position_locks.clear()
+    v.info.full_locks=[0]
+    assert (try slip_review(v,j)).is_err()
+    v.info.full_locks.clear()
+    v.info.banked=false
+    assert (try slip_review(v,j)).is_err()
+}
+
+test "camera review binds the exact next job and the identity of every registered file" {
+    provide {std.sys.MemFs} {
+        let (v,j)=switch_trim_fixture()?
+        std.sys.Fs.make_dir_all("/show")?
+        for path in v.info.cameras {std.sys.Fs.write_atomic(path,"movie")?}
+        let commit=Job {op:"camera-roll",seq:j.seq+1,..j.clone()}
+        let approval=SwitchApproval {commit:std.json.encode(commit),stamps:switch_stamps(v.info.cameras)?}
+        check_switch_approval(approval,v,commit)?
+        assert (try check_switch_approval(SwitchApproval {},v,commit)).is_err()
+        for other in [Job {frame:19,..commit.clone()},Job {delta: -1,..commit.clone()},
+            Job {seq:20,..commit.clone()},Job {bank:"",..commit.clone()},j.clone()] {
+            assert (try check_switch_approval(approval,v,other)).is_err()
+        }
+        std.sys.Fs.write_atomic("/show/A.mov","changed movie")?
+        assert (try check_switch_approval(approval,v,commit)).is_err()
+    }
+}

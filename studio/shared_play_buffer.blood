@@ -1,0 +1,85 @@
+namespace studio
+
+// Called only after the normal forecast gates. The transport always resumes
+// forward, including after a backwards scrub. Never preempt the Scenes grid.
+priv fn play_buffer_ready(s:Studio,m:Mouse,t:u64) -> bool {
+    let c=s.shared.footage
+    let v=s.media
+    !c.blocked && !s.scenes.open && !s.playing &&
+        !v.playing && !v.sound.active && v.sound.mix!="preparing" && m.drag=="" && t>=m.motion.until &&
+        c.session==s.shared.session && c.id==v.id && c.rev==v.cut.revision &&
+        v.seen==v.frame && !v.busy && !v.need &&
+        ((c.verified && c.edit.is_some() && c.direct_frames==0 && clarity_saved(v)) || import_current(c,v))
+}
+
+// Presence only, never a source of pixels. A local 96-bit snapshot avoids
+// scanning the entire ring again for each future frame on every redraw.
+// Rebuild on demand so eviction, a seek or a revision cannot stale an index.
+@derive(Copy)
+priv struct PlayWindow {lo:u64=0,hi:u64=0}
+
+priv fn play_window(c:FootageCache,origin:u64) -> PlayWindow {
+    let bits=PlayWindow {}
+    let end=play_extent(c)
+    for p in c.items {
+        if p.at<=origin || p.at>=end {continue}
+        let shift=p.at-origin-1
+        if shift<64 {bits.lo=bits.lo | (1u64<<shift)}
+        else if shift<96 {bits.hi=bits.hi | (1u64<<(shift-64))}
+    }
+    bits
+}
+
+priv fn play_has(bits:PlayWindow,offset:u64) -> bool {
+    if offset==0 || offset>96 {return false}
+    if offset<=64 {(bits.lo & (1u64<<(offset-1)))!=0}
+    else {(bits.hi & (1u64<<(offset-65)))!=0}
+}
+
+// Keep at least half the ring for foreground work. Four seconds at 24 fps,
+// with one bounded decode transaction and no parallel speculative lanes.
+priv fn play_buffer(c:FootageCache,origin:u64,limit:u64,slots:u64,extended:bool=false) -> Vec<u64> {
+    let span=play_span(c,origin)
+    if span==0 || (c.verified && c.edit.is_none()) || limit==0 || limit>PLAY_BATCH ||
+        (!extended && limit>4) {return []}
+    let count=std.num.min(limit,if extended {play_room(c,slots)} else {(slots/2).saturating_sub(c.items.len())})
+    let out:Vec<u64>=[]
+    if count==0 {return []}
+    let bits=play_window(c,origin)
+    for offset in 1..span+1 {
+        let at=origin+offset
+        if !play_has(bits,offset) {out.push(at)}
+        if out.len()==count {break}
+    }
+    move out
+}
+
+// Count contiguous pictures only. A later cut target cannot make a gap
+// look ready. Cap the display at the four-second preparation horizon.
+priv fn buffer_depth(c:FootageCache,at:u64) -> u64 {
+    let span=play_span(c,at)
+    if span==0 {return 0}
+    let bits=play_window(c,at)
+    let count=0u64
+    for i in 1..span+1 {
+        if !play_has(bits,i) {break}
+        count+=1
+    }
+    count
+}
+
+priv const PLAY_BATCH:u64=24
+priv const PLAY_BYTES:u64=2073600
+
+// Every extra packet uses the same admission gates as the initial hints.
+// 24 packed frames occupy 47.46 MiB. Reserve another 80 MiB above the
+// existing 4 GiB idle floor, including decoder and staging headroom.
+priv fn play_capacity(lane:PreviewLane,t:u64) -> u64 {
+    let slots=forecast_slots(lane,play_charge(lane.footage),t)
+    let free=slots.saturating_sub(lane.footage.items.len())
+    let hint=std.num.min(4u64,free.saturating_sub(8))
+    if hint==0 {return 0}
+    let half=play_room(lane.footage,slots)
+    let cap=if lane.load.ram_mib>=4224 {PLAY_BATCH} else {hint}
+    std.num.min(cap,std.num.min(half,free.saturating_sub(8)))
+}

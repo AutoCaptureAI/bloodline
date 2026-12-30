@@ -1,0 +1,245 @@
+namespace setup
+
+// Specialize the pinned AetherVol R3 integrator to a non-coupled steam
+// plume. The existing CPU host owns grids, rays, clipping and path state.
+// No representation of the 8³ tracking grid is sent to the legacy shader.
+priv fn steam_transport(track:str,phase:str) -> str fails {Problem} {
+    let hg=host_section(phase,"inline float ae_hg(","// [Jendersie")?
+    hg=hg.replace("inline float","static inline float").replace("max(","hi(").replace("clamp(","bound(")
+    hg=hg.replace("rsqrt(d)","(1.f/sqrtf(d))").replace("abs(g)","fabsf(g)").replace(" / pi"," / PI")
+    let src=r#"
+static inline float steam_rand(unsigned *s) {
+  *s^=*s<<13u; *s^=*s>>17u; *s^=*s<<5u;
+  return (float)(*s>>8u)*0x1p-24f;
+}
+"#
+    src.push(hg)
+    src.push(r#"
+static V steam_dir(V d,float mu,float phi) {
+  float st=sqrtf(hi(0.f,1.f-mu*mu));
+  V ref=fabsf(d.y)<.95f?v3(0,1,0):v3(1,0,0);
+  V t=unit(cross(ref,d)),b=cross(d,t);
+  return unit(t*(st*cosf(phi))+b*(st*sinf(phi))+d*mu);
+}
+static float steam_phase(float mu,float g,float relax) {
+  return lerp(ae_hg(mu,g),.25f/PI,relax);
+}
+// ae_ratio_tr and ae_delta_track share the same grid and boundary rules.
+// Return shadow transmittance or the distance of the first accepted hit.
+static float steam_track(const World *w,V p,V d,float end,float time,unsigned *rng,bool ratio) {
+  const Fire *f=w->fire;
+  Chord h=pt_thermal_chord(w->c,(Ray){p,d},end);
+  if (h.end<=h.start) return ratio?1.f:-1.f;
+  Size3 n=f->box.n,md={n.x/4,n.y/4,n.z/4};
+  int dims[3]={(int)md.x,(int)md.y,(int)md.z},cell[3],step[3];
+  V csz=f->box.pitch*4,uv=(p+d*h.start-f->box.o)/(csz*vec3(md)),next,delta;
+  for (int a=0;a<3;a++) {
+    cell[a]=(int)(bound(uv[a],1.e-5f,1.f-1.e-5f)*dims[a]);
+    step[a]=d[a]>=0?1:-1;
+    float inv=fabsf(d[a])>1.e-8f?1.f/d[a]:step[a]*1.e9f;
+    next[a]=(f->box.o[a]+(cell[a]+(step[a]>0))*csz[a]-p[a])*inv;
+    delta[a]=fabsf(csz[a]*inv);
+  }
+  float t=h.start,T=1;
+  for (unsigned i=0;i<md.x+md.y+md.z+3 && t<h.end && T>.002f;i++) {
+    int a=next.x<=next.y && next.x<=next.z?0:next.y<=next.z?1:2;
+    float stop=lo(h.end,next[a]);
+    float smaj=f->scatter[index3(md,cell[0],cell[1],cell[2])].x;
+    if (smaj>1.e-5f) {
+      float tc=t;
+      for (int k=0;k<(ratio?24:32);k++) {
+        tc-=logf(hi(1.e-6f,1.f-steam_rand(rng)))/smaj;
+        if (tc>=stop) break;
+        float sig=field(f,grid(f->box,p+d*tc),time).w;
+        if (ratio) {
+          T*=sat(1.f-sig/smaj);
+          if (T<.002f) return 0;
+        } else if (steam_rand(rng)*smaj<sig) return tc;
+      }
+    }
+    t=stop;
+    next[a]+=delta[a];
+    cell[a]+=step[a];
+    if (cell[a]<0 || cell[a]>=dims[a]) break;
+  }
+  return ratio?T:-1.f;
+}
+typedef struct {
+  V4 sunDir,sunRad,pt0Pos,pt0Flux,pt1Pos,pt1Flux,skyRad,gndRad;
+} SteamLight;
+static SteamLight steam_light(const World *w) {
+  SteamLight a={0};
+  const Fire *f=w->fire;
+  V low=f->box.o,high=low+vec3(f->box.n)*f->box.pitch;
+  float best=0,second=0;
+  for (unsigned j=0;j<w->count;j++) {
+    const Material *o=&w->objects[j].m;
+    if (o->lamp.x<=0) continue;
+    if (o->finish.w==BS_DRAW_DIRECTIONAL && !a.sunDir.w) {
+      a.sunDir=v4(unit(-o->z.xyz),1);
+      a.sunRad=v4(o->emit.xyz*(o->lamp.x*(2.f/(1.f+o->cone.x))),0);
+    } else if (o->finish.w==BS_DRAW_POINT_LIGHT) {
+      V fl=o->emit.xyz*o->lamp.x,p=o->origin.xyz;
+      V d=p-vmin(high,vmax(low,p));
+      float soft=hi(.01f,o->cone.z),rank=dot(fl,v3(.2126f,.7152f,.0722f))/(dot(d,d)+soft);
+      if (rank>best) {
+        second=best; a.pt1Pos=a.pt0Pos; a.pt1Flux=a.pt0Flux;
+        best=rank; a.pt0Pos=v4(p,soft); a.pt0Flux=v4(fl,0);
+      } else if (rank>second) {
+        second=rank; a.pt1Pos=v4(p,soft); a.pt1Flux=v4(fl,0);
+      }
+    }
+  }
+  V horiz=vmax(rgb(0),load3(w->c+BS_CAM_SKY_R)),zen=vmax(rgb(0),load3(w->c+BS_CAM_ZENITH_R));
+  float dp=hi(0,w->c[BS_CAM_DOME_POWER]);
+  a.skyRad=v4(horiz+zen/(dp+1.f),0);
+  a.gndRad=v4(.14f*(horiz+zen*(2.f/(dp+2.f))+a.sunRad.xyz*(hi(0,a.sunDir.y)/PI)),0);
+  return a;
+}
+static V steam_nee(const World *w,SteamLight au,float phase,V p,V rd,float time,float relax,unsigned *rng) {
+"#)
+    let nee=host_section(track,"    float3 sum = float3(0.0f);","// Delta tracking")?
+    nee=nee.replace("float3(0.0f)","rgb(0)").replace("float3 ","V ").replace(".rgb",".xyz")
+    nee=nee.replace("ae_phase_eval_p(","steam_phase(").replace("ae_ratio_tr(map, maj, cam,","steam_track(w,")
+    nee=nee.replace(", rng, staticVol)",", rng, true)").replace("rsqrt(","1.f/sqrtf(")
+    nee=nee.replace("max(","hi(").replace("min(","lo(").replace(" * pi"," * PI")
+    let amb=host_section(nee,"    V ambD =","    float trA")?
+    host_change(mut nee,amb,"    float mu=2.f*steam_rand(rng)-1.f;\n    V ambD=steam_dir(v3(0,1,0),mu,TAU*steam_rand(rng));\n")?
+    src.push(nee)
+    src.push(r#"
+static void steam_walk(const World *w,Ray r,float end,float time,float u,unsigned seed,V *power,V *radiance) {
+  unsigned rng=seed^(unsigned)(u*4294967295.f)^0x9e3779b9u;
+  if (!rng) rng=1;
+  V w0=w->pilot->media.xyz;
+  if (w0.x+w0.y+w0.z<1.e-4f) w0=v3(.92f,.93f,.95f);
+  float g=w->pilot->media.w;
+  SteamLight au={0};
+  V thru=*power;
+  for (int b=0;b<64;b++) {
+    float t=steam_track(w,r.o,r.d,end,time,&rng,false);
+    if (t<0) {
+      if (!b) return;
+      break;
+    }
+    if (!b) au=steam_light(w);
+    V xp=r.o+r.d*t;
+    float relax=bound((b-3)/6.f,0.f,.85f);
+    V nee=steam_nee(w,au,g,xp,r.d,time,relax,&rng);
+"#)
+    let walk=host_section(track,"        radiance += thru * w0 * nee;","        rd = ae_phase_sample_p(")?
+    walk=walk.replace("radiance +=","*radiance +=").replace("power = float3(0.0f)","*power = rgb(0)")
+    walk=walk.replace("clamp(","bound(").replace("max(","hi(").replace("ae_u01(rng)","steam_rand(&rng)")
+    src.push(walk)
+    src.push(r#"
+    float u1=steam_rand(&rng),u2=steam_rand(&rng),u3=steam_rand(&rng);
+    float mu=u3<relax?2.f*u1-1.f:ae_sample_hg_cos(u1,g);
+    r.d=steam_dir(r.d,mu,TAU*u2);
+    r.o=xp;
+    end=INFINITY;
+  }
+  *power=rgb(0);
+}
+"#)
+    move src
+}
+
+priv fn windows_steam(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let dir="$stage/src/linux/trace"
+    let mac="$stage/src/mac"
+    let scene=read("$dir/scene.c")?.replace("\r\n","\n")
+    let domain=read("$dir/fire/domain.c")?.replace("\r\n","\n")
+    let refine=read("$dir/fire/refine.c")?.replace("\r\n","\n")
+    let rays=read("$dir/fire/rays.c")?.replace("\r\n","\n")
+    let dispatch=read("$dir/gpu/dispatch.c")?.replace("\r\n","\n")
+    let track=read("$mac/shaders/pathtrace_aether_trace_track.metal.inc")?.replace("\r\n","\n")
+    let phase=read("$mac/shaders/pathtrace_aether_trace_phase.metal.inc")?.replace("\r\n","\n")
+    let sim=read("$mac/shaders/pathtrace_aether_sim.metal.inc")?
+    let light=read("$mac/shaders/pathtrace_aether_light.metal.inc")?
+    require(sim.contains("float sigma_t = rho * s.chemistry.y;") && sim.contains("if (steamOnly)") &&
+        light.contains("float(mx) * 1.002f") && read("$mac/plume_internal.h")?.contains("BsAetherMaxBounces = 64"),
+        "Unexpected pinned steam solver")?
+    let checks=host_section(scene,"    if (!integer(m->scatter.x,0,BS_PLUME_SOLVER_MASK)","    if (m->scatter.z!=0 || m->scatter.w!=0)")?
+    let branch=r#"    if (m->scatter.y==BS_PLUME_RENDER_NULL_SCATTER) {
+      if (m->scatter.x!=BS_PLUME_STEAM_ONLY || m->detail.w!=0)
+        return mat_fail(reason,cap,"Windows NullScatter requires steam_only alone, without trail");
+    } else {
+"#
+    host_change(mut scene,checks,"$branch$checks    }\n")?
+    let anchor="  f->plume_mode=(unsigned)m->scatter.x;"
+    host_change(mut domain,anchor,"$anchor\n  if (f->plume_mode==BS_PLUME_STEAM_ONLY && peak(f->radiance)<=0) f->radiance=rgb(1);")?
+    let ignition="  Fire *f=w->fire=s->fire;"
+    host_change(mut domain,ignition,"$ignition\n  if (f->plume_mode==BS_PLUME_STEAM_ONLY && (w->cold.lo.w || f->fuel)) { err=\"Windows steam NullScatter cannot mix cryo or surface fuel\"; goto fail; }")?
+    let trail="    float trail=fire_trail(f,pos+.5f,at.time);"
+    let density=r#"    if (f->plume_mode==BS_PLUME_STEAM_ONLY) {
+      *out=(V4){0,0,0,gas.y+gas.z<.0001f?0:lo(gas.y*f->soot,65000)};
+      continue;
+    }
+"#
+    host_change(mut refine,trail,"$density$trail")?
+    // Fuse ae_build_density_mip and ae_build_majorant. Max over the 2³
+    // restriction followed by the [-1,4] halo is max over [-2,9] fine
+    // voxels, clamped at the box, across both shutter endpoints.
+    let bounds=r#"static void steam_bounds(Fire *f) {
+  Size3 n=f->box.n,full={2*n.x,2*n.y,2*n.z},md={n.x/4,n.y/4,n.z/4};
+  memset(f->lights,0,f->lamps*sizeof(Coal));
+  for (unsigned z=0;z<md.z;z++)
+  for (unsigned y=0;y<md.y;y++)
+  for (unsigned x=0;x<md.x;x++) {
+    float mx=0;
+    for (unsigned k=z?8*z-2:0;k<8*z+10 && k<full.z;k++)
+    for (unsigned j=y?8*y-2:0;j<8*y+10 && j<full.y;j++)
+    for (unsigned i=x?8*x-2:0;i<8*x+10 && i<full.x;i++) {
+      unsigned ix=index3(full,i,j,k);
+      mx=hi(mx,hi(f->heat[0][ix].w,f->heat[1][ix].w));
+    }
+    f->scatter[index3(md,x,y,z)].x=lo(65504.f,mx*1.002f);
+  }
+}
+"#
+    let entry="const char *pt_ignite(Scene *s,World *w) {"
+    host_change(mut domain,entry,"$bounds$entry")?
+    let shine="if (j && (err=fire_lights(f,at,w))) goto fail;"
+    host_change(mut domain,shine,"if (j && f->plume_mode==BS_PLUME_STEAM_ONLY) steam_bounds(f);\n    else $shine")?
+    let walk=steam_transport(track,phase)?
+    let tag="void pt_flame(const World *w,Ray r,"
+    host_change(mut rays,tag,"$walk$tag")?
+    // Preserve the exact sample seed and the mirror power split at panes.
+    let launch=r#"  if (w->fire->plume_mode==BS_PLUME_STEAM_ONLY) {
+    unsigned seed=net.seed^(net.sample*0x85ebca6bu)^(turn*0x27d4eb2fu)^0x517cc1b7u;
+    net.seed+=0x882du+turn*5963u;
+    V reflected=rgb(0);
+    steam_walk(w,r,end,time,draw(net,3),seed,weight,&reflected);
+    *sum+=share*reflected;
+    return;
+  }
+"#
+    let marker="  const Fire *f=w->fire;\n  float length="
+    host_change(mut rays,marker,"$launch$marker")?
+    let signature="float phase,V share,V *weight,V *sum)"
+    let args="float phase,V share,V *weight,V *sum,Net net,unsigned turn)"
+    let header=read("$dir/fire.h")?.replace("\r\n","\n")
+    host_change(mut header,signature,args)?
+    host_change(mut rays,signature,args)?
+    let eye=read("$dir/integrate.c")?.replace("\r\n","\n")
+    let pane=read("$dir/pane.c")?.replace("\r\n","\n")
+    let air=read("$dir/air.c")?.replace("\r\n","\n")
+    host_change(mut eye,"fire_share : rgb(1),&weight,&sum);","fire_share : rgb(1),&weight,&sum,n,0);")?
+    host_change(mut pane,"draw(n,k+5),*pdf ? share : rgb(1),weight,sum);","draw(n,k+5),*pdf ? share : rgb(1),weight,sum,n,i+1);")?
+    host_change(mut air,"pt_flame(w,r,end,time,phase,share,power,radiance);","pt_flame(w,r,end,time,phase,share,power,radiance,n,turn);")?
+    let gpu="  unsigned key=capability(e);"
+    let guard=r#"  if (e->world->pilot && e->world->pilot->scatter.y==BS_PLUME_RENDER_NULL_SCATTER) {
+    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"trace: %s (steam NullScatter CPU only)\n",force?"failed":"CPU");
+    return force?"Windows steam NullScatter requires CPU":NULL;
+  }
+"#
+    host_change(mut dispatch,gpu,"$guard$gpu")?
+    std.sys.write_text("$dir/scene.c",scene)?
+    std.sys.write_text("$dir/fire/domain.c",domain)?
+    std.sys.write_text("$dir/fire/refine.c",refine)?
+    std.sys.write_text("$dir/fire/rays.c",rays)?
+    std.sys.write_text("$dir/fire.h",header)?
+    std.sys.write_text("$dir/integrate.c",eye)?
+    std.sys.write_text("$dir/pane.c",pane)?
+    std.sys.write_text("$dir/air.c",air)?
+    std.sys.write_text("$dir/gpu/dispatch.c",dispatch)?
+}

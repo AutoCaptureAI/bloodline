@@ -1,0 +1,5 @@
+*.blood text eol=lf linguist-language=Blood
+*.jsonl text eol=lf
+*.png binary
+*.ttf binary
+*.wav binary

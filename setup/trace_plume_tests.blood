@@ -1,0 +1,60 @@
+namespace setup
+
+test "Plume opt-ins preserve bounds and reject unsupported transport before dispatch" {
+    let header = "    if (m->scatter.x!=0 || m->scatter.y!=0 || m->scatter.z!=0 || m->scatter.w!=0)\n"
+    let body = "      return mat_fail(reason,cap,\"extended solver/render/curl/droplet fields\");\n"
+    let tail = "    if (!finite3(m->media.xyz) || !isfinite(m->media.w)) return false;"
+    let scene = "$header$body$tail"
+    plume_validate(mut scene)?
+    assert scene.ends_with(tail)
+    assert scene.contains("!integer(m->scatter.x,0,BS_PLUME_SOLVER_MASK)")
+    assert scene.contains("~(BS_PLUME_OPEN_BOUNDS|BS_PLUME_SCALE_INVARIANT|BS_PLUME_MULTIGRID|BS_PLUME_FLOW_MAP)")
+    assert scene.contains("m->detail.x==BS_PLUME_EXHAUST || m->detail.x==BS_PLUME_STEAM_BOX")
+    assert scene.contains("m->scatter.y!=BS_PLUME_RENDER_LEGACY")
+    assert scene.contains("m->scatter.z!=0 || m->scatter.w!=0")
+    assert (try plume_validate(mut scene)).is_err()
+    let changed = "$header$tail"
+    assert (try plume_validate(mut changed)).is_err()
+}
+
+test "Plume adaptation refuses an unknown noise basis and changed pressure layout" {
+    let basis = "inline float4 ae_hash4(uint i) { return float4(0); }\ninline float ae_grain3("
+    assert (try plume_grain(basis)).is_err()
+    let clock = ""
+    let pressure = "if (zin && y>0 && y+1<n.y && n.x>=2)"
+    let shader = "    if (open) {\n        if (i.y == 0u) v.y = max(v.y, 0.0f);\n        return v;\n    }\n    return select(v,\n(open && q.y >= 0) ? 0.0f : own\nmix(own, jac, ml.meta.y)"
+    assert (try plume_bounds(mut clock,mut pressure,shader)).is_err()
+}
+
+test "Plume pressure levels handle odd dimensions and own their cleanup" {
+    let header="struct Fire { unsigned plume_mode; };"
+    let domain="  free(f->key);\nstatic bool allocate(Fire *f) {}"
+    let metal=r#"    float s = 0.0f;
+    for (uint z = 0; z < 2; z++)
+    for (uint y = 0; y < 2; y++)
+    for (uint x = 0; x < 2; x++) {
+        uint3 q = min(i * 2u + uint3(x, y, z), fd - 1u);
+        s += src.read(q).x;
+    }
+    dst.write(float4(s >= 5.0f"#
+    plume_levels(mut header,mut domain,metal)?
+    assert header.contains("Fire *coarse;")
+    assert domain.contains("(n.y+1)/2")
+    assert domain.contains("2*cz+z<n.z ? 2*cz+z : n.z-1")
+    assert domain.contains("g->surface[index3(c,cx,cy,cz)].x=s>=5.f;")
+    assert domain.contains("free(g->rhs);") && domain.contains("free(g->surface);")
+    assert domain.contains("BS_PLUME_MULTIGRID) && !plume_levels(f)")
+}
+
+test "Plume adaptation refuses incomplete multigrid and flow map dispatches" {
+    let header="struct Fire {"
+    let domain="  free(f->key);"
+    let ticks="static void run_slice(Team *t,unsigned id) {"
+    let flow="void fire_predict(const Slab *s) {"
+    let metal="cP.sample(sl, uv, level(0.0f)) fP.read(i).x + corr"
+    let changed="MgLevels = 3"
+    assert (try plume_grid(mut header,mut domain,mut ticks,"",metal,changed)).is_err()
+    assert (try plume_maps(mut header,mut domain,mut ticks,mut flow,metal,changed)).is_err()
+    assert (try plume_pullback("inline float4 ae_pullback_u(")).is_err()
+    assert header=="struct Fire {" && domain=="  free(f->key);"
+}

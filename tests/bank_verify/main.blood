@@ -1,0 +1,77 @@
+namespace bank_verify
+
+// The comparison uses no project metadata or renderer plan. The unedited
+// reference and the signed camera-five offset are the independent oracle.
+priv fn source_frame(f:u64,cut:u64) -> u64 {
+    if f<cut {f} else {f-5}
+}
+
+test "a switch changes only the outgoing picture from its exact boundary" {
+    assert source_frame(29,30)==29 && source_frame(30,30)==25
+    assert source_frame(31,30)==26 && source_frame(71,30)==66
+}
+
+priv fn check_movie(rgb:[u8],reference:[u8],mix:[u8],cut:u64) -> u8 needs {std.sys.Stdio} {
+    if cut<5 || cut>=72 || rgb.len()!=72*256*144*3 || reference.len()!=144000*4 || mix.len()!=reference.len() {
+        std.sys.Stdio.eprintln("Expected 72 RGB frames and two 144000-pair stereo PCM16 buffers")
+        return 2
+    }
+    let pixel_errors=0u64
+    let frame_errors=0u64
+    let shifted=0u64
+    let max_error=0i64
+    let wrong=0u64
+    let peaks=[0i64,0i64]
+    for f in 0..72u64 {
+        let src=source_frame(f,cut)
+        let first=16+3*src
+        let old=pixel_errors
+        let hits=0u64
+        let sum=0u64
+        for x in 0..256u64 {
+            let a=((f*144+72)*256+x)*3
+            let white=rgb[a]>195 && rgb[a+1]>195 && rgb[a+2]>195
+            if white {hits+=1;sum+=x}
+            if white!=(x>=first && x<first+5) {
+                if pixel_errors<8 {std.sys.Stdio.eprintln("Mask mismatch f$f x$x · RGB ${rgb[a]},${rgb[a+1]},${rgb[a+2]}")}
+                pixel_errors+=1
+            }
+        }
+        // Same half-pixel timing check as clock_verify. This never
+        // waives a strict mask error, which is reported independently.
+        let ideal=(first+2)*hits
+        let delta=if sum>ideal {sum-ideal} else {ideal-sum}
+        if hits==0 || delta*2>hits {shifted+=1}
+        if pixel_errors!=old {
+            if frame_errors<3 {std.sys.Stdio.eprintln("Record f$f expected source f$src")}
+            frame_errors+=1
+        }
+        for j in 0..4000u64 {
+            let a=(f*4000+j)*2
+            let expected=std.bytes.load_i16_le(reference,a).to_i64()
+            let value=std.bytes.load_i16_le(mix,a).to_i64()
+            let e=if expected>value {expected-value} else {value-expected}
+            max_error=std.num.max(max_error,e)
+            if e>2 {wrong+=1}
+            if f==24 {peaks[0]=std.num.max(peaks[0],value)}
+            if f==48 {peaks[1]=std.num.max(peaks[1],value)}
+        }
+    }
+    std.sys.Stdio.eprintln("Camera 5 at f$cut · 72 tick masks · $shifted shifted positions · $frame_errors wrong frames · $pixel_errors wrong pixels")
+    std.sys.Stdio.eprintln("144000 stereo pairs · $wrong over tolerance · peak error $max_error · f24 peak ${peaks[0]} · f48 peak ${peaks[1]}")
+    if shifted!=0 || frame_errors!=0 || wrong!=0 || peaks[0]<1024 || peaks[1]<1024 {return 3}
+    std.sys.Stdio.eprintln("PASS · base through cut, camera 5 offset -5 after cut, original sound held")
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.len()!=3 && a.len()!=4 {return 1}
+        let cut=if a.len()==4 {std.num.parse_u64(a[3]) ?? 0} else {30u64}
+        let rgb=std.sys.Fs.read_regular_bounded_nofollow(a[0],8_000_000)?
+        let reference=std.sys.Fs.read_regular_bounded_nofollow(a[1],600_000)?
+        let mix=std.sys.Fs.read_regular_bounded_nofollow(a[2],600_000)?
+        check_movie(rgb.view_of(),reference.view_of(),mix.view_of(),cut)
+    }
+}

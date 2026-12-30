@@ -1,0 +1,62 @@
+namespace clock_verify
+
+// Independent decode check for the 70-frame two-process timeline.
+// Input is FFmpeg RGB24 and stereo 48 kHz signed-16 little-endian PCM.
+priv fn verify(rgb:[u8],pcm:[u8]) -> u8 needs {std.sys.Stdio} {
+    if rgb.len()!=70*256*144*3 || pcm.len()!=140000*4 {
+        std.sys.Stdio.eprintln("Length mismatch")
+        return 2
+    }
+    let mismatches=0u64
+    let shifted=0u64
+    for n in 0..70u64 {
+        let src=if n<46 {n} else {n+2}
+        let begin=16+3*src
+        let hits=0u64
+        let sum=0u64
+        for x in 0..256u64 {
+            let p=((n*144+72)*256+x)*3
+            let white=rgb[p]>195 && rgb[p+1]>195 && rgb[p+2]>195
+            if white {hits+=1;sum+=x}
+            if white!=(x>=begin && x<begin+5) {
+                mismatches+=1
+                if mismatches<10 {std.sys.Stdio.eprintln("Tick mask mismatch f$n x$x · RGB ${rgb[p]},${rgb[p+1]},${rgb[p+2]}")}
+            }
+        }
+        // The tick moves 3 pixels/frame. Measure the centroid separately
+        // from exact mask fidelity, requiring at most half a pixel of error.
+        let ideal=(begin+2)*hits
+        let error=if sum>ideal {sum-ideal} else {ideal-sum}
+        if hits==0 || error*2>hits {shifted+=1}
+    }
+    std.sys.Stdio.eprintln("70 center scanlines · $shifted shifted positions · $mismatches strict mask mismatches · 140000 stereo sample pairs")
+    for channel in 0..2u64 {
+        let last=0u64
+        let count=0u64
+        for i in 0..140000u64 {
+            let sample=std.bytes.load_i16_le(pcm,i*4+2*channel)
+            if sample>= -327 && sample<=327 {continue}
+            if last==0 || i-last>=4800 {
+                let expected=if count==0 {48000u64} else {92000u64}
+                std.sys.Stdio.eprintln("Channel $channel at sample $i · expected $expected · threshold −40 dBFS")
+                if i+32<expected || i>expected+32 {return 4}
+                count+=1
+            }
+            last=i
+        }
+        if count!=2 {return 5}
+    }
+    if shifted!=0 {return 3}
+    if mismatches!=0 {return 6}
+    0
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 {return 1}
+        let video=std.sys.Fs.read_regular_bounded_nofollow(args[0],8_000_000)?
+        let audio=std.sys.Fs.read_regular_bounded_nofollow(args[1],600_000)?
+        verify(video.view_of(),audio.view_of())
+    }
+}

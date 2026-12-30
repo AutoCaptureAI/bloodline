@@ -1,0 +1,6 @@
+namespace studio.media_proof
+pub fn main() -> u8 {
+    provide {ui.WindowHost,studio.SoundHost,std.sys.Host} {
+        studio.exercise_media(std.os.args())
+    }
+}

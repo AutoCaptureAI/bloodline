@@ -1,0 +1,170 @@
+namespace studio
+
+priv fn quiet_reply(mut s:Studio,id:u64) needs {std.sys.Fs} {
+    let q=s.quiet
+    if q.id==0 || q.round==0 || (id!=0 && id!=q.ticket) {return}
+    let dir=".runtime/quiet-${q.id}"
+    let file="$dir/round-${q.round}"
+    if !project_directory(dir) || (std.sys.Fs.exists(file) ?? true) || !put_local(file,"$id") {
+        quiet_stop(mut s,"Could not record the returned range.")
+        return
+    }
+    if id!=0 {
+        // The helper may finish decoding this checked return after the
+        // connection ends. Only this range can add to the Helios count.
+        let checked=q.progress.pc+q.progress.count
+        s.quiet.checked_pc=checked
+    } else {
+        s.quiet.peer_failed=true
+        s.quiet.next=0
+        s.dirty=true
+    }
+    s.quiet.ticket=0
+}
+
+priv fn quiet_credit_valid(q:QuietJob,r:QuietProgress,mode:str) -> bool {
+    if mode=="Windows Only" && r.mac!=0 {return false}
+    if r.pc==q.progress.pc {return true}
+    // A failed final commit can save a verified prefix of a checked return.
+    // Once reported, failure retires the entire round, including the tail.
+    !q.progress.failed && r.pc>q.progress.pc && r.pc<=q.checked_pc && (r.failed || r.pc==q.checked_pc)
+}
+
+priv fn quiet_progress_valid(q:QuietJob,r:QuietProgress) -> bool {
+    if q.frames==0 || q.frames>90000 || q.first>=q.frames || q.count==0 || q.count>240 ||
+        q.count>q.frames-q.first || r.mac>q.count || r.pc>q.count ||
+        r.hits>q.count || r.count>24 || r.round>q.count || r.mac+r.pc+r.hits+r.count>q.count ||
+        r.round<q.round || r.round<q.progress.round || (q.progress.failed && !r.failed) ||
+        r.pc<q.progress.pc || r.mac<q.progress.mac || r.hits<q.progress.hits {return false}
+    if r.count>0 && (r.round==0 || r.failed || r.first<q.first || r.first>=q.first+q.count ||
+        r.count>q.first+q.count-r.first) {return false}
+    if q.ticket!=0 && r.count!=0 && (r.round!=q.round || r.first!=q.progress.first ||
+        r.count!=q.progress.count) {return false}
+    if r.phase=="ready" || r.phase=="pack" {return r.mac+r.pc+r.hits==q.count}
+    r.phase=="scan" || r.phase=="hold" || r.phase=="render" || r.phase=="peer"
+}
+
+priv fn quiet_publish(mut s:Studio) needs {std.sys.Fs} {
+    let q=s.quiet.clone()
+    let r=q.progress
+    let dir=".runtime/quiet-${q.id}"
+    let file="$dir/review.mp4"
+    let dest="exports/background-${q.id}.mp4"
+    let proof=preview_text("$dir/verified",128) ?? ""
+    if !quiet_current(s) || r.phase!="ready" || !quiet_progress_valid(q,r) ||
+        !project_directory("exports") || !project_directory(dir) ||
+        !(pilot_stamp(file,0) is .Some(st) && exchange_stamp(file,st)==proof) ||
+        (std.sys.Fs.exists(dest) ?? true) || (try std.sys.Fs.rename(file,dest)) is .Err {
+        quiet_stop(mut s,"Film or delivery changed · no movie published")
+        return
+    }
+    let label=if q.count==1 {"1 frame"} else {"${q.count} frames"}
+    let msg="Review ready · $label · Mac ${r.mac} · Helios ${r.pc} · reused ${r.hits}"
+    s.native.movie=dest.clone()
+    s.native.range_open=false
+    quiet_stop(mut s,msg)
+    let elapsed=quiet_time(now_ms().saturating_sub(q.started))
+    let note=if q.peer_failed {"\nHelios became unavailable. All frames were checked before encoding."} else {""}
+    s.native.report="$msg\nFrames ${q.first}–${q.first+q.count-1} · $elapsed elapsed including checks and encode\nMac   ${quiet_rate(r.local_ms)}     Helios (incl. transfer)   ${quiet_rate(r.remote_ms)}$note\nSilent 1080p60 · $dest"
+    s.native.report_scroll=0
+}
+
+priv fn quiet_assign(mut s:Studio,t:u64) needs {std.sys.Fs,std.sys.Process} {
+    let q=s.quiet.clone()
+    let r=q.progress
+    if r.count==0 || r.round<=q.round || q.ticket!=0 {return}
+    if !q.peer_failed && (q.paused || s.shared.paused) {return}
+    s.quiet.round=r.round
+    if !quiet_budget(s,t).pc || !quiet_current(s) {quiet_reply(mut s,0);return}
+    exchange_start(mut s,ExchangeClip {folder:"@paired",source:"@native",stamp:q.stamp.clone(),
+        frames:q.frames,first:r.first,count:r.count},false,true)
+    if s.exchange.ticket==0 {quiet_reply(mut s,0);return}
+    s.quiet.ticket=s.exchange.ticket
+    s.exchange.film=FilmRange {slug:s.native.slug.clone(),session:q.session,binary:q.binary,
+        first:r.first,count:r.count,values:s.native.clean_values.clone()}
+    s.exchange.status="Background render · Helios"
+}
+
+priv fn quiet_tick(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    let t=now_ms()
+    if s.quiet.id==0 || t<s.quiet.next {return}
+    s.quiet.next=t+160
+    if !quiet_current(s) {quiet_stop(mut s,"Film or session changed · background stopped");return}
+    if s.quiet.peer!=0 && (s.pc.active!=s.quiet.peer || !s.pc.online || !s.pc.paired || !s.pc.want || s.pc.closing) {
+        s.quiet.peer_failed=true
+        if s.quiet.ticket!=0 && s.quiet.ticket==s.exchange.ticket {film_stop(mut s,"Helios disconnected")}
+        if s.quiet.id==0 {return}
+    }
+    let dir=".runtime/quiet-${s.quiet.id}"
+    if !project_directory(dir) || (std.sys.Fs.exists("$dir/failed") ?? true) ||
+        t.saturating_sub(s.quiet.started)>28800000 || !quiet_pulse(mut s,t) {
+        let frame=preview_text("$dir/frame-error",12) ?? ""
+        if !frame.is_empty() {
+            quiet_stop(mut s,"Frame $frame failed · no movie published")
+            native_status(mut s,"Bloodshot could not render frame $frame at 1080p60. Check the film and its assets.\n$dir/render.log\n$dir/metal.log",true)
+        } else {quiet_stop(mut s,"Background stopped · saved frames can be reused")}
+        return
+    }
+    let text=preview_text("$dir/state",2048) ?? ""
+    if text.is_empty() && t<s.quiet.started+180000 {return}
+    let .Ok(r)=try std.json.decode<QuietProgress>(text) else {quiet_stop(mut s,"Worker unavailable");return}
+    if !quiet_progress_valid(s.quiet,r) || !quiet_credit_valid(s.quiet,r,s.shared.mode) {
+        quiet_stop(mut s,"Unexpected frame counts");return
+    }
+    if r.beat!=s.quiet.progress.beat {s.quiet.seen=t}
+    if r.phase!="ready" && t.saturating_sub(s.quiet.seen)>180000 {
+        quiet_stop(mut s,"Worker stopped responding · restart to reuse saved frames")
+        return
+    }
+    if s.quiet.ticket!=0 {
+        if s.exchange.ticket!=s.quiet.ticket {quiet_reply(mut s,0)}
+        else if r.count==0 {
+            film_stop(mut s,"Range expired")
+            s.quiet.ticket=0
+        }
+    }
+    if s.quiet.id==0 {return}
+    if r.phase!=s.quiet.progress.phase || r.hits!=s.quiet.progress.hits ||
+        r.mac!=s.quiet.progress.mac || r.pc!=s.quiet.progress.pc ||
+        r.count!=s.quiet.progress.count || r.failed!=s.quiet.progress.failed {s.dirty=true}
+    s.quiet.progress=r.clone()
+    if r.failed {s.quiet.peer_failed=true}
+    if r.phase=="ready" {
+        if !s.shared.paused && !s.quiet.paused {quiet_publish(mut s)}
+        return
+    }
+    if r.phase=="hold" && r.mac+r.pc+r.hits<s.quiet.count && s.shared.mode=="Windows Only" &&
+        s.quiet.peer_failed && !s.shared.paused && !s.quiet.paused {
+        quiet_stop(mut s,"Helios unavailable · choose Auto to continue on this Mac");return
+    }
+    quiet_assign(mut s,t)
+    if s.quiet.id==0 {return}
+    let status=if s.shared.paused || s.quiet.paused {"Paused · current frame or PC range may finish"}
+        else if r.phase=="scan" {"Checking saved frames…"}
+        else if r.phase=="pack" {"Encoding and checking silent 1080p60…"}
+        else if r.phase=="hold" && r.mac+r.pc+r.hits==s.quiet.count {"Frames checked · waiting to encode"}
+        else if s.quiet.peer_failed && s.shared.mode=="Windows Only" {"Helios unavailable · Windows Only"}
+        else if s.quiet.peer_failed && r.count!=0 {"Helios unavailable · releasing unfinished frames"}
+        else if s.quiet.peer_failed && r.phase=="hold" {"Helios unavailable · waiting for Mac capacity"}
+        else if s.quiet.peer_failed {"Helios unavailable · Mac finishing remaining frames"}
+        else if r.phase=="peer" {"Helios rendering · Mac resting"}
+        else if r.phase=="hold" {"Waiting for spare capacity"}
+        else if r.count!=0 {"Mac and Helios rendering"}
+        else {"Mac rendering"}
+    if status!=s.quiet.status {s.quiet.status=status.clone();s.dirty=true}
+}
+
+priv fn quiet_panel(q:QuietJob,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    let r=q.progress
+    let done=r.hits+r.mac+r.pc
+    let label=if w<485.0 {"$done / ${q.count} frames"} else {"Background    /    ${q.first}–${q.first+q.count-1}    /    $done of ${q.count}"}
+    txt(mut sh,label,x,y+20.0,w-190.0,13.0,INK,2)
+    native_btn(mut sh,mut m,rr(x+w-181.0,y+7.0,91.0,28.0),if q.paused {"Resume"} else {"Pause"},"native-range-hold",true)
+    native_btn(mut sh,mut m,rr(x+w-82.0,y+7.0,82.0,28.0),"Stop","native-range-end",true)
+    quiet_meter(q,mut sh,x,y+44.0,w,4.0)
+    txt(mut sh,q.status,x,y+65.0,w,12.0,if q.peer_failed {GOLD} else {SKY},2)
+    txt(mut sh,"Mac   ${r.mac}      Helios   ${r.pc}      Reused   ${r.hits}",x,y+87.0,w,11.5,SOFT)
+    if w>=403.0 && !q.status.starts_with("Paused") {
+        txt(mut sh,quiet_eta(q,now_ms()),x+218.0,y+87.0,w-218.0,11.5,SOFT,1,2)
+    }
+}

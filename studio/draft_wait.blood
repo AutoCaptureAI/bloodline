@@ -1,0 +1,36 @@
+namespace studio
+
+priv const NEW_FILM_LEAD:str="Make a new film from scratch. Replace the example's scenes, timing, title and assets. Use it only as an API example. "
+
+priv fn draft_subject(body:str) -> str {
+    let idea=if body.starts_with(NEW_FILM_LEAD) {body[NEW_FILM_LEAD.len()..body.len()].trim()} else {body.trim()}
+    let first=idea.split("\n")[0].trim()
+    if first.len()<=108 {return first}
+    "${first[0..first.floor_char_boundary(105)]}…"
+}
+
+priv fn draft_elapsed(job:TaskInfo,now:u64) -> str {
+    let elapsed=now.saturating_sub(job.started)/1000
+    let seconds=elapsed%60
+    let pad=if seconds<10 {"0"} else {""}
+    "${elapsed/60}:$pad$seconds"
+}
+
+// The provider returns the whole reply at once. Elapsed time is observable.
+// Never infer completion percentages from time or name the reference as the subject.
+priv fn draft_wait_panel(n:NativeView,mut sh:ui.Window,r:ui.Rect) {
+    fill(mut sh,r,BASE)
+    if r.h<146.0 || r.w<260.0 {return}
+    let x=r.x+26.0
+    let width=r.w-52.0
+    let y=r.y+std.num.max(24.0,(r.h-174.0)*0.42)
+    let elapsed=draft_elapsed(n.job,now_ms())
+    bar(mut sh,x,y-3.0,7.0,7.0,SKY,3.5)
+    txt(mut sh,"DIRECTOR   /   DRAFT REQUEST",x+17.0,y,width-17.0,11.5,SKY,3)
+    txt(mut sh,"Waiting for ${n.draft_provider}",x,y+38.0,width,22.0,INK,3)
+    txt(mut sh,"$elapsed elapsed   ·   ${n.job.wait_minutes} min provider limit",x,y+71.0,width,13.0,SOFT,4)
+    if r.h<206.0 {return}
+    bar(mut sh,x,y+96.0,width,1.0,LINE)
+    txt(mut sh,"The full reply arrives together. Nothing is rendering yet.",x,y+123.0,width,12.5,SOFT)
+    txt(mut sh,"Next, review the new film before you build it.",x,y+146.0,width,12.5,SOFT)
+}

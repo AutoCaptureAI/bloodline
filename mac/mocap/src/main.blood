@@ -1,0 +1,110 @@
+namespace mocap
+@derive(std.Json)
+priv struct Swap {group:str,start:u64,stop:u64}
+
+priv fn corrections(raw:str)->str {
+    let doc=std.json.Value.parse(raw) ?? std.json.Value.Null
+    let .Some(report)=doc.get_view("rapid") else {return ""}
+    let .Some(items)=report.get_view("swaps") else {return ""}
+    let .Some(count)=report.get_view("bridged_samples") else {return ""}
+    let .Some(bridged)=count.as_u64() else {return ""}
+    let swaps=std.json.decode<Vec<Swap>>(items.encode()) catch {std.json.Bad {..}=>return ""}
+    let message="Rapid · ${swaps.len()} swap intervals · $bridged bridged samples\n"
+    for i in 0u64..swaps.len() {
+        let item=swaps[i]
+        if item.stop<=item.start {return ""}
+        if i<6 {message.push("Corrected · ${item.group} · frames ${item.start}–${item.stop-1}\n")}
+    }
+    if swaps.len()>6 {message.push("More corrections in fit.json.\n")}
+    message.push("Check smoothed motion against the original. Review flags may include corrected intervals.\n")
+    message
+}
+
+test "rapid requires solver evidence and reports only applied intervals" {
+    assert corrections("{}")==""
+    assert corrections(r#"{"rapid":{"bridged_samples":3,"swaps":[{"group":"legs","start":82,"stop":84}]}}"#).contains("Corrected · legs · frames 82–83")
+    assert corrections(r#"{"rapid":{"bridged_samples":3,"swaps":[]}}"#).starts_with("Rapid · 0 swap intervals")
+}
+priv fn warnings(raw:str)->str {
+    let fallback="Inspect identity and confidence in fit.json."
+    let doc=std.json.Value.parse(raw) ?? std.json.Value.Null
+    let .Some(review)=doc.get_view("identity_review") else {return fallback}
+    let message=""
+    for part in ["wrists","ankles"] {
+        let .Some(limb)=review.get_view(part) else {return fallback}
+        let .Some(flags)=limb.get_view("review_swaps") else {return fallback}
+        let ranges=std.json.decode<Vec<Vec<u64>>>(flags.encode()) catch {std.json.Bad {..}=>return fallback}
+        let count=0u64
+        for pair in ranges {
+            if pair.len()!=2 || pair[1]<=pair[0] {return fallback}
+            if count==3 {message.push("More $part intervals in fit.json.\n");break}
+            message.push("Possible swap · $part · frames ${pair[0]}–${pair[1]-1}\n")
+            count+=1
+        }
+    }
+    "${message}Check wrist and ankle confidence in fit.json."
+}
+
+test "identity warnings report inclusive end and fall back on malformed data" {
+    assert warnings(r#"{"identity_review":{"wrists":{"review_swaps":[[38,46]]},"ankles":{"review_swaps":[]}}}"#).contains("38–45")
+    assert warnings("{}").starts_with("Inspect")
+}
+
+priv fn regular(path:str)->bool needs {std.sys.Fs} {
+    let .Ok(info)=try std.sys.Fs.lstat(path) else {return false}
+    info.kind is .File && info.len>0
+}
+priv fn run(id:u64,path:str,model:str,rapid:bool)->str needs {std.sys.Fs,std.sys.Process,Picker} fails {std.sys.IoError} {
+    let base=".runtime/$id.mocap"
+    let input=path.clone()
+    if input=="" {
+        match choose_movie() {
+            .Selected(path)=>input=path.clone()
+            .Cancelled=>return "Selection cancelled."
+            .Failed=>return "The Mac file picker could not open."
+        }
+    }
+    if !input.starts_with("/") || !regular(input) {return "Choose a regular local movie."}
+    let output="exports/Mocap-$id"
+    if std.sys.Fs.exists(output)? {return "Capture directory already exists. Start a fresh job."}
+    std.sys.Fs.write_atomic("$base.progress","Tracking body landmarks and solving motion at 24 fps…")?
+    let cmd=std.sys.command("./mac/bs")
+    cmd.args=["performance","video-mocap",input.clone(),"24",output.clone(),model.clone()]
+    if rapid {cmd.args.push("--rapid")}
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    let out=std.sys.Process.run_status(cmd)?
+    if out.status!=(std.sys.Exit.Code {code:0}) {
+        let detail=if out.stderr.len()<2000 {out.stderr.trim().clone()} else {"The decoder or pose solver failed."}
+        return "Capture failed. Use a short local video with one full body in frame.\n$detail"
+    }
+    for item in ["take.json","solved/capture.glb","solved/capture.bvh","solved/capture.motion","solved/fit.json"] {
+        if !regular("$output/$item") {return "Incomplete capture. Missing $item."}
+    }
+    let root=std.sys.Fs.resolve(output)?
+    let data=std.sys.Fs.read_regular_bounded_nofollow("$output/solved/fit.json",33554432)?
+    let raw=data.to_str() ?? ""
+    let applied=if rapid {corrections(raw)} else {""}
+    if rapid && applied=="" {return "Rapid corrections could not be verified. Inspect $root/solved/fit.json."}
+    let mode=if rapid {" + Rapid"} else {""}
+    let notes=warnings(raw)
+    "Motion capture finished · $model$mode · 24 fps\n$root/solved\n\nCapture files\ncapture.glb · capture.bvh · capture.motion\n$applied$notes\n\n${out.stdout.trim()}"
+}
+pub fn main()->u8 {
+    provide {Picker,std.sys.Host} {
+        let args=std.os.args()
+        if args.is_empty() || args.len()>4 {return 2}
+        let rapid=args.len()==4
+        if rapid && args[3]!="--rapid" {return 2}
+        let id=std.num.parse_u64(args[0]) ?? 0
+        if id==0 {return 2}
+        let input=if args.len()>=2 {args[1].clone()} else {""}
+        let model=if args.len()>=3 {args[2].clone()} else {"standard"}
+        if model!="standard" && model!="motionbert" && model!="motionagformer" {return 2}
+        let result=run(id,input,model,rapid) catch {
+            std.sys.IoError {path,kind}=>"Capture could not run · $path · $kind"
+        }
+        std.sys.Fs.write_atomic(".runtime/$id.mocap.reply",result) catch {std.sys.IoError {..}=>return 1}
+        0
+    }
+}

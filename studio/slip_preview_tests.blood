@@ -1,0 +1,146 @@
+namespace studio
+
+// Timeline frames 8 through 20 contain a picture and a separate recorder.
+// The surrounding recorder clips must not replace the picture neighbours.
+priv fn preview_slip_fixture() -> Media {
+    Media {id:9,frame:17,frames:30,seq:8,sync_layer:3,layers:[3],
+        cut:MediaCut {revision:6,frames:30,rate:30000,scale:1001,undo:true,redo:true,starts:[0,8,21],clips:[
+            MediaClip {id:"before",video:true,at:0,frames:8,offset:220,source_frames:250}
+            MediaClip {id:"view",video:true,at:8,frames:13,offset:19,source_frames:56}
+            MediaClip {id:"after",video:true,at:21,frames:9,offset:51,source_frames:66}
+            MediaClip {id:"opening",layer:3,audio:true,at:0,frames:8,offset:30,source_frames:68}
+            MediaClip {id:"recorder",layer:3,audio:true,at:8,frames:13,offset:5,source_frames:24,path:"/test/mic.wav"}
+            MediaClip {id:"closing",layer:3,audio:true,at:21,frames:9,offset:11,source_frames:29}
+        ]}}
+}
+
+test "slip reads each original handle, preserves a recorder offset and refuses overshoot without mutation" {
+    let v=preview_slip_fixture()
+    for shape in 0..3u64 {
+        if shape==1 {v.cut.clips[4].source_frames=70}
+        if shape==2 {v.cut.clips[4].offset=22;v.cut.clips[4].source_frames=38}
+        let earlier=if shape==2 {19u64} else {5u64}
+        let later=if shape==2 {3u64} else if shape==1 {24u64} else {6u64}
+        let original=std.json.encode(v.cut)
+        for frame in [8u64,14,20] {
+            for n in 0..81u64 {
+                let delta=n.to_i64()-40
+                let result=slip_preview(v,CutProposal {op:"slip",frame,value:delta})
+                assert result.linked && result.before==.Some(227) && result.after==.Some(51)
+                assert result.earlier==earlier && result.later==later
+                let allowed=delta>= -earlier.to_i64() && delta<=later.to_i64()
+                assert result.error.is_empty()==allowed
+                let applied=if allowed {delta} else {0i64}
+                assert result.in_frame==(19+applied).to_u64() && result.out_frame==result.in_frame+12
+                assert result.sound_in==(v.cut.clips[4].offset.to_i64()+applied).to_u64()
+                assert result.sound_out==result.sound_in+12
+                if !allowed && shape==0 {assert result.error.contains("Linked audio")}
+            }
+        }
+        assert std.json.encode(v.cut)==original && v.frame==17 && v.seq==8 && v.queued.is_none()
+    }
+}
+
+test "independent slips use touching neighbours only on the target layer and ignore gaps" {
+    let v=preview_slip_fixture()
+    let audio=CutProposal {op:"slip",frame:9,layer:3,value:6}
+    let a=slip_preview(v,audio)
+    assert a.error=="" && !a.linked && a.earlier==5 && a.later==6
+    assert a.in_frame==11 && a.out_frame==23 && a.before==.Some(37) && a.after==.Some(11)
+    v.cut.clips[3].frames=7
+    v.cut.clips[5].at=22
+    v.cut.clips[5].frames=8
+    let gap=slip_preview(v,audio)
+    assert gap.error=="" && gap.before.is_none() && gap.after.is_none()
+    v.sync_layer=0
+    let picture=slip_preview(v,CutProposal {op:"slip",frame:20,value:24})
+    assert picture.error=="" && !picture.linked && picture.in_frame==43 && picture.out_frame==55
+    assert picture.earlier==19 && picture.later==24
+    let first=slip_preview(v,CutProposal {op:"slip",frame:0})
+    let last=slip_preview(v,CutProposal {op:"slip",frame:29})
+    assert first.before.is_none() && first.after==.Some(19)
+    assert last.before==.Some(31) && last.after.is_none()
+    v.cut.clips[4]=MediaClip {id:"still",video:true,layer:3,at:8,frames:1,source_frames:1}
+    let only=slip_preview(v,CutProposal {op:"slip",layer:3,frame:8})
+    assert only.error=="" && only.earlier==0 && only.later==0 && only.in_frame==0 && only.out_frame==0
+    assert slip_preview(v,audio).error!=""
+}
+
+test "linked slip requires exactly one selected sound layer member with matching record boundaries" {
+    let p=CutProposal {op:"slip",frame:12}
+    for mismatch in 0..10u64 {
+        let v=preview_slip_fixture()
+        if mismatch==0 {v.layers.clear()}
+        if mismatch==1 {v.sync_layer=5;v.layers.push(5)}
+        if mismatch==2 {v.cut.clips[4].video=true}
+        if mismatch==3 {v.cut.clips[4].audio=false}
+        if mismatch==4 {v.cut.clips[4].frames=12}
+        if mismatch==5 {v.cut.clips[4].at=9}
+        if mismatch==6 {v.cut.clips[4].id="view"}
+        if mismatch==7 {v.cut.clips[4].source_frames=17}
+        if mismatch==8 {v.cut.clips[4].offset=std.u64.MAX}
+        if mismatch==9 {v.cut.clips.push(MediaClip {id:"ambiguous",layer:3,audio:true,at:9,frames:1,source_frames:3})}
+        assert !slip_preview(v,p).error.is_empty()
+    }
+}
+
+test "shared slip preview agrees with queued edit at both recorder limits and zero stays read only" {
+    provide {std.sys.MemFs} {
+        for delta in [-6i64,-5,-1,0,1,6,7] {
+            let s=Studio {project:initial(),show_media:true,media:preview_slip_fixture()}
+            s.media.busy=true
+            s.media.op="seek"
+            let before=std.json.encode(s.media.cut)
+            let p=CutProposal {op:"slip",frame:12,value:delta}
+            let preview=slip_preview(s.media,p)
+            let issue=cut_apply(mut s,p)
+            assert s.media.frame==17 && std.json.encode(s.media.cut)==before
+            if delta==0 {
+                assert preview.error=="" && issue!="" && s.media.queued.is_none()
+            } else if delta< -5 || delta>6 {
+                assert preview.error!="" && issue==preview.error && s.media.queued.is_none()
+            } else {
+                assert preview.error=="" && issue==""
+                let .Some(job)=s.media.queued else {assert false;return}
+                assert job.op=="slip" && job.revision==6 && job.frame==12 && job.clip_id=="view"
+                assert job.value==3 && job.delta==delta && job.layer==0
+                assert preview.in_frame==(19+job.delta).to_u64()
+                assert preview.sound_in==(5+job.delta).to_u64()
+            }
+        }
+    }
+}
+
+test "hostile slip addresses never overflow or bypass proposal and source offset limits" {
+    let v=preview_slip_fixture()
+    let p=CutProposal {op:"slip",frame:11}
+    for n in [std.i64.MIN,std.i64.MAX] {
+        let result=slip_preview(v,CutProposal {value:n,..p.clone()})
+        assert result.error!="" && result.earlier==5 && result.later==6 && result.in_frame==19
+    }
+    assert slip_preview(v,CutProposal {op:"slide",frame:11}).error!=""
+    assert slip_preview(v,CutProposal {op:"slip",frame:std.u64.MAX}).error!=""
+    assert slip_preview(v,CutProposal {op:"slip",frame:11,layer:std.u64.MAX}).error!=""
+    v.sync_layer=0
+    v.cut.clips[1].offset=999_999_999
+    v.cut.clips[1].source_frames=std.u64.MAX
+    let edge=slip_preview(v,CutProposal {value:1,..p.clone()})
+    assert edge.error=="" && edge.later==1 && edge.in_frame==1_000_000_000
+    assert slip_preview(v,CutProposal {value:2,..p.clone()}).error!=""
+    assert slip_preview(v,CutProposal {value:-10000,..p.clone()}).error==""
+    assert slip_preview(v,CutProposal {value:-10001,..p.clone()}).error!=""
+    for mismatch in 0..10u64 {
+        let bad=preview_slip_fixture()
+        if mismatch==0 {bad.cut.clips[1].at=std.u64.MAX}
+        if mismatch==1 {bad.cut.clips[1].frames=std.u64.MAX}
+        if mismatch==2 {bad.cut.clips[1].offset=std.u64.MAX}
+        if mismatch==3 {bad.cut.clips[1].source_frames=0}
+        if mismatch==4 {bad.cut.clips[0].offset=std.u64.MAX}
+        if mismatch==5 {bad.cut.clips[2].at=15}
+        if mismatch==6 {bad.cut.scale=0}
+        if mismatch==7 {bad.cut.revision=0}
+        if mismatch==8 {bad.frames=std.u64.MAX}
+        if mismatch==9 {bad.links_stale=true}
+        assert slip_preview(bad,p).error!=""
+    }
+}

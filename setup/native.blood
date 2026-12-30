@@ -1,0 +1,142 @@
+namespace setup
+
+/// Unlike a Studio project, a native film is a full program. Keep its
+/// package metadata, entry point and build flags under setup's control.
+/// Source validation catches mistakes. It does not establish trust in code.
+priv const NATIVE_MAX_BYTES: u64 = 2097152
+priv const NATIVE_NS: str = "namespace bloodshot.custom_film"
+
+priv fn check_native_slug(slug: str) fails { Problem } {
+    let rule = "Use a project name of 1 to 48 ASCII letters, digits, underscores or hyphens starting with a letter."
+    require(!slug.is_empty() && slug.len() <= 48, rule)?
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let extra = (b >= '0' && b <= '9') || b == '_' || b == '-'
+        require(alpha || (i > 0 && extra), rule)?
+    }
+    let name = std.text.ascii_lower_str(slug)
+    let device = name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) &&
+        name.byte(3) >= '1' && name.byte(3) <= '9'
+    require(!device && name != "con" && name != "prn" && name != "aux" && name != "nul",
+        "Windows device names cannot be film names.")?
+}
+
+priv fn check_native_namespace(source: str) fails { Problem } {
+    for row in source.lines() {
+        let line = row.trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        require(line == NATIVE_NS, "Begin the film with '$NATIVE_NS' and expose pub fn main().")?
+        return
+    }
+    fail Problem { detail: "The native film has no source code." }
+}
+
+/// Require real directories and the exact spelling of the project and source.
+/// Also check an existing destination, including a dangling symlink.
+priv fn native_folder(slug: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    check_native_slug(slug)?
+    let root = "native/$slug"
+    require(std.sys.Fs.lstat("native")?.kind == .Dir && std.sys.Fs.lstat(root)?.kind == .Dir,
+        "Use a real directory at $root. Links are not supported.")?
+    let found = false
+    for entry in std.sys.Fs.list("native")? {
+        if entry.name == slug { found = true }
+    }
+    require(found, "Use the exact spelling of the project directory under native/.")?
+    let have_source = false
+    let have_binary = false
+    for entry in std.sys.Fs.list(root)? {
+        if entry.name == "film.blood" { have_source = true }
+        if std.text.eq_fold(entry.name, "film") {
+            require(entry.name == "film" && std.sys.Fs.lstat("$root/film")?.kind == .File,
+                "Refusing to replace an unexpected destination at $root/film")?
+            have_binary = true
+        }
+    }
+    require(have_source, "Missing $root/film.blood")?
+    require(have_binary == std.sys.Fs.exists("$root/film")?, "Unexpected output alias at $root/film")?
+    move root
+}
+
+priv fn native_source(slug: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let root = native_folder(slug)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$root/film.blood", NATIVE_MAX_BYTES) catch {
+        std.sys.IoError { .. } => fail Problem { detail: "Expected a regular source file of at most 2 MiB at $root/film.blood" }
+    }
+    let text = data.to_str() catch {
+        std.Malformed { .. } => fail Problem { detail: "Save $root/film.blood as UTF-8" }
+    }
+    for ch in text.chars() {
+        if ch == 0 { fail Problem { detail: "Unexpected NUL in $root/film.blood" } }
+    }
+    check_native_namespace(text)?
+    move text
+}
+
+/// Return source for the review panel only after checking its path and header.
+/// This checks the file layout. The caller still has to trust the code.
+pub fn reviewed_film(slug: str) -> str needs { std.sys.Fs } {
+    native_source(slug) ?? ""
+}
+
+/// Copy only the reviewed bytes. A sibling manifest, native source file,
+/// project script or additional Blood file never participates in the build.
+priv fn stage_native_source(stage: str, source: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$stage/src/examples/flagship/custom_film.blood"
+    require(!std.sys.Fs.exists(path)?, "The upstream workspace already contains $path")?
+    std.sys.write_text(path, source)?
+}
+
+priv fn finish_native(slug: str, source: str, executable: str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(executable)?
+    require(bytes.len() > 2 && bytes[0] == 'M' && bytes[1] == 'Z', "Invalid native film executable")?
+    require(native_source(slug)? == source, "The source changed during compilation. Review it and build again.")?
+    std.sys.Fs.write_atomic("native/$slug/film", bytes)?
+}
+
+// Keep the diagnostic film and the trusted artist build on one host.
+priv fn native_workspace(stage: str, source: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    stage_trace(stage)?
+    windows_warps(stage)?
+    windows_live_plates(stage)?
+    windows_stamp_fields(stage)?
+    windows_holdout(stage)?
+    windows_rough(stage)?
+    windows_cryo(stage)?
+    stage_native_clouds(stage)?
+    stage_native_masks(stage)?
+    stage_native_cards(stage)?
+    windows_reveal(stage)?
+    windows_pick(stage)?
+    windows_plume(stage)?
+    windows_steam(stage)?
+    windows_medium(stage)?
+    stage_native_direct(stage)?
+    windows_limits(stage)?
+    stage_native_source(stage, source)?
+    let target = "$stage/film"
+    compile_trace_film(stage, "bloodshot.custom_film.main", target)?
+    move target
+}
+
+priv fn build_native(slug: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    log("Warning! Native films are unsandboxed programs. Only build code you have reviewed and trust.")
+    let source = native_source(slug)?
+    let build = "${local_build()?}/native"
+    dir(build)?
+    let temp = std.r#test.TempDir.new_in(build, "film")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let stage = temp.path()
+    log("Building native/$slug/film.blood with the pinned Windows host")
+    if source.contains("sphere_cloud") {
+        log("Windows sphere clouds use shared smooth mesh instances. Silhouettes are approximate. Limit 279,620 total scene draws including cloud instances. No temporal history.")
+    }
+    let target = native_workspace(stage,source)?
+    finish_native(slug, source, target)?
+    log("Built native/$slug/film. The film was not run.")
+    log("Before running a trusted build, load .engine/target/win/env.ps1 in PowerShell.")
+}

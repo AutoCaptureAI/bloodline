@@ -1,0 +1,67 @@
+namespace studio
+
+// Explorer files enter the same media worker as the native file picker.
+// A shell drop must never open a project, load source or start a program.
+priv fn dropped_movie(path:str) -> bool {
+    if !recovery_file_ok(path,false) {return false}
+    for ch in path.chars() {
+        if ch<32 || ch=='"' || ch=='<' || ch=='>' || ch=='?' || ch=='*' || ch=='|' {return false}
+    }
+    for part in path[1..path.len()].clone().split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") {return false}
+        let stem=part.split(".")[0].trim().lower()
+        if stem=="nul" || stem=="prn" || stem=="aux" || stem=="con" ||
+            (stem.len()==4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+                stem.byte(3)>='0' && stem.byte(3)<='9') {return false}
+    }
+    true
+}
+
+priv fn cut_digest(path:str) -> str needs {std.sys.Fs} {
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(path,16777216) else {return ""}
+    if data.is_empty() {return ""}
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+// A previously saved JSON may represent an older revision. Avoid displacing
+// this cut or its single recovery slot until the current revision is saved.
+priv fn drop_can_replace(v:Media) -> bool needs {std.sys.Fs} {
+    if !v.autosaved {return true}
+    let document=if v.saved_cut_path!="" {v.saved_cut_path.clone()} else {v.saved.clone()}
+    if !document.ends_with(".json") || v.id==0 || v.cut.revision==0 {return false}
+    let active="${media_dir(v.id)}/cut-${v.cut.revision}.json"
+    let data=cut_digest(active)
+    let saved=cut_digest(document)
+    // Published paths may be relative. The worker checked the expanded
+    // revision before publication. Neither file may have changed since.
+    !data.is_empty() && !saved.is_empty() &&
+        (data==saved || (data==v.saved_active && saved==v.saved_document))
+}
+
+pub fn consume_drop(hwnd:u64,mut s:Studio,mut m:Mouse)
+    needs {DropHost,SoundHost,std.sys.Fs,std.sys.Process} {
+    let .Some(path)=drop_take(hwnd) else {return}
+    if !dropped_movie(path) {
+        notify(mut s,"Drop a single local MP4, MOV, M4V or MKV movie.")
+        return
+    }
+    if s.show_native || s.model_open || s.settings_open || m.drag!="" || s.media.browse ||
+        s.media.busy || s.media.pending!=0 || s.media.queued.is_some() {
+        notify(mut s,"Finish the current action before dropping a movie.")
+        return
+    }
+    if !drop_can_replace(s.media) {
+        notify(mut s,"Save the current Media cut before dropping a new movie.")
+        return
+    }
+    let .Ok(file)=try std.sys.Fs.lstat(path) else {notify(mut s,"Cannot read this movie.");return}
+    if file.kind!=.File || file.len==0 {notify(mut s,"Choose a regular, nonempty movie file.");return}
+    finish_field(mut s,m.arg)
+    pause(mut s)
+    s.media.playing=false
+    media_stop(mut s.media.sound)
+    s.library=false
+    s.wide=false
+    s.show_media=true
+    media_import(mut s,path)
+}

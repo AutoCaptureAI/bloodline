@@ -1,0 +1,74 @@
+namespace mediakit
+
+// Supply a fresh owned string at every poll, like Fs.read_text. The baseline
+// and the candidate both extract sequence, frame and grouped clip count.
+priv fn mailbox_batch(input:Vec<str>,reuse:bool) -> (u64,u64,u64) needs {std.sys.Clock} {
+    let previous=""
+    let seq=50u64
+    let parses=0u64
+    let accepted=0u64
+    let start=std.sys.Clock.now()
+    for item in input {
+        let raw=item.clone()
+        let maybe:Option<Job>=if reuse {changed_request(mut previous,move raw)}
+            else {.Some(std.json.decode<Job>(raw) ?? Job {})}
+        if maybe is .Some(job) {
+            parses+=1
+            if job.seq>seq {
+                seq=job.seq
+                accepted+=job.seq+job.frame+job.slip_ids.len()
+                // In the actual loop, dispatch ends this wait.
+                previous=""
+            }
+        }
+    }
+    let elapsed=std.sys.Clock.now()-start
+    (elapsed,parses,accepted)
+}
+
+priv fn mailbox_compare(label:str,input:Vec<str>,expected:u64)
+    needs {std.sys.Clock,std.sys.Stdio} {
+    let baseline:Vec<u64>=[]
+    let candidate:Vec<u64>=[]
+    for i in 0..117u64 {
+        let a=mailbox_batch(input,i%2==1)
+        let b=mailbox_batch(input,i%2==0)
+        let old=if i%2==0 {a} else {b}
+        let new=if i%2==0 {b} else {a}
+        assert old.1==input.len() && new.1==expected && old.2==new.2 && old.2!=0
+        if i>=16 {baseline.push(old.0);candidate.push(new.0)}
+    }
+    baseline.sort()
+    candidate.sort()
+    std.sys.Stdio.eprintln("$label bytes_first=${input[0].len()} polls=${input.len()} parses=${input.len()}→$expected")
+    std.sys.Stdio.eprintln("  baseline_ns median=${baseline[50]} p95=${baseline[95]}")
+    std.sys.Stdio.eprintln("  candidate_ns median=${candidate[50]} p95=${candidate[95]}")
+}
+
+test "mailbox byte comparison versus decoding on every poll" {
+    provide {std.sys.Host} {
+        let seek=Job {op:"seek",seq:50,revision:45,frame:12}
+        let fresh=std.json.encode(Job {seq:51,frame:13,..seek.clone()})
+        let prior=std.json.encode(seek)
+        let broken=fresh.replace("\"seq\":51","\"seq\":5x")
+        assert broken.len()==fresh.len() && broken!=fresh
+        let group=Job {op:"slip",seq:50,revision:45,frame:12,clip_id:"picture_12",delta:1}
+        for i in 0..64u64 {group.slip_ids.push("picture_$i")}
+        std.sys.Stdio.eprintln("Per 64 polls. 16 warmups and 101 timed batches per path. Alternating order.")
+        let history:Vec<str>=[]
+        let stream:Vec<str>=[]
+        let repair:Vec<str>=[]
+        let grouped:Vec<str>=[]
+        let large=std.json.encode(group)
+        for i in 0..64u64 {
+            history.push(if i==63 {fresh.clone()} else {prior.clone()})
+            repair.push(if i==63 {fresh.clone()} else {broken.clone()})
+            grouped.push(if i==63 {fresh.clone()} else {large.clone()})
+            stream.push(std.json.encode(Job {seq:51+i,frame:i,..seek.clone()}))
+        }
+        mailbox_compare("idle-seek",history,2)
+        mailbox_compare("same-length-repair",repair,2)
+        mailbox_compare("idle-group",grouped,2)
+        mailbox_compare("continuous-seeks",stream,64)
+    }
+}

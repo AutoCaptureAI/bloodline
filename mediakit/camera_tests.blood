@@ -1,0 +1,79 @@
+namespace mediakit
+
+priv fn camera_fixture() -> CameraRequest {
+    CameraRequest {seq:12,rate:24000,scale:1001,paths:["C:\\A.mp4","D:\\B.mov"],frames:[44,24]}
+}
+
+test "multicam mailbox carries per-source offsets on a validated project clock" {
+    let q = camera_fixture()
+    let copy = std.json.decode<CameraRequest>(std.json.encode(q))?
+    assert copy.seq == 12 && copy.frames == [44u64,24u64] && camera_valid(copy)
+    q.scale = 0
+    assert !camera_valid(q)
+    q.scale = 1001
+    q.rate = 240241
+    assert !camera_valid(q)
+    q.rate = 240240
+    assert camera_valid(q)
+    q.rate = 1000
+    assert !camera_valid(q)
+    q.rate = 24000
+    q.paths.push("C:\\C.m4v")
+    assert !camera_valid(q)
+    q.frames.push(20)
+    q.paths.push("D:\\D.mkv")
+    q.frames.push(2)
+    assert camera_valid(q)
+    q.paths.push("C:\\Fifth.mp4")
+    q.frames.push(20)
+    assert !camera_valid(q)
+}
+
+test "multicam manifest enforces exact fractional timebase and complete low-resolution movie" {
+    let q = camera_fixture()
+    let source = r#"{"width":640,"height":360,"rate_num":48000,"rate_den":2002,"start":0,"end":59,
+        "clips":[{"duration":59,"source_in":0}]}"#
+    assert camera_length(source,q)? == 59
+    for bad in [source.replace("48000","48001"),source.replace("640","320"),source.replace("360","720"),
+        source.replace("2002","0"),source.replace("59","0"),source.replace(":0",":1"),
+        source.replace("duration\":59","duration\":58"),source.replace("source_in\":0","source_in\":1"),
+        source.replace("48000","18446744073709551615"),"{}"] {
+        let got: Option<u64> = try camera_length(bad,q)
+        assert got.is_none()
+    }
+}
+
+test "multicam isolates invalid local movie paths per angle without opening decoders" {
+    provide {std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture} {
+        let rt = Runtime {root:"",dir:"",target:"",env:[],id:1}
+        let pool: Vec<CameraDecoder> = []
+        defer camera_finish(move pool)
+        let q = CameraRequest {seq:1,rate:24,scale:1,
+            paths:["..\\a.mp4","C:\\cut.json","\\\\host\\clip.mov","C:\\missing.mp4"],frames:[0,1,2,3]}
+        let response = camera_seek(rt,"angle-1",mut pool,q)
+        assert response.seq == 1 && response.error.is_empty() && pool.is_empty()
+        assert response.durations == [0u64,0u64,0u64,0u64] && response.errors.len() == 4
+        for detail in response.errors {assert !detail.is_empty()}
+        let reply = std.json.decode<CameraReply>(std.json.encode(response))?
+        assert reply.errors == response.errors && reply.durations == response.durations
+        q.seq = 2
+        q.frames.clear()
+        let bad = camera_seek(rt,"angle-1",mut pool,q)
+        assert bad.seq == 2 && !bad.error.is_empty() && bad.durations.is_empty()
+    }
+}
+
+test "multicam releases its own transient plate and preserves replacements" {
+    provide {std.sys.MemFs} {
+        let path = "angle-3-0.bgra"
+        std.sys.write_text(path,"preview")?
+        let stamp = std.sys.Fs.lstat(path)?
+        camera_release(path,.None)
+        assert std.sys.Fs.exists(path)?
+        std.sys.write_text(path,"replacement")?
+        camera_release(path,.Some(stamp))
+        assert std.sys.Fs.read_text(path)? == "replacement"
+        camera_release(path,.Some(std.sys.Fs.lstat(path)?))
+        assert !std.sys.Fs.exists(path)?
+    }
+}

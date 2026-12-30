@@ -1,0 +1,119 @@
+namespace setup
+
+// Translate the pinned Metal vector and scalar vocabulary to math3.h.
+// CryoField is an immutable value. CryoSet is passed by pointer to avoid
+// copying the whole 32-entry slab on every secondary or shadow ray.
+priv fn cold_port(code:str) -> str {
+    let s=code.replace("constant CryoSet &set","const CryoSet *set").replace("constant CryoField &f","const CryoField f")
+    s=s.replace("!has_cryo || ","").replace("set.lo","set->lo").replace("set.hi","set->hi")
+    s=s.replace("set.field","set->field").replace("ray r,","Ray r,")
+    s=s.replace("r.origin","r.o").replace("r.direction","r.d").replace("r.min_distance","0.f")
+    s=s.replace("float3 ","V ").replace("float4 ","V4 ").replace("float2 ","V2 ")
+    s=s.replace("float4(","cold4(").replace("float3(","v3(").replace("uint(","(unsigned)(").replace("uint ","unsigned ")
+    s=s.replace("ctz(","__builtin_ctz(").replace("any(","__builtin_reduce_or(")
+    s=s.replace("normalize(","unit(").replace("length(","norm(").replace("clamp(","bound(")
+    s=s.replace("smoothstep(","smooth(").replace("saturate(","sat(").replace("mix(","lerp(")
+    s=s.replace("min(","fminf(").replace("max(","fmaxf(").replace("vfminf(","vmin(").replace("vfmaxf(","vmax(")
+    s=s.replace("exp(","expf(").replace("sqrt(","sqrtf(").replace("abs(","fabsf(").replace("vfabsf(","vabs(")
+    s=s.replace("rsqrtf(","cold_rsqrt(").replace("plasma_noise(","pt_noise(").replace(".rgb",".xyz")
+    s.replace("INFINITY","FLT_MAX")
+}
+
+// Bounds traversal, lens-footprint filtering, curved jets, advected curl,
+// attached and peeling shells, light chords and phase all come from the
+// same upstream functions. air.c owns the matching portable billow().
+priv fn cold_field(metal:str,scattering:str) -> str fails {Problem} {
+    let phase=host_section(scattering,"float phase_hg(float mu, float g) {","float3 phase_direction(")?
+    let field=host_section(metal,"float2 cryo_clip(","float3 cryo_incident(")?
+    host_change(mut phase,".25f/pi",".25f/PI")?
+    host_change(mut field,"select(r.direction,float3(1e-24f),abs(r.direction)<1e-24f)",
+        "(vabs(r.direction)<1e-24f) ? rgb(1e-24f) : r.direction")?
+    host_change(mut field,"float2(max(r.min_distance,peak(min(a,b))),min(end,-peak(-max(a,b))))",
+        "(V2){max(r.min_distance,peak(vmin(a,b))),min(end,-peak(-vmax(a,b)))}")?
+    host_change(mut field,"max(abs(lo-r.origin),abs(hi-r.origin))","vmax(vabs(lo-r.origin),vabs(hi-r.origin))")?
+    host_change(mut field,"max(f.lo.xyz-p,p-f.hi.xyz)","vmax(f.lo.xyz-p,p-f.hi.xyz)")?
+    host_change(mut field,"{&set,float2(end,0),pitch,width,0u}","{set,(V2){end,0},pitch,width,0u}")?
+    host_change(mut field,"ray r(p,d,0.f,end);","Ray r={p,d};")?
+    // Scope helpers to air.c, except the shadow query used by light.c.
+    for name in ["float2 cryo_clip","float cryo_pad","CryoRay cryo_ray","float3 cryo_axis","float4 cryo_coord",
+        "float cryo_step","float cryo_density","float cryo_phase"] {
+        host_change(mut field,"$name(","static $name(")?
+    }
+    cold_port("static $phase\n$field")
+}
+
+// Directional and point lights use the portable visibility query, which
+// includes the real shutter pose, blocker geometry and light ignore sets.
+// The SingleScatter branch includes thermal shadows. The directional
+// irradiance grid only exists in Aether's other, unsupported modes.
+priv fn cold_light(metal:str) -> str fails {Problem} {
+    let light=host_section(metal,"    float3 sum = 0;","    if (thermal && mode>0")?
+    let sky=host_section(metal,"    if (peak(indirect)>0)\n","// xyz = extinction-weighted source")?
+    host_change(mut light,"uint(cam.limits.y)","scene->light_count")?
+    host_change(mut light,"device const Object &light = objects[i];",
+        "const Material light = scene->objects[scene->lights[i]].m;")?
+    host_change(mut light,"point_flux(light,-to,d2,bank)","pt_point_flux(scene->maps,&light,-to,d2)")?
+    light=light.replace("visibility(scene,objects,bank,","pt_visibility_from(scene,").replace(",false);",");")
+    light=light.replace("if (thermal)","if (scene->fire)").replace("thermal_shadow(hot,cam,","pt_soot(scene,")
+    host_change(mut light,"ambient+.5f*cam.dome.rgb/(1+cam.dome.w)",
+        "load3(scene->c+BS_CAM_SKY_R)+.5f*load3(scene->c+BS_CAM_ZENITH_R)/(1+scene->c[BS_CAM_DOME_POWER])")?
+    host_change(mut light,"max(sky,0.f)","vmax(sky,rgb(0))")?
+    let incident="static V cryo_incident(const World *scene,const CryoSet *set,V p,V rd,float time,float g) {"
+    cold_port("$incident\n$light$sky")
+}
+
+priv fn cold_sample(metal:str) -> str fails {Problem} {
+    let part=host_section(metal,"    float3 p = r.origin+t*r.direction;","    return float4(coeff*cache.incident,sigma);")?
+    let call=host_section(part,"        float3 ambient=has_thermal","        cache.until =")?
+    host_change(mut part,call,"        cache.incident=cryo_incident(scene,q.set,p,r.direction,time,g);\n")?
+    host_change(mut part,"device const Object &o = objects[uint(f.lo.w)];","const Material o=scene->objects[uint(f.lo.w)].m;")?
+    host_change(mut part,"float4(0,0,0,sigma)","(V4){0,0,0,sigma}")?
+    host_change(mut part,"float4(0)","(V4){0}")?
+    // The portable denoiser stores surface guides only.
+    host_change(mut part,"float3 coeff = 0, gradient = 0;","V coeff=rgb(0);")?
+    host_change(mut part,"        gradient += a*c.xyz*rsqrt(max(dot(c.xyz,c.xyz),1e-12f));\n","")?
+    host_change(mut part,"    if (dot(gradient,gradient)>1e-12f) normal = normalize(gradient);\n","")?
+    let hook="static V4 cryo_sample(const World *scene,CryoRay q,Ray r,float t,float time,CryoLight *cache) {"
+    cold_port("$hook\n$part    return float4(coeff*cache.incident,sigma);\n}\n").replace("cache.","cache->")
+}
+
+// Specialize thermal_segment's cold-only case. With no occupied grid
+// cells the interval is q.span, sigma is cc.a and the only source is
+// cc.rgb / sigma. Preserve the native budget and optical-depth cutoff.
+priv fn cold_segment(segment:str) -> str fails {Problem} {
+    let step=host_section(segment,"                    floorDs = sub<budget/2","                float3 wp =")?
+    let energy=host_section(segment,"                    float tau = ds * cv.a;","                    if (steamOnly)")?
+    let add=host_section(segment,"                        light += wStep * l0;","                    } else {")?
+    host_change(mut step,"floorDs = sub","float floorDs = sub")?
+    host_change(mut step,"wish = cryo_step","float wish = cryo_step")?
+    host_change(mut step,"occupied ? wish : until-tc","until-tc")?
+    host_change(mut step,";\n                }\n                float ds",";\n                float ds")?
+    host_change(mut step,"float(budget-sub)","(float)(budget-sub)")?
+    host_change(mut step,"fract(uj+.754877666f)","cold_frac1(uj+.754877666f)")?
+    host_change(mut energy,"ds * cv.a","ds * cc.w")?
+    require(segment.contains("int budget = droplets ? 384 : 96;") &&
+        segment.contains("float cut = v36 ? (eye36 ? .001f:.004f) : .0005f;"),"Bloodshot cold segment limits changed")?
+    let code="void pt_cold(const World *w,Ray r,float end,float time,Net n,unsigned turn,float pitch,float width,V share,V *power,V *radiance) {\n"
+    code.push("    if (!(peak(share)>0)) { *power*=exp(-cryo_tau(&w->cold,r.o,r.d,end)); return; }\n")
+    code.push("    CryoRay q=cryo_ray(&w->cold,r,end,pitch,width);\n    if (!q.mask) return;\n")
+    code.push("    n.seed+=0x882du+turn*5963u;\n    float uj=draw(n,3),tc=q.span.x,until=q.span.y,T=1.f;\n")
+    code.push("    V light=rgb(0);\n    CryoLight cache={0};\n    const int budget=384;\n")
+    code.push("    for (int sub=0;sub<budget && tc<until && T>.0005f;++sub) {\n$step")
+    code.push("        V4 cc=cryo_sample(w,q,r,tm,time,&cache);\n        if (cc.w>0) {\n")
+    code.push("            V l0=cc.xyz/cc.w;\n$energy$add            T*=tr;\n        }\n        tc+=ds;\n    }\n")
+    code.push("    *radiance+=*power*share*light;\n    *power*=T;\n}\n")
+    cold_port(code)
+}
+
+priv fn cold_optics(mut air:str,mut api:str,metal:str,scattering:str,segment:str) fails {Problem} {
+    let hook="void pt_mist("
+    let header="float cryo_tau(const CryoSet *,V,V,float);\n"
+    header.push("void pt_cold(const World *,Ray,float,float,Net,unsigned,float,float,V,V *,V *);\n")
+    host_change(mut api,hook,"$header$hook")?
+    air.push("\nstatic float cold_rsqrt(float x) {return 1.f/sqrtf(x);}\n")
+    air.push("static float cold_frac1(float x) {return x-floorf(x);}\n")
+    air.push(cold_field(metal,scattering)?)
+    air.push(cold_light(metal)?)
+    air.push(cold_sample(metal)?)
+    air.push(cold_segment(segment)?)
+}

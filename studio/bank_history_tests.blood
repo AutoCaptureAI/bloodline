@@ -1,0 +1,193 @@
+namespace studio
+
+priv fn history_cameras() -> Studio {
+    let s=pages_fixture(5)
+    s.media.cut.banked=true
+    s.media.cut.starts=[0]
+    s.media.cut.offsets=[3]
+    s.media.cut.frame=10
+    s.media.cut.undo=true
+    s.media.seen=10
+    s.media.multicam.page=1
+    s.media.multicam.version=12
+    s.media.multicam.token=3
+    s.media.multicam.seq=8
+    s.media.multicam.pending=true
+    s.media.multicam.sent_version=12
+    s.media.multicam.sent_page=1
+    s.media.multicam.sent_revision=7
+    move s
+}
+
+test "media Undo restores the saved camera order and offset, Redo restores the later setup" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=history_cameras()
+        let dir=media_dir(s.media.id)
+        std.sys.Fs.make_dir_all(dir)?
+        let root=angle_root(s.media.multicam)
+        let later=camera_bank_wire(s.media)
+        let before=s.media.cut.clone()
+        before.revision=10
+        before.cameras[4]="/previous.mov"
+        before.camera_offsets[4]= -1
+        before.undo=false
+        before.redo=true
+        let after=s.media.cut.clone()
+        after.revision=11
+        media_action(mut s,mut sh,"media-undo",0)
+        assert s.media.busy && s.media.op=="undo" && s.media.seq==10
+        assert put_local("$dir/current-10",std.json.encode(before))
+        media_reply(mut s,mut sh,dir,"10\nREADY")
+        assert s.media.err=="" && s.media.cut.revision==10 && s.media.cut.redo
+        assert s.media.multicam.open && s.media.multicam.page==1 && s.media.multicam.version>12
+        assert !s.media.multicam.pending && !s.media.multicam.angles[4].ready && read_local("$root.stop")=="stop"
+        assert angle_request(s.media).paths==["/previous.mov"] && angle_source(s.media,4)==9
+        let reply=AngleReply {seq:8,errors:["late"],durations:[22]}
+        assert angle_receive(mut s.media,mut sh,root,reply)
+        assert s.media.multicam.angles[4].fault=="" && s.media.multicam.angles[4].duration==0
+        assert camera_bank_wire(s.media)!=later
+        media_action(mut s,mut sh,"media-cam-close",0)
+        media_action(mut s,mut sh,"media-redo",0)
+        assert s.media.busy && s.media.op=="redo" && s.media.seq==11
+        assert put_local("$dir/current-11",std.json.encode(after))
+        media_reply(mut s,mut sh,dir,"11\nREADY")
+        assert !s.media.multicam.open && camera_bank_wire(s.media)==later && s.media.cut.revision==11
+    }
+}
+
+test "first bank undo keeps the five session cameras and invalidates late responses" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=history_cameras()
+        let live=camera_bank_wire(s.media)
+        let old=s.media.cut.clone()
+        old.banked=false
+        old.cameras=[old.primary.clone()]
+        old.camera_offsets=[3]
+        old.revision=10
+        s.media.op="undo"
+        assert !restore_camera_history(mut s.media,mut sh,old)
+        s.media.cut=move old
+        assert camera_bank_wire(s.media)==live && s.media.multicam.page==1 && !s.media.multicam.angles[4].ready
+        let root=angle_root(s.media.multicam)
+        let reply=AngleReply {seq:8,errors:["late"],durations:[22]}
+        assert angle_receive(mut s.media,mut sh,root,reply) && !s.media.multicam.pending
+        assert s.media.multicam.angles[4].duration==200 && s.media.multicam.angles[4].fault==""
+    }
+}
+
+test "history refresh retains drafts, ignores unrelated receipts and clamps a restored short page" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=history_cameras()
+        let next=s.media.cut.clone()
+        next.cameras[1]="/restored.mov"
+        next.camera_offsets[1]=1
+        s.media.multicam.angles[2].path="/unsaved.mov"
+        s.media.multicam.angles[3].shift=8
+        multicam_add(mut s,"/six.mov",5)
+        s.media.op="gain"
+        assert !restore_camera_history(mut s.media,mut sh,next)
+        assert s.media.multicam.angles[1].path!="/restored.mov"
+        s.media.op="undo"
+        assert restore_camera_history(mut s.media,mut sh,next)
+        assert s.media.multicam.angles.len()==6 && s.media.multicam.angles[5].path=="/six.mov"
+        assert s.media.multicam.angles[1].path=="/restored.mov" && s.media.multicam.angles[1].shift==1
+        assert s.media.multicam.angles[2].path=="/unsaved.mov" && s.media.multicam.angles[3].shift==8
+        let other=history_cameras()
+        other.media.op="redo"
+        next.cameras=[next.primary.clone(),"/short.mov"]
+        next.camera_offsets=[3,1]
+        assert !restore_camera_history(mut other.media,mut sh,next)
+        assert other.media.multicam.page==0 && other.media.multicam.angles.len()==2
+    }
+}
+
+test "draft collisions never silently renumber a camera and malformed explicit receipts fail" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        let s=history_cameras()
+        s.media.op="undo"
+        let next=s.media.cut.clone()
+        next.cameras[1]="/conflict.mov"
+        multicam_add(mut s,"/conflict.mov",4)
+        let live=camera_bank_wire(s.media)
+        assert valid_bank_receipt(next) && restore_camera_history(mut s.media,mut sh,next)
+        assert camera_bank_wire(s.media)==live && s.media.multicam.message!=""
+        next.cameras[2]="/CONFLICT.mov"
+        assert !valid_bank_receipt(next)
+        next.cameras[2]="/other.mov"
+        next.camera_offsets[1]=1_000_000_001
+        assert !valid_bank_receipt(next)
+        next.camera_offsets=[3,1]
+        assert !valid_bank_receipt(next)
+    }
+}
+
+test "camera history follows the bookmarked shot after scrubbing before Undo or Redo" {
+    provide {std.sys.MemFs,ui.WindowHost,std.sys.Process.Test,SoundHost} {
+        let sh=ui.Window.headless(.Dark)
+        for undo in [false,true] {
+            let s=history_cameras()
+            let old=s.media.cut.clone()
+            old.starts.push(24)
+            old.offsets.push(24)
+            old.clips[0].frames=24
+            let later=if undo {4u64} else {2u64}
+            old.clips.push(MediaClip {id:"later",path:old.cameras[later].clone(),at:24,offset:24,frames:56,video:true})
+            let swapped=flipped_bank(old)
+            s.media.cut=if undo {swapped.clone()} else {old.clone()}
+            s.media.cut.revision=7
+            s.media.cut.redo= !undo
+            s.media.frame=36
+            s.media.seen=36
+            s.media.multicam=angle_seed(s.media)
+            let restored=if undo {old.clone()} else {swapped.clone()}
+            restored.revision=10
+            let dir=media_dir(s.media.id)
+            std.sys.Fs.make_dir_all(dir)?
+            media_action(mut s,mut sh,if undo {"media-undo"} else {"media-redo"},0)
+            assert s.media.busy && s.media.seq==10
+            assert put_local("$dir/current-10",std.json.encode(restored))
+            media_reply(mut s,mut sh,dir,"10\nREADY")
+            let target=if undo {0u64} else {4u64}
+            assert s.media.err=="" && s.media.frame==10 && angle_program(s.media)==target
+            assert s.media.multicam.page==target/4 && angle_visible(s.media.multicam,target)
+        }
+    }
+}
+
+test "camera history keeps the committed reference clock after picture or live edits without overwriting drafts" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        for live in [false,true] {
+            let s=history_cameras()
+            let v=s.media
+            if live {v.cut=flipped_bank(v.cut);v.seq=10}
+            let slot=if live {4u64} else {0u64}
+            v.cut.clips.push(MediaClip {id:"mastercam_1",path:v.cut.primary.clone(),layer:1,at:8,offset:21,
+                video:false,audio:true,frames:40})
+            v.multicam=angle_seed(v)
+            camera_test_frame(mut v,slot)
+            let bank=std.json.decode<Vec<BankSlot>>(camera_bank_wire(v))?
+            assert bank[slot].shift==13 && v.multicam.angles[slot].shift==3
+            let next=v.cut.clone()
+            next.revision=v.seq+1
+            next.camera_offsets[slot]=bank[slot].shift
+            v.op=if live {"switches"} else {"angle"}
+            let draft=v.clone()
+            draft.multicam.angles[1].shift=7
+            draft.multicam.angles[2].path="/draft.mov"
+            assert !restore_camera_history(mut draft,mut sh,next)
+            assert draft.multicam.angles[1].shift==7 && draft.multicam.angles[2].path=="/draft.mov"
+            assert draft.multicam.angles[slot].shift==13 && !draft.multicam.angles[slot].ready
+            assert !restore_camera_history(mut v,mut sh,next)
+            v.cut=move next
+            v.seq=v.cut.revision
+            assert v.multicam.angles[slot].shift==13 && swap_warning(v,1,5)==""
+            v.frame=60
+            assert angle_source(v,slot)==73
+        }
+    }
+}

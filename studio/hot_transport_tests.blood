@@ -1,0 +1,105 @@
+namespace studio
+
+test "hot transport accepts only matching registered proxies and checks source identity" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        transport_test_take(7,1280)?
+        let plan=HotRequest {id:7,epoch:1,count:2}
+        assert hot_source(plan).is_none()
+        assert build_transport(7,2)==0
+        assert hot_source(HotRequest {id:9,..plan}).is_none()
+        assert hot_source(HotRequest {count:1,..plan}).is_none()
+        let .Some(source)=hot_source(plan) else {assert false;return}
+        assert hot_current(source)
+        let .Some(bytes)=hot_read(source,1) else {assert false;return}
+        let image=image.jpeg_decode(bytes.view_of(),image.Caps {max_pixels:921600},8)?
+        assert image.w==1280 && image.h==720
+        assert hot_read(source,2).is_none()
+        std.sys.write_text(".runtime/7/1.bgra","truncated")?
+        assert hot_read(source,1).is_none()
+        std.sys.write_text(".runtime/7/transport/0.jpg","replaced")?
+        assert hot_read(source,0).is_none()
+        std.sys.write_text(TRANSPORT_LEASE,"{}")?
+        assert !hot_current(source) && hot_source(plan).is_none()
+    }
+}
+
+test "hot transport ignores late packets on seek, project replacement and lease invalidation" {
+    let hot=HotCache {}
+    reset_hot(mut hot,100,120)
+    let gen=hot.epoch
+    let .Some(page)=next_hot(hot,115,20) else {assert false;return}
+    assert page.first==115 && page.length==48 && page.count==120
+    hot.busy=true
+    assert next_hot(hot,116,20).is_none()
+    accept_hot(mut hot,HotPacket {id:100,epoch:gen,index:115,payload:[11,13],end:true},115,25)
+    assert hot.loaded==1 && hot.bytes==2 && !hot.busy
+    let .Some(next)=next_hot(hot,115,26) else {assert false;return}
+    assert next.first==116
+    reset_hot(mut hot,101,120)
+    reset_hot(mut hot,100,120)
+    accept_hot(mut hot,HotPacket {id:100,epoch:gen,index:116,payload:[9]},116,27)
+    assert hot.loaded==0 && hot.bytes==0
+    let current=hot.epoch
+    accept_hot(mut hot,HotPacket {id:100,epoch:current,index:117,payload:[5]},117,28)
+    accept_hot(mut hot,hot_invalid(100,current),117,29)
+    assert hot.loaded==0 && hot.epoch!=current && next_hot(hot,117,500).is_none()
+    assert next_hot(hot,117,1300).is_some()
+}
+
+test "hot transport rolls within the byte cap and retains the forward window" {
+    let hot=HotCache {}
+    reset_hot(mut hot,42,90)
+    for i in 0..5 {
+        accept_hot(mut hot,HotPacket {id:42,epoch:1,index:i,payload:[7,8,9]},2,10,12)
+    }
+    assert hot.rolling && hot.bytes==12 && hot.loaded==4
+    assert !hot.cells[1].tried && hot.cells[2].tried && hot.cells[3].tried && hot.cells[4].tried
+    let .Some(page)=next_hot(hot,2,15) else {assert false;return}
+    assert page.first==5
+    reset_hot(mut hot,42,90)
+    hot.rolling=true
+    for i in 0..64 {accept_hot(mut hot,HotPacket {id:42,epoch:2,index:i,payload:[7]},0,20)}
+    assert next_hot(hot,0,20).is_none()
+    let .Some(step)=next_hot(hot,1,20) else {assert false;return}
+    assert step.first==64 && step.length==1
+}
+
+test "draft reader checks raw frames without a JPEG lease" {
+    provide {std.sys.MemFs,std.sys.Clock.Fixed} {
+        transport_test_take(8,640)?
+        let plan=HotRequest {id:8,epoch:1,count:2,draft:true}
+        let .Some(src)=hot_source(plan) else {assert false;return}
+        let .Some(frame)=hot_read(src,1) else {assert false;return}
+        assert frame.len()==921600 && frame[0]==80
+        assert hot_read(src,2).is_none()
+        std.sys.write_text(".runtime/8/1.bgra","short")?
+        assert hot_read(src,1).is_none()
+        std.sys.write_text(PREVIEW_RECEIPT,"{}")?
+        assert !hot_current(src)
+    }
+}
+
+test "hot transport requests completed takes and releases data on an edit" {
+    let requests=std.sync.Channel.new<HotRequest>(1)
+    let packets=std.sync.Channel.new<HotPacket>(8)
+    defer std.sync.Channel.release<HotRequest>(move requests)
+    defer std.sync.Channel.release<HotPacket>(move packets)
+    let s=Studio {project:initial(),frame:12,preview_id:9,preview_count:12}
+    pump_transport(mut s,requests,packets)
+    assert requests.len()==0
+    s.preview_count=0
+    s.preview_width=640
+    pump_transport(mut s,requests,packets)
+    let .Ok(draft)=requests.try_recv() else {assert false;return}
+    assert draft.draft && draft.first==12 && draft.id==9
+    s.preview_width=1280
+    pump_transport(mut s,requests,packets)
+    let .Ok(plan)=requests.try_recv() else {assert false;return}
+    assert plan.first==12 && plan.id==9 && plan.count==total(s.project)
+    assert packets.try_send(HotPacket {id:9,epoch:plan.epoch,index:12,payload:[9,11]}) is .Ok
+    pump_transport(mut s,requests,packets)
+    assert s.hot.bytes==2 && s.hot.cells[12].tried
+    s.preview_id=0
+    pump_transport(mut s,requests,packets)
+    assert s.hot.id==0 && s.hot.bytes==0 && s.hot.cells.is_empty()
+}

@@ -1,0 +1,38 @@
+namespace studio
+
+test "resize and click in the same poll refresh targets before dispatch" {
+    let m=Mouse {view_w:1240.0,view_h:745.0}
+    assert refresh_targets(m,1240.0,713.0,ui.engine.EV_DOWN)
+    assert refresh_targets(m,1468.0,745.0,ui.engine.EV_SCROLL)
+    assert !refresh_targets(m,1468.0,800.0,ui.engine.EV_RESIZE)
+    assert !refresh_targets(m,1240.0,745.0,ui.engine.EV_DOWN)
+}
+
+test "media transport, inspector and toolbar target the painted controls in content points" {
+    provide {ui.WindowHost} {
+        let s=media_edit_fixture()
+        s.media.cut.rate=24
+        let sh=ui.Window.headless(.Dark)
+        for area in [rr(0.0,0.0,1000.0,660.0),rr(0.0,0.0,1190.0,716.0),
+            rr(0.0,0.0,1345.0,830.0),rr(0.0,0.0,1468.0,800.0),rr(0.0,0.0,1480.0,920.0)] {
+            let m=Mouse {view_w:area.w,view_h:area.h}
+            begin_paint(mut sh,area.w,area.h)
+            nav(s,mut sh,mut m,area.w)
+            draw_media(s,mut sh,mut m,rr(0.0,52.0,area.w,area.h-78.0))
+            let sidebar=std.num.clamp(area.w*0.219,244.0,324.0)
+            let cy=area.h-26.0-162.0-30.0*media_visible(s.media).to_f32()-22.0
+            let cx=(area.w-sidebar)*0.5
+            for point in [(cx,cy,"media-play"),(cx+35.0,cy,"media-next"),
+                (cx+148.0,cy,"media-scopes"),(area.w-294.0,26.0,"settings"),
+                (area.w-75.0,26.0,"export"),(area.w-44.0,151.0,"media-log")] {
+                m.x=point.0
+                m.y=point.1
+                let .Some(c)=mouse_cell(m) else {assert false;return}
+                assert c.action==point.2
+                motion_event(mut m,ui.engine.HostEvent {kind:ui.engine.EV_DOWN,mods:0,
+                    a:(m.x*16.0).to_i32(),b:(m.y*16.0).to_i32(),t_ns:0})
+                assert m.motion.pressed==c.action
+            }
+        }
+    }
+}

@@ -1,0 +1,56 @@
+namespace setup
+
+// Intercept the public Blood Host calls before the C boundary. Their raw
+// input slices are packed Scene3D tables, so they can use the exact packet
+// validators and geometry/map adapters that Painter.draw uses.
+priv fn direct_hooks(mut api:str,mut host:str) fails {Problem} {
+    let start="    fn pathtrace_linear_spheres("
+    let old=host_section(api,start,"    /// Main-thread secondary mouse event bridge")?
+    require(old.contains("fn pathtrace_linear_mat_ext(") && old.contains("fn pathtrace_linear_mediums(") &&
+        old.split("    fn ").len()==4,"Unexpected linear readback API")?
+    host_change(mut api,old,"    fn direct_error(detail: [u8]) -> u64 = \"bloodshot_pathtrace_direct_error\"\n")?
+    // patch_canvas copies this entire section from the staged Linux host.
+    // Any direct C caller bypassing the Blood adapters must fail on active
+    // tables rather than returning an unmasked or volume-free readback.
+    let marker="uint64_t bloodshot_pathtrace_linear_mat_ext("
+    let report=r#"uint64_t bloodshot_pathtrace_direct_error(const uint8_t *msg, uint64_t size) {
+  if (!msg || !size) return fail("invalid Windows linear readback");
+  const size_t n = size < sizeof frame.error ? (size_t)size : sizeof frame.error - 1;
+  memcpy(frame.error,msg,n);
+  frame.error[n]=0;
+  return 0;
+}
+"#
+    host_change(mut host,marker,"$report$marker")?
+    let mask="    return fail(\"invalid Scene3D MatExt slices\");"
+    let medium="    return fail(\"invalid Scene3D MatExt/Medium3D slices\");"
+    host_change(mut host,mask,"$mask\n  if (nexts || ndraws) return fail(\"Windows: use Blood Host.pathtrace_linear_mat_ext for material tables\");")?
+    host_change(mut host,medium,"$medium\n  if (nexts || ndraws || nmed) return fail(\"Windows: use Blood Host.pathtrace_linear_mediums for medium tables\");")?
+}
+
+priv fn stage_native_direct(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let src="$stage/src"
+    let dst="$src/host/ffi/bloodline_direct.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(src)?,std.sys.Fs.resolve(".engine/src")?) &&
+        !std.sys.Fs.exists(dst)?,"Use a fresh private stage for Windows linear readback")?
+    let api=read("$src/host/ffi/service.blood")?
+    let host=read("$src/linux/canvas.c")?.replace("\r\n","\n")
+    let scene=read("$src/scene/scene3d.blood")?
+    let draw="    bloodline_cloud(mut s, cloud, m, mat)"
+    host_change(mut scene,draw,"    if s.spheres.windows_mesh.is_none() {bl_direct_pack(mut s,cloud,m,mat);return}\n$draw")?
+    direct_hooks(mut api,mut host)?
+    std.sys.write_text(dst,read("compatibility/windows/bloodline_direct.blood")?)?
+    std.sys.write_text("$src/scene/scene3d.blood",scene)?
+    std.sys.write_text("$src/host/ffi/service.blood",api)?
+    std.sys.write_text("$src/linux/canvas.c",host)?
+}
+
+test "Native direct linear adapters replace exactly three methods and retain the existing tracer" {
+    let api="    fn pathtrace_linear(\n    fn pathtrace_linear_spheres(\n    fn pathtrace_linear_mat_ext(\n    fn pathtrace_linear_mediums(\n    /// Main-thread secondary mouse event bridge"
+    let host="uint64_t bloodshot_pathtrace_linear_mat_ext(\n    return fail(\"invalid Scene3D MatExt slices\");\n    return fail(\"invalid Scene3D MatExt/Medium3D slices\");"
+    direct_hooks(mut api,mut host)?
+    assert api.contains("fn pathtrace_linear(") && api.contains("fn direct_error(")
+    assert !api.contains("fn pathtrace_linear_spheres(") && !api.contains("fn pathtrace_linear_mediums(")
+    assert host.contains("if (nexts || ndraws || nmed)") && host.contains("if (nexts || ndraws)")
+    assert (try direct_hooks(mut api,mut host)).is_err()
+}

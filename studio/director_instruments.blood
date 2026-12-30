@@ -1,0 +1,88 @@
+namespace studio
+
+// This is a brief preview of one recorded sample. Only a Native Film's SFZ
+// player applies articulation, layering, keyswitches and envelopes.
+priv fn instrument_sample(path:str) -> str needs {std.sys.Fs} {
+    if !path.ends_with(".sfz") || !lib_safe_path(path) {return ""}
+    let root=path[0..(path.rfind("/") ?? 0)].clone()
+    for folder in ["mac","mac/runtime","mac/runtime/instruments",root.clone()] {
+        if !project_directory(folder) {return ""}
+    }
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,2097152) else {return ""}
+    instrument_wav(root,bytes.to_str() ?? "")
+}
+
+priv fn instrument_wav(root:str,text:str)->str needs {std.sys.Fs} {
+    let prefix=""
+    for row in text.lines() {
+        let line=row.trim()
+        if line.starts_with("//") {continue}
+        if line.starts_with("default_path=") {prefix=line[13..].trim();continue}
+        let .Ok(pos)=try line.find("sample=") else {continue}
+        let sample=line[pos+7..].trim()
+        let .Ok(end)=try std.text.ascii_lower_str(sample).find(".wav") else {return ""}
+        let relative="$prefix${sample[0..end+4]}".replace("\\","/")
+        if relative.contains(":") || relative.contains("..") || relative.len()>1024 {return ""}
+        for c in relative.chars() {if c<32 || c==127 {return ""}}
+        let parts=relative.split("/")
+        let file=root.clone()
+        for i in 0u64..parts.len() {
+            let part=parts[i]
+            if part=="" || part=="." {return ""}
+            file.push("/$part")
+            let .Ok(info)=try std.sys.Fs.lstat(file) else {return ""}
+            if i+1<parts.len() {
+                if !(info.kind is .Dir) {return ""}
+            } else if !(info.kind is .File) || info.len<44 || info.len>134217728 {return ""}
+        }
+        return file
+    }
+    ""
+}
+
+priv fn instrument_direct(mut s:Studio,prompt:str)->bool needs {std.sys.Fs,std.sys.Process} {
+    let line=prompt.trim()
+    let lower=std.text.ascii_lower_str(line)
+    if lower=="use instrument" {notify(mut s,"Use instrument followed by an exact Library label.");return true}
+    if !lower.starts_with("use instrument ") {return false}
+    if s.ai.id!=0 || s.native.job.id!=0 {notify(mut s,"Finish the current job first.");return true}
+    if s.playing || s.media.playing {notify(mut s,"Pause playback before auditioning.");return true}
+    let label=line[15..].trim()
+    if s.lib.is_empty() {library_load(mut s)}
+    let pick=s.lib.len()
+    for i in 0u64..s.lib.len() {
+        let e=s.lib[i]
+        if e.kind!="instrument" || !std.text.eq_fold(e.label,label) {continue}
+        if pick!=s.lib.len() {notify(mut s,"Ambiguous instrument label. Check Library.");return true}
+        pick=i
+    }
+    if pick==s.lib.len() {notify(mut s,"No exact instrument match. Check the Library label.");return true}
+    let sample=instrument_sample(s.lib[pick].path)
+    if sample=="" {notify(mut s,"No safe local WAV preview for that instrument.");return true}
+    if !spawn_local("/usr/bin/afplay",["-t","2","-v","0.35",sample.clone()],"/dev/null") {
+        notify(mut s,"Could not start the local sample preview.")
+        return true
+    }
+    instrument_selected(mut s,pick,line)
+    true
+}
+
+priv fn instrument_selected(mut s:Studio,pick:u64,line:str) {
+    s.query=s.lib[pick].label.clone()
+    library_search(mut s)
+    for i in 0u64..s.results.len() {if s.results[i]==pick {s.lib_pick=i;break}}
+    s.library=true
+    s.show_media=false
+    s.wide=false
+    s.model_open=false
+    s.focus="library"
+    s.replace=false
+    // A Library button may issue this request while a separate brief is pending.
+    if s.prompt.trim()==line {
+        s.prompt=""
+        s.prompt_scroll=0
+        s.attach_frame=false
+    }
+    s.cursor=TextCursor {}
+    notify(mut s,"Sample preview · ${s.query} · Copy load code for Native Film")
+}

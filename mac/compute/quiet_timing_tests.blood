@@ -1,0 +1,246 @@
+namespace helios
+
+priv fn quiet_fixture() -> QuietWork {
+    let m=TakeManifest {version:1,slug:"FirstLight",source:QUIET_SOURCE,frames:240,sets:[],assets:[],key:QUIET_KEY}
+    QuietWork {film:move m,plan:quiet_test_plan(),dir:"job",raw:"plan",origin:"",key:"cache"}
+}
+
+priv fn quiet_learn(mac:u64,setup:u64,step:u64) -> QuietRates {
+    let rates=QuietRates {mac_ms:mac,mac_at:100}
+    for n in [3u64,6u64,9u64] {
+        quiet_observe_peer(mut rates,n,setup+step*n,100,120)
+    }
+    rates
+}
+
+test "learned start and frame time shorten a split and adapt to a slow peer" {
+    let a=quiet_learn(500,900,200)
+    assert a.setup==900 && a.step==200 && a.trips==3
+    let w=quiet_fixture()
+    let cold=QuietProgress {}
+    assert quiet_claim(mut cold,w.done,w.plan,true) && cold.count==3
+    assert quiet_claim(mut w.state,w.done,w.plan,true,0,a) && w.state.count==QUIET_LIMIT
+    // Replay the two actual assignments against the same synthetic clock.
+    // All remaining work goes to the Mac. One return costs 100 ms of its time.
+    let before=std.num.max(900+cold.count*200,100+(24-cold.count)*500)
+    let after=std.num.max(900+w.state.count*200,100+(24-w.state.count)*500)
+    assert before==10600 && after==6100
+    assert w.state.local_ms==0 && w.state.remote_ms==0
+    w.rates=a
+    quiet_finish(mut w,12,24000,500,140)
+    assert w.state.remote_ms==2000 && w.rates.trips==1
+    assert quiet_claim(mut w.state,w.done,w.plan,true,0,w.rates) && w.state.count==2
+    assert w.state.first+w.state.count==17
+}
+
+test "transfer cost, outstanding rest and Mac pressure can each change the best split" {
+    let w=quiet_fixture()
+    w.plan.count=6
+    let a=quiet_learn(300,1800,100)
+    let fast=quiet_learn(300,200,100)
+    let probe=QuietProgress {}
+    assert quiet_claim(mut probe,w.done,w.plan,true,0,fast)
+    assert !quiet_claim(mut w.state,w.done,w.plan,true,0,a)
+    assert quiet_claim(mut w.state,w.done,w.plan,true,200,a) && w.state.count==3
+    let delayed=QuietProgress {}
+    assert quiet_claim(mut delayed,w.done,w.plan,true,0,a,1500) && delayed.count==4
+    let denied=QuietProgress {}
+    assert quiet_claim(mut denied,w.done,w.plan,false,0,a) && denied.count==6
+    assert quiet_local_time(1,300,300,0)==300
+    assert quiet_local_time(2,60000,std.u64.MAX,std.u64.MAX)==130000
+}
+
+test "decoding a costly return must beat finishing locally even with fast remote rendering" {
+    let w=quiet_fixture()
+    let a=quiet_learn(100,1600,10)
+    a.collect=1300
+    assert !quiet_claim(mut w.state,w.done,w.plan,true,0,a)
+    a.collect=100
+    assert quiet_claim(mut w.state,w.done,w.plan,true,0,a)
+    let b=QuietRates {}
+    quiet_observe_peer(mut b,3,8000,200,100)
+    quiet_observe_peer(mut b,1,7600,200,110)
+    assert b.setup==7400 && b.step==200
+}
+
+test "cold starts, rest and cache hits never become warm frame measurements" {
+    let w=quiet_fixture()
+    w.rates=quiet_learn(300,200,100)
+    w.state.hits=23
+    w.next=5000
+    quiet_observe_local(mut w,true,7500,150)
+    assert w.rates.mac_ms==300 && w.state.local_ms==7500 && !w.warm
+    quiet_observe_local(mut w,false,40,152)
+    assert w.rates.mac_ms==40 && w.rates.mac_at==152 && w.state.local_ms==40 && w.warm
+    quiet_observe_local(mut w,true,9000,170)
+    assert w.rates.mac_ms==40 && w.rates.mac_at==152 && w.state.local_ms==40
+    let old=std.json.encode(w.rates)
+    quiet_observe_peer(mut w.rates,0,400,0,180)
+    quiet_observe_peer(mut w.rates,1,0,0,180)
+    quiet_observe_peer(mut w.rates,13,1300,100,180)
+    quiet_observe_peer(mut w.rates,1,std.u64.MAX,100,180)
+    quiet_observe_peer(mut w.rates,1,500,500,180)
+    assert std.json.encode(w.rates)==old
+    w.done=[true;240]
+    assert !quiet_claim(mut w.state,w.done,w.plan,false,0,w.rates)
+}
+
+test "private timing history survives a range change only on the exact recipe and ages per lane" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(QUIET_CACHE)?
+        let p=quiet_test_plan()
+        let t=Tools {ffmpeg:"",probe:"",encoder:"",ffhash:"one",environment:[],smi:""}
+        let key=quiet_timing_key(quiet_namespace(p,t),"probe")
+        let a=quiet_learn(400,300,120)
+        quiet_save(key,a)
+        p.first=10
+        assert quiet_timing_key(quiet_namespace(p,t),"probe")==key
+        assert std.json.encode(quiet_load(key,120))==std.json.encode(a)
+        assert quiet_load(key,100).trips==0 && quiet_load(key,100).mac_ms==400
+        assert quiet_load(key,QUIET_WEEK+100).mac_ms==0 && quiet_load(key,QUIET_WEEK+100).trips==3
+        assert quiet_load(key,QUIET_WEEK+120).trips==0
+        assert quiet_load(quiet_timing_key(quiet_namespace(p,t),"different"),150).trips==0
+        t.ffhash="two"
+        assert quiet_load(quiet_timing_key(quiet_namespace(p,t),"probe"),150).mac_ms==0
+        t.ffhash="one"
+        p.binary=fingerprint("different")
+        assert quiet_load(quiet_timing_key(quiet_namespace(p,t),"probe"),150).trips==0
+        p=quiet_test_plan()
+        p.stamp=fingerprint("new recipe")
+        assert quiet_load(quiet_timing_key(quiet_namespace(p,t),"probe"),150).trips==0
+        for i in 0..17u64 {quiet_save(fingerprint("$i"),a)}
+        assert quiet_history().len()==16 && quiet_load(key,150).trips==0
+        assert quiet_load(fingerprint("16"),150).trips==3
+        quiet_save(fingerprint("16"),QuietRates {})
+        assert quiet_history().len()==15
+    }
+}
+
+test "corrupt timing records cannot expand a claim or suppress cold fallback" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(QUIET_CACHE)?
+        let path="$QUIET_CACHE/$QUIET_TIMING"
+        let key=fingerprint("test")
+        let a=quiet_learn(400,300,120)
+        let valid=std.json.encode(QuietRecord {key:key.clone(),rates:a.clone()})
+        let bad=a
+        bad.step=std.u64.MAX
+        let corrupt=std.json.encode(QuietRecord {key:key.clone(),rates:bad.clone()})
+        for body in ["[]","[","[$valid,$valid]","[$corrupt]","[$valid] "] {
+            std.sys.Fs.write_atomic(path,"${fingerprint(body)}\n$body")?
+            assert quiet_load(key,150).trips==0
+        }
+        std.sys.Fs.write_atomic(path,"wrong\n[$valid]")?
+        assert quiet_load(key,150).mac_ms==0
+        let huge=""
+        for i in 0..100u64 {huge.push(valid)}
+        std.sys.Fs.write_atomic(path,huge)?
+        assert quiet_load(key,150).trips==0
+        let w=quiet_fixture()
+        assert quiet_claim(mut w.state,w.done,w.plan,true,0,bad) && w.state.count==3
+    }
+}
+
+test "a refused, expired or malformed reply releases the reservation exactly once" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Fixed,std.sys.Stdio.Null} {
+        std.sys.Fs.make_dir_all(QUIET_CACHE)?
+        std.sys.Fs.make_dir_all("job")?
+        std.sys.Fs.make_dir_all(".runtime/peer-9")?
+        std.sys.Fs.write_atomic(".runtime/peer-9/complete","wrong range")?
+        let t=Tools {ffmpeg:"",probe:"",encoder:"",ffhash:"one",environment:[],smi:""}
+        for k in 0..4u64 {
+            let w=quiet_fixture()
+            w.rates=quiet_learn(500,900,200)
+            w.timing_key=fingerprint("run")
+            quiet_save(w.timing_key,w.rates)
+            w.sent_at=100
+            assert quiet_claim(mut w.state,w.done,w.plan,false)
+            for f in w.plan.first..w.state.first {w.done[f%240]=true;w.state.hits+=1}
+            assert quiet_pick(w)==90000
+            quiet_collect(mut w,t,101)?
+            assert w.state.count==3 && !w.state.failed
+            let reply=if k==0 {"0"} else if k==1 {"bad-id"} else {"9"}
+            std.sys.Fs.write_atomic("job/round-1",reply)?
+            quiet_collect(mut w,t,if k==2 {100+QUIET_TIMEOUT} else {102u64})?
+            assert w.state.failed && w.state.pc==0 && w.state.count==0 && w.state.remote_ms==0
+            assert quiet_load(w.timing_key,130).trips==0 && quiet_load(w.timing_key,130).mac_ms==500
+            assert !quiet_claim(mut w.state,w.done,w.plan,false) && quiet_pick(w)==26
+            quiet_finish(mut w,3,3000,100,150)
+            assert w.state.pc==0 && quiet_pick(w)==26
+            std.sys.Fs.remove("job/round-1")?
+        }
+    }
+}
+
+test "a partial cache commit credits only the verified prefix and never trains throughput" {
+    let w=quiet_fixture()
+    assert quiet_claim(mut w.state,w.done,w.plan,false) && w.state.count==3
+    for f in 5..26u64 {w.done[f]=true;w.state.mac+=1}
+    quiet_finish(mut w,2,2100,300,150)
+    assert w.state.failed && w.state.pc==2 && w.state.remote_ms==0 && w.rates.trips==0
+    assert quiet_pick(w)==28 && w.done[26] && w.done[27] && !w.done[28]
+    assert !quiet_claim(mut w.state,w.done,w.plan,false)
+    w.state.mac+=1
+    w.done[28]=true
+    assert quiet_pick(w)==90000 && w.state.mac+w.state.pc==w.plan.count
+}
+
+test "a late disk error preserves verified bytes from the same returned range" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Clock.Fixed,std.sys.Stdio.Null} {
+        let w=quiet_fixture()
+        w.plan.count=2
+        assert quiet_claim(mut w.state,w.done,w.plan,false) && w.state.count==2
+        std.sys.Fs.make_dir_all("job")?
+        std.sys.Fs.write_atomic("job/plan",w.raw)?
+        std.sys.Fs.write_atomic("job/round-1","9")?
+        std.sys.Fs.make_dir_all(".runtime/peer-9")?
+        std.sys.Fs.write_atomic(".runtime/peer-9/verified.mp4","movie")?
+        let note="native,$QUIET_KEY,240,5,2\n0,5,${fingerprint("movie")},NVIDIA-wgpu,150\n"
+        std.sys.Fs.write_atomic(".runtime/peer-9/complete",note)?
+        // The process test layer does no actual decode. Supply its two
+        // outputs, then obstruct only the second destination.
+        let image=Vec.filled<u8>(QUIET_BYTES,37)
+        std.sys.Fs.write_atomic("job/p0.bgra",image.view_of())?
+        std.sys.Fs.write_atomic("job/p1.bgra",image.view_of())?
+        std.sys.Fs.make_dir_all("$QUIET_CACHE/f6.bgra")?
+        std.sys.Fs.write_atomic("$QUIET_CACHE/f6.bgra/keep","unchanged")?
+        let t=Tools {ffmpeg:"decoder",probe:"",encoder:"",ffhash:"one",environment:[],smi:""}
+        quiet_collect(mut w,t,0)?
+        assert quiet_cached(w.key,5) && !quiet_cached(w.key,6)
+        assert w.state.failed && w.state.pc==1 && quiet_pick(w)==6
+        assert small_text("$QUIET_CACHE/f6.bgra/keep")?=="unchanged"
+    }
+}
+
+test "interleaved Mac work and peer batches cover every missing absolute frame once across slot wrap" {
+    for stride in 2..=12u64 {
+        let w=quiet_fixture()
+        w.plan=QuietPlan {take:42,slug:"Shot",stamp:fingerprint("take"),binary:fingerprint("bin"),
+            first:89759,frames:90000,count:240}
+        let end=w.plan.first+w.plan.count
+        w.rates=quiet_learn(800,1000,200)
+        for f in w.plan.first..end {
+            if f%stride==0 {w.done[f%240]=true;w.state.hits+=1}
+        }
+        for turn in 0..240u64 {
+            if w.state.hits+w.state.pc+w.state.mac==240 {break}
+            let local=turn%3!=1
+            if quiet_claim(mut w.state,w.done,w.plan,local,50,w.rates) {
+                assert w.state.count>0 && w.state.count<=12
+                assert w.state.first>=w.plan.first && w.state.count<=end-w.state.first
+                for f in w.state.first..w.state.first+w.state.count {assert !w.done[f%240]}
+                assert !quiet_claim(mut w.state,w.done,w.plan,false,50,w.rates)
+            }
+            let next=quiet_pick(w)
+            if local && next!=90000 {
+                assert !w.done[next%240] && (w.state.count==0 || next<w.state.first || next>=w.state.first+w.state.count)
+                w.done[next%240]=true
+                w.state.mac+=1
+            }
+            let n=w.state.count
+            if n>0 {quiet_finish(mut w,n,1000+200*n,100,150)}
+        }
+        assert w.state.mac>0 && w.state.pc>0 && w.state.mac+w.state.pc+w.state.hits==240
+        assert quiet_pick(w)==90000 && !quiet_claim(mut w.state,w.done,w.plan,false)
+    }
+}

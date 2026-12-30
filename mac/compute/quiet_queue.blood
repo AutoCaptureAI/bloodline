@@ -1,0 +1,201 @@
+namespace helios
+
+priv struct QuietWork {
+    film:TakeManifest
+    dir:str,raw:str,key:str,origin:str,plan:QuietPlan
+    state:QuietProgress=QuietProgress {},done:[bool;240]=[false;240]
+    pulse:u64=0,seen:u64=0,sent_at:u64=0,next:u64=0,rest:u64=0
+    timing_key:str="",rates:QuietRates=QuietRates {},warm:bool=false
+    last:str=""
+}
+
+priv fn quiet_progress(mut w:QuietWork,phase:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    w.state.phase=phase.clone()
+    let data=std.json.encode(w.state)
+    if data!=w.last {
+        std.sys.Fs.write_atomic("${w.dir}/state",data)?
+        w.last=move data
+    }
+}
+
+priv fn quiet_same(w:QuietWork) needs {std.sys.Fs} fails {Error,std.sys.IoError} {
+    if small_text("${w.dir}/plan")?!=w.raw || quiet_origin(w.plan,w.film)?!=w.origin {
+        fail problem("Request withdrawn or film changed")
+    }
+}
+
+priv fn quiet_pick(w:QuietWork) -> u64 {
+    for f in w.plan.first..w.plan.first+w.plan.count {
+        if !w.done[f%240] && (w.state.count==0 || f<w.state.first || f>=w.state.first+w.state.count) {return f}
+    }
+    90000
+}
+
+// A fully verified return can still encounter a disk error partway through
+// the final commits. Never issue those already-receipted frames again.
+priv fn quiet_finish(mut w:QuietWork,committed:u64,elapsed:u64,finish_ms:u64,now:u64) {
+    let r=w.state.clone()
+    if r.count==0 {return}
+    let accepted=if committed<=r.count {committed} else {0u64}
+    for f in r.first..r.first+accepted {w.done[f%240]=true}
+    w.state.pc+=accepted
+    if accepted!=r.count {
+        w.state.failed=true
+        w.rates=QuietRates {mac_ms:w.rates.mac_ms,mac_at:w.rates.mac_at}
+    } else {
+        w.state.remote_ms=quiet_cost(r.remote_ms,elapsed,r.count)
+        quiet_observe_peer(mut w.rates,r.count,elapsed,finish_ms,now)
+    }
+    w.state.count=0
+    w.state.first=0
+}
+
+priv fn quiet_collect(mut w:QuietWork,t:Tools,now:u64)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let r=w.state.clone()
+    let file="${w.dir}/round-${r.round}"
+    let live=now.saturating_sub(w.sent_at)<QUIET_TIMEOUT
+    if live && !std.sys.Fs.exists(file)? {return}
+    let id=if live {number(small_text(file) ?? "0") ?? 0} else {0u64}
+    let committed=0u64
+    if id!=0 {
+        quiet_return(w.dir,r,id,t,w.key,w.plan,w.raw,mut committed) ?? ()
+    }
+    let end=clock_ms()
+    let elapsed=end.saturating_sub(w.sent_at)
+    quiet_finish(mut w,committed,elapsed,end.saturating_sub(now),quiet_wall())
+    if w.state.failed {
+        for i in 0..25u64 {std.sys.Fs.remove("${w.dir}/p$i.bgra") ?? ()}
+        std.sys.Stdio.eprintln("Peer unavailable or changed · released ${r.count-committed} frames")
+    } else {
+        std.sys.Stdio.eprintln("peer_frames=$committed roundtrip_ms=$elapsed setup_ms=${w.rates.setup} step_ms=${w.rates.step}")
+    }
+    quiet_save(w.timing_key,w.rates)
+}
+
+// A lease grants one more frame. A blocked, sleeping or closed editor
+// cannot leave a detached renderer running through the remaining shot.
+priv fn quiet_next(mut w:QuietWork,t:Tools,occupied:bool=false) -> u64
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {Error,std.sys.IoError} {
+    let retire=clock_ms()+90000
+    loop {
+        quiet_same(w)?
+        let now=clock_ms()
+        w.state.beat=now/5000
+        let lease=std.json.decode<QuietLease>(small_text("${w.dir}/lease")?) ?? fail problem("Bad editor lease")
+        if lease.serial>w.pulse {w.seen=now;w.pulse=lease.serial}
+        if now>w.seen+45000 {fail problem("Editor lease expired")}
+        let live=now<=w.seen+3000
+        let local=live && lease.mac
+        if w.state.count>0 {
+            quiet_collect(mut w,t,now)?
+            // A decode may outlive a lease. Refresh before admitting work.
+            if w.state.count==0 {continue}
+        }
+        if w.state.mac+w.state.pc+w.state.hits==w.plan.count {
+            if live && lease.pack {quiet_progress(mut w,"pack")?;return 90000}
+            quiet_progress(mut w,"hold")?
+        } else {
+            if live && lease.pc && quiet_claim(mut w.state,w.done,w.plan,local,lease.rest,w.rates,w.next.saturating_sub(now)) {
+                w.sent_at=now
+            }
+            let f=quiet_pick(w)
+            quiet_progress(mut w,if local && f!=90000 {"render"} else if w.state.count!=0 {"peer"} else {"hold"})?
+            if local && f!=90000 && now>=w.next {
+                w.rest=std.num.min(300u64,lease.rest)
+                return f
+            }
+        }
+        // Drop the headless GPU context during a long pause or sustained
+        // foreground load. The queue and its checked frames survive.
+        if occupied && now>=retire {return 90001}
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn quiet_observe_local(mut w:QuietWork,cold:bool,elapsed:u64,now:u64) {
+    if elapsed==0 {return}
+    if cold {
+        if !w.warm {w.state.local_ms=quiet_cost(0,elapsed,1)}
+        return
+    }
+    w.state.local_ms=quiet_cost(if w.warm {w.state.local_ms} else {0u64},elapsed,1)
+    w.warm=true
+    if now>0 && elapsed<=60000 {
+        w.rates.mac_at=now
+        w.rates.mac_ms=w.state.local_ms
+    }
+}
+
+priv fn quiet_local(mut w:QuietWork,t:Tools,start:u64)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {Error,std.sys.IoError} {
+    let f=start
+    let cold=true
+    quiet_same(w)?
+    let before=clock_ms()
+    let child=quiet_open(w,t)?
+    defer std.sys.IoChild.abort(move child)
+    let fallback=false
+    while f<90000 {
+        try {
+            fallback=quiet_frame(mut child,w,f,cold,fallback,t)?
+        } catch {
+            e=>{std.sys.Fs.write_atomic("${w.dir}/frame-error","$f") ?? ();fail e}
+        }
+        quiet_same(w)?
+        quiet_commit(w.key,f,"mac","${w.dir}/frame.bgra")?
+        let elapsed=clock_ms().saturating_sub(before)
+        w.done[f%240]=true
+        w.state.mac+=1
+        quiet_observe_local(mut w,cold,elapsed,quiet_wall())
+        std.sys.Stdio.eprintln("frame=$f cold=$cold elapsed_ms=$elapsed")
+        cold=false
+        w.next=clock_ms()+std.num.min(5000u64,std.num.min(60000u64,elapsed)*w.rest/100)
+        f=quiet_next(mut w,t,true)?
+        before=clock_ms()
+    }
+}
+
+priv fn quiet_driver(dir:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio}
+    fails {Error,std.sys.IoError} {
+    for folder in [".runtime",dir.clone(),"native"] {
+        if std.sys.Fs.lstat(folder)?.kind!=.Dir {fail problem("Invalid workspace")}
+    }
+    let raw=small_text("$dir/plan")?
+    let p=std.json.decode<QuietPlan>(raw) ?? fail problem("Bad plan")
+    let film=quiet_take(p)?
+    let origin=quiet_origin(p,film)?
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/quiet-lock")? else {fail problem("Another render owns this cache")}
+    defer lock.release()
+    if !std.sys.Fs.exists(QUIET_CACHE)? {std.sys.Fs.create_dir_mode(QUIET_CACHE,448)?}
+    if std.sys.Fs.lstat(QUIET_CACHE)?.kind!=.Dir {fail problem("Invalid cache")}
+    let t=tools()?
+    if p.take==0 {quiet_verify(t)?}
+    else if take_verify(p.slug,take_root(p.slug,p.take),film.sets,t)?!=p.frames {fail problem("Take clock changed")}
+    let w=QuietWork {film:move film,dir:dir.clone(),origin:move origin,raw:move raw,key:quiet_namespace(p,t),plan:p.clone(),seen:clock_ms()}
+    quiet_progress(mut w,"scan")?
+    for f in p.first..p.first+p.count {
+        quiet_same(w)?
+        if quiet_cached(w.key,f) {w.done[f%240]=true;w.state.hits+=1}
+    }
+    if w.state.hits<p.count {
+        let probe=identify(t.probe) ?? ""
+        if key_ok(probe) {
+            w.timing_key=quiet_timing_key(w.key,probe)
+            w.rates=quiet_load(w.timing_key,quiet_wall())
+        }
+    }
+    loop {
+        let first=quiet_next(mut w,t)?
+        if first==90000 {break}
+        quiet_local(mut w,t,first)?
+        if w.state.phase=="pack" {break}
+    }
+    quiet_same(w)?
+    if w.warm {quiet_save(w.timing_key,w.rates)}
+    quiet_pack(dir,p,t,w.key)?
+    quiet_same(w)?
+    let _=quiet_take(p)?
+    quiet_same(w)?
+    quiet_progress(mut w,"ready")?
+}

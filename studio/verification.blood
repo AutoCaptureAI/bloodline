@@ -1,0 +1,262 @@
+namespace studio
+
+/// The worker issues the verdict. Audio QA and typography metrics may be advisory.
+priv struct Verification {
+    clean:bool = false
+    frames:u64 = 0
+    fps:u64 = 24
+    issues:u64 = 0
+    elapsed:str = ""
+    defect:Option<u64> = .None
+    rule:str = ""
+    detail:str = ""
+    audit:std.json.Value = .Null
+    findings:std.json.Value = .Null
+    audio:std.json.Value = .Null
+    step:str = ""
+}
+
+priv fn measure_text(doc:std.json.Value,key:str,units:str="") -> str {
+    let .Some(v)=doc.get_view(key) else {return "—"}
+    if v is .Number {..} {return "${v.encode()}$units"}
+    "—"
+}
+
+priv fn confirmed_report(s:Studio) -> bool {
+    let .Some(v)=verification_summary(s,true) else {return false}
+    v.clean
+}
+
+priv fn verification_summary(s:Studio,incoming:bool=false) -> Option<Verification> {
+    let report=s.report.trim()
+    // A defect detail in the one-line worker receipt can itself contain braces.
+    let start=if report.starts_with("{") {0u64}
+        else if report.contains("\n") {(report.find("\n") ?? 0)+1}
+        else {report.len()}
+    if start==report.len() {return .None}
+    let raw=report[start..report.len()].trim()
+    let doc=std.json.Value.parse(raw) catch {std.json.Bad {..}=>return .None}
+    let .Some(count)=doc.get_view("frames") else {return .None}
+    let .Some(frames)=count.as_u64() else {return .None}
+    let .Some(findings)=doc.get_view("findings") else {return .None}
+    let .Some(number)=findings.get_view("total") else {return .None}
+    let .Some(issues)=number.as_u64() else {return .None}
+    let .Some(verdict)=doc.get_view("clean") else {return .None}
+    let duration=delivery_count(s)
+    let receipt=report[0..start].trim()
+    let complete=receipt=="OK CLEAN · $duration frames" || receipt=="OK CLEAN"
+    let defect=doc.get_view("first_defect") ?? std.json.Value.Null
+    let ok=(incoming || (s.verdict=="CLEAN" && s.checked==s.revision)) && complete && defect is .Null
+        && verdict.as_bool()==.Some(true) && frames==duration && frames>0 && issues==0
+    let v=Verification {
+        clean:ok, frames, fps:s.render_fps, issues, elapsed:measure_text(doc,"elapsed_ms"," ms")
+        findings:findings.to_owned(), step:measure_text(doc,"max_frame_step_px"," px")
+    }
+    if doc.get_view("audit") is .Some(a) {v.audit=a.to_owned()}
+    if doc.get_view("audio_qa") is .Some(a) {v.audio=a.to_owned()}
+    if !ok {
+        if doc.get_view("first_defect") is .Some(d) {
+            if d.get_view("frame") is .Some(frame) {
+                if frame.as_u64() is .Some(n) && n<duration && n<frames {v.defect=.Some(n)}
+            }
+            if d.get_view("rule") is .Some(rule) {v.rule=(rule.as_str() ?? "").replace("_"," ")}
+            if d.get_view("detail") is .Some(detail) {v.detail=detail.as_str() ?? ""}
+        }
+        if v.detail.is_empty() && v.rule.is_empty() {
+            if frames!=duration {v.detail="Checked $frames of $duration frames"}
+            else if report.starts_with("ERROR ") {v.detail=report[6..start].trim()}
+            else if s.checked!=s.revision {v.detail="Verify the current cut again."}
+            else {v.detail="Verification was not confirmed."}
+        }
+    }
+    .Some(move v)
+}
+
+priv fn audio_advisory(qa:std.json.Value) -> str {
+    let .Some(checks)=qa.get_view("checks") else {return ""}
+    let names:Vec<str>=[]
+    if checks is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if values[i].as_bool()!=.Some(false) {continue}
+            names.push(match keys[i] {
+                "lufs"=>"Loudness", "dc"=>"DC offset", "clicks"=>"Clicks"
+                "stereo_corr"=>"Stereo", "sub_side"=>"Bass", "seam"=>"Loop seam"
+                "edge_chop"=>"Clipped edges", "hf_floor"=>"High frequencies"
+                _=>keys[i].replace("_"," ")
+            })
+        }
+    }
+    std.text.join(names," · ")
+}
+
+priv fn verification_tools(s:Studio,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    let title=match s.report_title {
+        "params"=>"Parameters", "scout"=>"Subject scout", "layout"=>"Layout"
+        _=>s.report_title.clone()
+    }
+    txt(mut sh,title,x,y+22.0,w-32.0,15.0,INK,2)
+    icon_btn(mut sh,mut m,x+w-12.0,y+22.0,0xE8C8,"copy-report","Copy the full Bloodshot report")
+    let labels=["Verify","Layout","Scout","Params"]
+    let acts=["verify","layout","scout","params"]
+    let hints=["Check the full cut again","Inspect the current frame","Analyze shot subjects","List live controls"]
+    let gap:f32=3.0
+    let bw=(w+gap)/4.0
+    for i in 0..4u64 {
+        let b=rr(x+bw*i.to_f32(),y+42.0,bw-gap,27.0)
+        let hot=hit(mut m,b,acts[i],0,hints[i])
+        let active=if i==0 {s.report_title=="Verification"} else {s.report_title==acts[i]}
+        fill(mut sh,b,if hot {HOVER} else if active {0x3F2B2C} else {FIELD},5.0)
+        txt(mut sh,labels[i],b.x,b.y+13.5,b.w,if w<228.0 {11.4} else {12.2},if active {0xFF897D} else {INK},2,1)
+    }
+}
+
+priv fn verification_more(s:Studio,mut sh:ui.Window,r:ui.Rect) {
+    let rows=wrapped(s.report,(r.w/6.9).to_u64())
+    let visible=(r.h/18.0).to_u64()
+    let first=std.num.min(s.report_offset,rows.len().saturating_sub(visible))
+    for i in first..std.num.min(first+visible,rows.len()) {
+        let y=r.y+9.0+(i-first).to_f32()*18.0
+        txt(mut sh,rows[i],r.x,y,r.w,11.4,if i==0 && s.verdict=="Review" {GOLD} else {SOFT},4)
+    }
+    if rows.len()>visible {
+        let unit=r.h/rows.len().to_f32()
+        bar(mut sh,r.x+r.w+4.0,r.y+unit*first.to_f32(),2.0,unit*visible.to_f32(),FAINT,1.0)
+    }
+}
+
+priv fn audit_row(mut sh:ui.Window,r:ui.Rect,y:f32,label:str,value:str,color:u32=INK) {
+    let rw=std.num.min(r.w*0.51,std.num.max(45.0,8.0*value.len().to_f32()+4.0))
+    txt(mut sh,label,r.x,y,r.w-rw,12.3,SOFT,1)
+    txt(mut sh,value,r.x+r.w-rw,y,rw,12.3,color,4,2)
+}
+
+priv fn audit_title(mut sh:ui.Window,r:ui.Rect,y:f32,label:str,status:str,color:u32) {
+    txt(mut sh,label,r.x,y,r.w*0.52,13.3,INK,2)
+    txt(mut sh,status,r.x+r.w*0.52,y,r.w*0.48,12.0,color,2,2)
+}
+
+priv fn source_for_issue(frame:u64,fps:u64) -> u64 {
+    frame*24/fps
+}
+
+priv fn delivery_clock(frame:u64,fps:u64) -> str {
+    let minutes=pair(frame/fps/60)
+    let seconds=pair((frame/fps)%60)
+    let sub=pair(frame%fps)
+    "$minutes:$seconds:$sub"
+}
+
+priv fn first_issue(v:Verification,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,y:f32,step:f32,rows:u64) {
+    let text=if v.rule.is_empty() {v.detail.clone()} else if v.detail.is_empty() {v.rule.clone()} else {"${v.rule} · ${v.detail}"}
+    let top=y
+    let left=rows
+    if v.defect is .Some(frame) {
+        let slot=rr(r.x,y-step*0.5,r.w,step)
+        let source=source_for_issue(frame,v.fps)
+        let hot=hit(mut m,slot,"seek",source,"Jump to timeline frame $source · $text")
+        fill(mut sh,slot,if hot {0x563834} else {0x3A292A},5.0)
+        symbol(mut sh,0xE768,r.x+13.0,y,10.5,0xFF897D)
+        txt(mut sh,"Frame $frame",r.x+27.0,y,r.w-106.0,12.0,INK,2)
+        txt(mut sh,delivery_clock(frame,v.fps),r.x+r.w-84.0,y,74.0,12.2,0xFF9A89,4,2)
+        top+=step+1.0
+        left-=1
+    }
+    let lines=wrapped(text,(r.w/6.9).to_u64())
+    for i in 0..std.num.min(left,lines.len()) {
+        let end=if i+1==left && lines.len()>left {"…"} else {""}
+        txt(mut sh,"${lines[i]}$end",r.x,top+i.to_f32()*step,r.w,12.0,SOFT)
+    }
+}
+
+priv fn verification_card(v:Verification,mut sh:ui.Window,r:ui.Rect) {
+    let color=if v.clean {OKAY} else {0xFF897D}
+    let x=r.x+11.0
+    let y=r.y+19.0
+    fill(mut sh,rr(r.x,r.y,r.w,62.0),if v.clean {0x1D302E} else {0x392628},7.0)
+    symbol(mut sh,if v.clean {0xE73E} else {0xE7BA},x+8.0,y,14.0,color)
+    txt(mut sh,if v.clean {"CLEAN"} else {"Review"},x+23.0,y,r.w-116.0,14.7,color,3)
+    txt(mut sh,v.elapsed,r.x+r.w-90.0,y,79.0,12.2,SOFT,4,2)
+    let clock=delivery_clock(v.frames,v.fps)
+    let fps=v.fps
+    let meta=if r.w<239.0 {"${v.frames} frames   /   $fps fps"} else {"${v.frames} frames   /   $clock   /   $fps fps"}
+    txt(mut sh,meta,x,r.y+43.0,r.w-21.0,12.3,INK,1)
+}
+
+priv fn audio_rows(v:Verification,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,top:f32,step:f32,rows:u64) {
+    let qa=v.audio
+    let pass:Option<bool>=if qa.get_view("passed") is .Some(flag) {flag.as_bool()} else {.None}
+    let status=match pass { .Some(true)=>"Passed", .Some(false)=>"Advisory", .None=>"No result" }
+    let color=match pass { .Some(true)=>OKAY, .Some(false)=>GOLD, .None=>SUB }
+    audit_title(mut sh,r,top,"Audio QA",status,color)
+    let y=top+step
+    if qa is .Null {
+        txt(mut sh,"No audio report for this cut.",r.x,y,r.w,12.0,SUB)
+        return
+    }
+    let remaining=rows
+    let note=audio_advisory(qa)
+    if !note.is_empty() {
+        let labels=wrapped(note,(r.w/7.5).to_u64())
+        let hot=hit(mut m,rr(r.x,y-step/2.0,r.w,step),"copy-report",0,"$note · Copy the full report")
+        let text=if labels.len()>1 {"${labels[0]}…"} else {note.clone()}
+        txt(mut sh,text,r.x,y,r.w,12.0,if hot {INK} else {GOLD},2)
+        y+=step
+        remaining-=1
+    }
+    audit_row(mut sh,r,y,"Loudness",measure_text(qa,"integrated_lufs"," LUFS"))
+    audit_row(mut sh,r,y+step,"True peak",measure_text(qa,"true_peak_dbtp"," dBTP"))
+    if remaining>=3 {
+        audit_row(mut sh,r,y+step*2.0,"Clipped samples",measure_text(qa,"clipped_samples"))
+    }
+    if remaining>=4 {
+        audit_row(mut sh,r,y+step*3.0,"Clicks",measure_text(qa,"click_count"))
+    }
+    if remaining>=5 {
+        audit_row(mut sh,r,y+step*4.0,"Sample rate",measure_text(qa,"sample_rate"," Hz"))
+    }
+}
+
+pub fn draw_verification(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+14.0
+    let w=r.w-28.0
+    verification_tools(s,mut sh,mut m,x,r.y,w)
+    let b=rr(x,r.y+82.0,w,r.h-93.0)
+    if s.report_title!="Verification" {
+        if !draw_analysis(s,mut sh,mut m,b) {verification_more(s,mut sh,b)}
+        return
+    }
+    if s.report.is_empty() {
+        let working=s.verdict=="Checking"
+        let label=if working {"Checking film…"} else if !s.worker {"Worker offline"} else {"Waiting to verify"}
+        let color=if working {SKY} else {GOLD}
+        txt(mut sh,label,x,b.y+17.0,w,15.0,color,2)
+        let count=delivery_count(s)
+        let fps=s.render_fps
+        txt(mut sh,"$count frames   /   $fps fps",x,b.y+43.0,w,12.5,SOFT)
+        bar(mut sh,x,b.y+63.0,w,2.0,LINE)
+        if working {sweep(mut sh,x,b.y+63.0,w,SKY,m.motion.last)}
+        return
+    }
+    let .Some(v)=verification_summary(s) else {verification_more(s,mut sh,b);return}
+    verification_card(v,mut sh,b)
+    let picture:u64=if r.h>=478.0 {5} else if r.h>=425.0 {4} else if r.h>=382.0 {3} else {2}
+    let audio:u64=if r.h>=515.0 {5} else if r.h>=450.0 {4} else {3}
+    let y=b.y+83.0
+    let step=std.num.clamp((b.h-94.0)/(picture+audio+2).to_f32(),18.0,33.0)
+    let findings=if v.issues==1 {"1 issue"} else {"${v.issues} issues"}
+    audit_title(mut sh,b,y,"Film audit",findings,if v.issues>0 {0xFF897D} else {SOFT})
+    if !v.clean {
+        first_issue(v,mut sh,mut m,b,y+step,step,picture)
+    } else {
+        let collisions=measure_text(v.audit,"word_collisions")
+        let tint=if (std.num.parse_u64(collisions) ?? 0)>0 {GOLD} else {INK}
+        audit_row(mut sh,b,y+step,"Word collisions",collisions,tint)
+        audit_row(mut sh,b,y+2.0*step,"Dropped shapes",measure_text(v.findings,"dropped"))
+        if picture>=3 {audit_row(mut sh,b,y+3.0*step,"Max frame step",v.step)}
+        if picture>=4 {audit_row(mut sh,b,y+4.0*step,"Peak triangles",measure_text(v.audit,"peak_tris"))}
+        if picture>=5 {audit_row(mut sh,b,y+5.0*step,"Peak quads",measure_text(v.audit,"peak_quads"))}
+    }
+    let line=y+(picture+1).to_f32()*step
+    bar(mut sh,x,line,w,1.0,LINE)
+    audio_rows(v,mut sh,mut m,b,line+step,step,audio)
+}

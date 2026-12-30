@@ -1,0 +1,48 @@
+namespace studio
+
+// Inspect the captured request, including queued requests after a seek.
+// Rejecting a local edit must not poison a healthy decoder or consume seq.
+priv fn reject_locked_request(mut s:Studio,j:MediaJob) -> bool {
+    if j.op=="seek" || j.op=="open" || j.op=="undo" || j.op=="redo" ||
+        (j.op!="track-lock" && !marked_edit(j.op) && j.route_picture==0 && j.route_sound==0 &&
+            s.media.cut.position_locks.is_empty() && s.media.cut.full_locks.is_empty()) {return false}
+    let issue=track_job_warning(s.media,j)
+    if issue.is_empty() {return false}
+    if s.media_job.submitting {direction_fail(mut s,issue)} else {notify(mut s,issue)}
+    true
+}
+
+priv fn lock_set_after(old:Vec<u64>,layer:u64,enable:bool) -> Vec<u64> {
+    let next:Vec<u64>=[]
+    for n in old {if n!=layer {next.push(n)}}
+    if enable {next.push(layer);next.sort()}
+    move next
+}
+
+// Only a local change of lock mode may change one lane. Normal edits must
+// carry the exact policy forward. A restored snapshot supplies its own.
+priv fn valid_lock_receipt(v:Media,cut:MediaCut) -> bool {
+    let count=cut.position_locks.len()+cut.full_locks.len()
+    if count>cut.clips.len() || count>65536 {return false}
+    if count>0 {
+        let lanes=Set.new<u64>()
+        for c in cut.clips {let _=lanes.insert(c.layer)}
+        let seen=Set.new<u64>()
+        for kind in 0..2u64 {
+            let ids=if kind==0 {cut.position_locks} else {cut.full_locks}
+            for i in 0..ids.len() {
+                let n=ids[i]
+                if n>65535 || (i>0 && n<=ids[i-1]) || !lanes.contains(n) || !seen.insert(n) {return false}
+            }
+        }
+    }
+    if v.op=="open" || v.op=="undo" || v.op=="redo" {return true}
+    if v.op!="track-lock" {
+        return v.cut.position_locks==cut.position_locks && v.cut.full_locks==cut.full_locks
+    }
+    if v.lock_mode>2 || v.lock_layer>65535 || v.cut.frames!=cut.frames ||
+        std.json.encode(v.cut.clips)!=std.json.encode(cut.clips) ||
+        (v.cut.position_locks==cut.position_locks && v.cut.full_locks==cut.full_locks) {return false}
+    lock_set_after(v.cut.position_locks,v.lock_layer,v.lock_mode==1)==cut.position_locks &&
+        lock_set_after(v.cut.full_locks,v.lock_layer,v.lock_mode==2)==cut.full_locks
+}

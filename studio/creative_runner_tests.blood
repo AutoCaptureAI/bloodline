@@ -1,0 +1,78 @@
+namespace studio.agent
+
+test "creative runner checks pinned engine and uses a fresh explicit environment" {
+    provide {std.sys.MemFs,std.sys.Env.Test,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        std.sys.Fs.make_dir_all(".native-engine/scripts")?
+        std.sys.write_text(".native-engine/scripts/bloodshot","test")?
+        std.sys.write_text(".native-engine/PIN","unrelated")?
+        assert !creative_engine_ok(".native-engine")
+        assert (run_creative("1",["list"]) ?? "")==""
+        std.sys.write_text(".native-engine/PIN","$CREATIVE_PIN\n")?
+        assert creative_engine_ok(".native-engine")
+        assert (run_creative("../1",["list"]) ?? "")==""
+        let cmd=creative_command("/App Root","/Job",["image","crop","in/one file.png","--out","out/two.png"])
+        assert cmd.program=="/Job/engine/target/sheet" && cmd.cwd=="/Job/engine"
+        assert creative_command("/App","/Job",["project","schema"]).args==["schema"]
+        assert creative_command("/App","/Job",["probe","--json"]).args==["--json"]
+        assert creative_command("/App","/Job",["frames","--help"]).program=="/Job/engine/scripts/bloodshot"
+        assert cmd.timeout_ns==43_200_000_000_000 && cmd.args.len()==5 && cmd.args[2]=="in/one file.png"
+        let .Some(env)=cmd.env else {assert false;return}
+        assert env.contains("HOME=/Job/home") && env.contains("BLOOD_BIN=/App Root/.tools/blood/bin/blood")
+        assert env.contains("BLOODSHOT_ROOT=/Job/engine") && env.contains("BLOODSHOT_NATIVE_ROOT=/Job/engine")
+        for item in env {assert !item.contains("OPENCODE") && !item.contains("KEY=") && !item.contains("TOKEN=")}
+    }
+}
+
+test "creative runner stages only distinct regular export inputs and rejects ambiguous paths" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("exports/Set")?
+        std.sys.write_text("exports/Set/frame.png","image")?
+        std.sys.Fs.symlink("Set","exports/alias")?
+        std.sys.Fs.symlink("Set/frame.png","exports/frame-link.png")?
+        std.sys.Fs.make_dir_all("engine")?
+        creative_stage("engine",["image","in/Set/frame.png","in/Set/frame.png","out/detail.png"])?
+        assert std.sys.Fs.read_text("engine/in/Set/frame.png")?=="image"
+        std.sys.write_text("engine/in/Set/frame.png","private")?
+        assert std.sys.Fs.read_text("exports/Set/frame.png")?=="image"
+        let n=0u64
+        for bad in ["../outside","in/../file","in/","out/","in/Set","in/Set//frame.png","in/Set/.h","in/alias/frame.png","in/frame-link.png",
+            "in/Set/../other","in/missing.png","out/../file","out/hidden/f.png","out/.frame","/etc/x","dir/a","in/hidden\\x"] {
+            n+=1
+            std.sys.Fs.make_dir_all("bad$n")?
+            let staged:Option<()>=try creative_stage("bad$n",[bad.clone()])
+            assert staged.is_none()
+        }
+    }
+}
+
+test "creative runner publishes only successful jobs and keeps earlier results" {
+    provide {std.sys.MemFs} {
+        let ok=std.sys.Output {status:.Code {code:0},stdout:"CLEAN",stderr:""}
+        let bad=std.sys.Output {status:.Code {code:1},stdout:"",stderr:"invalid"}
+        std.sys.Fs.make_dir_all("engine/out")?
+        assert creative_finish("31","engine",ok)?.contains("No output files")
+        assert !std.sys.Fs.exists("exports/Director-31")?
+        std.sys.Fs.make_dir_all("engine/out/stills")?
+        std.sys.write_text("engine/out/stills/f0.png","first")?
+        assert (creative_finish("31","engine",bad) ?? "")==""
+        bad.timed_out=true
+        assert (creative_finish("31","engine",bad) ?? "")==""
+        assert !std.sys.Fs.exists("exports/Director-31")?
+        let report=creative_finish("31","engine",ok)?
+        assert report.contains("exports/Director-31") && report.contains("CLEAN")
+        std.sys.Fs.make_dir_all("engine/out/stills")?
+        std.sys.write_text("engine/out/stills/f0.png","later")?
+        assert (creative_finish("31","engine",ok) ?? "")==""
+        assert std.sys.Fs.read_text("exports/Director-31/stills/f0.png")?=="first"
+        let big="🌓"
+        for _ in 0..15 {big.push(big.clone())}
+        ok.stdout=move big
+        let clipped=creative_finish("32","engine",ok)?
+        assert clipped.len()<=60000 && clipped.ends_with("…") && clipped.contains("exports/Director-32")
+        std.sys.Fs.make_dir_all("engine/out")?
+        std.sys.Fs.symlink("../../exports/Director-31","engine/out/link")?
+        assert (creative_finish("33","engine",ok) ?? "")==""
+        assert !std.sys.Fs.exists("exports/Director-33")?
+    }
+}

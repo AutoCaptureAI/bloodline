@@ -1,0 +1,27 @@
+namespace studio.agent
+
+test "model routing accepts one explicit valid destination change and only prevalidated edits" {
+    let (c,_,_)=media_input("$MEDIA_EXAMPLE\nRoute V2 A3")?
+    let select=r#"{"op":"route","frame":36,"layer":1,"value":2,"message":"Select V2 and A3."}"#
+    let overwrite=r#"{"op":"mark-overwrite","frame":36,"layer":0,"value":0,"message":"Overwrite the marked range."}"#
+    assert media_reply_json(c,select,false)?==select
+    assert (try media_reply_json(c,select,true)).is_err()
+    assert (try media_reply_json(c,overwrite,false)).is_err()
+    for bad in [select.replace(":2,",":1,"),select.replace(":2,",":65536,"),select.replace(":36,",":37,"),
+        select.replace("\"op\"","\"route_picture\":8,\"op\"")] {
+        assert (try media_reply_json(c,bad,false)).is_err()
+    }
+    c.route_picture=1
+    c.route_sound=2
+    c.can_route_overwrite=true
+    assert valid_context(c)
+    assert media_reply_json(c,overwrite,false)?==overwrite
+    assert (try media_reply_json(c,select,false)).is_err()
+    assert (try media_reply_json(c,overwrite.replace("mark-overwrite","mark-insert"),false)).is_err()
+    assert (try media_reply_json(c,overwrite.replace("mark-overwrite","record-overwrite"),false)).is_err()
+    c.route_sound=1
+    assert !valid_context(c)
+    c.route_sound=0
+    c.route_picture=0
+    assert !valid_context(c)
+}

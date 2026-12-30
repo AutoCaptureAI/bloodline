@@ -1,0 +1,69 @@
+namespace mediakit
+
+test "RTX delivery reserves a fresh file and refuses links and pre-existing bytes" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.write_atomic("source","abc")?
+        std.sys.Fs.write_atomic("kept","def")?
+        std.sys.Fs.symlink("kept","linked")?
+        assert (try rtx_copy("source","kept",3)) is .Err
+        assert (try rtx_copy("source","linked",3)) is .Err
+        assert (try rtx_copy("linked","new",3)) is .Err
+        assert (try rtx_copy("source","new",2)) is .Err
+        assert (try rtx_copy("source","new",RTX_BYTES+1)) is .Err
+        assert std.sys.Fs.read_text("kept")?=="def" && !std.sys.Fs.exists("new")?
+        rtx_copy("source","new",3)?
+        let original=std.sys.Fs.lstat("new")?
+        assert std.sys.Fs.read_text("new")?=="abc"
+        std.sys.Fs.write_atomic("new","replacement")?
+        rtx_release("new",original)
+        assert std.sys.Fs.read_text("new")?=="replacement"
+    }
+}
+
+test "RTX delivery profile rejects path input, wrong revision, cancellation and an unknown candidate" {
+    provide {std.sys.MemFs} {
+        let rt=Runtime {review:true,id:1,dir:".runtime/media-1",root:"",target:"",env:[]}
+        std.sys.Fs.make_dir_all(rt.dir)?
+        std.sys.Fs.write_atomic(".runtime/media-1/review-active","4")?
+        let v=Version {rev:3,info:MediaCut {rtx_profiles:1}}
+        let job=Job {op:"rtx-review",value:9,seq:5,review_epoch:4,revision:3}
+        assert rtx_job(v,job,4)
+        for i in 0..8u64 {
+            let j=job.clone()
+            if i==0 {j.revision=2}
+            if i==1 {j.path="unauthorized"}
+            if i==2 {j.seq=3}
+            if i==3 {j.review_epoch=2}
+            if i==4 {j.value=10}
+            if i==5 {j.value=8}
+            if i==6 {j.op="export"}
+            if i==7 {j.delta=1}
+            assert !rtx_job(v,j,4)
+        }
+        std.sys.Fs.write_atomic(".runtime/media-1/stop","close")?
+        assert !rtx_request(rt,v,job)
+        assert !rtx_receipts("/missing",9) && !rtx_receipts("/missing",11)
+    }
+}
+
+test "RTX delivery rejects gain changes, time changes, dropped sound and changed references" {
+    let movie="/Volumes/Media/file.mp4"
+    let v=Version {rev:1,sources:["src1"],hash:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        info:MediaCut {revision:1,primary:movie.clone(),path:movie.clone(),frames:2256,width:1920,height:1080,
+            codec:"h264",audio:true,rate:24}}
+    for i in 0..33u64 {
+        v.info.clips.push(MediaClip {audio:true,path:movie.clone(),at:i,offset:i,frames:if i==32 {2224u64} else {1u64}})
+    }
+    // Shape alone is deliberately insufficient. The byte-level gate is independent.
+    assert rtx_shape(v,movie)
+    for i in 0..6u64 {
+        let change=v.clone()
+        if i==0 {change.info.clips[20].gain=80}
+        if i==1 {change.info.clips[10].offset=20}
+        if i==2 {change.info.clips[12].audio=false}
+        if i==3 {change.info.clips[8].path="elsewhere.mp4"}
+        if i==4 {change.info.rate=25}
+        if i==5 {change.info.clips[31].at=30}
+        assert !rtx_shape(change,movie)
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "bank_luma"
+    entry: "bank_luma.main"
+    toolchain: "0.0.23"
+    caps: [.Fs,.Stdio]
+}

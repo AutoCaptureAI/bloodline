@@ -1,0 +1,124 @@
+namespace mediakit
+
+test "group slips preserve all geometry and unselected clips in a single operation batch" {
+    let v=trim_fixture()?
+    let before=std.json.encode(v.info)
+    for d in [-4i64,2] {
+        let j=trim_job("slip",d,4)
+        j.slip_ids=["two","three"]
+        let (ops,focus)=precision_edit(v,j)?
+        let actions=std.json.Cursor.new(ops)
+        let targets:Vec<str>=[]
+        while actions.next_elem()? is .Some(op) {
+            assert op.field("op")?.as_str()?=="slip" && op.field("delta")?.as_i64()?==d
+            targets.push(op.field("id")?.as_str()?)
+        }
+        assert targets==["two","B","three","C"] && focus==13
+        let expected=v.info.clone()
+        expected.frame=13
+        for i in [1u64,2,4,5] {
+            expected.clips[i].offset=(expected.clips[i].offset.to_i64()+d).to_u64()
+        }
+        verify_precision(v.info,expected,j)?
+        expected.clips[5].offset+=1
+        assert (try verify_precision(v.info,expected,j)).is_err()
+        j.frame=29
+        j.clip_id="three"
+        let (same,last)=precision_edit(v,j)?
+        assert same==ops && last==29 && std.json.encode(v.info)==before
+    }
+}
+
+test "group slip respects the shortest picture or audio handle and never clamps" {
+    let v=trim_fixture()?
+    let j=trim_job("slip",3,4)
+    j.slip_ids=["one","two","three"]
+    assert (try precision_edit(v,j)).is_err()
+    j.value=0
+    let picture=precision_plan(v.info,j)?
+    assert picture.ops.len()==3 && picture.clips[1].offset==8 && picture.clips[4].offset==13
+    for d in [-4i64,5] {
+        j.delta=d
+        assert (try precision_edit(v,j)).is_err()
+    }
+    j.delta=1
+    j.value=4
+    for i in 0..6u64 {
+        let changed=v.clone()
+        changed.info.clips[i].source_frames=0
+        assert (try precision_edit(changed,j)).is_err()
+    }
+    for i in 3..6u64 {
+        let changed=v.clone()
+        changed.info.clips[i].frames-=1
+        assert (try precision_edit(changed,j)).is_err()
+        changed.info.clips[i].frames+=1
+        changed.info.clips[i].video=true
+        assert (try precision_edit(changed,j)).is_err()
+    }
+    v.info.clips[5].offset=0
+    j.delta= -1
+    assert (try precision_edit(v,j)).is_err()
+}
+
+test "group targets must be current unique chronological contiguous base picture IDs including the cursor" {
+    let v=trim_fixture()?
+    let j=trim_job("slip",1,4)
+    let invalid:Vec<Vec<str>>=[["two"],["two","two"],["one","three"],["two","one"],
+        ["two","missing"],["two",""],["one","B"],["two","three","A"]]
+    for ids in invalid {
+        j.slip_ids=ids.clone()
+        assert (try precision_edit(v,j)).is_err()
+    }
+    j.slip_ids=["one","two"]
+    for bad in [Job {seq:17,..j.clone()},Job {revision:16,..j.clone()},Job {rate:25,..j.clone()},
+        Job {layer:4,clip_id:"B",..j.clone()},Job {frame:23,clip_id:"three",..j.clone()},
+        Job {clip_id:"one",..j.clone()},Job {delta:0,..j.clone()},Job {ripple_hold:[4],..j.clone()}] {
+        assert (try precision_edit(v,bad)).is_err()
+    }
+    v.info.clips[0].frames-=1
+    assert (try precision_edit(v,j)).is_err()
+    v.info.clips[0].frames+=1
+    v.info.clips[0].video=false
+    assert (try precision_edit(v,j)).is_err()
+    v.info.clips[0].video=true
+    v.info.clips[4].id="two"
+    assert (try precision_edit(v,j)).is_err()
+    v.info.clips[4].id="not/an/id"
+    assert (try precision_edit(v,j)).is_err()
+}
+
+test "group jobs are explicit and cannot enter previews, seeks or other commands" {
+    let j=trim_job("slip",1)
+    j.slip_ids=["one","two"]
+    let raw=std.json.encode(j)
+    assert std.json.decode<Job>(raw)?.slip_ids==j.slip_ids
+    assert std.json.decode<Job>(r#"{"op":"slip","seq":18}"#)?.slip_ids.is_empty()
+    let v=slip_fixture()?
+    for d in [-10001i64,10001] {assert (try validate_group_use(Job {delta:d,..j.clone()})).is_err()}
+    for op in ["slip-preview","slide-preview","roll-preview","slide","roll","ripple-in","ripple-out",
+        "seek","open","undo","redo","save","export","prune","detach-audio","move"] {
+        let bad=Job {op:op.clone(),..j.clone()}
+        assert (try validate_group_use(bad)).is_err()
+        assert (try precision_edit(v,bad)).is_err()
+        assert (try slip_review(v,bad)).is_err()
+    }
+}
+
+test "64 consecutive pictures expand to exactly 128 distinct slips with external audio" {
+    let v=Version {rev:2,info:MediaCut {revision:2,rate:24,scale:1,frames:65}}
+    let j=Job {seq:3,revision:2,clip_id:"p33",op:"slip",value:2,frame:33,delta:1,rate:24,scale:1}
+    for i in 0..65u64 {
+        v.info.clips.push(MediaClip {id:"p$i",at:i,frames:1,source_frames:2})
+        v.info.clips.push(MediaClip {id:"a$i",at:i,frames:1,source_frames:2,layer:2,video:false,audio:true})
+        if i<64 {j.slip_ids.push("p$i")}
+    }
+    pack_timeline(mut v.info)?
+    let plan=precision_plan(v.info,j)?
+    assert plan.ops.len()==128 && plan.focus==33 && plan.frames==65
+    for clip in plan.clips {
+        assert clip.offset==if clip.at==64 {0u64} else {1u64}
+    }
+    j.slip_ids.push("p64")
+    assert (try precision_edit(v,j)).is_err()
+}

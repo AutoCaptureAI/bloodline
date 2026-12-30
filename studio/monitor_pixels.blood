@@ -1,0 +1,24 @@
+namespace studio
+
+// The editor shares the contiguous RGBA path with Studio's raw monitor.
+// Nonstandard aspect ratios can leave one to three final pixels.
+priv fn monitor_swizzle(mut data:[u8]) {
+    let end=data.len()/16*16
+    if end>0 {display_swizzle(mut data[0..end])}
+    let i=end
+    while i+3<data.len() {
+        let b=data[i]
+        data[i]=data[i+2]
+        data[i+2]=b
+        i+=4
+    }
+}
+
+priv fn read_monitor_pixels(path:str,w:u64,h:u64) -> Option<Vec<u8>> needs {std.sys.Fs} {
+    if w==0 || h==0 || w>960 || h>540 {return .None}
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,w*h*4) else {return .None}
+    if raw.len()!=w*h*4 {return .None}
+    let bytes=std.bytes.Bytes.into_vec(move raw)
+    monitor_swizzle(mut bytes.view_of_mut())
+    .Some(move bytes)
+}

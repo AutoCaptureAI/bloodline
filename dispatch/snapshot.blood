@@ -1,0 +1,72 @@
+namespace dispatch
+
+// Exact worker JSON, not v1's hash of the text of the shipped example.
+// The trusted editor supplies this locally. Only a typed delta crosses hosts.
+priv const BASE:str="08761d2705918e2f7a6b330936f09aa4eb350a66dc728bffadaaa013828bb5d3"
+priv const ASSETS:str="3f21e478ba94f783169f99e984de46ac5e2de4c48bbe20c6c0d7a015dd2ca56a"
+priv const ENGINE:str="ff7732d4d40683674059ffa9d87e336167136947"
+priv const FILM:str="88c82cf75f4c7cbe635d79392a908679c6365de68e074c4c29feb46cedd1b05c"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct Snapshot {
+    base_sha256:str
+    palette_id:str
+    palette:str
+    trim_id:str
+    trim_in:u64
+}
+
+priv fn edits(palette:str,trim_in:u64) -> Snapshot {
+    Snapshot {base_sha256:BASE,palette_id:"premiere-keyframes",palette:palette.clone(),
+        trim_id:"premiere-convergence",trim_in}
+}
+
+priv fn supported(s:Snapshot) -> bool {
+    s.base_sha256==BASE && s.palette_id=="premiere-keyframes" &&
+    (s.palette=="ice" || s.palette=="rose" || s.palette=="ember") &&
+    s.trim_id=="premiere-convergence" && s.trim_in<30
+}
+
+// The two literal prefixes are unique in this immutable local snapshot. No
+// arbitrary JSON patch operation or dynamic field name is expressible.
+priv fn keyframes(value:str) -> str {
+    let prefix=r#""name":"Keyframes","scene":"interface","frames":114,"offset":0,"span":114,"title":"Key every move.","palette":"#
+    "$prefix\"$value\""
+}
+
+priv fn iris(trim:u64) -> str {
+    let prefix=r#""name":"Convergence","scene":"pulse","frames":"#
+    "$prefix${30-trim},\"offset\":$trim,\"span\":30,"
+}
+
+priv fn apply_edits(original:str,s:Snapshot) -> str {
+    original.replace(keyframes("ice"),keyframes(s.palette)).replace(iris(0),iris(s.trim_in))
+}
+
+// Normalize the two trusted edits, then compare *all* remaining bytes.
+// Never decode arbitrary data as a Blood project or execute received source.
+priv fn describe(raw:str) -> Option<Snapshot> {
+    if raw.len()>65536 {return .None}
+    for palette in ["ice","rose","ember"] {
+        if !raw.contains(keyframes(palette)) {continue}
+        for trim in 0..30u64 {
+            if !raw.contains(iris(trim)) {continue}
+            let canonical=raw.replace(keyframes(palette),keyframes("ice")).replace(iris(trim),iris(0))
+            if digest(canonical)!=BASE {return .None}
+            let s=edits(palette,trim)
+            if apply_edits(canonical,s)!=raw {return .None}
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+/// Validate the exact request and rebuild only from the local verified base.
+pub fn reconstruct(raw:str,original:str) -> Option<str> {
+    if original.len()>65536 || digest(original)!=BASE {return .None}
+    let .Some(r)=parse(raw) else {return .None}
+    let rendered=apply_edits(original,r.snapshot)
+    if digest(rendered)!=r.snapshot_sha256 {return .None}
+    .Some(move rendered)
+}

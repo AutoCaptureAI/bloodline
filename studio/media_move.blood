@@ -1,0 +1,129 @@
+namespace studio
+
+priv fn media_distance(a:u64,b:u64) -> u64 {if a>=b {a-b} else {b-a}}
+
+// The primary track has no empty frames. Snap to the nearest insertion
+// point after removing the dragged clip, even when the source rows are unsorted.
+priv fn media_drop(v:Media,i:u64,wanted:u64) -> (u64,bool) {
+    let c=v.cut.clips[i]
+    let last=v.frames.saturating_sub(c.frames)
+    let at=std.num.min(wanted,last)
+    if c.layer>0 {
+        for j in 0..v.cut.clips.len() {
+            let b=v.cut.clips[j]
+            if j!=i && c.layer==b.layer && at<b.at+b.frames && b.at<at+c.frames {return (at,true)}
+        }
+        return (at,false)
+    }
+    let best=c.at
+    for pos in [0u64,last] {
+        if media_distance(pos,at)<media_distance(best,at) {best=pos}
+    }
+    for j in 0..v.cut.clips.len() {
+        let b=v.cut.clips[j]
+        if j==i || b.layer!=0 {continue}
+        let slot=if b.at<c.at {b.at} else {b.at.saturating_sub(c.frames)}
+        if media_distance(slot,at)<media_distance(best,at) {best=slot}
+    }
+    (best,false)
+}
+
+priv fn media_commit_move(mut s:Studio,i:u64,target:u64) needs {std.sys.Fs} {
+    if !media_can_edit(s.media) || media_selected(s.media)!=.Some(i) {return}
+    let c=s.media.cut.clips[i]
+    if c.at==target {return}
+    let lock=track_locked(s.media,c.layer,true)
+    if lock!="" {notify(mut s,lock);return}
+    let (to,blocked)=media_drop(s.media,i,target)
+    if blocked || to!=target {notify(mut s,"Choose free space on this layer");return}
+    if c.id.is_empty() {notify(mut s,"Reopen this cut to move clips");return}
+    let job=MediaJob {seq:s.media.seq+1,op:"move",frame:s.media.frame,layer:c.layer,value:target,
+        revision:s.media.cut.revision,clip_id:c.id.clone()}
+    if s.media.busy {s.media.queued=.Some(move job)}
+    else {media_send(mut s,job)}
+}
+
+priv fn media_nudge(mut s:Studio,later:bool) needs {std.sys.Fs} {
+    let .Some(i)=media_selected(s.media) else {notify(mut s,"Select a clip to move");return}
+    let clip=s.media.cut.clips[i]
+    s.media.playing=false
+    let to=if later {std.num.min(clip.at+1,s.media.frames-clip.frames)} else {clip.at.saturating_sub(1)}
+    if clip.layer==0 {
+        to=clip.at
+        for other in s.media.cut.clips {
+            if other.layer!=0 {continue}
+            if later && other.at==clip.at+clip.frames {to=clip.at+other.frames;break}
+            if !later && other.at+other.frames==clip.at {to=other.at;break}
+        }
+    }
+    if to==clip.at {notify(mut s,"Already at the edge of this layer");return}
+    media_commit_move(mut s,i,to)
+}
+
+priv fn media_move_motion(mut s:Studio,mut m:Mouse,release:bool) needs {std.sys.Fs} {
+    let t=s.media.trim
+    let c=s.media.cut.clips[t.index]
+    let dx=m.x-m.origin_x
+    let start=c.at
+    let delta=std.f32.abs(dx)
+    let shift=delta>=3.0
+    let amount=if shift {(delta.to_f64()*media_span(s.media).to_f64()/m.area.w.to_f64()+0.5).to_u64()} else {0u64}
+    let (at,blocked)=media_drop(s.media,t.index,if dx<0.0 {start.saturating_sub(amount)} else {start+amount})
+    s.media.trim.shifted=t.shifted || shift
+    s.media.trim.blocked=blocked
+    s.media.trim.destination=at
+    s.dirty=true
+    if !release {return}
+    if blocked {
+        media_cancel_trim(mut s,mut m)
+        notify(mut s,"Move cancelled · Clips cannot overlap on the same layer")
+        return
+    }
+    s.media.trim=MediaTrim {}
+    m.drag=""
+    if at!=start {media_commit_move(mut s,t.index,at)}
+    else if shift {notify(mut s,if c.layer==0 {"Drag past the next cut to reorder"} else {"No room to move · Trim this clip first"})}
+}
+
+priv fn media_move_header(v:Media,mut sh:ui.Window,x:f32,y:f32,right:f32) {
+    let c=v.cut.clips[v.trim.index]
+    let target=v.trim.destination
+    let sign=if target<c.at {"−"} else {"+"}
+    let delta=media_distance(target,c.at)
+    let label=if c.layer==0 {"Reorder picture"} else if c.video {"Move overlay"} else {"Move audio"}
+    let hint=if v.trim.blocked {"Occupied · Release cancels"} else if target==c.at {"Drag horizontally · Esc cancels"} else {"Release to move · Esc cancels"}
+    txt(mut sh,label,x+8.0,y,172.0,13.0,INK,2)
+    txt(mut sh,"Frame $target   /   $sign$delta f",x+186.0,y,right-x-465.0,12.5,if v.trim.blocked {ACCENT} else {GOLD},4)
+    txt(mut sh,hint,right-264.0,y,260.0,12.0,if v.trim.blocked {ACCENT} else {SOFT},2,2)
+}
+
+// The drop preview uses the exact same close-then-insert rule as the native
+// transaction. The saved clips stay untouched while the pointer is down.
+priv fn media_projected_start(v:Media,i:u64) -> u64 {
+    let c=v.cut.clips[i]
+    let t=v.trim
+    if !t.active || !t.moving || !t.shifted || t.blocked || t.index>=v.cut.clips.len() {return c.at}
+    let source=v.cut.clips[t.index]
+    if i==t.index {return t.destination}
+    if c.layer!=0 || source.layer!=0 {return c.at}
+    let closed=if c.at>source.at {c.at.saturating_sub(source.frames)} else {c.at}
+    if closed>=t.destination {closed+source.frames} else {closed}
+}
+
+priv fn media_ghost(v:Media,mut sh:ui.Window,r:ui.Rect,layer:u64) {
+    let t=v.trim
+    if !t.active || !t.moving || !t.shifted || t.index>=v.cut.clips.len() {return}
+    let c=v.cut.clips[t.index]
+    if c.layer!=layer || t.destination==c.at {return}
+    let span=media_span(v)
+    let first=std.num.max(v.first,t.destination)
+    let last=std.num.min(v.first+span,t.destination+c.frames)
+    if last<=first {return}
+    let left=r.x+r.w*(first-v.first).to_f32()/span.to_f32()
+    let w=std.num.max(1.0,r.w*(last-first).to_f32()/span.to_f32()-1.5)
+    let ink=if t.blocked {ACCENT} else {GOLD}
+    fill(mut sh,rr(left,r.y+1.0,w,r.h-2.0),if t.blocked {0x50282C} else {0x493623},4.0,ink)
+    bar(mut sh,left,r.y-2.0,2.0,r.h+4.0,ink,1.0)
+    let name=if t.blocked {"Occupied"} else {media_name(c.path)}
+    if w>34.0 {txt(mut sh,name,left+8.0,r.y+r.h*0.5,w-15.0,12.0,INK,2)}
+}

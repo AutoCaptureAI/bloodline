@@ -1,0 +1,137 @@
+namespace studio
+
+test "manual and local grouping invalidate older approvals and never expose local IDs" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        let local=precision_session()
+        s.media_job=direction_snapshot(s)
+        adjust_slip_group(mut s,"media-group-more")
+        assert s.media.slip_ids.len()==2 && !direction_matches(s)
+        let .Some(group)=cut_local("Group 2 clips",local.media) else {assert false;return}
+        assert cut_apply(mut local,group)=="" && s.media.slip_ids==local.media.slip_ids
+        let context=cut_context(s.media)
+        assert context.contains("\"group_size\":2") && !context.contains("two") && !context.contains("three")
+        assert media_shortcut(103,false,false)=="media-group-more" && media_shortcut(103,false,true)=="media-group-less"
+        adjust_slip_group(mut s,"media-group-less")
+        assert s.media.slip_ids.is_empty()
+        for invalid in ["Group 0 clips","Group 1 clips","Group 65 clips","Group 2 clips and export"] {
+            assert cut_local(invalid,s.media).is_none()
+        }
+    }
+}
+
+test "only a recent outstanding visible Media seek shortens the idle poll" {
+    let s=precision_session()
+    let m=Mouse {}
+    s.media.sent=1000
+    assert monitor_wait(s,m,1000)==5 && monitor_wait(s,m,1149)==5 && monitor_wait(s,m,1150)==26
+    m.drag="media-scrub"
+    assert monitor_wait(s,m,1001)==5 && monitor_wait(s,m,1160)==7
+    s.media.op="export"
+    assert monitor_wait(s,m,1001)==7
+    s.media.op="seek"
+    s.show_media=false
+    assert monitor_wait(s,m,1001)==7
+}
+
+test "slip notes detect same-file repeats at both neighbors without mixing unrelated takes" {
+    let s=precision_session()
+    let p=CutProposal {op:"slip",frame:15,value:3}
+    assert slip_note(s.media,p).contains("f24 will repeat at the next cut")
+    p.value= -1
+    assert slip_note(s.media,p).contains("f11 will repeat at the previous cut")
+    s.media.cut.clips[0].path="other.mov"
+    assert !slip_note(s.media,p).contains("repeat")
+}
+
+test "slash search filters and drafts without running or sending a query" {
+    provide {std.sys.MemFs,std.sys.Process.Test,ui.WindowHost,SoundHost} {
+        let s=precision_session()
+        let sh=ui.Window.headless(.Dark)
+        let m=Mouse {}
+        s.media.busy=false
+        s.media.director.open=true
+        s.remote=true
+        let prior=std.json.encode(s.media.cut)
+        media_prompt_action(mut s,mut sh,"media-director-search",0)
+        assert s.media.director.prompt=="/" && s.media.director.search.rows.len()>40
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:63233,b:0,mods:0,t_ns:20})
+        assert s.media.director.search.index==1
+        command_draft(mut s,"/roll +2")
+        assert s.media.director.search.rows.len()==1 && s.media.director.search.rows[0].reason==""
+        direction_request(mut s)
+        assert !s.media.director.pending && s.media_job.id==0
+        media_prompt_action(mut s,mut sh,"media-director-send",0)
+        assert s.media.director.prompt=="Roll +2" && s.media.director.search.rows.is_empty()
+        assert !s.media.director.review && s.media_job.id==0 && s.media.seq==9
+        command_draft(mut s,"/export")
+        assert s.media.director.search.rows.len()==7
+        s.media.frame=1
+        media_prompt_action(mut s,mut sh,"media-director-pick",1)
+        assert s.media.director.prompt=="/export"
+        command_draft(mut s,"/no such operation")
+        assert s.media.director.search.rows.is_empty()
+        key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,a:27,b:0,mods:0,t_ns:30})
+        assert s.media.director.prompt=="" && !s.media.director.pending && s.media_job.id==0
+        assert prior==std.json.encode(s.media.cut)
+    }
+}
+
+test "blocked slip preview leaves channels intact and cannot replace a real frame" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let s=precision_session()
+        let sh=ui.Window.headless(.Dark)
+        s.media.busy=false
+        s.media.cut.clips[1].offset=0
+        review_slip(mut s,0)
+        assert !s.media.director.review && !s.media.slip_view.valid
+        review_slip(mut s,1)
+        assert s.media.director.review && s.media.director.open
+        s.media.slip_view=SlipView {valid:true,seq:9}
+        s.media.layer=3
+        receive_slip(mut s,mut sh,"SLIP")
+        assert s.media.slip_view.plates.is_empty()
+        update_slip(mut s,mut sh)
+        assert !s.media.slip_view.valid && s.media.cut.revision==5
+    }
+}
+
+test "monitor channel swap covers every vector tail and rejects the wrong buffer length" {
+    for count in 1..36u64 {
+        let bytes:Vec<u8>=[]
+        for i in 0..count {
+            bytes.push(i.to_u8());bytes.push(19);bytes.push((255-i).to_u8());bytes.push(224)
+        }
+        let original=bytes.clone()
+        monitor_swizzle(mut bytes.view_of_mut())
+        for i in 0..count {
+            assert bytes[4*i]==(255-i).to_u8() && bytes[4*i+1]==19
+            assert bytes[4*i+2]==i.to_u8() && bytes[4*i+3]==224
+        }
+        monitor_swizzle(mut bytes.view_of_mut())
+        assert std.bytes.eq(original,bytes)
+    }
+    provide {std.sys.MemFs} {
+        std.sys.Fs.write("test.bgra",[1,2,3,4,5,6,7,8])?
+        assert read_monitor_pixels("test.bgra",1,2).is_some()
+        assert read_monitor_pixels("test.bgra",2,2).is_none() && read_monitor_pixels("test.bgra",1,1).is_none()
+    }
+}
+
+test "a missing preview or a worker refusal invalidates the pending approval" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        let sh=ui.Window.headless(.Dark)
+        for status in ["SLIP","ERROR Preview refused"] {
+            let s=precision_session()
+            s.media.busy=false
+            review_slip(mut s,1)
+            assert s.media.director.review
+            s.media.slip_view=SlipView {valid:true,seq:9}
+            receive_slip(mut s,mut sh,status)
+            assert !s.media.director.review && s.media_job.proposal.is_none() && s.media.director.error
+            assert s.media.cut.revision==5 && !s.media.slip_view.valid
+            close_slip(mut s.media,mut sh)
+            assert s.media.slip_view.plates.is_empty()
+        }
+    }
+}

@@ -1,0 +1,149 @@
+namespace studio
+
+// Only the closed, independently reviewed result ships with a build.
+// The worker never follows a path from the PC and never opens the live
+// helper's holding area. Absent or invalid data leaves the monitor alone.
+priv const SCENE_HOST:str="Mac + Helios · verified"
+priv const SCENE_HIST:str="f15d2ea71c2ff98bcb904da4cf33396193efe04bdfbe99f146476ce717f6b4a1"
+priv const SCENE_THUMBS:str="abaad8ff13fc9cb3620f0ed2294bc42a494377d1c698cbc3ca350b0eccc347bb"
+
+priv struct SceneBank {
+    luma:Vec<u64>=[]
+    images:Vec<Vec<u8>>=[]
+}
+priv struct ScenePanel {
+    open:bool=false
+    id:u64=0,session:u64=0,rev:u64=0
+    tiles:Vec<Display>=[]
+}
+
+priv fn scene_luma(h:[u8]) -> Vec<u64> {
+    if h.len()!=288768 {return []}
+    let levels:Vec<u64>=[]
+    let total=0u64
+    for frame in 0..2256u64 {
+        let count=0u64
+        for bin in 0..32u64 {
+            let pixels=std.bytes.load_u32_le(h,128*frame+4*bin).to_u64()
+            count+=pixels
+            total+=pixels*(8*bin+4)
+        }
+        if count!=2073600 {return []}
+        if frame%8==7 {levels.push(total/16588800);total=0}
+    }
+    move levels
+}
+
+priv fn scene_bank(hist:[u8],thumbs:[u8]) -> SceneBank {
+    if hist.len()!=288768 || thumbs.len()!=475200 ||
+        dispatch.digest(hist)!=SCENE_HIST || dispatch.digest(thumbs)!=SCENE_THUMBS {return SceneBank {}}
+    let bank=SceneBank {luma:scene_luma(hist)}
+    if bank.luma.len()!=282 {return SceneBank {}}
+    // A luma-only contact sheet. Expand limited-range video for display.
+    // Record frames, scopes and exports still use the full Bloodshot path.
+    for i in 0..33u64 {
+        let rgba=std.bytes.Bytes.with_capacity(57600)
+        for p in thumbs[14400*i..14400*(i+1)] {
+            let grey=((std.num.min(p.to_u64().saturating_sub(16),219u64)*255+109)/219).to_u8()
+            rgba.push_u32_le(0xff000000u32+grey.to_u32()*65793u32)
+        }
+        bank.images.push(std.bytes.Bytes.into_vec(move rgba))
+    }
+    move bank
+}
+
+priv fn scene_load() -> SceneBank needs {std.sys.Fs} {
+    if !project_directory("dist") || !project_directory("dist/clarity") {return SceneBank {}}
+    let .Ok(receipt)=try std.sys.Fs.read_regular_bounded_nofollow("dist/clarity/mac_final.json",2048) else {return SceneBank {}}
+    if dispatch.digest(receipt.view_of())!="fade3b45180e11a5d4883031baeb743f8fabe6386971589b841729d13af568fc" {return SceneBank {}}
+    let .Ok(h)=try std.sys.Fs.read_regular_bounded_nofollow("dist/clarity/hist.bin",288768) else {return SceneBank {}}
+    let .Ok(t)=try std.sys.Fs.read_regular_bounded_nofollow("dist/clarity/thumbs.bin",475200) else {return SceneBank {}}
+    scene_bank(h.view_of(),t.view_of())
+}
+
+priv fn scene_ready(s:Studio) -> bool {
+    let f=s.shared.footage
+    pilot_enabled(s) && s.shared.preset=="Maximum" && f.edit.is_some() && f.verified && !f.blocked &&
+        f.scenes.images.len()==33 && f.scenes.luma.len()==282 && f.session==s.shared.session &&
+        f.id==s.media.id && f.rev==s.media.cut.revision && f.document==s.media.path &&
+        s.media.cut.clips.len()==33 && s.media.frame<2256 && shared_record(s) &&
+        !s.media.playing && !s.media.busy && !s.media.need && s.media.frame==s.media.seen
+}
+
+priv fn scene_close(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost} {
+    for img in mut s.scenes.tiles {img.close(mut sh)}
+    s.scenes=ScenePanel {}
+}
+
+priv fn scene_sync(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost} {
+    if s.scenes.id==0 {return}
+    if !scene_ready(s) || s.scenes.id!=s.media.id || s.scenes.session!=s.shared.session ||
+        s.scenes.rev!=s.media.cut.revision {scene_close(mut s,mut sh)}
+}
+
+priv fn scene_action(mut s:Studio,mut sh:ui.Window,action:str,arg:u64) needs {ui.WindowHost,std.sys.Fs} {
+    scene_sync(mut s,mut sh)
+    if !scene_ready(s) {return}
+    if !footage_matches(s.shared.footage,s.media) || !clarity_saved(s.media) {
+        scene_close(mut s,mut sh)
+        block_footage(mut s)
+        return
+    }
+    if action=="media-scene-jump" {
+        if !s.scenes.open || arg>=33 {return}
+        s.scenes.open=false
+        let target=s.media.cut.clips[arg].at
+        media_seek(mut s.media,target)
+        return
+    }
+    if action!="media-scene-grid" {return}
+    if s.scenes.id==0 {
+        s.scenes.id=s.media.id
+        s.scenes.session=s.shared.session
+        s.scenes.rev=s.media.cut.revision
+        for i in 0..33u64 {
+            let frame=image.Image {w:160,h:90,pixels:s.shared.footage.scenes.images[i].clone()}
+            let tile=Display {}
+            if !display_frame(mut tile,mut sh,"verified/clarity/$i",move frame,.None,true) {
+                scene_close(mut s,mut sh)
+                return
+            }
+            s.scenes.tiles.push(move tile)
+        }
+    }
+    s.scenes.open= !s.scenes.open
+    if s.shared.forecast.token==0 && s.shared.forecast.received {s.shared.forecast.more_at=now_ms()+100}
+}
+
+priv fn scene_fits(r:ui.Rect) -> bool {r.w>=690.0 && r.h>=210.0}
+
+priv fn scene_grid(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let bank=s.shared.footage.scenes
+    let side=std.num.min((r.w-60.0)/11.0,(r.h-115.0)*16.0/27.0)
+    let step=side*9.0/16.0+21.0
+    let w=side*11.0+60.0
+    let x=r.x+(r.w-w)*0.5
+    let y=r.y+(r.h-3.0*step-52.0)*0.5
+    txt(mut sh,"Afterburn Clarity",x,y+9.0,190.0,16.0,INK,3)
+    txt(mut sh,"$SCENE_HOST    ·    Luma previews    /    ${scene_count(s.shared.footage)} of 33 in RAM",x+192.0,y+9.0,w-192.0,12.0,SOFT,2,2)
+    for i in 0..33u64 {
+        let shot=s.media.cut.clips[i]
+        let active=shot.at<=s.media.frame && s.media.frame-shot.at<shot.frames
+        let left=x+(i%11).to_f32()*(side+6.0)
+        let top=y+26.0+(i/11).to_f32()*step
+        let hot=hit(mut m,rr(left,top,side,step-2.0),"media-scene-jump",i,
+            "Jump to ${shot.id}   ·   ${movie_time(s.media.cut,shot.at)}   ·   f${shot.at}")
+        let color=if hot {INK} else if active {GOLD} else {SOFT}
+        if hot || active {fill(mut sh,rr(left-1.5,top-1.5,side+3.0,step-18.0),color)}
+        cover(mut sh,s.scenes.tiles[i],rr(left,top,side,step-21.0))
+        let title=if side>=82.0 {shot.id.clone()} else {"f${shot.at}"}
+        txt(mut sh,title,left,top+step-12.0,side,10.5,color,2,1)
+    }
+    let base=y+3.0*step+51.0
+    let width=w/282.0
+    for i in 0..282u64 {
+        let height=std.num.clamp(bank.luma[i].to_f32()/10.0,1.0,24.0)
+        bar(mut sh,x+i.to_f32()*width,base-height,width, height,if i==s.media.frame/8 {GOLD} else {SUB})
+    }
+    bar(mut sh,x+w*s.media.frame.to_f32()/2256.0,base-25.0,1.5,25.0,GOLD)
+}

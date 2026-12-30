@@ -1,0 +1,179 @@
+/// Headless integration exercise. Run only in isolated staging with a private
+/// runtime and four local fixtures. Camera two needs two extra frames.
+namespace studio.multicam_proof
+
+priv fn settle(mut s:studio.Studio,mut sh:ui.Window,op:str="",arg:u64=0)
+    needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock}
+    fails {std.sys.IoError} {
+    if op!="" {studio.media_action(mut s,mut sh,op,arg)}
+    let t=studio.now_ms()
+    loop {
+        studio.media_tick(mut s,mut sh)
+        studio.multicam_tick(mut s,mut sh)
+        let v=s.media
+        if v.err!="" {fail std.sys.io(.Invalid,v.err)}
+        if v.multicam.fault!="" {fail std.sys.io(.Invalid,v.multicam.fault)}
+        if v.multicam.message!="" {fail std.sys.io(.Invalid,v.multicam.message)}
+        if studio.now_ms()>t+45000 {fail std.sys.io(.Invalid,"Timed out $op")}
+        if !v.busy && !v.need && v.queued.is_none() && v.frame==v.seen && !v.monitor.id.is_none() && !v.multicam.pending {
+            if v.multicam.open {
+                for camera in v.multicam.angles {
+                    if !camera.ready || camera.shown!=v.frame || camera.plate.w!=640 || camera.plate.h!=360 {
+                        fail std.sys.io(.Invalid,"Missing camera preview · ${camera.fault}")
+                    }
+                }
+            }
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+    }
+}
+
+priv fn click(mut s:studio.Studio,mut sh:ui.Window,mut m:studio.Mouse,name:str,index:u64,w:f32,h:f32)
+    needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    studio.draw_studio(mut s,mut sh,mut m,w,h)
+    let rect=ui.Rect.zero()
+    for cell in m.cells {
+        if cell.action==name && cell.arg==index {rect=cell.r;break}
+    }
+    if rect.w==0.0 {fail std.sys.io(.Invalid,"Missing $name")}
+    let width=w
+    let height=h
+    let a=((rect.x+rect.w*0.5)*16.0).to_i32()
+    let b=((rect.y+rect.h*0.5)*16.0).to_i32()
+    for kind in [ui.engine.EV_DOWN,ui.engine.EV_UP] {
+        let ev=ui.engine.HostEvent {kind,mods:0,a,b,t_ns:std.perf.now_ns()}
+        studio.event(mut s,mut sh,mut m,ev,mut width,mut height)
+    }
+}
+
+priv fn master(v:studio.Media) -> bool {
+    for c in v.cut.clips {
+        if c.id.starts_with("mastercam_") && !c.video && c.audio && c.gain==100 && c.at==0 && c.offset==0 && c.frames==v.frames {return true}
+    }
+    false
+}
+
+priv fn check(args:Vec<str>) needs {ui.WindowHost,studio.SoundHost,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Process} fails {std.sys.IoError} {
+    if !std.sys.Fs.exists(".multicam-staging")? || args.len()<4 {fail std.sys.io(.Invalid,"Use isolated staging and provide four fixture paths.")}
+    let w=if args.len()==4 {1360.0f32} else {1000.0f32}
+    let h=if w>1000.0 {846.0f32} else {660.0f32}
+    let sh=ui.Window.open(w,h,"Camera review",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {fail std.sys.io(.Invalid,"No headless display")}
+    let s=studio.init_studio(mut sh,true)
+    defer studio.close_images(mut s,mut sh)
+    defer studio.media_close(mut s,mut sh)
+    let m=studio.Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(args[0])?
+    settle(mut s,mut sh,"media-open")?
+    let end=s.media.frames
+    if end<30 || !s.media.cut.audio {fail std.sys.io(.Invalid,"First take needs audio and at least 30 frames.")}
+    click(mut s,mut sh,mut m,"media-cam-open",0,w,h)?
+    for i in 1..4u64 {
+        click(mut s,mut sh,mut m,"media-cam-browse",i,w,h)?
+        if !s.media.browse || s.media.browse_op!="angle" || s.media.browse_value!=i {fail std.sys.io(.Invalid,"Wrong browser routing")}
+        // Feed the same post-picker action without opening a native dialog.
+        s.media.browse=false
+        s.media.browse_op=""
+        studio.multicam_add(mut s,std.sys.Fs.resolve(args[i])?,i)
+        settle(mut s,mut sh)?
+        if s.media.multicam.angles.len()!=i+1 {fail std.sys.io(.Invalid,"Wrong camera count")}
+    }
+    for _ in 0..2u64 {click(mut s,mut sh,mut m,"media-cam-late",1,w,h)?}
+    settle(mut s,mut sh,"media-scrub",8)?
+    s.media.sound.muted=true
+    let original=std.json.encode(s.media.cut.clips)
+    for pass in 0..3u64 {
+        studio.media_action(mut s,mut sh,"media-play",0)
+        click(mut s,mut sh,mut m,"media-cam-cut",1,w,h)?
+        // Advance the headless transport explicitly to keep event frames reproducible.
+        s.media.frame=18
+        s.media.need=true
+        let wait=studio.now_ms()
+        loop {
+            studio.multicam_tick(mut s,mut sh)
+            let cam=s.media.multicam.angles[3]
+            if !s.media.multicam.pending && cam.ready && cam.shown==18 {break}
+            if studio.now_ms()>wait+10000 {fail std.sys.io(.Invalid,"Camera 4 did not reach frame 18")}
+            std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+        }
+        studio.key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:0,a:0,b:52,t_ns:std.perf.now_ns()})
+        if s.media.multicam.live.decisions.len()!=2 || s.media.cut.undo {fail std.sys.io(.Invalid,"Unexpected immediate edit")}
+        if pass==0 {
+            s.media.frame=27
+            let clock=studio.now_ms()
+            loop {
+                studio.multicam_tick(mut s,mut sh)
+                if !s.media.multicam.pending {break}
+                if studio.now_ms()>clock+10000 {fail std.sys.io(.Invalid,"Live preview timeout")}
+                std.sys.Clock.sleep(std.time.Duration {ns:6_000_000})
+            }
+            studio.draw_studio(mut s,mut sh,mut m,w,h)
+            if !sh.screenshot("live-${w.to_u64()}.png") {fail std.sys.io(.Invalid,"Live capture failed")}
+            studio.key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,mods:0,a:27,b:0,t_ns:std.perf.now_ns()})
+            if s.media.multicam.open || s.media.playing || s.media.cut.undo {fail std.sys.io(.Invalid,"Escape during live pass")}
+            settle(mut s,mut sh,"media-cam-open")?
+        } else {
+            if pass==1 {
+                studio.key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_KEY,mods:0,a:32,b:0,t_ns:std.perf.now_ns()})
+            } else {s.media.started=studio.now_ms()-2000}
+            settle(mut s,mut sh)?
+            if !s.media.cut.undo || !master(s.media) || s.media.cut.starts.len()!=3 ||
+                s.media.cut.starts[1]!=8 || s.media.cut.offsets[1]!=10 ||
+                s.media.cut.starts[2]!=18 || s.media.cut.offsets[2]!=18 {
+                fail std.sys.io(.Invalid,"Live pass $pass timing or audio")
+            }
+            settle(mut s,mut sh,"media-undo")?
+            if std.json.encode(s.media.cut.clips)!=original {fail std.sys.io(.Invalid,"Atomic live undo")}
+        }
+        settle(mut s,mut sh,"media-scrub",8)?
+    }
+    let angle=s.media.multicam.angles[1].plate.pixels.clone()
+    let first=s.media.monitor.pixels.clone()
+    if std.bytes.eq(angle.view_of(),s.media.multicam.angles[0].plate.pixels.view_of()) {fail std.sys.io(.Invalid,"Camera images match unexpectedly")}
+    click(mut s,mut sh,mut m,"media-cam-cut",1,w,h)?
+    settle(mut s,mut sh)?
+    if !s.media.cut.undo || !master(s.media) || s.media.cut.starts.len()!=2 ||
+        s.media.cut.offsets[1]!=10 || std.bytes.eq(first.view_of(),s.media.monitor.pixels.view_of()) {
+        fail std.sys.io(.Invalid,"Camera two or master sound mismatch")
+    }
+    settle(mut s,mut sh,"media-scrub",18)?
+    studio.key_event(mut s,mut sh,mut m,ui.engine.HostEvent {kind:ui.engine.EV_TEXT,mods:0,a:0,b:51,t_ns:std.perf.now_ns()})
+    settle(mut s,mut sh)?
+    if s.media.cut.starts.len()!=3 || !master(s.media) {fail std.sys.io(.Invalid,"Camera three key switch")}
+    let changed=std.json.encode(s.media.cut.clips)
+    settle(mut s,mut sh,"media-undo")?
+    if s.media.cut.starts.len()!=2 || !s.media.cut.redo {fail std.sys.io(.Invalid,"Camera undo")}
+    settle(mut s,mut sh,"media-redo")?
+    if std.json.encode(s.media.cut.clips)!=changed {fail std.sys.io(.Invalid,"Camera redo")}
+    settle(mut s,mut sh,"media-scrub",27)?
+    click(mut s,mut sh,mut m,"media-cam-cut",0,w,h)?
+    settle(mut s,mut sh)?
+    if s.media.cut.starts.len()!=4 || s.media.cut.offsets[3]!=27 || !master(s.media) || s.media.frames!=end {
+        fail std.sys.io(.Invalid,"Return to the reference camera")
+    }
+    studio.draw_studio(mut s,mut sh,mut m,w,h)
+    if !sh.screenshot("multicam-${w.to_u64()}.png") {fail std.sys.io(.Invalid,"Capture failed")}
+    settle(mut s,mut sh,"media-save")?
+    let saved=std.sys.Fs.resolve(s.media.saved)?
+    click(mut s,mut sh,mut m,"media-cam-close",0,w,h)?
+    s.focus="media-path"
+    s.input=saved.clone()
+    settle(mut s,mut sh,"media-open")?
+    settle(mut s,mut sh,"media-cam-open")?
+    if s.media.multicam.angles.len()<3 || s.media.multicam.angles[1].shift!=2 || !master(s.media) || s.media.frames!=end {
+        fail std.sys.io(.Invalid,"Saved camera sync or audio")
+    }
+    settle(mut s,mut sh,"media-scrub",8)?
+    if !std.bytes.eq(angle.view_of(),s.media.multicam.angles[1].plate.pixels.view_of()) {fail std.sys.io(.Invalid,"Restored synchronized pixels")}
+    std.sys.Stdio.eprintln("PASS · four cameras, live Esc / Space / end, click and key switches, master audio, undo, redo, restored synced pixels · $saved")
+}
+
+pub fn main() -> u8 {
+    provide {ui.WindowHost,studio.SoundHost,std.sys.Host} {
+        try {check(std.os.args())?;0} catch {std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln(path);1}}
+    }
+}

@@ -1,0 +1,172 @@
+namespace studio
+
+// Keep draft suggestions inside the same token restrictions as code review.
+pub fn draft_blocked(key:str)->bool {
+    for forbidden in ["unsafe","extern","foreign","ffi","import","include","require","service","layer",
+        "syscall","asm","comptime","embed","test","package","macro","thread","threadlocal","link",
+        "shell","spawn","spawn_io","command","exec","eval","read_file","write_file","write_wav_i16",
+        "open","load","save","remove","file","net","http","https","tcp","udp","socket","window",
+        "clipboard","desktop","malloc","bind","ptr","raw","libc","win32","windows","dlopen","export"] {
+        if key==forbidden {return true}
+    }
+    key.starts_with("write_") || key.starts_with("read_") || key.starts_with("load_") ||
+        key.starts_with("save_") || key.starts_with("render_") || (key.starts_with("run_") && key!="run_scene_cli")
+}
+
+pub fn api_name_ok(name:str)->bool {
+    for part in name.split(".") {if draft_blocked(part.lower()) {return false}}
+    let initial=true
+    for c in name.chars() {
+        if c==46 && !initial {initial=true;continue}
+        if !(c==95 || (c>=65 && c<=90) || (c>=97 && c<=122) || (!initial && c>=48 && c<=57)) {return false}
+        initial=false
+    }
+    !initial
+}
+
+// The index supplies names, never executable command lines.
+pub fn feature_route(e:Entry)->str {
+    if e.kind=="instrument" {return "instrument"}
+    if e.kind=="command" {
+        return match e.label {
+            "bloodshot list"=>"/bs list"
+            "bloodshot probe"=>"/bs probe"
+            "project schema"=>"/bs schema"
+            "bloodshot catalog"=>"/bs"
+            "bloodshot build"=>"/bs build"
+            "bloodshot frame"=>"/bs still"
+            "bloodshot verify"=>"/bs verify"
+            "bloodshot params"=>"/bs params"
+            "bloodshot render"=>"/bs render"
+            _=>"reference"
+        }
+    }
+    if !api_name_ok(e.label) || e.signature.trim()=="" {return "reference"}
+    if (e.kind!="function" && e.kind!="type") || e.signature.len()>630 || e.label.len()>128 {return "reference"}
+    for name in ["Stage.card","Stage.stream_plate","ExrPlateSource.open_stream","ExrPlateSource.open_pattern","LensCards.expose"] {
+        if e.label==name {return "reference"}
+    }
+    if e.signature.contains("std.sys.") && e.label!="run_scene_cli" && e.label!="FilmParams.finish" &&
+        e.label!="FilmParams.apply_cli_overrides" {return "reference"}
+    "draft"
+}
+
+priv fn catalog_prompt(name:str,brief:str)->str {
+    if name=="" {return brief.clone()}
+    "Use Bloodshot $name\n$brief"
+}
+
+priv fn catalog_clear(mut s:Studio) {
+    s.prompt=""
+    s.cursor=TextCursor {}
+    s.prompt_scroll=0
+    s.focus=""
+    s.replace=false
+    s.attach_frame=false
+    s.model_open=false
+    s.dirty=true
+}
+
+priv fn feature_pick(mut s:Studio,brief:str) needs {std.sys.Fs,std.sys.Process} {
+    if s.lib_pick>=s.results.len() || s.native.job.id!=0 || s.ai.id!=0 {notify(mut s,"Finish the active request first.");return}
+    let item=s.lib[s.results[s.lib_pick]].clone()
+    let route=feature_route(item)
+    if route=="reference" {
+        lib_source_text(mut s,72)
+        notify(mut s,"Reference only · no command executed.")
+        return
+    }
+    if route=="instrument" {
+        let _=instrument_direct(mut s,"use instrument ${item.label}")
+        return
+    }
+    if route.starts_with("/bs") {
+        s.library=false
+        let _=tool_direct(mut s,route)
+        return
+    }
+    let text=if brief.trim()=="" {"Demonstrate this feature clearly in a separate version of the film. Preserve the controls."} else {brief.trim().clone()}
+    if catalog_prompt(item.label,text).len()>3000 {notify(mut s,"Shorten the brief before drafting.");return}
+    s.focus=""
+    native_refresh(mut s)
+    if s.native.source=="" {notify(mut s,"Select a readable Native Film first.");return}
+    s.native.tab="source"
+    s.native.armed=false
+    s.native.feature=item.label.clone()
+    s.show_native=true
+    s.library=false
+    s.input=move text
+    s.replace=false
+    s.dirty=true
+    notify(mut s,"Review the selected API, film and brief before Create draft.")
+}
+
+priv fn catalog_direct(mut s:Studio,prompt:str)->bool needs {std.sys.Fs,std.sys.Process} {
+    let line=prompt.trim()
+    let lower=std.text.ascii_lower_str(line)
+    if director_reference(mut s,lower) {return true}
+    let prefix=""
+    for p in ["/find ","/use ","/explain ","explain bloodshot ","find bloodshot ","use bloodshot ","search bloodshot "] {
+        if lower.starts_with(p) {prefix=p.clone();break}
+    }
+    if prefix=="" {
+        if lower=="/find" || lower=="/use" || lower=="/explain" {notify(mut s,"Try /find glass or /use Mesh3D.sphere | a glass planet");return true}
+        return false
+    }
+    if s.native.job.id!=0 || s.ai.id!=0 {notify(mut s,"Finish the active request first.");return true}
+    let apply=prefix=="/use " || prefix=="use bloodshot "
+    let request=line[prefix.len()..].clone()
+    let parts=std.text.splitn(request,"|",2)
+    let key=parts[0].trim().clone()
+    let terms=std.text.splitn(key,"::",2)
+    let name=terms[terms.len()-1].trim().clone()
+    let category=if terms.len()==2 {terms[0].trim().clone()} else {""}
+    if name=="" || name.len()>256 || category.len()>128 || name.contains("\n") {notify(mut s,"Enter a short Bloodshot feature name.");return true}
+    if s.lib.is_empty() {library_load(mut s)}
+    s.query=name.clone()
+    library_search(mut s)
+    let matches:Vec<u64>=[]
+    let exact:Vec<u64>=[]
+    let folded=std.text.ascii_lower_str(name)
+    for id in s.results {
+        let e=s.lib[id]
+        if category!="" && std.text.ascii_lower_str(e.category)!=std.text.ascii_lower_str(category) {continue}
+        matches.push(id)
+        if e.label==name {exact.push(id)}
+    }
+    if exact.is_empty() {
+        for id in matches {if std.text.ascii_lower_str(s.lib[id].label)==folded {exact.push(id)}}
+    }
+    s.results=if exact.is_empty() {move matches} else {exact.clone()}
+    s.library=true
+    s.wide=false
+    s.show_media=false
+    s.media.playing=false
+    s.panel="director"
+    if prefix=="/explain " || prefix=="explain bloodshot " {
+        catalog_clear(mut s)
+        if exact.len()!=1 {
+            say(mut s,"Bloodshot","Found ${s.results.len()} Library matches. Choose an exact name or use /explain Category::Name.")
+            return true
+        }
+        let item=s.lib[exact[0]].clone()
+        let next=match feature_route(item) {
+            "reference"=>"Open the source in Library. This entry is reference only."
+            "draft"=>"Use in Director prepares a separate Native Film draft."
+            "instrument"=>"Audition sample plays up to two seconds of a recorded note."
+            "/bs build"=>"Review the film source before approving a build."
+            _=>"Use the selected Library action to open the local tool."
+        }
+        let info=if item.summary.trim()=="" {item.signature.clone()} else {item.summary.clone()}
+        say(mut s,"Bloodshot","${item.label} · ${item.category}\n$info\n$next")
+        return true
+    }
+    if apply && exact.len()!=1 {
+        notify(mut s,"Pick a Library result or use /use Category::Name | brief")
+        return true
+    }
+    catalog_clear(mut s)
+    if apply {feature_pick(mut s,if parts.len()==2 {parts[1]} else {""})}
+    else {s.focus="library";notify(mut s,"${s.results.len()} Bloodshot matches")}
+    true
+}

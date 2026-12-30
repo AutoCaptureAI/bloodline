@@ -1,0 +1,15 @@
+namespace studio
+
+test "draft wait shows filmmaker intent and elapsed time without claiming progress" {
+    let job=TaskInfo {started:4242,kind:"draft",id:1}
+    assert draft_elapsed(job,0)=="0:00"
+    assert draft_elapsed(job,94241)=="1:29"
+    assert draft_elapsed(job,304242)=="5:00"
+    assert draft_elapsed(job,1805242)=="30:01"
+    assert draft_subject("${NEW_FILM_LEAD}The Sun Thief\nLift the sun")=="The Sun Thief"
+    assert draft_subject("  Adjust the shadows.  ")=="Adjust the shadows."
+    let title=""
+    for _ in 0..60 {title.push("月光")}
+    let head=draft_subject(title)
+    assert head.len()<=108 && head.ends_with("…")
+}

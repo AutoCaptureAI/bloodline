@@ -1,0 +1,147 @@
+namespace mediakit
+
+// This reader accepts only the explicit, lossless subset emitted above.
+// Parse all events and compare the canonical list before touching media.
+priv fn edl_note(line:str,prefix:str) -> str fails {std.sys.IoError} {
+    if !line.starts_with(prefix) || line.len()==prefix.len() {
+        fail std.sys.io(.Invalid,"Missing EDL annotation · $prefix")
+    }
+    line[prefix.len()..line.len()].clone()
+}
+
+priv fn edl_frame(clock:EdlClock,text:str) -> u64 fails {std.sys.IoError} {
+    let values=text.replace(";",":").split(":")
+    if values.len()!=4 {fail std.sys.io(.Invalid,"Invalid EDL timecode")}
+    let fields:Vec<u64>=[]
+    for v in values {
+        if v.len()!=2 || v.byte(0)<'0' || v.byte(0)>'9' || v.byte(1)<'0' || v.byte(1)>'9' {
+            fail std.sys.io(.Invalid,"Invalid EDL timecode digits")
+        }
+        fields.push((v.byte(0)-48).to_u64()*10+(v.byte(1)-48).to_u64())
+    }
+    let minute=fields[0]*60+fields[1]
+    let number=(minute*60+fields[2])*clock.nominal+fields[3]-clock.skip*(minute-minute/10)
+    if edl_tc(clock,number)?!=text {fail std.sys.io(.Invalid,"Invalid or skipped timecode label · $text")}
+    number
+}
+
+priv fn edl_parse(text:str) -> MediaCut fails {std.sys.IoError} {
+    if text.len()>1_048_576 {fail std.sys.io(.Invalid,"EDL exceeds 1 MiB")}
+    let lines=text.lines()
+    if lines.len()<10 || lines.len()>5000 || (lines.len()-10)%5!=0 || lines[0]!="TITLE: BLOODLINE" {
+        fail std.sys.io(.Invalid,"Choose a straight-cut EDL exported by Bloodline")
+    }
+    let rate=edl_note(lines[7],"* BLOODLINE RATE: ")?.split("/")
+    let size=edl_note(lines[9],"* BLOODLINE SIZE: ")?.split("x")
+    if rate.len()!=2 || size.len()!=2 {fail std.sys.io(.Invalid,"Invalid EDL clock or dimensions")}
+    let info=MediaCut {rate:number(rate[0]),scale:number(rate[1]),width:number(size[0]),height:number(size[1])}
+    let clock=edl_rate(info.rate,info.scale)?
+    let line=3u64
+    while line<lines.len() {
+        let fields=lines[line].split_whitespace()
+        if fields.len()!=8 || fields[3]!="C" || (fields[2]!="V" && fields[2]!="AA/V") {
+            fail std.sys.io(.Invalid,"Unsupported EDL event. Use cuts on one picture lane.")
+        }
+        let offset=edl_frame(clock,fields[4])?
+        let source_out=edl_frame(clock,fields[5])?
+        let at=edl_frame(clock,fields[6])?
+        let end=edl_frame(clock,fields[7])?
+        if end<=at || source_out<=offset || end-at!=source_out-offset || at!=info.frames {
+            fail std.sys.io(.Invalid,"Non-contiguous EDL or unequal source and record duration")
+        }
+        let name=edl_note(lines[line+2],"* SOURCE FILE: ")?
+        let id=edl_note(lines[line+3],"* BLOODLINE ID: ")?
+        if name.contains("/") || !media_key(id) || id.starts_with("nest") {
+            fail std.sys.io(.Invalid,"Use a plain movie filename and a valid clip ID")
+        }
+        info.clips.push(MediaClip {id:move id,path:"/$name",at,offset,frames:end-at,
+            source_frames:source_out,position:4,audio:fields[2]=="AA/V"})
+        info.frames=end
+        line+=if line==3 {8u64} else {5u64}
+    }
+    // This catches inconsistent reel and filename comments, rate mode,
+    // duplicate IDs, changes to origin, stray lines and unsupported metadata.
+    if edl_export(info)?.replace("\r\n","\n")!=text.replace("\r\n","\n") {
+        fail std.sys.io(.Invalid,"The list differs from the supported Bloodline EDL format")
+    }
+    move info
+}
+
+priv struct EdlSource {
+    key:str
+    frames:u64
+    audio:bool
+}
+
+priv fn edl_sources(rt:Runtime,info:MediaCut,paths:Vec<str>) -> Map<str,EdlSource>
+    needs {std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let index:Map<str,EdlSource>=Map.new()
+    let i=0u64
+    while i<paths.len() {
+        let args:Vec<str>=["probe"]
+        let stop=i
+        let bytes=0u64
+        while stop<paths.len() && stop-i<16 && bytes<10000 {
+            args.push(paths[stop].clone())
+            bytes+=paths[stop].len()+3
+            stop+=1
+        }
+        let report=invoke(rt,move args)?
+        let rows=std.json.Cursor.new(report).field("sources")?
+        while rows.next_elem()? is .Some(row) {
+            if i>=stop || row.field("path")?.as_str()?!=paths[i] || !row.bool_or("video",false)? ||
+                !edl_matches(row.str_or("rate","")?,info) || !edl_matches(row.str_or("nominal_rate","")?,info) {
+                fail std.sys.io(.Invalid,"EDL source must match the expected file and sequence rate")
+            }
+            let frames=source_capacity(row.str_or("seconds","")?,info.rate,info.scale)
+            index.insert(paths[i].clone(),EdlSource {key:"src${i+1}",frames,audio:row.bool_or("audio",false)?})
+            i+=1
+        }
+        if i!=stop {fail std.sys.io(.Invalid,"Missing EDL media probe")}
+    }
+    move index
+}
+
+priv fn edl_project(info:MediaCut,paths:Vec<str>,index:Map<str,EdlSource>) -> str fails {std.sys.IoError} {
+    let media:Vec<str>=[]
+    let clips:Vec<str>=[]
+    for path in paths {
+        let .Some(entry)=index.lookup(path) else {fail std.sys.io(.Invalid,"Missing EDL source")}
+        media.push("\"${entry.key}\":${std.json.encode(path)}")
+    }
+    for c in info.clips {
+        let .Some(entry)=index.lookup(c.path) else {fail std.sys.io(.Invalid,"Missing EDL clip")}
+        if c.frames>entry.frames.saturating_sub(c.offset) || (c.audio && !entry.audio) {
+            fail std.sys.io(.Invalid,"Source too short or missing embedded audio · ${c.id}")
+        }
+        let row="{\"id\":${std.json.encode(c.id)},\"src\":\"${entry.key}\",\"track\":0,"
+        row.push("\"at\":${c.at},\"in\":${c.offset},\"duration\":${c.frames},\"audio\":${std.json.encode(c.audio)}}")
+        clips.push(move row)
+    }
+    let json="{\"version\":1,\"size\":[${info.width},${info.height}],\"rate\":\"${info.rate}/${info.scale}\","
+    json.push("\"media\":{${std.text.join(media,",")}},\"clips\":[${std.text.join(clips,",")}]}")
+    move json
+}
+
+priv fn edl_open(rt:Runtime,path:str,folder:str,out:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    if !disk_link(path) || !path.lower().ends_with(".edl") {
+        fail std.sys.io(.Invalid,"Choose a local .edl file")
+    }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,1_048_576)?
+    let info=edl_parse(bytes.to_str() ?? "")?
+    let base=std.path.parent(path) ?? ""
+    let root=if folder=="" {base.clone()} else {folder.clone()}
+    let mapping=path_map(out,.Replace,root)?
+    let seen:Set<str>=Set.new()
+    let paths:Vec<str>=[]
+    for c in mut info.clips {
+        let movie=portable_target(mut mapping,c.path,false)?
+        if seen.insert(movie.clone()) {paths.push(movie.clone())}
+        c.path=move movie
+    }
+    let index=edl_sources(rt,info,paths)?
+    let raw=edl_project(info,paths,index)?
+    let _=check_sources(raw)?
+    std.sys.Fs.write_atomic(out,raw)?
+}

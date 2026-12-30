@@ -1,0 +1,48 @@
+namespace studio
+
+test "missing project keeps its backup and recovery makes a separate editable cut" {
+    provide {std.sys.MemFs} {
+        let p=initial()
+        assert save_project(p)
+        let dir="projects/${p.name}"
+        let first=project_source(p)
+        p.shots[0].title="Revised"
+        assert save_project(p)
+        std.sys.Fs.remove("$dir/project.blood")?
+        assert !save_project(p)
+        assert restore_previous(p.name,"Rescue")
+        assert !std.sys.Fs.exists("$dir/project.blood")?
+        assert std.sys.Fs.read_text("$dir/project.previous")? == first
+        let expected=initial()
+        expected.name="Rescue"
+        assert std.sys.Fs.read_text("projects/Rescue/project.blood")? == project_source(expected)
+        assert load_project("Rescue") is .Some
+        assert !restore_previous(p.name,"Rescue")
+        assert !restore_previous(p.name,"rescue")
+        assert !restore_previous(p.name,"../Escape")
+        assert !restore_previous(p.name,p.name)
+    }
+}
+
+test "corrupt primary stays intact and invalid or linked backups cannot be restored" {
+    provide {std.sys.MemFs} {
+        let p=initial()
+        assert save_project(p)
+        let dir="projects/${p.name}"
+        let src=project_source(p)
+        std.sys.write_text("$dir/project.blood","truncated")?
+        std.sys.write_text("$dir/project.previous",src)?
+        assert restore_previous(p.name,"Recovered")
+        assert std.sys.Fs.read_text("$dir/project.blood")? == "truncated"
+        for bad in ["partial",src.replace(p.name,"Another cut")] {
+            std.sys.write_text("$dir/project.previous",bad)?
+            assert !restore_previous(p.name,"Other")
+        }
+        std.sys.Fs.remove("$dir/project.previous")?
+        std.sys.write_text("outside",src)?
+        std.sys.Fs.symlink("../../outside","$dir/project.previous")?
+        assert !restore_previous(p.name,"Other")
+        assert !std.sys.Fs.exists("projects/Other")?
+        assert std.sys.Fs.read_text("outside")? == src
+    }
+}

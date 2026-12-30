@@ -1,0 +1,161 @@
+namespace studio
+
+// Offline native Media demonstration on original Bloodshot artwork.
+// This is deliberately separate from the clock conformance case.
+priv fn skyline_demo() -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let picture="exports/Clock media/Skyline.mov"
+    let ambience="exports/Clock media/Harbour.wav"
+    if !(std.sys.Fs.exists(picture) ?? false) || !(std.sys.Fs.exists(ambience) ?? false) {return 82}
+    let sh=ui.Window.open(1440.0,900.0,"Bloodline Dev · Skyline",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 83}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    startup_project(mut s)
+    if s.project.name!="Bloodline Premiere" || s.remote || s.provider!="offline" {return 84}
+    let original=std.json.encode(s.project)
+    let m=Mouse {}
+    s.show_media=true
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(picture) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=96 {return 85}
+    for edge in [29u64,64] {
+        if !proof_step(mut s,mut sh,"media-scrub",edge) || !proof_step(mut s,mut sh,"media-split") {return 86}
+    }
+    if !proof_step(mut s,mut sh,"media-head") {return 87}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(ambience) ?? ""
+    s.replace=false
+    if !proof_step(mut s,mut sh,"media-bed") || s.media.cut.clips.len()!=4 || !s.media.cut.audio {return 88}
+    if !proof_step(mut s,mut sh,"media-layer",0) || !proof_step(mut s,mut sh,"media-scrub",43) {return 89}
+    media_action(mut s,mut sh,"media-clock",0)
+    media_action(mut s,mut sh,"media-precision",0)
+    if !proof_step(mut s,mut sh,"media-precision-roll",0) || s.media.cut.clips[2].at!=63 {return 90}
+    if !proof_step(mut s,mut sh,"media-scrub",43) {return 91}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-trim.png") {return 92}
+    media_action(mut s,mut sh,"media-director",0)
+    s.media.director.prompt="Roll +1"
+    media_action(mut s,mut sh,"media-director-send",0)
+    if !s.media.director.review || s.media.busy {return 93}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-director.png") {return 94}
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.cut.clips[2].at!=64 ||
+        s.media.frames!=96 {return 95}
+    media_action(mut s,mut sh,"media-director",0)
+    if !proof_step(mut s,mut sh,"media-scrub",43) || !proof_step(mut s,mut sh,"media-save") ||
+        !put_local(".runtime/skyline-cut",s.media.saved) {return 96}
+    let saved=s.media.saved.clone()
+    let frame=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))
+    let geometry=std.json.encode(s.media.cut.clips)
+    if !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-redo") ||
+        geometry!=std.json.encode(s.media.cut.clips) {return 97}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || geometry!=std.json.encode(s.media.cut.clips) ||
+        s.media.frame!=43 || std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels))!=frame {return 98}
+    if !proof_step(mut s,mut sh,"media-export") || !put_local(".runtime/skyline-movie",s.media.saved) {return 99}
+    if s.media.clock_mode==0 {media_action(mut s,mut sh,"media-clock",0)}
+    media_action(mut s,mut sh,"media-scopes",0)
+    for mode in [2u64,3,1] {
+        media_action(mut s,mut sh,"media-scopes-mode",mode)
+        draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+        if !sh.screenshot(".runtime/skyline-scopes-$mode.png") {return 100}
+    }
+    media_action(mut s,mut sh,"media-deliver",0)
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-deliver.png") || original!=std.json.encode(s.project) {return 101}
+    // After export, exercise the ripple controls on a temporary shorter bed.
+    // Return to the unmodified saved cut before leaving this exercise.
+    let movie=s.media.saved.clone()
+    if !skyline_ripple(mut s,mut sh,mut m,saved) {return 102}
+    if !skyline_review(mut s,mut sh,mut m) {return 103}
+    std.sys.Stdio.eprintln("Skyline passed · 96 frames · $movie · f43 $frame")
+    0
+}
+
+priv fn skyline_ripple(mut s:Studio,mut sh:ui.Window,mut m:Mouse,saved:str) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    if !proof_step(mut s,mut sh,"media-layer",1) || !proof_step(mut s,mut sh,"media-scrub",78) ||
+        !proof_step(mut s,mut sh,"media-trim-out") || s.media.cut.clips[3].frames!=79 {return false}
+    if !proof_step(mut s,mut sh,"media-layer",0) || !proof_step(mut s,mut sh,"media-scrub",31) {return false}
+    media_action(mut s,mut sh,"media-precision",0)
+    media_action(mut s,mut sh,"media-ripple-hold",1)
+    if !s.media.ripple_hold.contains(1) || !s.media.precision {return false}
+    let bed=std.json.encode(s.media.cut.clips[3])
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-held.png") || !proof_step(mut s,mut sh,"media-precision-in") ||
+        s.media.frames!=94 || bed!=std.json.encode(s.media.cut.clips[3]) {return false}
+    let manual=std.json.encode(s.media.cut.clips)
+    if !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-scrub",31) {return false}
+    media_action(mut s,mut sh,"media-ripple-hold",1)
+    if !s.media.ripple_hold.is_empty() {return false}
+    media_action(mut s,mut sh,"media-director",0)
+    for prompt in ["Hold layer 1","Ripple in here"] {
+        s.media.director.prompt=prompt.clone()
+        media_action(mut s,mut sh,"media-director-send",0)
+        if !s.media.director.review || s.media.busy {return false}
+        if prompt=="Ripple in here" {
+            if !s.media.director.description.contains("hold L1") {return false}
+            draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+            if !sh.screenshot(".runtime/skyline-hold-review.png") {return false}
+        }
+        if !proof_step(mut s,mut sh,"media-director-apply") || !s.media.ripple_hold.contains(1) {return false}
+    }
+    if s.media.frames!=94 || manual!=std.json.encode(s.media.cut.clips) {return false}
+    media_action(mut s,mut sh,"media-director",0)
+    if !proof_step(mut s,mut sh,"media-undo") || !proof_step(mut s,mut sh,"media-redo") ||
+        manual!=std.json.encode(s.media.cut.clips) || !proof_step(mut s,mut sh,"media-undo") ||
+        !proof_step(mut s,mut sh,"media-undo") {return false}
+    s.focus="media-path"
+    s.input=std.sys.Fs.resolve(saved) ?? ""
+    if !proof_step(mut s,mut sh,"media-open") || !s.media.ripple_hold.is_empty() ||
+        s.media.frames!=96 || s.media.cut.clips[3].frames!=96 {return false}
+    std.sys.Stdio.eprintln("Manual and reviewed Director held the same 79-frame sound bed through a 2-frame ripple. Undo, redo and session reset passed.")
+    true
+}
+
+priv fn skyline_review(mut s:Studio,mut sh:ui.Window,mut m:Mouse) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let original=std.json.encode(s.media.cut.clips)
+    let revision=s.media.cut.revision
+    media_action(mut s,mut sh,"media-precision",0)
+    media_action(mut s,mut sh,"media-precision-preview",0)
+    if !s.media.preview_trims {return false}
+    if !proof_step(mut s,mut sh,"media-precision-show",1) || !s.media.slip_view.valid ||
+        s.media.slip_view.plates.len()!=4 || s.media.cut.revision!=revision {return false}
+    let hashes:Vec<str>=[]
+    for plate in s.media.slip_view.plates {hashes.push(std.enc.hex_32(std.crypto.sha256(plate.pixels)))}
+    media_action(mut s,mut sh,"media-director-cancel",0)
+    if s.media.director.review || s.media.cut.revision!=revision || original!=std.json.encode(s.media.cut.clips) {
+        return false
+    }
+    command_draft(mut s,"/export")
+    if s.media.director.search.rows.len()!=7 {return false}
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-commands.png") {return false}
+    command_draft(mut s,"/slip +1")
+    media_action(mut s,mut sh,"media-director-pick",0)
+    if s.media.director.prompt!="Slip +1" || s.media.director.pending || s.media.director.review {return false}
+    if !proof_step(mut s,mut sh,"media-director-send") || !s.media.director.review ||
+        s.media.cut.revision!=revision || s.media.slip_view.plates.len()!=4 {return false}
+    for i in 0..4u64 {
+        if hashes[i]!=std.enc.hex_32(std.crypto.sha256(s.media.slip_view.plates[i].pixels)) {return false}
+    }
+    draw_studio(mut s,mut sh,mut m,1440.0,900.0)
+    if !sh.screenshot(".runtime/skyline-slip.png") {return false}
+    if !proof_step(mut s,mut sh,"media-director-apply") || s.media.cut.clips[1].offset!=30 {return false}
+    media_action(mut s,mut sh,"media-director",0)
+    let frames=[28u64,29,63,64]
+    for i in 0..4u64 {
+        if !proof_step(mut s,mut sh,"media-scrub",frames[i]) ||
+            hashes[i]!=std.enc.hex_32(std.crypto.sha256(s.media.monitor.pixels)) {return false}
+        std.sys.Stdio.eprintln("Matching manual, Director and committed frame f${frames[i]} · ${hashes[i]}")
+    }
+    if !proof_step(mut s,mut sh,"media-undo") || std.json.encode(s.media.cut.clips)!=original {return false}
+    std.sys.Stdio.eprintln("Slip preview passed · one undo restored the three shots and original bed")
+    if !skyline_boundaries(mut s,mut sh,mut m) {return false}
+    skyline_group(mut s,mut sh,mut m)
+}

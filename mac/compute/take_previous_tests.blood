@@ -1,0 +1,47 @@
+namespace helios
+
+priv fn take_missing_prior(p:TakeRequest) -> bool needs {std.sys.Fs} {
+    let result:Option<TakeReceipt>=try take_previous(p)
+    result.is_none()
+}
+
+test "only an exact verified folder with no added files can be reused" {
+    provide {std.sys.MemFs} {
+        let src="// bloodline-asset assets/a.png"
+        let root=take_root("Shot",9)
+        let p=TakeRequest {slug:"Shot",source:fingerprint(src),binary:fingerprint("film"),sets:["glow=1"]}
+        let m=TakeManifest {slug:"Shot",version:2,frames:360,key:"",source:p.source.clone(),
+            assets:[TakeAsset {name:"assets/a.png",hash:fingerprint("png")}],sets:p.sets.clone()}
+        m.key=take_key(m)?
+        let receipt=TakeReceipt {binary:p.binary.clone(),take:m.clone(),stamps:[]}
+        std.sys.Fs.make_dir_all(".runtime/take-9")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.make_dir_all("$root/engine")?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.write_atomic("assets/a.png","png")?
+        std.sys.Fs.write_atomic("$root/assets/a.png","png")?
+        std.sys.Fs.write_atomic("$root/take.json",std.json.encode(m))?
+        std.sys.Fs.write_atomic("$root/film.blood",src)?
+        std.sys.Fs.write_atomic(".runtime/take-9/ready",std.json.encode(receipt))?
+        assert take_missing_prior(p)
+        std.sys.Fs.write_atomic(".runtime/take-last-Shot","9")?
+        let valid=take_previous(p)?
+        assert valid.reused==9 && valid.stamps.len()==1 && valid.take.key==m.key
+        for k in 0..3u64 {
+            let v=p.clone()
+            if k==0 {v.sets=["glow=2"]}
+            if k==1 {v.source=fingerprint("other")}
+            if k==2 {v.binary=fingerprint("new build")}
+            assert take_missing_prior(v)
+        }
+        std.sys.Fs.write_atomic("$root/assets/a.png","bad")?
+        assert take_missing_prior(p)
+        std.sys.Fs.write_atomic("$root/assets/a.png","png")?
+        std.sys.Fs.write_atomic("$root/engine/.extra","extra")?
+        assert take_missing_prior(p)
+        std.sys.Fs.remove("$root/engine/.extra")?
+        assert !take_missing_prior(p)
+        std.sys.Fs.write_atomic(".runtime/take-last-Shot","../../other")?
+        assert take_missing_prior(p)
+    }
+}

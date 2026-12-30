@@ -1,0 +1,49 @@
+namespace studio
+
+// A direct import has no Clarity identity. The local media worker has
+// already compiled the revision. Check that its actual frame map agrees
+// with the retained Record clock before starting any independent decode.
+priv fn import_job(q:ForecastJob) -> bool {
+    let d=q.direct
+    if q.verified || q.edit.is_some() || !q.document.is_empty() || !import_stamped(q.stamps) ||
+        !play_rate(d.rate,d.scale) || q.length==0 || q.length>1000000000 ||
+        d.width<2 || d.height<2 || q.w<2 || q.h<2 || q.w>d.width || q.h>d.height ||
+        d.starts.is_empty() || d.starts.len()>128 || d.starts.len()!=d.offsets.len() ||
+        d.starts[0]!=0 {return false}
+    if !d.timeline.files.is_empty() && (!timeline_bound(d.timeline,q.path,d.starts.len()) ||
+        d.timeline.stamps[0]!=q.stamps[0]) {return false}
+    for i in 0..d.starts.len() {
+        if d.starts[i]>=q.length || d.offsets[i]>1000000000 || (i>0 && d.starts[i]<=d.starts[i-1]) {return false}
+    }
+    true
+}
+
+// The renderer accepts a much broader project schema. This optimization
+// is for one ordinary base picture track with exact source offsets. Let
+// the normal foreground decoder handle effects and external assets.
+priv fn import_manifest(text:str,q:ForecastJob) -> bool fails {std.json.Bad} {
+    if !import_job(q) {return false}
+    let d=q.direct
+    let plan=std.json.Cursor.new(text)
+    if plan.field("rate_num")?.as_u64()?!=d.rate || plan.field("rate_den")?.as_u64()?!=d.scale ||
+        plan.field("width")?.as_u64()?!=d.width || plan.field("height")?.as_u64()?!=d.height {return false}
+    for key in ["comps","luts","surfaces","exr_sequences","optical_glow"] {
+        if plan.opt_field(key)?.is_some() {return false}
+    }
+    let clips=plan.field("clips")?
+    for i in 0..d.starts.len() {
+        let .Some(row)=clips.next_elem()? else {return false}
+        let end=if i+1<d.starts.len() {d.starts[i+1]} else {q.length}
+        let slot=if d.timeline.files.is_empty() {0u64} else {d.timeline.indices[i]}
+        if row.field("file")?.as_u64()?!=slot || row.field("at")?.as_u64()?!=d.starts[i] ||
+            row.field("duration")?.as_u64()?!=end-d.starts[i] || row.field("source_in")?.as_u64()?!=d.offsets[i] ||
+            row.field("speed_num")?.as_u64()?!=1 || row.field("speed_den")?.as_u64()?!=1 ||
+            !std.bytes.eq(row.field("effects")?.raw()?,"[]") || !std.bytes.eq(row.field("pin")?.raw()?,"null") ||
+            !std.bytes.eq(row.field("parent")?.raw()?,"-1") || row.field("image")?.as_u64()?!=0 ||
+            row.field("exr_seq")?.as_u64()?!=0 {return false}
+        for key in ["reverse","generator","gradient","particles","ramp","matte_route","adjustment","pan","path","glyph","comp"] {
+            if row.opt_field(key)?.is_some() {return false}
+        }
+    }
+    clips.next_elem()?.is_none()
+}

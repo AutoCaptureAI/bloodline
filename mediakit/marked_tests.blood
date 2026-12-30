@@ -1,0 +1,88 @@
+namespace mediakit
+
+// Compare the selected source frame on each lane, independently of the
+// operation list and of ID choices for clips that split.
+priv fn marked_match(before:MediaCut,after:MediaCut,src:u64,dst:u64,from:u64,to:u64) -> bool {
+    let a=selected(before,from,src)
+    let b=selected(after,to,dst)
+    let .Some(orig)=a else {return b.is_none()}
+    let .Some(copy)=b else {return false}
+    orig.path==copy.path && orig.offset+src-orig.at==copy.offset+dst-copy.at &&
+        orig.video==copy.video && orig.audio==copy.audio && orig.position==copy.position && orig.gain==copy.gain
+}
+
+test "marked modes map every frame of the picture, recorder, bed and overlay including both end points" {
+    let v=smart_fixture()?
+    let before=v.info
+    for op in ["mark-insert","mark-overwrite","mark-above"] {
+        for link in [0u64,2] {
+            let insert=op=="mark-insert"
+            let top=op=="mark-above"
+            if top && link!=0 {continue}
+            for at in 0..if insert {30u64} else {28u64} {
+                let job=Job {op:op.clone(),value:link,..smart_job(at)}
+                let plan=smart_plan(before,job)?
+                assert plan.focus==at && plan.frames==if insert {33u64} else {30u64}
+                let after=MediaCut {frame:at,frames:plan.frames,clips:plan.clips.clone(),..before.clone()}
+                pack_timeline(mut after)?
+                verify_smart_insert(before,after,job)?
+                for layer in [0u64,2,4,5,6] {
+                    for out in 0..plan.frames {
+                        if out>=at && out<at+3 {
+                            let source=12+out-at
+                            if top && layer==6 {assert marked_match(before,after,source,out,0,6)}
+                            else if !top && (layer==0 || layer==link) {
+                                assert marked_match(before,after,source,out,layer,layer)
+                            } else if insert {assert selected(after,layer,out).is_none()}
+                            else {assert marked_match(before,after,out,out,layer,layer)}
+                        } else {
+                            let source=if insert && out>=at+3 {out-3} else {out}
+                            assert marked_match(before,after,source,out,layer,layer)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "overwrite captures a source before replacing itself and protects every unlinked layer" {
+    let v=smart_fixture()?
+    let job=Job {op:"mark-overwrite",delta:10,duration:10,..smart_job(10)}
+    let plan=smart_plan(v.info,job)?
+    let after=MediaCut {frame:10,clips:plan.clips.clone(),..v.info.clone()}
+    assert after.clips.len()==v.info.clips.len() && after.clips[1].id!="b" && after.clips[3].id!="rec"
+    assert after.clips[3].gain==80 && after.clips[3].offset==30 && after.clips[1].offset==20
+    for i in [0u64,2,4,5] {assert std.json.encode(after.clips[i])==std.json.encode(v.info.clips[i])}
+    let partial=smart_plan(v.info,Job {op:"mark-overwrite",..smart_job(14)})?
+    assert partial.clips[1].id=="b" && partial.clips[1].frames==4
+    assert partial.clips[3].at==17 && partial.clips[3].offset==27 && partial.clips[3].frames==3
+    assert partial.clips[3].id!="b"
+    let above=Job {op:"mark-above",value:0,..smart_job(2)}
+    v.info.clips[1].audio=true
+    v.info.clips[1].gain=87
+    let top=smart_plan(v.info,above)?
+    let copy=top.clips[top.clips.len()-1]
+    assert copy.layer==6 && copy.audio && copy.gain==87 && copy.at==2 && copy.offset==22
+    assert top.frames==30 && top.clips.len()==v.info.clips.len()+1
+}
+
+test "marked edits reject stale targets, unsafe destinations, malformed links and upper layer exhaustion" {
+    let v=smart_fixture()?
+    for op in ["mark-insert","mark-overwrite","mark-above"] {
+        let j=Job {op:op.clone(),value:0,..smart_job()}
+        for bad in [Job {duration:0,..j.clone()},Job {duration:9,..j.clone()},Job {delta: -1,..j.clone()},
+            Job {revision:2,..j.clone()},Job {clip_id:"c",..j.clone()},Job {frame:30,..j.clone()},
+            Job {path:"/shot.mov",..j.clone()},Job {rate:30,..j.clone()},Job {layer:2,..j.clone()},
+            Job {value:4,..j.clone()},Job {value:6,..j.clone()},Job {log_text:"x",..j.clone()}] {
+            assert (try smart_insert(v,bad)).is_err()
+        }
+        assert (try smart_insert(v,Job {frame:28,..j.clone()})).is_err()==(op!="mark-insert")
+    }
+    let top=Job {op:"mark-above",..smart_job()}
+    assert (try smart_insert(v,top)).is_err()
+    v.info.clips[5].layer=65535
+    assert (try smart_insert(v,Job {value:0,..top.clone()})).is_err()
+    v.info.clips.push(MediaClip {id:"over",layer:2,at:20,frames:3,video:true})
+    assert (try smart_insert(v,Job {op:"mark-overwrite",..smart_job(20)})).is_err()
+}

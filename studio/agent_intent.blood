@@ -1,0 +1,73 @@
+namespace studio.agent
+
+priv fn edit_verb(verb:str) -> bool {
+    match verb {
+        "apply"|"move"|"split"|"trim"|"duplicate"|"animate"|"set"|"make"|"add"|"create"|
+        "mute"|"unmute"|"brighten"|"darken"|"change"|"adjust"|"increase"|"decrease"|"cut"|
+        "shorten"|"extend"|"switch"|"reorder"|"swap"|"hide"|"show"|"raise"|"lower"|
+        "append"|"recut"|"relight"|"retime"|"key"|"update"|"replace"|"edit"|"remove"|"delete"=>true
+        _=>false
+    }
+}
+
+// Decide on the complete instruction, including any explicit stop. Only a
+// report *after* a direct edit is ancillary. The unmodified text still goes
+// to the provider. Use the same decision before sending and before applying.
+priv fn review_request(prompt:str) -> bool {
+    let text=prompt.trim().lower().replace("’","'").replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    while text.contains("  ") {text=text.replace("  "," ")}
+    if text.is_empty() {return true}
+    let padded=" $text "
+    for phrase in [" don't edit"," don't change"," don't apply"," don't make"," don't modify",
+        " do not edit"," do not change"," do not apply"," do not make"," do not modify",
+        " no edits"," no changes"," no editing"," no modifications"," before you apply"," before you edit"," without changing"," without editing"," without applying",
+        " just answer"," just discuss"," before changing"," before editing"," before applying",
+        " read only"," read-only"," for discussion"," only suggest"," only review"," wait for approval",
+        " don't do anything"," do not do anything"," don't touch"," do not touch"] {
+        if padded.contains(phrase) {return true}
+    }
+    let rest=text.clone()
+    let polite=false
+    for prefix in ["could you ","can you ","would you ","please "] {
+        if !rest.starts_with(prefix) {continue}
+        polite=true
+        rest=rest[prefix.len()..].trim().clone()
+        if rest.starts_with("please ") {rest=rest[7..].trim().clone()}
+        break
+    }
+    if rest.is_empty() {return true}
+    let verb=std.text.splitn(rest," ",2)[0]
+    if rest.starts_with("show me what changed") || rest.starts_with("show me the changes") {return true}
+    let action=edit_verb(verb)
+    let scan=padded.clone()
+    if action {
+        for lead in ["tell me ","explain ","describe ","summarize ","summarise ","show me "] {
+            for topic in ["what changed","what you changed","the changes","your changes","the edits","what you did"] {
+                let phrase=" $lead$topic"
+                for end in [" ",". ","! ","? "] {
+                    if scan.ends_with("$phrase$end") {
+                        scan=scan[0..scan.len()-phrase.len()-end.len()].clone()
+                        scan.push(" ")
+                    }
+                }
+            }
+        }
+    }
+    for phrase in [" how would "," how could "," how do "," what would "," what should "," what do ",
+        " what can "," what if "," do you think "," your thoughts"," your opinion"," your feedback",
+        " any suggestions"," any ideas"," any feedback"," any tips"," advise me"," tell me ",
+        " suggest "," suggestions "," critique "," review "," feedback "," explain "," analyze "," analyse "] {
+        if scan.contains(phrase) {return true}
+    }
+    if polite {
+        if rest.contains(" if ") || rest.contains(" without ") || rest.contains(" or ") || rest.contains("whether") {return true}
+        if action {return false}
+    }
+    if text.ends_with("?") || text.ends_with("？") {return true}
+    match verb {
+        "how"|"what"|"what's"|"why"|"when"|"where"|"which"|"who"|"should"|"would"|"is"|"are"|"does"|
+        "thoughts"|"ideas"|"tips"|"advice"|"recommend"|"recommendations"|"describe"|"evaluate"|"assess"|
+        "hi"|"hello"|"thanks"|"help"=>true
+        _=>false
+    }
+}

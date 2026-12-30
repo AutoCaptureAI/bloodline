@@ -1,0 +1,108 @@
+namespace studio
+
+// Only a detached multicam master is replaceable. Never infer a target from
+// the focused lane, an unrelated soundtrack or the picture trim link.
+priv fn sound_bed(v:Media) -> Option<u64> {
+    let bed:Option<u64>=.None
+    for k in 0..v.cut.clips.len() {
+        let c=v.cut.clips[k]
+        if v.frame<c.at || v.frame-c.at>=c.frames || !c.id.starts_with("mastercam_") {continue}
+        if bed.is_some() || c.layer==0 || c.layer>65535 || c.video || !c.audio || c.gain==0 || c.nested ||
+            !dropped_movie(c.path) {return .None}
+        bed=.Some(k)
+    }
+    bed
+}
+
+// A closed grid can use a committed bank without running preview decoders.
+// Both paths must use exactly the picture switch's registered source clocks.
+priv fn sound_warning(v:Media,i:u64) -> str {
+    if v.id==0 || v.cut.revision==0 || v.seq<v.cut.revision || v.seq>=1_999_999_999 ||
+        v.frames!=v.cut.frames || v.frame>=v.frames ||
+        v.cut.rate==0 || v.cut.scale==0 || v.frames>1_000_000_000 ||
+        v.playing || camera_recording(v) || v.prime_record || v.err!="" || v.seen!=v.frame ||
+        v.busy || v.need || v.browse || v.trim.active || v.links_stale || !media_can_edit(v) {
+        return "Pause and wait for the current record frame."
+    }
+    if !v.cut.banked || !valid_bank_receipt(v.cut) || v.cut.cameras.len()<2 {
+        return "Switch picture first to register the cameras and separate the original sound."
+    }
+    if (v.multicam.open || !v.multicam.angles.is_empty()) && v.multicam.session!=v.id {
+        return "Reopen Multicam for this cut."
+    }
+    let slots=camera_slots(v)
+    let setup="Camera setup changed. Restore the saved setup or cut picture first."
+    if slots.len()!=v.cut.cameras.len() {return setup}
+    // An edited In on the reference bed affects its on-air clock only.
+    // Keep the registered directory stable when choosing another sound.
+    for k in 0..v.multicam.angles.len() {
+        if !bank_slot_matches(v.multicam.angles[k],v.cut,k) {return setup}
+    }
+    if i>=slots.len() || !dropped_movie(slots[i].path) {return "Choose a registered camera movie."}
+    let .Some(base)=angle_base(v) else {return "Choose a frame on the base picture."}
+    let picture=v.cut.clips[base]
+    if picture.id=="" || picture.nested || picture.audio || picture.gain!=0 ||
+        !v.cut.cameras.contains(picture.path) || !dropped_movie(picture.path) {
+        return "Choose a camera picture with its sound already separated."
+    }
+    let .Some(k)=sound_bed(v) else {return "Choose a frame with one audible multicam soundtrack."}
+    let bed=v.cut.clips[k]
+    if !v.cut.cameras.contains(bed.path) {return "The current soundtrack is outside this camera bank."}
+    let lock=track_locked(v,bed.layer,true)
+    if lock!="" {return move lock}
+    if v.multicam.open && (!angle_visible(v.multicam,i) || v.multicam.pending || v.multicam.fault!="" ||
+        (v.multicam.sent_version!=0 && !angle_current(v))) {return "Wait for this camera on its visible page."}
+    let source=v.frame.to_i64()+slots[i].shift
+    let left=bed.frames-(v.frame-bed.at)
+    if source<0 || left>v.frames-v.frame || source.to_u64()>1_000_000_000-left {
+        return "This camera cannot cover the remaining soundtrack."
+    }
+    // A later picture or detached bed can start inside this sound edit.
+    // The user must be able to predict exactly which sound will change.
+    for n in 0..v.cut.clips.len() {
+        let c=v.cut.clips[n]
+        if k==n || c.at>=v.frame+left || (c.at<=v.frame && c.frames<=v.frame-c.at) {continue}
+        if c.id.starts_with("mastercam_") || (c.layer==0 && c.audio && c.gain>0) {
+            return "Choose a master segment without overlapping camera sound."
+        }
+    }
+    if bed.path==slots[i].path && bed.offset+(v.frame-bed.at)==source.to_u64() {
+        return "This camera is already supplying sound at this frame."
+    }
+    if slots[i].shift!=v.cut.camera_offsets[i] {return setup}
+    if i<v.multicam.angles.len() {
+        let take=v.multicam.angles[i]
+        if take.fault!="" {return "Check this camera in Multicam."}
+        if v.multicam.open && !angle_fresh(v,i) {
+            return "Wait for the current camera frame."
+        }
+        if take.duration!=0 && source.to_u64()+left>take.duration {
+            return "This camera ends before the next sound edit."
+        }
+    }
+    ""
+}
+
+priv fn sound_job(v:Media,i:u64) -> Option<MediaJob> {
+    if sound_warning(v,i)!="" {return .None}
+    let .Some(base)=angle_base(v) else {return .None}
+    let .Some(k)=sound_bed(v) else {return .None}
+    let slots=camera_slots(v)
+    .Some(MediaJob {op:"angle-sound",seq:v.seq+1,revision:v.cut.revision,rate:v.cut.rate,scale:v.cut.scale,
+        frame:v.frame,clip_id:v.cut.clips[base].id.clone(),layer:v.cut.clips[k].layer,
+        bank:saved_bank_wire(v.cut),path:slots[i].path.clone(),value:(v.frame.to_i64()+slots[i].shift).to_u64()})
+}
+
+priv fn sound_switch(mut s:Studio,i:u64) needs {std.sys.Fs} {
+    if s.media.director.pending || s.media.director.review || s.media_job.submitting {
+        notify(mut s,"Finish camera review before switching sound.")
+        return
+    }
+    let .Some(j)=sound_job(s.media,i) else {
+        s.media.multicam.message=sound_warning(s.media,i)
+        notify(mut s,s.media.multicam.message)
+        return
+    }
+    s.media.multicam.message=""
+    media_send(mut s,j)
+}

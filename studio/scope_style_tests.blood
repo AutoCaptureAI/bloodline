@@ -1,0 +1,84 @@
+namespace studio
+
+// Six 75% bars in target order. Verify the guide formula independently
+// against the texels sampled by the monitor rather than a drawn marker.
+priv fn reference_scope_bars() -> Display {
+    let d=Display {w:216,h:128,id:ui.ImageId {raw:1},pixels:Vec.with_capacity(216*128*4)}
+    let bars=[0xBF0000u32,0xBF00BF,0x0000BF,0x00BFBF,0x00BF00,0xBFBF00]
+    for i in 0..216u64*128 {
+        let c=bars[(i%216)/36]
+        d.pixels.push((c>>16).to_u8())
+        d.pixels.push(((c>>8)&255).to_u8())
+        d.pixels.push((c&255).to_u8())
+        d.pixels.push(255)
+    }
+    move d
+}
+
+test "every 75 percent vector target coincides with the matching sampled chroma bin" {
+    let d=reference_scope_bars()
+    for detail in [false,true] {
+        let a=measure_monitor(d,3,detail)
+        assert a.columns==a.rows && a.density.len()==a.rows*a.columns
+        assert scope_axis(128,a.rows)==0.5 && a.peak==36*128
+        let populated=0u64
+        for n in a.density {if n!=0 {populated+=1}}
+        assert populated==6
+        for i in 0..6u64 {
+            let (cb,cr)=vector_target(i)
+            let x=(scope_axis(cb,a.columns)*a.columns.to_f32()).to_u64()
+            let y=((1.0-scope_axis(cr,a.rows))*a.rows.to_f32()).to_u64()
+            assert a.density[y*a.columns+x]==36*128
+        }
+    }
+}
+
+test "finer scopes keep the same measurements and contain only observed values" {
+    let d=reference_scope_bars()
+    d.pixels[3]=127
+    let original=measure_monitor(d,0)
+    for mode in 1..8u64 {
+        let a=measure_monitor(d,mode,true)
+        assert a.sampled==216*128 && a.levels.opaque==216*128-1
+        assert a.levels.bins==original.levels.bins && a.levels.totals==original.levels.totals
+        let total=0u64
+        for n in a.density {total+=n}
+        if mode==2 || mode==7 {assert total==3*a.levels.opaque} else {assert total==a.levels.opaque}
+        if mode==3 {assert a.columns==89 && a.rows==89} else {assert a.columns==108 && a.rows==97}
+        if mode==2 {
+            assert a.density[(96-scope_bin(191,97))*108]==6*128-1
+            assert a.density[96*108+36]==6*128-1 && a.density[96*108+72]==6*128-1
+        }
+    }
+}
+
+test "compact and full scope panels keep text and plots inside the inspector" {
+    let v=Media {id:41,frame:2,seen:2,frames:9,cut:MediaCut {revision:4},monitor:reference_scope_bars()}
+    scopes_action(mut v,"media-scopes",0)
+    for mode in [2u64,3,7,1] {
+        scopes_action(mut v,"media-scopes-mode",mode)
+        for area in [rr(20.0,30.0,225.0,179.0),rr(20.0,30.0,245.0,310.0),rr(20.0,30.0,315.0,577.0)] {
+            let sh=ui.Window.headless(.Dark)
+            let m=Mouse {}
+            draw_scopes(v,mut sh,mut m,area)
+            for run in sh.core.fb.runs {
+                let rect=std.simd.f32x4.to_array(run.rect)
+                assert rect[0]>=area.x && rect[0]+rect[2]<=area.x+area.w+0.01
+                assert rect[1]>=area.y && rect[1]+rect[3]<=area.y+area.h+0.01
+            }
+            for quad in sh.core.fb.quads {
+                let rect=std.simd.f32x4.to_array(quad.rect)
+                assert rect[0]>=area.x && rect[0]+rect[2]<=area.x+area.w+0.01
+                assert rect[1]>=area.y && rect[1]+rect[3]<=area.y+area.h+0.01
+            }
+            let text=std.text.from_utf8_slice(sh.core.fb.text.view_of()) ?? ""
+            assert text.contains("27648 samples")
+            if mode==2 && area.w>300.0 {
+                assert text.contains("R  0–191") && text.contains("G  0–191") && text.contains("B  0–191")
+            }
+            if mode==3 && area.h>500.0 {
+                assert text.contains("+Cb") && text.contains("+Cr") && text.contains("75% targets")
+            }
+        }
+    }
+}

@@ -1,0 +1,130 @@
+// Stage this file next to a private copy of mediakit/package.blood.
+// See README.md here. A live checkout or a reused directory must fail
+// before any write. All fixtures come from the local CPU clock example.
+namespace mediakit
+
+test "native Media save reopen relocate relink undo redo recover and export" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_PORTABLE_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        assert (std.path.file_name(root) ?? "").starts_with("portable-media.")
+        assert std.sys.Fs.lstat("Reference.mov")?.kind==.File
+        assert std.sys.Fs.lstat(".engine")?.kind==.Dir
+        assert std.sys.Fs.lstat(".engine/target")?.kind==.Dir
+        for file in ["project-mac","project_render","project_varispeed"] {
+            assert std.sys.Fs.lstat(".engine/target/$file")?.kind==.File
+        }
+        // Exclusive creation protects runtime history and existing projects.
+        // All rename targets live inside these newly created directories.
+        for dir in [".runtime","exports","relocated","another","third"] {
+            assert !std.sys.Fs.exists(dir)?
+        }
+        for dir in [".runtime","exports","relocated","another","third",".runtime/media-701","exports/assets"] {
+            std.sys.Fs.create_dir(dir)?
+        }
+        let _=std.sys.Fs.copy_file("Reference.mov","exports/assets/Reference.mov")?
+        let rt=runtime(701)?
+        let input=std.sys.Fs.resolve("exports/assets/Reference.mov")?
+        let source=std.path.join(rt.dir,"source")
+        std.sys.Fs.write_atomic(source,input)?
+        let cut=Cut{}
+        change(rt,mut cut,Job{seq:1,op:"open"},false)?
+        assert cut.current.info.frames==72
+        change(rt,mut cut,Job{seq:2,op:"split",revision:1,frame:18},false)?
+        assert cut.current.info.clips.len()==2
+        let initial=cut.current.hash.clone()
+        let saved=export_cut(rt,cut,Job{seq:3,revision:2,op:"save"},false)?
+        let body=portable_read(saved)?
+        assert body.contains("assets/Reference.mov")
+        assert !body.contains(root)
+        std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+        let same=Cut{}
+        change(rt,mut same,Job{seq:4,op:"open"},false)?
+        assert same.current.hash==initial && same.current.info.undo
+        std.sys.Fs.rename("exports/assets","relocated/assets")?
+        std.sys.Fs.rename(saved,"relocated/edit.json")?
+        let newfile=std.sys.Fs.resolve("relocated/edit.json")?
+        std.sys.Fs.write_atomic(source,newfile)?
+        let moved=Cut{}
+        change(rt,mut moved,Job{seq:5,op:"open"},false)?
+        let first=moved.current.hash.clone()
+        assert first!=initial && !moved.current.info.undo
+        assert moved.current.info.path==std.sys.Fs.resolve("relocated/assets/Reference.mov")?
+        let _=std.sys.Fs.copy_file("relocated/assets/Reference.mov","another/Reference.mov")?
+        let second=std.sys.Fs.resolve("another")?
+        change(rt,mut moved,Job{seq:6,op:"relink",revision:5,path:second.clone()},false)?
+        assert moved.current.info.path==std.sys.Fs.resolve("another/Reference.mov")?
+        let other=moved.current.hash.clone()
+        change(rt,mut moved,Job{seq:7,op:"undo",revision:6},false)?
+        assert moved.current.hash==first
+        change(rt,mut moved,Job{seq:8,op:"redo",revision:7},false)?
+        assert moved.current.hash==other
+        std.sys.Fs.rename("relocated/assets","third/assets")?
+        let offline=Cut{}
+        let denied:Option<()>=try change(rt,mut offline,Job{seq:9,op:"open"},false)
+        assert denied.is_none() && offline.current.rev==0
+        change(rt,mut offline,Job{seq:10,op:"open",path:second},false)?
+        assert offline.current.hash==other
+        assert portable_read(newfile)?==body
+        let output=export_cut(rt,offline,Job{seq:11,op:"export",revision:10},false)?
+        assert std.sys.Fs.lstat(output)?.len>0
+        let list=export_cut(rt,offline,Job{seq:12,op:"edl",revision:10},false)?
+        let text=portable_read(list)?
+        assert !text.contains(root) && text.contains("* SOURCE FILE: Reference.mov")
+        assert text.contains("00:00:00:18 00:00:03:00 00:00:00:18 00:00:03:00")
+        let full=std.sys.Fs.resolve(list)?
+        std.sys.Fs.write_atomic(source,full)?
+        let imported=Cut{}
+        let unavailable:Option<()>=try change(rt,mut imported,Job{seq:13,op:"open"},false)
+        assert unavailable.is_none() && !std.sys.Fs.exists(project(rt,13))?
+        let conform=project(rt,14)
+        change(rt,mut imported,Job{seq:14,op:"open",path:std.sys.Fs.resolve("another")?},false)?
+        assert std.json.encode(imported.current.info.clips)==std.json.encode(offline.current.info.clips)
+        let inspected=invoke(rt,["inspect",conform.clone()])?
+        let plan=invoke(rt,["manifest",conform.clone()])?
+        let reopened=read_version(14,inspected,plan,0)?
+        check_revision(rt,reopened,conform)?
+        edl_check(inspected,reopened)?
+        assert edl_export(reopened.info)?==text
+        let adjacent=std.sys.Fs.resolve("another/adjacent.edl")?
+        std.sys.Fs.write_atomic(adjacent,text)?
+        std.sys.Fs.write_atomic(source,adjacent)?
+        let from_folder=Cut{}
+        change(rt,mut from_folder,Job{seq:15,op:"open"},false)?
+        assert portable_read(project(rt,15))?==portable_read(conform)?
+        let active=project(rt,15)
+        let clean=portable_read(active)?
+        let edited=clean.replace("\"part2\"","\"changed\"")
+        assert edited!=clean
+        std.sys.Fs.write_atomic(active,edited)?
+        for op in ["still","export","master","save","edl","mix","metadata"] {
+            let stale:Option<str>=try export_cut(rt,from_folder,Job{seq:16,op:op.clone(),revision:15},false)
+            assert stale.is_none()
+        }
+        assert std.sys.Fs.list("exports")?.len()==2
+        let refresh:Option<()>=try change(rt,mut from_folder,Job{seq:17,op:"refresh",revision:15},false)
+        assert refresh.is_none() && from_folder.current.rev==15
+        std.sys.Fs.write_atomic(active,clean)?
+        check_revision(rt,from_folder.current,active)?
+        let existing=portable_read(list)?
+        let refused:Option<()>=try publish_result(active,list)
+        assert refused.is_none() && portable_read(list)?==existing && portable_read(active)?==clean
+        std.sys.Fs.symlink("no-such-cut","exports/dangling.json")?
+        let symlink:Option<()>=try publish_result(active,"exports/dangling.json")
+        assert symlink.is_none() && portable_read(active)?==clean
+        let recovery=".runtime/media-last.json"
+        let previous=portable_read(recovery)?
+        std.sys.Fs.rename(recovery,".runtime/previous.json")?
+        std.sys.Fs.create_dir(recovery)?
+        let blocked:Option<()>=try change(rt,mut from_folder,Job{seq:18,op:"split",frame:32,revision:15},false)
+        assert blocked.is_none() && from_folder.current.rev==15 && from_folder.past.is_empty()
+        assert std.sys.Fs.exists(std.path.join(rt.dir,"plan-15.json"))?
+        std.sys.Fs.remove_tree(recovery)?
+        std.sys.Fs.rename(".runtime/previous.json",recovery)?
+        assert portable_read(recovery)?==previous && portable_read(active)?==clean
+        change(rt,mut from_folder,Job{seq:19,op:"split",frame:32,revision:15},false)?
+        assert from_folder.current.rev==19 && from_folder.past.len()==1
+    }
+}

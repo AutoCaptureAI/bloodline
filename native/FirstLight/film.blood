@@ -1,0 +1,141 @@
+/// First Light · a mechanical flower parts as a brass sun rises.
+/// The motion is a function of the shutter sample, so every frame can be
+/// rendered independently. Try --params, --set sweep=55 or --set glow=2.
+namespace bloodshot.custom_film
+
+@derive(Copy)
+priv struct Orrery {
+    foot: bloodshot.MeshId
+    vane: bloodshot.MeshId
+    trim: bloodshot.MeshId
+    sun: bloodshot.MeshId
+    wall: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    white: bloodshot.Map3D
+    sweep: f32
+    glow: f32
+}
+
+priv fn at(x: f32, y: f32, z: f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(bloodshot.v3(x, y, z))
+}
+
+priv fn camera(t: f32, sweep: f32) -> bloodshot.Camera3D {
+    let u = ui.clamp01(t / 4.0)
+    let angle = (u - 0.5) * sweep * std.f32.PI / 180.0
+    let eye = bloodshot.v3(7.4*std.f32.sin(angle), 4.36-2.0*u, 7.4*std.f32.cos(angle))
+    let aim = bloodshot.v3(0.0, 0.98+0.41*u, 0.0)
+    bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length(), 0.24, 0.438, 16.0)
+}
+
+impl bloodshot.Painter for Orrery {
+    fn draw(r: Orrery, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("First Light", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let lens = camera(t, r.sweep)
+            stage.scene3d.begin_shutter(lens, camera(t + stage.shutter_s, r.sweep), bloodshot.Trace3D {
+                spp: 10u32, bounces: 4u32, sample_key: .Some(93u64), denoise_passes: 3u32,
+                environment: bloodshot.v3(0.014, 0.034, 0.054), zenith: bloodshot.v3(0.12, 0.21, 0.32)
+            })
+            let gold = bloodshot.Material3D {
+                albedo: bloodshot.v3(0.79, 0.395, 0.099), metallic: 0.94, roughness: 0.222
+            }
+            let blue = bloodshot.Material3D {
+                albedo: bloodshot.v3(0.031, 0.109, 0.14), metallic: 0.76, roughness: 0.273,
+                clearcoat: 0.47, coat_roughness: 0.15
+            }
+            stage.scene3d.instance(r.wall, at(0.0,0.0,0.0), bloodshot.Material3D {
+                albedo: bloodshot.v3(0.021,0.034,0.049), roughness: 0.42
+            })
+            stage.scene3d.instance(r.foot, at(0.0,0.0,0.0), blue.clone())
+            stage.scene3d.instance(r.trim, at(0.0,0.114,0.0), gold.clone())
+
+            // The opening wave travels round the instrument once. Each
+            // enamel vane and its narrow gold edge share the same hinge.
+            for i in 0..60 {
+                let phase = i.to_f32() / 60.0
+                let theta = phase*std.f32.TAU + t*0.34
+                let age = ui.clamp01((t - phase*1.34)/1.94)
+                let spread = 0.57 - 0.73*std.f32.cos(std.f32.PI*age)
+                let hinge = at(0.0,0.38,0.0).yaw(theta).compose(at(0.0,0.0,0.832).pitch(spread))
+                stage.scene3d.instance(r.vane, hinge.compose(at(0.0,0.713,0.0).scaled(0.066,1.426,0.082)), blue.clone())
+                stage.scene3d.instance(r.vane, hinge.compose(at(0.0,1.436,0.0).scaled(0.069,0.039,0.087)), gold.clone())
+            }
+
+            let rise = 0.5 - 0.5*std.f32.cos(std.f32.PI*ui.clamp01((t-0.41)/2.67))
+            let y = 1.07 + 1.033*rise
+            stage.scene3d.instance(r.sun, at(0.0,y,0.0), bloodshot.Material3D {
+                albedo: bloodshot.v3(0.74,0.32,0.073), metallic: 0.62, roughness: 0.17,
+                emission: bloodshot.v3(1.0,0.29,0.049).mul(r.glow*(0.078+0.922*rise)), emissive_map: r.white
+            })
+            let up = bloodshot.v3(0.0,1.0,0.0)
+            let target = bloodshot.v3(0.0,0.92,0.0)
+            stage.scene3d.area_light(r.panel, bloodshot.v3(-3.71,4.03,2.74), target, up,
+                2.7,3.9,bloodshot.v3(149.0,165.0,197.0))
+            stage.scene3d.area_light(r.panel, bloodshot.v3(3.15,2.38,-1.55), target, up,
+                0.83,3.6,bloodshot.v3(194.0,92.0,28.0))
+            if stage.scouting {
+                stage.subject("Sun", lens.finder(stage.canvas.w/stage.canvas.h), [
+                    bloodshot.v3(-0.449,y,0.0), bloodshot.v3(0.449,y,0.0),
+                    bloodshot.v3(0.0,y-0.449,0.0), bloodshot.v3(0.0,y+0.449,0.0)
+                ])
+            }
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 1.15, bloom_radius_px: 14.0, bloom_intensity: 0.141, vignette: 0.22
+            })
+        }
+    }
+}
+
+priv fn film(sweep: f32, glow: f32) -> bloodshot.Scene<Orrery> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let base = bloodshot.Mesh3D.lathe([
+        bloodshot.profile3d(0.0,0.0), bloodshot.profile3d(0.99,0.0),
+        bloodshot.profile3d(1.073,0.06), bloodshot.profile3d(1.073,0.15),
+        bloodshot.profile3d(1.012,0.2), bloodshot.profile3d(0.84,0.263),
+        bloodshot.profile3d(0.914,0.369), bloodshot.profile3d(0.896,0.395),
+        bloodshot.profile3d(0.0,0.395)
+    ], 144)
+    let rig = Orrery {
+        foot: g.add(move base), trim: g.add(bloodshot.Mesh3D.ring(1.071,1.079,0.035,0.002,144)),
+        vane: g.add(bloodshot.Mesh3D.slab(bloodshot.v3(1.0,1.0,1.0),0.064)),
+        sun: g.add(bloodshot.Mesh3D.sphere(0.449,4)),
+        wall: g.add(bloodshot.Mesh3D.cyclorama(36.0,12.0,-6.0,2.6,10.0)),
+        panel: g.add(bloodshot.Mesh3D.panel()), white: g.image(1u32,1u32,[255u8,255u8,255u8,255u8])?,
+        sweep, glow
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Wake")
+    seq.seek(bloodshot.ms(410))
+    let _ = seq.beat("Lift")
+    seq.seek(bloodshot.ms(3280))
+    let _ = seq.beat("Daybreak")
+    seq.seek(bloodshot.ms(4000))
+    bloodshot.Scene<Orrery> {
+        title: "First Light", duration_ns: bloodshot.ms(4000), spec: bloodshot.CanvasSpec.hd1080p60(),
+        rig: move rig, geometry: move g, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let sweep = params.float(bloodshot.FloatParam {
+                name: "sweep", domain: .Camera, initial: 39.0, min: -75.0, max: 75.0,
+                help: "Camera arc in degrees"
+            })?
+            let glow = params.float(bloodshot.FloatParam {
+                name: "glow", domain: .Look, initial: 1.45, min: 0.0, max: 4.0,
+                help: "Peak radiance of the rising sun"
+            })?
+            match params.finish()? {
+                .Some(opts) => bloodshot.run_scene_cli(film(sweep.to_f32(),glow.to_f32())?,opts)
+                .None => 0u8
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("First Light · ${e.detail}"); 1u8 }
+        }
+    }
+}

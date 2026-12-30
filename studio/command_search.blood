@@ -1,0 +1,114 @@
+namespace studio
+
+// The command list contains local drafts and locally computed availability.
+// No query is turned into a provider request or silently applied as an edit.
+priv struct CommandSearch {
+    rows:Vec<CatalogRow>=[]
+    key:str=""
+    index:u64=0
+}
+
+priv fn searching_commands(d:MediaPrompt) -> bool {
+    d.open && !d.review && !d.pending && d.prompt.starts_with("/") && film_command(d.prompt)=="" && !media_bs_command(d.prompt)
+}
+
+priv fn media_bs_command(prompt:str)->bool {
+    prompt=="/bs" || prompt.starts_with("/bs ") || prompt=="/bloodshot" || prompt.starts_with("/bloodshot render ")
+}
+
+priv fn command_search_key(v:Media) -> str {
+    let key="${v.id}:${v.cut.revision}:${v.frame}:${v.layer}:${v.sync_layer}:${std.json.encode(v.ripple_hold)}"
+    key.push(":${v.prior_available}:${media_can_edit(v)}:${v.links_stale}:${v.browse}:${v.trim.active}")
+    key.push(":${v.playing}:${v.busy}:${v.need}:${v.seen}:${v.prime_record}:${v.err.is_empty()}")
+    key.push(":${std.json.encode(v.slip_ids)}")
+    key.push(":${mark_key(v)}:${record_token(v)}:${v.shuttle.active}")
+    key.push(":${v.selects.open}:${v.multicam.open}:${v.long_seconds}:${v.short_ms}:${v.director.prompt}")
+    move key
+}
+
+priv fn refresh_commands(mut s:Studio) {
+    if !s.show_media || !searching_commands(s.media.director) {
+        if s.media.director.search.key!="" {s.media.director.search=CommandSearch {}}
+        return
+    }
+    let key=command_search_key(s.media)
+    if s.media.director.search.key==key {return}
+    let query=s.media.director.prompt[1..].trim()
+    let rows=media_catalog(s.media,query)
+    s.media.director.search=CommandSearch {rows:move rows,key:move key}
+    s.media.director.details=false
+    s.dirty=true
+}
+
+priv fn step_commands(mut s:Studio,up:bool,step:u64) {
+    refresh_commands(mut s)
+    let i=s.media.director.search.index
+    let last=s.media.director.search.rows.len().saturating_sub(1)
+    s.media.director.search.index=if up {i.saturating_sub(step)} else {std.num.min(i+step,last)}
+    s.dirty=true
+}
+
+priv fn command_draft(mut s:Studio,phrase:str) needs {SoundHost} {
+    if !s.media.director.open || s.media.director.pending || s.media.director.review {return}
+    media_prompt_focus(mut s)
+    s.cursor.editor.select_all()
+    if phrase.is_empty() {
+        let _=edit_key(mut s,ui.engine.HostEvent {kind:ui.engine.EV_KEY,mods:0,a:127,b:0,t_ns:0})
+    } else {insert_text(mut s,phrase,0,true,false)}
+    refresh_commands(mut s)
+}
+
+priv fn pick_command(mut s:Studio,click:Option<u64>) needs {SoundHost} {
+    if !searching_commands(s.media.director) {return}
+    let old=s.media.director.search.key.clone()
+    refresh_commands(mut s)
+    if click.is_some() && old!=s.media.director.search.key {return}
+    let i=click ?? s.media.director.search.index
+    if i>=s.media.director.search.rows.len() {return}
+    let choice=s.media.director.search.rows[i]
+    if choice.reason!="" {
+        s.media.director.search.index=i
+        notify(mut s,choice.reason)
+        return
+    }
+    let phrase=choice.phrase.clone()
+    command_draft(mut s,phrase)
+}
+
+priv fn draw_commands(d:MediaPrompt,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if r.h<27.0 {return}
+    let cache=d.search
+    let n=cache.rows.len()
+    let pos=if n==0 {0u64} else {cache.index+1}
+    txt(mut sh,"Commands",r.x,r.y+13.0,r.w-94.0,16.0,INK,3)
+    txt(mut sh,"$pos / $n",r.x+r.w-91.0,r.y+13.0,88.0,12.0,SUB,4,2)
+    if n==0 {
+        if r.h>=55.0 {txt(mut sh,"No matches. Try /trim or /export.",r.x,r.y+43.0,r.w,12.0,SOFT)}
+        return
+    }
+    let tall=r.h>=130.0
+    let step=if tall {33.0} else {26.0}
+    let footer=if tall {41.0} else {0.0}
+    let shown=std.num.min(n,(std.num.max(0.0,r.h-31.0-footer)/step).to_u64())
+    let first=std.num.min(n-shown,cache.index.saturating_sub(shown/2))
+    for i in first..first+shown {
+        let row=cache.rows[i]
+        let area=rr(r.x,r.y+30.0+(i-first).to_f32()*step,r.w,step-3.0)
+        let ready=row.reason==""
+        let hot=hit(mut m,area,"media-director-pick",i,if ready {"Use this command as a draft"} else {row.reason})
+        let active=cache.index==i
+        if hot || active {
+            fill(mut sh,area,if hot {HOVER} else {FIELD},5.0)
+            if active {bar(mut sh,r.x,area.y+5.0,2.5,area.h-10.0,if ready {ACCENT} else {GOLD},1.0)}
+        }
+        let cy=area.y+area.h*0.5
+        txt(mut sh,row.phrase,r.x+11.0,cy,r.w-105.0,13.0,if ready {INK} else {SUB},2)
+        txt(mut sh,if ready {row.section} else {"Unavailable"},r.x+r.w-93.0,cy,85.0,11.0,if ready {SKY} else {SUB},2,2)
+    }
+    if tall {
+        let why=cache.rows[cache.index].reason
+        bar(mut sh,r.x,r.y+r.h-36.0,r.w,1.0,LINE)
+        txt(mut sh,if why=="" {"↑ ↓   Choose     Enter   Draft     Esc   Clear"} else {why},
+            r.x+3.0,r.y+r.h-16.0,r.w-6.0,11.5,if why=="" {SOFT} else {GOLD})
+    }
+}

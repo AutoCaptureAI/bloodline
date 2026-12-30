@@ -1,0 +1,92 @@
+namespace studio
+
+priv fn clarity_fixture() -> Studio {
+    let movie="/Users/test/fixtures/Clarity/Afterburn.mp4"
+    let starts=scene_starts()
+    let cut=MediaCut {primary:movie.clone(),path:movie.clone(),revision:1,codec:"h264",audio:true,
+        cameras:[movie.clone()],camera_offsets:[0],width:1920,height:1080,pixels_w:960,pixels_h:540,
+        frames:2256,rate:24,starts:starts.clone(),offsets:starts.clone()}
+    for i in 0..starts.len() {
+        let at=starts[i]
+        let end=if i+1<starts.len() {starts[i+1]} else {2256u64}
+        cut.clips.push(MediaClip {path:movie.clone(),video:true,at,offset:at,frames:end-at})
+    }
+    let m=Media {id:1,frames:2256,path:"/Users/test/fixtures/Clarity/edit.json",cut:move cut}
+    Studio {project:initial(),show_media:true,media:move m,shared:PreviewLane {enabled:true,preset:"Maximum",
+        session:1,load:SharedLoad {ram_mib:5120}}}
+}
+
+test "Clarity admits the single-source saved Record clock and rejects mismatched edits" {
+    for i in 0..12u64 {
+        let s=clarity_fixture()
+        assert clarity_saved(s.media) && footage_allowed(s) && forecast_can_run(s,Mouse {})
+        if i==0 {s.media.cut.starts[7]+=1}
+        if i==1 {s.media.cut.offsets[3]+=1}
+        if i==2 {s.media.cut.clips[20].offset+=1}
+        if i==3 {s.media.cut.clips[32].frames+=1}
+        if i==4 {s.media.cut.clips[1].video=false}
+        if i==5 {s.media.cut.clips[3].layer=1}
+        if i==6 {s.media.cut.clips[9].nested=true}
+        if i==7 {s.media.cut.clips[0].path="other.mp4"}
+        if i==8 {s.media.path="/Users/test/other.json"}
+        if i==9 {s.media.cut.camera_offsets[0]=1}
+        if i==10 {s.media.cut.rate=60}
+        if i==11 {s.media.frames=2255}
+        assert !clarity_saved(s.media) && !footage_allowed(s) && !forecast_can_run(s,Mouse {})
+    }
+}
+
+test "Clarity reserves two predictive slots for ordinary steps and skips already present cuts" {
+    let stamp=PilotStamp {slot:3,len:100,time:2,changed:3,inode:1,dev:2,inode_hi:0}
+    let cache=FootageCache {edit:.Some(move stamp)}
+    for origin in [65u64,601,1650,2201] {
+        for back in [false,true] {
+            let hints=clarity_hints(cache,origin,back)
+            assert hints.len()==2 && hints[0]!=hints[1]
+            for n in hints {assert scene_starts().contains(n) && n!=origin}
+            let plan=forecast_targets(cache,origin,2256,back,hints,4)
+            assert plan.len()==4 && plan[0]==hints[0] && plan[1]==hints[1]
+            assert plan[2]==if back {origin-1} else {origin+1}
+            cache.items.push(FootageFrame {at:hints[0],rgba:[1u8]})
+            assert !clarity_hints(cache,origin,back).contains(hints[0])
+            cache.items.clear()
+        }
+    }
+    assert clarity_hints(FootageCache {},65,false).is_empty()
+}
+
+test "release document replacement invalidates the fourth stamp even when the movie is unchanged" {
+    provide {std.sys.MemFs} {
+        let path="edit.json"
+        std.sys.Fs.write_atomic(path,"one")?
+        let .Some(stamp)=pilot_stamp(path,3) else {assert false;return}
+        assert !clarity_current(.Some(stamp.clone()),path)
+        assert pilot_same(stamp,path,3)
+        std.sys.Fs.write_atomic(path,"two")?
+        assert !pilot_same(stamp,path,3)
+        assert !clarity_current(.None,path)
+        assert clarity_current(.None,"")
+    }
+}
+
+test "chunked Clarity digest covers the final partial block, checks identity and yields on cancel" {
+    provide {std.sys.MemFs} {
+        let name="stream.mp4"
+        let bytes=Vec.filled<u8>(1048581,0)
+        bytes[1048580]=7
+        std.sys.Fs.write_atomic(name,bytes.view_of())?
+        let .Some(stamp)=pilot_stamp(name,0) else {assert false;return}
+        let fd=std.sys.Fs.open(name,.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let jobs=std.sync.Channel.new<RangeTask>(1)
+        defer std.sync.Channel.release<RangeTask>(move jobs)
+        assert clarity_digest(fd,stamp,jobs,now_ms())==.Some(dispatch.digest(bytes.view_of()))
+        let stale=stamp.clone()
+        stale.changed+=1
+        assert clarity_digest(fd,stale,jobs,now_ms()).is_none()
+        assert clarity_digest(fd,stamp,jobs,0).is_none()
+        assert jobs.try_send(RangeTask {}).is_ok()
+        assert clarity_digest(fd,stamp,jobs,now_ms()).is_none()
+        jobs.close()
+    }
+}

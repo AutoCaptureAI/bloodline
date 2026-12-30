@@ -1,0 +1,40 @@
+namespace mediakit
+
+test "Drop-frame event lengths and reel identities survive the first skipped labels on both clocks" {
+    for rate in [30000u64,60000u64] {
+        let boundary=if rate==30000 {1800u64} else {3600u64}
+        let cut=edl_case()
+        cut.rate=rate
+        cut.scale=1001
+        cut.clips[0].offset=1
+        cut.clips[0].frames=boundary-1
+        cut.clips[0].source_frames=boundary
+        cut.clips[1].at=boundary-1
+        cut.clips[2].at=boundary+47
+        cut.clips[2].offset=boundary-1
+        cut.clips[2].source_frames=boundary+2
+        cut.frames=boundary+50
+        let text=edl_export(cut)?
+        let label=if rate==30000 {"00:01:00;02"} else {"00:01:00;04"}
+        assert text.contains(label)
+        let parsed=edl_parse(text)?
+        assert parsed.frames==cut.frames && parsed.clips.len()==3
+        for i in 0..3u64 {
+            assert same_span(cut.clips[i],parsed.clips[i]) && cut.clips[i].offset==parsed.clips[i].offset
+            assert cut.clips[i].id==parsed.clips[i].id
+        }
+        for bad in [
+            text.replace(label,"00:01:00;01")
+            text.replace("FCM: DROP FRAME","FCM: NON-DROP FRAME")
+            text.replace("002  R0000002","002  R0000001")
+            text.replace("003  R0000001","003  R0000003")
+            text.replace("B.mp4","A reel.mov")
+            text.replace("B.mp4","A REEL.MOV")
+            text.replace("part3","part2")
+        ] {
+            assert (try edl_parse(bad)).is_err()
+        }
+        cut.clips[1].path="/elsewhere/a Reel.mov"
+        assert (try edl_export(cut)).is_err()
+    }
+}

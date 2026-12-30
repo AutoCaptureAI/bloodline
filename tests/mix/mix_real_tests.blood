@@ -1,0 +1,128 @@
+// Stage only in a fresh private copy of mediakit as described in README.md.
+// Each case reserves a different session. No editor state or shared history.
+namespace mediakit
+
+priv fn mix_test_session(id:u64) -> Runtime needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError} {
+    let root=std.sys.Env.var("BLOODLINE_MIX_TEST_ROOT") ?? ""
+    let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+    if private=="" || root=="" || root!=std.sys.Fs.resolve(".")? ||
+        (std.path.parent(root) ?? "")!=std.path.join(private,"tmp") ||
+        !(std.path.file_name(root) ?? "").starts_with("mix-media.") {
+        fail std.sys.io(.Invalid,"Expected a fresh private mix test root")
+    }
+    for dir in [".engine",".engine/target",".runtime","exports"] {
+        if std.sys.Fs.lstat(dir)?.kind!=.Dir {fail std.sys.io(.Invalid,"Expected a private directory at $dir")}
+    }
+    for file in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+        "Reference.mov","Cues.wav","camera.pcm","layer.pcm"] {
+        if std.sys.Fs.lstat(file)?.kind!=.File {fail std.sys.io(.Invalid,"Expected a private file at $file")}
+    }
+    if std.sys.Fs.exists("exports/media-$id-2.wav")? || std.sys.Fs.exists("exports/media-$id-4.wav")? {
+        fail std.sys.io(.Exists,"Reuse of a mix fixture directory")
+    }
+    std.sys.Fs.create_dir(".runtime/media-$id")?
+    runtime(id)?
+}
+
+priv fn mix_test_cut(rt:Runtime,frames:u64,muted:bool=false,layer:bool=false,revision:u64=1) -> Cut
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let rate=if frames==72 {"24/1"} else {"30000/1001"}
+    let movie=std.json.encode(std.sys.Fs.resolve("Reference.mov")?)
+    let track=std.json.encode(std.sys.Fs.resolve("Cues.wav")?)
+    let sources="\"src1\":$movie"
+    let picture=if muted {",\"audio\":false"} else {""}
+    let clips="{\"id\":\"A\",\"src\":\"src1\",\"track\":0,\"at\":0,\"in\":0,\"duration\":$frames$picture}"
+    if layer {
+        sources.push(",\"sound\":$track")
+        clips.push(r#",{"id":"B","src":"sound","track":1,"at":0,"in":0,"duration":72,"video":false,"gain_db":-6.0}"#)
+    }
+    let body="{\"version\":1,\"size\":[256,144],\"rate\":\"$rate\",\"media\":{$sources},\"clips\":[$clips]}"
+    let path=project(rt,revision)
+    std.sys.Fs.write_atomic(path,body)?
+    let version=read_version(revision,invoke(rt,["inspect",path.clone()])?,invoke(rt,["manifest",path])?,0)?
+    Cut {current:move version}
+}
+
+// The expected samples come from independent FFmpeg decodes. Compare every
+// interleaved byte and any pad frame, not only loudness or reported lengths.
+priv fn mix_test_pcm(path:str,reference:str,frames:u64,padded:bool) -> bool
+    needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let wav=std.sys.Fs.read_regular_bounded_nofollow(path,900_000)?
+    let expected=std.sys.Fs.read_regular_bounded_nofollow(reference,864_000)?
+    let samples=if padded {frames+1} else {frames}
+    if expected.len()!=864_000 || frames>144_000 || !mix_header(wav.view_of(),wav.len(),samples) {return false}
+    let start=wav.len()-samples*6
+    let audio=wav.view_of()[start..wav.len()]
+    if !std.bytes.eq(audio[0..frames*6],expected.view_of()[0..frames*6]) {return false}
+    if padded && !std.bytes.eq(audio[frames*6..audio.len()],b"\0\0\0\0\0\0") {return false}
+    let digest=std.enc.hex_32(std.crypto.sha256(audio))
+    std.sys.Stdio.eprintln("$path · $samples frames · matched $frames frames from $reference · silent pad $padded · PCM SHA-256 $digest")
+    true
+}
+
+test "full camera sound matches original samples and rejects a stale cut" {
+    provide {std.sys.Host} {
+        let rt=mix_test_session(951)?
+        let cut=mix_test_cut(rt,72)?
+        let path=project(rt,1)
+        let before=portable_read(path)?
+        let output=export_cut(rt,cut,Job {seq:2,op:"mix",revision:1},false)?
+        assert output=="exports/media-951-2.wav" && mix_test_pcm(output,"camera.pcm",144000,false)?
+        assert portable_read(path)?==before
+        let changed=before.replace("\"A\"","\"edited\"")
+        assert changed!=before
+        std.sys.Fs.write_atomic(path,changed)?
+        let stale:Option<str>=try export_cut(rt,cut,Job {seq:4,op:"mix",revision:1},false)
+        assert stale.is_none() && !std.sys.Fs.exists("exports/media-951-4.wav")?
+        assert !std.sys.Fs.exists(std.path.join(rt.dir,"media-951-4.wav"))?
+        std.sys.Stdio.eprintln("Stale working cut refused")
+    }
+}
+
+test "fractional frame boundary preserves the original prefix plus one silent stereo frame" {
+    provide {std.sys.Host} {
+        let rt=mix_test_session(952)?
+        let cut=mix_test_cut(rt,82)?
+        assert cut.current.info.rate==30000 && cut.current.info.scale==1001
+        let output=export_cut(rt,cut,Job {seq:2,op:"mix",revision:1},false)?
+        assert output=="exports/media-952-2.wav" && mix_test_pcm(output,"camera.pcm",131331,true)?
+    }
+}
+
+test "muted and below gate projects both leave no WAV" {
+    provide {std.sys.Host} {
+        let rt=mix_test_session(953)?
+        for i in 0..2u64 {
+            let rev=i*2+1
+            let seq=rev+1
+            let frames=if i==0 {72u64} else {27u64}
+            let cut=mix_test_cut(rt,frames,i==0,false,rev)?
+            let source=project(rt,rev)
+            check_revision(rt,cut.current,source)?
+            let meter=invoke(rt,["loudness",source,"--ceiling","0"])?
+            let status=std.json.Cursor.new(meter).field("status")?.as_str()?
+            assert (i==0 && status=="no_audio") || (i==1 && status=="below_gate")
+            let denied:Option<str>=try export_cut(rt,cut,Job {seq,op:"mix",revision:rev},false)
+            assert denied.is_none() && !std.sys.Fs.exists("exports/media-953-$seq.wav")?
+            assert !std.sys.Fs.exists(std.path.join(rt.dir,"media-953-$seq.wav"))?
+            std.sys.Stdio.eprintln("$status · no private or public WAV")
+        }
+        assert std.sys.Fs.list(rt.dir)?.len()==2
+    }
+}
+
+test "mute camera and deliver the minus six dB cue layer once without overwriting" {
+    provide {std.sys.Host} {
+        let rt=mix_test_session(954)?
+        let cut=mix_test_cut(rt,72,true,true)?
+        let job=Job {seq:2,op:"mix",revision:1}
+        let output=export_cut(rt,cut,job,false)?
+        assert output=="exports/media-954-2.wav" && mix_test_pcm(output,"layer.pcm",144000,false)?
+        let before=std.sys.Fs.read_regular_bounded_nofollow(output,900_000)?
+        let blocked:Option<str>=try export_cut(rt,cut,job,false)
+        assert blocked.is_none()
+        let after=std.sys.Fs.read_regular_bounded_nofollow(output,900_000)?
+        assert std.bytes.eq(before.view_of(),after.view_of())
+        std.sys.Stdio.eprintln("Name collision refused · first WAV unchanged")
+    }
+}

@@ -1,0 +1,60 @@
+namespace studio
+
+pub struct TrimClock {
+    open:bool=false
+    digits:str=""
+    negative:bool=false
+    drop:bool=false
+    mode:u64=0
+    revision:u64=0
+    session:u64=0
+    frame:u64=0
+    layer:u64=0
+    sync:u64=0
+    slip_ids:Vec<str>=[]
+}
+
+// A roll may only move a boundary of the clip under the playhead.
+// Choose before checking handles so failure never retargets a different cut.
+priv fn nearest_roll(v:Media,layer:u64,frame:u64,side:u64) -> Option<CutProposal> {
+    if frame>=v.frames || side>2 {return .None}
+    let .Some(i)=cut_target(v,CutProposal {layer,frame}) else {return .None}
+    let c=v.cut.clips[i]
+    let end=c.at+c.frames
+    let left=false
+    let right=false
+    for other in v.cut.clips {
+        if other.layer!=layer || other.frames==0 {continue}
+        if side!=2 && other.at+other.frames==c.at {left=true}
+        if side!=1 && other.at==end {right=true}
+    }
+    if !left && !right {return .None}
+    let at=if left && (!right || frame-c.at<=end-frame) {c.at} else {end}
+    if at==frame || at==0 {return .None}
+    let p=CutProposal {op:"roll",layer,frame:at-1,value:frame.to_i64()-at.to_i64()}
+    p.message=cut_description(v,p)
+    .Some(move p)
+}
+
+priv fn relative_trim(v:Media,op:str,layer:u64,frame:u64,text:str) -> Option<CutProposal> {
+    if op!="roll" && op!="slip" && op!="slide" {return .None}
+    if !text.contains(":") || (!text.starts_with("-") && !text.starts_with("+")) {return .None}
+    let cut=MediaCut {rate:v.cut.rate,scale:v.cut.scale,frames:10001}
+    let label=text[1..].clone()
+    if label.trim()!=label {return .None}
+    let .Some(n)=clock_seek(cut,label) else {return .None}
+    if n==0 {return .None}
+    let delta=if text.starts_with("-") { -n.to_i64()} else {n.to_i64()}
+    let p=CutProposal {op:op.clone(),layer,frame,value:delta}
+    p.message=cut_description(v,p)
+    .Some(move p)
+}
+
+priv fn apply_nearest(mut s:Studio,side:u64) needs {std.sys.Fs} {
+    let .Some(p)=nearest_roll(s.media,s.media.layer,s.media.frame,side) else {
+        notify(mut s,"Choose a different frame beside a shared cut")
+        return
+    }
+    let issue=cut_apply(mut s,p)
+    if issue!="" {notify(mut s,issue)}
+}

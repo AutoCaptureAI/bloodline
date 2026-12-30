@@ -1,0 +1,91 @@
+namespace mediakit
+
+test "history is bounded, bound to the opened document and invalid bookmarks are ignored as a unit" {
+    provide {std.sys.MemFs} {
+        let rt=Runtime {dir:"work",id:8,env:[],target:"",root:""}
+        std.sys.Fs.make_dir_all("work")?
+        std.sys.Fs.make_dir_all(".runtime")?
+        let file="/show/movie.json"
+        std.sys.Fs.write_atomic("work/source",file)?
+        let cut=Cut {current:Version {rev:34,hash:"now"}}
+        for n in 1..34u64 {
+            std.sys.Fs.write_atomic(project(rt,n),saved_snapshot_fixture())?
+            cut.past.push(Bookmark {rev:n,frame:n%12,hash:"r$n"})
+        }
+        cut.future.push(Bookmark {rev:3,frame:1,hash:"r3"})
+        std.sys.Fs.write_atomic(history_path(file),encode_history(rt,cut,Job {frame:7,layer:2})?)?
+        let restored=Cut {}
+        let current=Version {hash:"other",info:MediaCut {frames:12}}
+        resume_history(rt,mut restored,mut current)
+        assert restored.past.is_empty() && current.info.frame==0
+        current.hash="now"
+        resume_history(rt,mut restored,mut current)
+        assert restored.past.len()==16 && restored.future.len()==1
+        assert restored.past[0].hash=="r18" && restored.past[15].hash=="r33"
+        assert restored.future[0].rev==2_000_000_016 && current.info.frame==7 && current.info.layer==2
+        cut.future[0].frame=12
+        std.sys.Fs.write_atomic(history_path(file),encode_history(rt,cut,Job {frame:2})?)?
+        let fresh=Cut {}
+        resume_history(rt,mut fresh,mut current)
+        assert fresh.past.is_empty() && fresh.future.is_empty() && current.info.frame==7
+        std.sys.Fs.write_atomic(history_path(file),"{")?
+        resume_history(rt,mut fresh,mut current)
+        assert fresh.past.is_empty() && current.info.frame==7
+    }
+}
+
+test "snapshot remap retains separated picture identity and reserves matching source stems" {
+    let raw=saved_snapshot_fixture().replace("src1","bl_picture_a")
+        .replace("movie2","src1").replace("room tone.wav","main.mp4")
+    let ops=std.json.Cursor.new(snapshot_ops(raw,saved_cut(raw)?,"movie7","nest7",0)?)
+    assert ops.index(0)?.field("id")?.as_str()?=="bl_picture_movie7"
+    assert ops.index(2)?.field("clip")?.field("src")?.as_str()?=="bl_picture_movie7"
+    let v=Version {sources:["bl_picture_movie7_2","bl_picture_movie11"]}
+    assert occupied(v,7) && occupied(v,11) && !occupied(v,1)
+}
+
+test "Save reserves the final name and leaves existing history intact on every collision" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime")?
+        let file="result.json"
+        let staged="working.json"
+        let sidecar=history_path(file)
+        std.sys.Fs.write_atomic(staged,"new document")?
+        std.sys.Fs.write_atomic(sidecar,"previous history")?
+        std.sys.Fs.write_atomic(file,"previous document")?
+        assert (try publish_result(staged,file,"new history")).is_err()
+        assert portable_read(file)?=="previous document" && portable_read(sidecar)?=="previous history"
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("missing.json",file)?
+        assert (try publish_result(staged,file,"new history")).is_err()
+        assert portable_read(sidecar)?=="previous history" && !std.sys.Fs.exists("missing.json")?
+        std.sys.Fs.remove(file)?
+        assert (try publish_result(staged,file,"new history")).is_err()
+        assert !std.sys.Fs.exists(file)? && portable_read(sidecar)?=="previous history"
+        std.sys.Fs.remove(sidecar)?
+        std.sys.Fs.symlink("missing.json",sidecar)?
+        assert (try publish_result(staged,file,"new history")).is_err()
+        assert !std.sys.Fs.exists(file)? && !std.sys.Fs.exists(".runtime/missing.json")?
+        std.sys.Fs.remove(sidecar)?
+        // Simulate a final rename failure after both exclusive creates.
+        assert (try publish_result("missing.json",file,"new history")).is_err()
+        assert !std.sys.Fs.exists(file)? && !std.sys.Fs.exists(sidecar)?
+        publish_result(staged,file,"new history")?
+        assert portable_read(file)?=="new document" && portable_read(sidecar)?=="new history"
+        assert !std.sys.Fs.exists(staged)?
+    }
+}
+
+test "Media refuses a symlinked source note or private revision" {
+    provide {std.sys.MemFs} {
+        let rt=Runtime {dir:"work",id:8,env:[],target:"",root:""}
+        std.sys.Fs.make_dir_all("work")?
+        std.sys.Fs.write_atomic("work/path","/show/movie.json")?
+        std.sys.Fs.write_atomic("work/old.json",saved_snapshot_fixture())?
+        std.sys.Fs.symlink("path","work/source")?
+        std.sys.Fs.symlink("old.json",project(rt,1))?
+        assert (try source_path(rt)).is_err()
+        assert (try restore_snapshot(rt,1,2)).is_err()
+        assert !std.sys.Fs.exists(project(rt,2))?
+    }
+}

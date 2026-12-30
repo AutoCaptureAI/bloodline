@@ -1,0 +1,160 @@
+namespace studio
+
+// Keep a short full-resolution window beside the compressed random-access cache.
+// The renderer publishes contiguous frames by atomic rename. Partial frames are
+// for transport only and never supply picker pixels, exports or completed takes.
+priv const HD_AHEAD:u64=48
+priv const HD_BEHIND:u64=12
+priv const HD_BYTES:u64=3686400
+
+// Sleep up to the next exact 24 fps boundary, even on a 60 Hz display.
+priv fn stock_wait(s:Studio,m:Mouse,t:u64) -> u64 {
+    if s.playing {
+        let elapsed=t.saturating_sub(s.play_start)
+        let deadline=(s.frame.saturating_sub(s.play_base)+1)*1000
+        if elapsed*24>=deadline {return 0}
+        return std.num.min(7u64,(deadline-elapsed*24+23)/24)
+    }
+    if (s.hot.draft && s.hot.busy) || s.hd.busy {return 4}
+    // Let an outstanding frame use the Media receipt cadence even with a
+    // stationary pointer. Fall back for slow media instead of polling forever.
+    if s.show_media && s.media.busy && s.media.op=="seek" && t.saturating_sub(s.media.sent)<150 {
+        return record_poll_ms(s,t)
+    }
+    if s.show_media && s.media.shuttle.active {return 7}
+    if m.drag!="" || s.media.playing || t<m.motion.until {return 7}
+    26
+}
+
+priv fn hd_pixels(id:u64,index:u64,source:Option<HotSource>) -> Option<Vec<u8>> needs {std.sys.Fs} {
+    let path=".runtime/$id/$index.bgra"
+    let stamp=preview_stamp(path,100+index)?
+    if stamp.len!=HD_BYTES {return .None}
+    if source is .Some(src) {
+        if src.id!=id || index>=src.count {return .None}
+        let original=src.raw.files[src.raw.files.len()-src.count+index]
+        if original.slot!=100+index || original.len!=stamp.len || original.time!=stamp.time ||
+            original.inode!=stamp.inode {return .None}
+    }
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(path,HD_BYTES) else {return .None}
+    if data.len()!=HD_BYTES || !transport_same(stamp,path) {return .None}
+    let rgba=std.bytes.Bytes.into_vec(move data)
+    display_swizzle(mut rgba.view_of_mut())
+    .Some(move rgba)
+}
+
+priv fn hd_reader(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channel<HotPacket>,caller:u64)
+    needs {std.sys.Fs} {
+    if std.perf.thread_id()==caller {packets.close();return}
+    let source:Option<HotSource>=.None
+    loop {
+        let plan=match requests.recv_timeout(500000000) {
+            .Ok(item)=>item
+            .Err(.Closed)=>return
+            .Err(.Timeout)=>{
+                if source is .Some(src) && !hot_current(src) {
+                    if packets.send(hot_invalid(src.id,src.epoch)) is .Err {return}
+                    source=.None
+                }
+                continue
+            }
+        }
+        if plan.id==0 {source=.None;continue}
+        if plan.partial {source=.None}
+        else if !(source is .Some(saved) && saved.id==plan.id && saved.epoch==plan.epoch) {
+            source=hot_source(plan)
+        }
+        if !project_directory(".runtime") || !project_directory(".runtime/${plan.id}") ||
+            (!plan.partial && !(source is .Some(current) && hot_current(current))) {
+            if packets.send(hot_invalid(plan.id,plan.epoch)) is .Err {return}
+            source=.None
+            continue
+        }
+        for k in 0..plan.length {
+            if requests.is_closed() {return}
+            if requests.len()!=0 {break}
+            let index=(plan.first+k)%plan.count
+            let pixels=hd_pixels(plan.id,index,source) ?? []
+            let packet=HotPacket {id:plan.id,epoch:plan.epoch,index,payload:move pixels,end:k+1==plan.length}
+            if packets.send(move packet) is .Err {return}
+        }
+    }
+}
+
+priv fn hd_target(s:Studio) -> (u64,u64,u64,bool) {
+    if s.preview_width!=1280 {return (0,0,0,false)}
+    let n=total(s.project)
+    if n==0 || n>FULL_TAKE {return (0,0,0,false)}
+    if (draft_active(s) || whole_preview(s)) && s.batch.id!=0 && s.batch.kind=="preview" &&
+        s.batch.rev==s.revision && s.batch.window==0 && s.batch.patch.id==0 && s.cached_frames>0 {
+        return (s.batch.id,n,std.num.min(n,s.cached_frames),true)
+    }
+    if s.preview_id!=0 && !draft_active(s) && s.preview_count==0 && !patch_active(s) {
+        return (s.preview_id,n,n,false)
+    }
+    (0,0,0,false)
+}
+
+priv fn hd_page(cache:HotCache,frame:u64,available:u64,time:u64) -> Option<HotRequest> {
+    let n=cache.cells.len()
+    if n==0 || cache.busy || frame>=available || time<cache.resume {return .None}
+    for step in 0..std.num.min(n,HD_AHEAD+HD_BEHIND) {
+        let ahead=step<HD_AHEAD
+        let first=if ahead {(frame+step)%n} else {(frame+n-1-(step-HD_AHEAD))%n}
+        if first>=available || cache.cells[first].tried {continue}
+        let length=1u64
+        while ahead && length<6 && step+length<HD_AHEAD && first+length<available &&
+            !cache.cells[first+length].tried {length+=1}
+        return .Some(HotRequest {id:cache.id,epoch:cache.epoch,count:n,first,length,partial:cache.partial,originals:true})
+    }
+    .None
+}
+
+priv fn pump_hd(mut s:Studio,requests:std.sync.Channel<HotRequest>,packets:std.sync.Channel<HotPacket>) {
+    if packets.is_closed() {return}
+    let (id,n,available,partial)=hd_target(s)
+    if id!=s.hd.id || partial!=s.hd.partial || n!=s.hd.cells.len() || available<s.hd.available {
+        reset_hot(mut s.hd,id,n)
+        s.hd.partial=partial
+        if id==0 {let _=requests.try_send(HotRequest {id:0,epoch:0,count:0})}
+    }
+    s.hd.available=available
+    let t=now_ms()
+    for _ in 0..4 {
+        let .Ok(packet)=packets.try_recv() else {break}
+        if id==0 || packet.id!=id || packet.epoch!=s.hd.epoch {continue}
+        if packet.invalid {
+            reset_hot(mut s.hd,id,n)
+            s.hd.partial=partial
+            s.hd.resume=t+600
+            continue
+        }
+        if packet.end {s.hd.busy=false}
+        let i=packet.index
+        if i>=available || s.hd.cells[i].tried {continue}
+        if packet.payload.len()!=HD_BYTES {s.hd.resume=t+300;continue}
+        // Evict the farthest frame, keeping both sides of a nearby reversal.
+        if s.hd.loaded>=HD_AHEAD+HD_BEHIND {
+            let old=0u64
+            let far=0u64
+            for j in 0..n {
+                if !s.hd.cells[j].tried {continue}
+                let d=(j+n-s.frame%n)%n
+                let distance=if d>=n-HD_BEHIND {n-d} else {d+HD_BEHIND}
+                if distance>=far {old=j;far=distance}
+            }
+            s.hd.cells[old]=HotCell {}
+            s.hd.loaded-=1
+        }
+        s.hd.cells[i]=HotCell {payload:move packet.payload,tried:true}
+        s.hd.loaded+=1
+    }
+    if foreground_media(s) {return}
+    if hd_page(s.hd,s.frame,available,t) is .Some(plan) && requests.try_send(plan) is .Ok {s.hd.busy=true}
+}
+
+priv fn hd_picture(mut d:Display,mut sh:ui.Window,cache:HotCache,id:u64,frame:u64) -> bool needs {ui.WindowHost} {
+    if id==0 || cache.id!=id || frame>=cache.cells.len() || !cache.cells[frame].tried {return false}
+    let img=image.Image {w:1280,h:720,pixels:cache.cells[frame].payload.clone()}
+    display_frame(mut d,mut sh,".runtime/$id/$frame.bgra",move img,.None,false)
+}

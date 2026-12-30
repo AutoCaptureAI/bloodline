@@ -1,0 +1,101 @@
+namespace studio
+
+priv fn overview_fixture() -> Studio {
+    let s=precision_session()
+    s.media.busy=false
+    s.media.span=12
+    s.media.first=9
+    s.media.layer=3
+    move s
+}
+
+priv fn overview_mouse(v:Media) -> Mouse {
+    let m=Mouse {}
+    let _=hit(mut m,rr(100.0,0.0,600.0,28.0),overview_stamp(v))
+    move m
+}
+
+test "zoom toggles the second timeline without a second cursor or layer selection" {
+    let s=overview_fixture()
+    let rail=rr(100.0,3.0,600.0,16.0)
+    let viewport=overview_window(s.media,rail)
+    assert overview_height(s.media)==28.0 && viewport.x==280.0 && viewport.w==240.0
+    assert overview_x(rail,30,15)==400.0
+    media_zoom(mut s.media,"media-fit")
+    assert overview_height(s.media)==0.0 && s.media.first==0
+    media_zoom(mut s.media,"media-zoom-in")
+    assert overview_height(s.media)==28.0 && media_span(s.media)==15
+    assert s.media.layer==3 && s.media.frame==15
+    s.media.cut.frames=0
+    assert overview_height(s.media)==0.0
+}
+
+test "overview drag reaches both ends, centers the detail and preserves cut history" {
+    let s=overview_fixture()
+    let before=std.json.encode(s.media.cut)
+    let m=overview_mouse(s.media)
+    let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:1600,b:160,mods:0,t_ns:0}
+    s.media.playing=true
+    assert overview_event(mut s,mut m,ev) && !s.media.playing
+    assert s.media.frame==0 && s.media.first==0 && s.media.need && m.drag!=""
+    assert overview_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_MOVE,a:6400,b:900,..ev})
+    assert s.media.frame==15 && s.media.first==9
+    assert overview_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_MOVE,a:4200,..ev})
+    assert s.media.frame==8 && s.media.first==2
+    assert overview_event(mut s,mut m,ui.engine.HostEvent {kind:ui.engine.EV_UP,a:11900,..ev})
+    assert s.media.frame==29 && s.media.first==18 && m.drag==""
+    assert s.media.layer==3 && s.media.span==12 && s.media.seq==9 && !s.media.busy && s.media.queued.is_none()
+    assert std.json.encode(s.media.cut)==before
+}
+
+test "overview refuses stale cells, modal or editing states and abandoned drags" {
+    let ev=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,a:1600,b:160,mods:0,t_ns:0}
+    for field in ["revision","session","layer","zoom","trim","review","busy","link","shuttle"] {
+        let s=overview_fixture()
+        let m=overview_mouse(s.media)
+        if field=="revision" {s.media.cut.revision+=1}
+        if field=="session" {s.media.id+=1}
+        if field=="layer" {s.media.layer=0}
+        if field=="zoom" {s.media.span=13}
+        if field=="trim" {s.media.trim.active=true}
+        if field=="review" {s.media.director.review=true}
+        if field=="busy" {s.media.busy=true;s.media.op="open"}
+        if field=="link" {s.media.links_stale=true}
+        if field=="shuttle" {s.media.shuttle.active=true}
+        assert overview_event(mut s,mut m,ev) && m.drag=="" && s.media.frame==15
+    }
+    for kind in [ui.engine.EV_KEY,ui.engine.EV_BLUR,ui.engine.EV_RESIZE,ui.engine.EV_MOVE] {
+        let s=overview_fixture()
+        let m=overview_mouse(s.media)
+        assert overview_event(mut s,mut m,ev) && m.drag!=""
+        if kind==ui.engine.EV_MOVE {s.media.cut.revision+=1}
+        let _=overview_event(mut s,mut m,ui.engine.HostEvent {kind,a:if kind==ui.engine.EV_KEY {27} else {4800},..ev})
+        assert m.drag=="" && s.media.frame==0
+    }
+    let s=overview_fixture()
+    let m=overview_mouse(s.media)
+    s.settings_open=true
+    assert !overview_event(mut s,mut m,ev)
+    s.settings_open=false
+    assert !overview_event(mut s,mut m,ui.engine.HostEvent {b:720,..ev})
+}
+
+test "overview uses the complete frame range even with a subpixel detail span" {
+    let frames=1_000_000_000u64
+    let rail=rr(100.0,3.0,600.0,16.0)
+    assert overview_frame(0,rail,420.0)==0
+    assert overview_frame(frames,rail,-20.0)==0
+    assert overview_frame(frames,rail,400.0)==500_000_000
+    assert overview_frame(frames,rail,699.0)==frames-1
+    assert overview_frame(frames,rail,790.0)==frames-1
+    let s=overview_fixture()
+    s.media.frames=frames
+    s.media.cut.frames=frames
+    s.media.frame=frames-1
+    media_follow(mut s.media,true)
+    let end=overview_window(s.media,rail)
+    assert end.w>=4.0 && end.x+end.w==700.0
+    s.media.frame=0
+    media_follow(mut s.media,true)
+    assert overview_window(s.media,rail).x==rail.x
+}

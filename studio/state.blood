@@ -1,0 +1,402 @@
+namespace studio
+
+pub struct Snapshot { project: Project, frame: u64 }
+pub struct Chat { who: str, body: str }
+pub struct Cell { action: str, r: ui.Rect, arg: u64 = 0, hint: str = "", pad_x:f32 = 0.0 }
+pub struct Mouse {
+    view_w:f32=0.0, view_h:f32=0.0
+    free_drag:bool=false
+    director_view:DirectorView = DirectorView {}
+    motion:Motion = Motion {}
+    x:f32 = -1.0, y:f32 = -1.0, cells:Vec<Cell> = []
+    drag:str = "", arg:u64 = 0, area:ui.Rect = ui.Rect.zero()
+    origin_x:f32 = 0.0, origin_y:f32 = 0.0, frame_step:f32 = 1.0
+    time_rail:ui.Rect = ui.Rect.zero(), key_height:f32 = 0.0
+    before: Option<Snapshot> = .None
+    was_saved:bool = false
+}
+pub struct TaskInfo {
+    patch:PreviewPatch = PreviewPatch {}
+    id:u64 = 0, rev:u64 = 0, frame:u64 = 0, kind:str = "", started:u64 = 0
+    active_since:u64 = 0
+    wait_minutes:u64 = 10
+    preview_inputs:str = ""
+    window:u64 = 0
+    slot:u64 = 0
+}
+pub struct Entry {
+    category:str, label:str, kind:str, signature:str, summary:str, path:str, line:str
+}
+pub struct Studio {
+    take:TakePreparation=TakePreparation {}
+    quiet:QuietJob=QuietJob {}
+    exchange:Exchange=Exchange {}
+    preparation:CutPreparation=CutPreparation {}
+    compute_page:u64=0
+    pc:DeskPC=DeskPC {}
+    pc_renewal:str="",pc_renewal_at:u64=0
+    shared:PreviewLane = PreviewLane {}
+    scenes:ScenePanel=ScenePanel {}
+    tile_epoch:u64=0
+    range_strips:Vec<Display>=[]
+    plate:PlatePanel = PlatePanel {}
+    snapping:bool=true
+    snap_label:str=""
+    cursor:TextCursor = TextCursor {}
+    bank:ModuleBank = ModuleBank {}
+    project:Project
+    frame:u64 = 48
+    revision:u64 = 1
+    undo:Vec<Snapshot> = []
+    redo:Vec<Snapshot> = []
+    ease:EaseSession = EaseSession {}
+    reorder:Reorder = Reorder {}
+    ease_param:u64 = 2
+    ease_open:bool = false
+    settings_open:bool = false
+    reduced_motion:bool = false
+    transport_id:u64 = 0
+    hot:HotCache = HotCache {}
+    hd:HotCache = HotCache {}
+    preview_width:u64 = 1280
+    director_minutes:u64 = 10
+    chat:Vec<Chat> = []
+    panel:str = "director"
+    right:str = "inspector"
+    focus:str = ""
+    prompt:str = ""
+    prompt_scroll:u64 = 0
+    attach_frame:bool = false
+    history_start:u64 = 0
+    model_pref:ProviderPreference = ProviderPreference {}
+    query:str = ""
+    input:str = ""
+    replace:bool = false
+    remote:bool = false
+    provider:str = "offline"
+    models:Vec<str> = []
+    discovery:TaskInfo = TaskInfo {}
+    model_offset:u64 = 0
+    model_open:bool = false
+    model_note:str = ""
+    ai:TaskInfo = TaskInfo {}
+    pending_prompt:str = ""
+    projects:Vec<str> = []
+    resume_last:bool = false
+    startup_cut:str = ""
+    start_media:bool = false
+    lib:Vec<Entry> = []
+    lib_source:Vec<str> = []
+    lib_scroll:u64 = 0
+    lib_line:u64 = 0
+    media:Media = Media {}
+    media_job:CutDirection = CutDirection {}
+    native:NativeView = NativeView {}
+    show_native:bool=false
+    show_media:bool = false
+    library:bool = false
+    peaks:Vec<f32> = []
+    results:Vec<u64> = []
+    lib_offset:u64 = 0
+    lib_pick:u64 = 0
+    list_offset:u64 = 0
+    follow_shot:bool = true
+    chat_offset:u64 = 0
+    report_offset:u64 = 0
+    inspector_offset:u64 = 0
+    status:str = "Ready"
+    status_at:u64 = 0
+    dirty:bool = true
+    saved:bool = true
+    running:bool = true
+    playing:bool = false
+    play_start:u64 = 0
+    play_base:u64 = 0
+    fraction:f32 = 0.0
+    looped:bool = true
+    wide:bool = false
+    picker:bool = false
+    color:str = ""
+    scale:u64 = 1
+    pan:u64 = 0
+    stage:ui.Rect = ui.Rect.zero()
+    stage_open:bool = false
+    part_index:u64 = 0
+    lamp_index:u64 = 0
+    stage_page:u64 = 0
+    poster:Display = Display {}
+    emblem:Display = Display {}
+    small_emblem:Display = Display {}
+    wordmark:Display = Display {}
+    thumbs:Vec<Display> = []
+    strips:Vec<Display> = []
+    strip_sources:Vec<Shot> = []
+    strip_preview:u64 = 0
+    strip_slot:u64 = 0
+    wave_job:TaskInfo = TaskInfo {}
+    wave_rev:u64 = 0
+    guides:bool = false
+    shown_rev:u64 = 0
+    shown_frame:u64 = 0
+    worker:bool = false
+    worker_session:u64 = 0
+    worker_probe:u64 = 0
+    worker_retries:u64 = 0
+    autosave_rev:u64 = 0
+    heartbeat:u64 = 0
+    polled:u64 = 0
+    changed:u64 = 0
+    serial:u64 = 0
+    still:TaskInfo = TaskInfo {}
+    check_job:TaskInfo = TaskInfo {}
+    batch:TaskInfo = TaskInfo {}
+    checked:u64 = 0
+    verdict:str = "Pending"
+    report:str = ""
+    progress:str = ""
+    report_title:str = "Verification"
+    render_width:u64 = 1280
+    render_fps:u64 = 24
+    trace_mode:str = "auto"
+    trace_id:u64 = 0
+    frame_trace:str = ""
+    quality:u64 = 1
+    cached_frames:u64 = 0
+    scrub_until:u64 = 0
+    scrub_frames:Vec<u64> = []
+    stream:PreviewStream = PreviewStream {}
+    scopes:MonitorScopes = MonitorScopes {}
+    prefetch:bool = true
+    prepared_rev:u64 = 0
+    idle_since:u64 = 0
+    frame_error:str = ""
+    render_path:str = ""
+    last_movie:str = ""
+    patch:PreviewPatch = PreviewPatch {}
+    preview_id:u64 = 0
+    draft_base:u64 = 0
+    preview_first:u64 = 0
+    preview_count:u64 = 0
+    preview_slot:u64 = 0
+    ahead:TaskInfo = TaskInfo {}
+    cache: Map<u64,str> = Map.new()
+    fine_cache: Map<u64,str> = Map.new()
+    refine_at:u64 = 0
+    queued_export:bool = false
+    need_check:bool = true
+    need_frame:bool = true
+    auto_play:bool = false
+    headless:bool = false
+}
+
+pub fn now_ms() -> u64 {std.perf.now_ns() / 1000000}
+
+// Delivery cadence is a session choice. The editor and all shot offsets
+// remain on their 24 fps clock regardless of the encoder rate.
+pub fn default_render_fps(p:Project) -> u64 {
+    if !p.shots.is_empty() && p.shots[0].premiere {60} else {24}
+}
+priv fn delivery_count(s:Studio) -> u64 {
+    (total(s.project)*s.render_fps+23)/24
+}
+pub fn notify(mut s:Studio, msg:str) {
+    s.status = msg.clone()
+    s.status_at = now_ms()
+    s.dirty = true
+}
+pub fn say(mut s:Studio, who:str, body:str) {
+    if s.chat.len()>=100 {let _ = s.chat.try_remove(0);s.history_start=s.history_start.saturating_sub(1)}
+    s.chat.push(Chat {who:who.clone(),body:body.clone()})
+    s.chat_offset=0
+    s.dirty=true
+}
+pub fn snapshot(s:Studio) -> Snapshot { Snapshot {project:s.project.clone(),frame:s.frame} }
+pub fn index_of(s:Studio) -> u64 {locate(s.project,s.frame)}
+pub fn view_range(s:Studio) -> u64 {
+    let n = total(s.project)
+    std.num.min(n,std.num.max(12,(n+s.scale-1)/s.scale))
+}
+pub fn align_time(mut s:Studio) {
+    let n = total(s.project)
+    if n==0 {
+        s.frame=0
+        s.pan=0
+        s.scale=1
+        return
+    }
+    s.frame = std.num.min(s.frame,n-1)
+    let span = view_range(s)
+    if s.frame < s.pan || s.frame>=s.pan+span {
+        s.pan = s.frame.saturating_sub(span/2)
+    }
+    s.pan = std.num.min(s.pan,n-span)
+}
+pub fn seek(mut s:Studio, f:u64) {
+    let before=index_of(s)
+    s.frame=f
+    align_time(mut s)
+    if before!=index_of(s) {s.follow_shot=true;s.stage_open=false;s.part_index=0;s.lamp_index=0;s.stage_page=0}
+    s.refine_at=now_ms()+265
+    s.need_frame= !s.project.shots.is_empty()
+    s.frame_error=""
+    s.dirty=true
+}
+pub fn recheck(mut s:Studio) {
+    let empty=s.project.shots.is_empty()
+    s.verdict=if empty {"Empty"} else {"Pending"}
+    s.report=""
+    s.report_offset=0
+    s.report_title="Verification"
+    s.checked=0
+    s.check_job=TaskInfo {}
+    s.need_check= !empty
+    if empty {
+        s.need_frame=false
+        s.queued_export=false
+        s.still=TaskInfo {}
+        s.wave_job=TaskInfo {}
+        s.shown_rev=0
+        s.shown_frame=0
+        s.picker=false
+        s.color=""
+        s.fraction=0.0
+    }
+    s.changed=now_ms()
+    s.dirty=true
+}
+pub fn modified(mut s:Studio) {
+    s.revision+=1
+    s.trace_id=0
+    s.frame_trace=""
+    s.saved=false
+    s.patch=PreviewPatch {}
+    s.preview_id=0
+    s.preview_first=0
+    s.preview_count=0
+    s.cached_frames=0
+    s.stream=PreviewStream {}
+    s.idle_since=now_ms()
+    s.frame_error=""
+    s.peaks.clear()
+    s.scrub_until=0
+    s.scrub_frames.clear()
+    s.cache=Map.new()
+    s.fine_cache=Map.new()
+    s.refine_at=now_ms()+300
+    s.need_frame=true
+    s.playing=false
+    s.queued_export=false
+    s.auto_play=false
+    if s.batch.id==0 {s.progress=""}
+    align_time(mut s)
+    if s.project.shots.is_empty() || s.project.shots[index_of(s)].scene!="stage" {
+        s.stage_open=false
+        s.stage_page=0
+        s.part_index=0
+        s.lamp_index=0
+    }
+    recheck(mut s)
+}
+pub fn remember(mut s:Studio, move old:Snapshot) {
+    if s.undo.len()>=100 { let _=s.undo.try_remove(0) }
+    s.undo.push(move old)
+    s.redo.clear()
+}
+pub fn commit(mut s:Studio,move old:Snapshot) {
+    if !valid_project(s.project) {
+        s.project=move old.project
+        s.frame=old.frame
+        notify(mut s,"Edit outside the supported range")
+        return
+    }
+    if std.json.encode(old.project) == std.json.encode(s.project) { return }
+    remember(mut s,move old)
+    modified(mut s)
+}
+pub fn history(mut s:Studio, forward:bool) {
+    let curr=snapshot(s)
+    let .Some(step) = if forward {(try s.redo.pop()).ok()} else {(try s.undo.pop()).ok()} else {return}
+    if forward { s.undo.push(move curr) } else { s.redo.push(move curr) }
+    s.project=move step.project
+    s.frame=step.frame
+    modified(mut s)
+    notify(mut s,if forward {"Redone"} else {"Undone"})
+}
+pub fn param_value(shot:Shot,i:u64) -> f64 {
+    match i {
+        0 => shot.light, 1 => shot.haze, 2 => shot.zoom, 3 => shot.drift
+        4 => shot.sun_x, 5 => shot.sun_y, 6 => shot.size, _ => shot.volume
+    }
+}
+pub fn field_name(i:u64) -> str {
+    match i {
+        0 => "Light", 1 => "Haze", 2 => "Zoom", 3 => "Drift"
+        4 => "Position X", 5 => "Position Y", 6 => "Scale", _ => "Level"
+    }
+}
+pub fn limits(i:u64) -> (f64,f64) {
+    if i==2 {(50.0,200.0)} else if i==6 {(20.0,200.0)} else {(0.0,100.0)}
+}
+pub fn set_field(mut shot:Shot,i:u64, v:f64) {
+    let lim=limits(i)
+    let value=std.num.clamp(v,lim.0,lim.1)
+    match i {
+        0 => shot.light=value, 1 => shot.haze=value, 2 => shot.zoom=value, 3 => shot.drift=value
+        4 => shot.sun_x=value, 5 => shot.sun_y=value, 6 => shot.size=value, _ => shot.volume=value
+    }
+}
+pub fn move_slider(mut s:Studio,i:u64,x:f32,area:ui.Rect) {
+    if s.project.shots.is_empty() {return}
+    let fraction=std.num.clamp(((x-area.x)/area.w).to_f64(),0.0,1.0)
+    let lim=limits(i)
+    let v=(lim.0+fraction*(lim.1-lim.0)+0.5).to_u64().to_f64()
+    let ix=index_of(s)
+    let sf=source_frame(s,ix)
+    if evaluated(s.project.shots[ix],sf,i)!=v {
+        if animated(s.project.shots[ix],i) {set_key(mut s.project.shots[ix],sf,i,v)}
+        else {set_field(mut s.project.shots[ix],i,v)}
+        modified(mut s)
+    }
+}
+// A slider knob extends beyond both ends of its rail. Keep the precise
+// rail for mapping drag coordinates to values, including the two endpoints.
+priv fn hit_bounds(c:Cell) -> ui.Rect {
+    if c.pad_x==0.0 {return c.r}
+    rr(c.r.x-c.pad_x,c.r.y,c.r.w+2.0*c.pad_x,c.r.h)
+}
+pub fn mouse_cell(m:Mouse) -> Option<Cell> {
+    for i in 0..m.cells.len() {
+        let hit=m.cells[m.cells.len()-1-i]
+        if inside(hit_bounds(hit),m.x,m.y) {return .Some(hit.clone())}
+    }
+    .None
+}
+pub fn hit(mut m:Mouse,r:ui.Rect,action:str,arg:u64=0,hint:str="",pad_x:f32=0.0) -> bool {
+    let cell=Cell {r,action:action.clone(),arg,hint:hint.clone(),pad_x}
+    let hot=inside(hit_bounds(cell),m.x,m.y)
+    m.cells.push(move cell)
+    hot
+}
+pub const SCENE_COUNT: u64 = 12
+pub fn scene_label(scene:str) -> str {
+    match scene {
+        "orbit"=>"Orbit", "abstract"=>"Abstract", "relay"=>"Relay", "relic"=>"Relic", "stage"=>"Stage"
+        "optic"=>"Optic", "pulse"=>"Pulse", "interface"=>"Interface", "type"=>"Type", "signature"=>"Signature", "emo"=>"Emo"
+        _=>"Summit"
+    }
+}
+pub fn scene_at(i:u64) -> str {
+    match i {
+        1=>"orbit",2=>"abstract",3=>"relay",4=>"relic",5=>"stage"
+        6=>"optic",7=>"pulse",8=>"interface",9=>"type",10=>"signature",11=>"emo",_=>"summit"
+    }
+}
+pub fn palette_at(i:u64) -> str {
+    match i { 1=>"ice",2=>"rose",3=>"mono",4=>"jade",_=>"ember" }
+}
+pub fn accent_at(i:u64) -> u32 {
+    match i { 1=>0x78BCF4,2=>0xEE8EA3,3=>0xD5D5D8,4=>0x63C3AA,_=>0xF5AC63 }
+}
+
+
+pub fn source_frame(s:Studio,ix:u64) -> u64 {s.project.shots[ix].offset+s.frame-start_frame(s.project,ix)}

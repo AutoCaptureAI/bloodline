@@ -1,0 +1,141 @@
+namespace setup
+
+// Google's Windows shaderc download points to LunarG's Vulkan SDK.
+// https://github.com/google/shaderc#build-status-and-downloads
+// https://vulkan.lunarg.com/sdk/files.json?os=windows
+// Pinned to the signed x64 installer released 2026-12-15. Read it only as
+// data. It is never started and never registers SDK components or a runtime.
+priv const SHADERC_ROOT: str = ".tools/host/shaderc-1.4.370.0"
+priv const SHADERC_SDK: str = "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe"
+priv const SHADERC_SDK_SHA: str = "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102"
+priv const SHADERC_ARCHIVE_SHA: str = "f9a2a5ab9cbb570c8deeff535f921458dc0e1813eee98de847201858c27b7555"
+priv const SHADERC_EXE_SHA: str = "5ba65ff8a910da968464e4f74c67915f026a6fe0762a3ae830cead010404e48f"
+
+priv struct ShaderNotice { name: str, source: str, digest: str }
+
+// These revisions correspond to the shipped glslc --version and shaderc's
+// DEPS at that revision. Shaderc and SPIRV-Tools have separate notices.
+priv fn shader_notices() -> Vec<ShaderNotice> {
+    [
+        ShaderNotice { name: "shaderc.txt",
+            source: "google/shaderc/a990be083b48bd2357fe0c2db553ca92ac125494/LICENSE",
+            digest: "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4" },
+        ShaderNotice { name: "glslang.txt",
+            source: "KhronosGroup/glslang/d1af4663be4afac702c852479b233a93272165b9/LICENSE.txt",
+            digest: "17e70c676e1521ff3e4686f04a2053d93a7e28a33be8de7ec37ab0ff72feb677" },
+        ShaderNotice { name: "SPIRV-Headers.txt",
+            source: "KhronosGroup/SPIRV-Headers/fb1379425b16e58dcbdda7be0f8604a7f5cdce78/LICENSE",
+            digest: "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613" },
+        ShaderNotice { name: "SPIRV-Tools.txt",
+            source: "KhronosGroup/SPIRV-Tools/bae21b0eccf2959ae63addd37723403a30eb1070/LICENSE",
+            digest: "7d52847928f607914a1218a7afd40d8d0fe1570dcf094205c276c8aa52d5a816" }
+    ]
+}
+
+priv fn shader_check_file(path: str, expected: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    check_file(path)?
+    require(checksum(path)? == expected, "SHA-256 mismatch in $path")?
+}
+
+priv fn check_shaders(binary: str, licenses: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    shader_check_file(binary, SHADERC_EXE_SHA)?
+    require(std.sys.Fs.stat(licenses)?.kind == .Dir, "Expected a real license directory at $licenses")?
+    for n in shader_notices() { shader_check_file("$licenses/${n.name}", n.digest)? }
+}
+
+// Only this hash-pinned version uses these offsets. Check the embedded Bin
+// payload independently before giving the platform archive reader any bytes.
+priv fn shader_extract_payload(sdk: str, output: str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let input = std.sys.Fs.open(sdk, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(input, 34_778_972, 171_067_028, mut data)?
+    require(n == 171_067_028 && std.enc.hex_32(std.crypto.sha256(data.view_of())) == SHADERC_ARCHIVE_SHA,
+        "Invalid Bin payload in $sdk")?
+    std.sys.Fs.write(output, data.into_vec())?
+}
+
+priv fn fetch_shaders()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    dir(DEPS)?
+    dir(SHADERC_ROOT)?
+    dir("$SHADERC_ROOT/Bin")?
+    let licenses = "$SHADERC_ROOT/licenses"
+    dir(licenses)?
+    for n in shader_notices() {
+        download("https://raw.githubusercontent.com/${n.source}", "$licenses/${n.name}", n.digest)?
+    }
+    let binary = "$SHADERC_ROOT/Bin/glslc.exe"
+    if !std.sys.Fs.exists(binary)? {
+        let sdk = "$DEPS/lunarg-1.4.370.0.sdk"
+        let archive = "$DEPS/lunarg-1.4.370.0.7z"
+        if !std.sys.Fs.exists(archive)? {
+            download(SHADERC_SDK, sdk, SHADERC_SDK_SHA)?
+            shader_extract_payload(sdk, archive)?
+        }
+        shader_check_file(archive, SHADERC_ARCHIVE_SHA)?
+        let _ = in_folder(SHADERC_ROOT, "tar.exe", ["-xmf", std.sys.Fs.resolve(archive)?, "Bin/glslc.exe"])?
+    }
+    check_shaders(binary, licenses)?
+    log("Verified Windows glslc and all four license files")
+}
+
+// A standard build can omit the shader compiler. A partial installation
+// must not silently become a bundle missing the compiler or its notices.
+priv fn shaders_present() -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let binary = "$HOST/bin/glslc.exe"
+    let licenses = "$HOST/notices/shaderc"
+    if !std.sys.Fs.exists(binary)? && !std.sys.Fs.exists(licenses)? { return false }
+    check_shaders(binary, licenses)?
+    true
+}
+
+priv fn shader_place(source: str, target: str, digest: str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(target)? {
+        shader_check_file(target, digest)?
+        return
+    }
+    check_file(source)?
+    let data = std.sys.Fs.read(source)?
+    require(std.enc.hex_32(std.crypto.sha256(data.view_of())) == digest, "SHA-256 mismatch in $source")?
+    std.sys.Fs.write(target, data)?
+}
+
+priv struct ShaderRuntime { binary: str, licenses: str }
+
+priv fn shader_copy(source: ShaderRuntime, target: ShaderRuntime)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    dir(std.path.parent(target.binary) ?? ".")?
+    dir(target.licenses)?
+    for n in shader_notices() {
+        shader_place("${source.licenses}/${n.name}", "${target.licenses}/${n.name}", n.digest)?
+    }
+    shader_place(source.binary, target.binary, SHADERC_EXE_SHA)?
+    check_shaders(target.binary, target.licenses)?
+}
+
+priv fn install_shaders()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    check_file("$HOST/bin/wgpu_native.dll")?
+    let installed = std.sys.Fs.exists("$HOST/bin/glslc.exe")?
+    if installed { shader_check_file("$HOST/bin/glslc.exe", SHADERC_EXE_SHA)? }
+    for n in shader_notices() {
+        if !std.sys.Fs.exists("$HOST/notices/shaderc/${n.name}")? { installed = false }
+    }
+    if installed && shaders_present()? {
+        log("Optional Windows glslc and notices already verified.")
+        return
+    }
+    fetch_shaders()?
+    shader_copy(ShaderRuntime { binary: "$SHADERC_ROOT/Bin/glslc.exe", licenses: "$SHADERC_ROOT/licenses" },
+        ShaderRuntime { binary: "$HOST/bin/glslc.exe", licenses: "$HOST/notices/shaderc" })?
+    log("Installed verified private glslc at $HOST/bin/glslc.exe")
+}
+
+priv fn pack_shaders(dest: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !shaders_present()? { return }
+    shader_copy(ShaderRuntime { binary: "$HOST/bin/glslc.exe", licenses: "$HOST/notices/shaderc" },
+        ShaderRuntime { binary: "$dest/$HOST/bin/glslc.exe", licenses: "$dest/notices/shaderc" })?
+}

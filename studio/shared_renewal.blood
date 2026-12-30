@@ -1,0 +1,18 @@
+namespace studio
+
+// Display only. Mirror DESK_END and the last 200s admission guard from the
+// paired helper. The helper remains the only authority for actual admission.
+priv const HELIOS_PAIR_END:u64=1801004651
+
+priv fn pc_renewal_message(t:u64) -> str {
+    if t>=HELIOS_PAIR_END {return "Pairing expired · renew on both machines"}
+    if t>=HELIOS_PAIR_END-200 {return "Renew both machines before reconnecting"}
+    if t>=HELIOS_PAIR_END-604800 {return "Renew both pairings by Jan 26, 2027 UTC"}
+    ""
+}
+
+priv fn pc_check_renewal(mut s:Studio) needs {std.sys.Clock} {
+    let label=pc_renewal_message(helios_wall_ms()/1000)
+    s.pc_renewal_at=now_ms()+60000
+    if label!=s.pc_renewal {s.pc_renewal=move label;s.dirty=true}
+}

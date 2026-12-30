@@ -1,0 +1,129 @@
+namespace studio
+
+priv const TRACE_PREFERENCE: str = ".runtime/trace-mode"
+
+// Do not write the process override back to the artist's saved preference.
+// The Studio always allows CPU fallback, including a wgpu launch request.
+pub fn startup_trace_mode() -> str needs {std.sys.Env,std.sys.Fs} {
+    if std.os.target() is .MacOs { return "auto" }
+    stored_trace_mode()
+}
+
+priv fn stored_trace_mode() -> str needs {std.sys.Env,std.sys.Fs} {
+    let requested=std.text.ascii_lower_str((std.sys.Env.var("BLOODSHOT_TRACE") ?? "").trim())
+    if requested=="auto" || requested=="wgpu" {return "auto"}
+    if requested!="" {return "cpu"}
+    let preference=preview_text(TRACE_PREFERENCE,32) ?? "auto"
+    if preference.trim()=="auto" {"auto"} else {"cpu"}
+}
+
+priv fn select_trace_mode(mut s:Studio,arg:u64) needs {std.sys.Fs} {
+    if std.os.target() is .MacOs { return }
+    change_trace_mode(mut s,arg)
+}
+
+// Shared preference and revision logic for hosts offering multiple backends.
+priv fn change_trace_mode(mut s:Studio,arg:u64) needs {std.sys.Fs} {
+    if arg>1 || (!s.settings_open && !contains_3d(s.project)) {return}
+    let mode=if arg==1 {"auto"} else {"cpu"}
+    if mode==s.trace_mode {return}
+    if s.batch.id>0 || s.queued_export || s.ai.id>0 {
+        notify(mut s,"Finish the active job before changing the 3D device")
+        return
+    }
+    s.trace_mode=mode.clone()
+    refresh_pictures(mut s)
+    if !put_local(TRACE_PREFERENCE,mode) {
+        notify(mut s,"3D device changed for this session. Could not save the preference.")
+    } else if arg==1 {notify(mut s,"Auto selected · Bloodshot can fall back to CPU")}
+    else {notify(mut s,"CPU selected for 3D tracing")}
+}
+
+priv fn refresh_pictures(mut s:Studio) needs {std.sys.Fs} {
+    for id in [s.still.id,s.check_job.id,s.wave_job.id] {
+        if id>0 {let _=put_local(".runtime/$id.cancel","cancel")}
+    }
+    s.still=TaskInfo {}
+    s.wave_job=TaskInfo {}
+    // A new rendering revision fences off every old ticket. It changes no
+    // authored data, history, save state, audio mix or timeline position.
+    let keep_mix=s.shared.audio_rev==s.revision && s.shared.audio_id!=0 &&
+        patch_wave(PreviewPatch {wave:s.shared.audio_id},total(s.project))
+    s.revision+=1
+    if keep_mix {s.shared.audio_rev=s.revision}
+    s.shared.previewing=false
+    s.scrub_until=0
+    s.scrub_frames.clear()
+    s.cache=Map.new()
+    s.fine_cache=Map.new()
+    s.patch=PreviewPatch {}
+    s.preview_id=0
+    s.preview_first=0
+    s.preview_count=0
+    s.strip_preview=0
+    s.strip_slot=0
+    s.cached_frames=0
+    s.stream=PreviewStream {}
+    s.frame_trace=""
+    s.trace_id=0
+    s.color=""
+    s.shown_rev=0
+    s.frame_error=""
+    s.progress=""
+    s.need_frame=true
+    s.playing=false
+    s.auto_play=false
+    s.refine_at=now_ms()+300
+    recheck(mut s)
+    s.changed=0
+}
+
+// Only a worker proof can name a GPU. A selected mode, a DLL or an adapter
+// in the computer on its own says nothing about which backend drew a plate.
+priv fn trace_proof(id:u64) -> str needs {std.sys.Fs} {
+    if id==0 {return ""}
+    let raw=preview_text(".runtime/$id.device",1024) ?? ""
+    let proof=raw.trim()
+    if proof.len()>512 {return ""}
+    for c in proof.chars() {if c<32 || c==127 {return ""}}
+    for prefix in ["GPU · ","CPU · ","GPU + CPU · "] {
+        if proof.starts_with(prefix) && proof.len()>prefix.len() {return proof.clone()}
+    }
+    ""
+}
+
+priv fn trace_job_id(path:str) -> u64 {
+    if !path.starts_with(".runtime/") {return 0}
+    let parts=path.split("/")
+    if parts.len()!=2 && parts.len()!=3 {return 0}
+    let file=parts[parts.len()-1].split(".")
+    if file.len()!=2 || (file[1]!="png" && file[1]!="bgra") {return 0}
+    let name=file[0].clone()
+    if parts.len()==3 {
+        let frame=std.num.parse_u64(name) ?? 0
+        if "$frame"!=name {return 0}
+        name=parts[1].clone()
+    }
+    let id=std.num.parse_u64(name) ?? 0
+    if "$id"==name {id} else {0}
+}
+
+priv fn update_frame_trace(mut s:Studio,path:str) needs {std.sys.Fs} {
+    let id=trace_job_id(path)
+    if id==0 || s.batch.id==id {
+        s.trace_id=0
+        s.frame_trace=""
+    } else if s.trace_id!=id {
+        s.trace_id=id
+        s.frame_trace=trace_proof(id)
+    }
+}
+
+priv fn trace_caption(s:Studio) -> str {
+    if s.shown_frame==s.frame && s.shown_rev==s.revision && s.trace_id>0 {
+        if s.frame_trace.starts_with("GPU + CPU · ") {return "3D · GPU + CPU"}
+        if s.frame_trace.starts_with("GPU · ") {return "3D · GPU"}
+        if s.frame_trace.starts_with("CPU · ") {return "3D · CPU"}
+    }
+    if s.trace_mode=="auto" {"3D · Auto"} else {"3D · CPU mode"}
+}

@@ -1,0 +1,192 @@
+namespace studio
+
+/// Positions use tab units so the animation survives a window resize.
+@derive(Copy)
+pub struct Glide {
+    start:f32 = 0.0, dest:f32 = 0.0, pos:f32 = 0.0, since:u64 = 0
+}
+pub struct Motion {
+    phase:f32 = 0.0, born:u64 = 0
+    focus:Glide = Glide {}, wide:Glide = Glide {}
+    left:Glide = Glide {}, right:Glide = Glide {}, mode:Glide = Glide {}
+    hover:str = "", arg:u64 = 0, over_since:u64 = 0
+    last:u64 = 0, until:u64 = 0, chat:u64 = 0, chat_since:u64 = 0
+    over:ui.Rect = ui.Rect.zero(), away:ui.Rect = ui.Rect.zero()
+    left_hover:str = "", left_arg:u64 = 0, exit_level:f32 = 0.0
+    pressed:str = "", pressed_arg:u64 = 0, down:ui.Rect = ui.Rect.zero()
+    held:bool = false, released:u64 = 0, instant:bool = false
+    shot:u64 = 0, shot_since:u64 = 0, verdict:str = "", verdict_since:u64 = 0
+}
+
+/// Resolve pointer-down against the exact cells on screen. Two buttons can
+/// issue the same command, e.g. Export in the toolbar and Export in the dock.
+pub fn motion_event(mut m:Mouse,ev:ui.engine.HostEvent) {
+    if ev.kind==ui.engine.EV_BLUR || ev.kind==ui.engine.EV_RESIZE {
+        m.motion.pressed=""
+        m.motion.held=false
+        m.motion.released=0
+        return
+    }
+    if ev.kind==ui.engine.EV_UP && m.motion.held {
+        m.motion.held=false
+        m.motion.released=now_ms()
+        if !inside(m.motion.down,ev.a.to_f32()/16.0,ev.b.to_f32()/16.0) {m.motion.pressed=""}
+        return
+    }
+    if ev.kind!=ui.engine.EV_DOWN || m.drag!="" {return}
+    m.motion.pressed=""
+    m.motion.held=false
+    m.motion.released=0
+    let x=ev.a.to_f32()/16.0
+    let y=ev.b.to_f32()/16.0
+    for i in 0..m.cells.len() {
+        let c=m.cells[m.cells.len()-1-i]
+        let bounds=hit_bounds(c)
+        if !inside(bounds,x,y) {continue}
+        m.motion.pressed=c.action.clone()
+        m.motion.pressed_arg=c.arg
+        m.motion.down=bounds
+        m.motion.held=true
+        break
+    }
+}
+pub fn eased(t:u64, start:u64, span:u64) -> f32 {
+    let u=1.0-std.num.min(1.0,t.saturating_sub(start).to_f32()/span.to_f32())
+    1.0-u*u*u
+}
+priv fn travel(mut a:Glide,target:f32,t:u64,snap:bool) -> bool {
+    if snap {a.pos=target;a.start=target;a.dest=target;a.since=0;return false}
+    if target!=a.dest {a.start=a.pos;a.dest=target;a.since=t}
+    a.pos=a.start+(a.dest-a.start)*eased(t,a.since,175)
+    t<a.since+175
+}
+priv const HOVER_MS:u64=106
+priv const RELEASE_MS:u64=145
+
+priv fn same_box(a:ui.Rect,b:ui.Rect) -> bool {
+    a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h
+}
+
+priv fn schedule(mut a:Motion,end:u64) {
+    if !a.instant && end>a.last {a.until=std.num.max(end,a.until)}
+}
+
+priv fn animate_controls(mut a:Motion,over:Cell) {
+    let changed=over.action!=a.hover || over.arg!=a.arg || !same_box(over.r,a.over)
+    if changed {
+        a.exit_level=eased(a.last,a.over_since,HOVER_MS)
+        a.left_hover=a.hover.clone()
+        a.left_arg=a.arg
+        a.away=a.over
+        a.over_since=a.last
+        a.hover=over.action.clone()
+        a.arg=over.arg
+        a.over=over.r
+    }
+    if !a.hover.is_empty() || !a.left_hover.is_empty() {schedule(mut a,a.over_since+HOVER_MS)}
+    if !a.held && !a.pressed.is_empty() {
+        if a.instant || a.last>=a.released+RELEASE_MS {a.pressed=""}
+        else {schedule(mut a,a.released+RELEASE_MS)}
+    }
+}
+
+/// Hover ramps on entry and fades from the amount actually reached on exit.
+/// All visual offsets are separate from the cell retained for hit testing.
+priv fn control_response(m:Mouse,r:ui.Rect,action:str,arg:u64,hot:bool) -> (f32,f32) {
+    let a=m.motion
+    if !hot && (a.instant || a.left_hover=="") && a.pressed=="" {return (0.0,0.0)}
+    let focus:f32=0.0
+    if hot {
+        focus=if a.instant {1.0} else {0.14+0.86*eased(a.last,a.over_since,HOVER_MS)}
+    } else if !a.instant && a.left_arg==arg && a.left_hover==action && same_box(r,a.away) {
+        focus=a.exit_level*(1.0-eased(a.last,a.over_since,HOVER_MS))
+    }
+    let press:f32=0.0
+    if a.pressed_arg==arg && a.pressed==action && same_box(r,a.down) {
+        if a.held && hot {press=1.0}
+        else if !a.held && !a.instant {press=1.0-eased(a.last,a.released,RELEASE_MS)}
+    }
+    (focus,press)
+}
+
+priv fn shot_cue(m:Mouse) -> f32 {
+    if m.motion.instant {0.0} else {1.0-eased(m.motion.last,m.motion.shot_since,255)}
+}
+
+pub fn animate(s:Studio,mut m:Mouse) {
+    let t=now_ms()
+    let initial=m.motion.last==0
+    let previous=m.motion.last
+    let playing=s.playing || s.media.playing
+    let snap=s.headless || s.reduced_motion || initial || playing || m.drag!=""
+    m.motion.last=t
+    m.motion.until=0
+    m.motion.instant=snap
+    if initial {m.motion.born=t}
+    let focused=s.panel=="director" && !s.wide && !s.model_open && !s.settings_open &&
+        !s.show_native && !s.show_media && s.chat.is_empty()
+    let focusing=travel(mut m.motion.focus,if s.focus=="prompt" {1.0}else{0.0},t,snap)
+    let zooming=travel(mut m.motion.wide,if s.wide {1.0}else{0.0},t,snap)
+    let left:f32=match s.panel {"shots"=>1.0,"projects"=>2.0,_=>0.0}
+    let right:f32=match s.right {"report"=>1.0,"scopes"=>2.0,"export"=>3.0,_=>0.0}
+    let mode:f32=if s.show_media {2.0} else if s.library {1.0} else {0.0}
+    let move_left=travel(mut m.motion.left,left,t,snap)
+    let move_right=travel(mut m.motion.right,right,t,snap)
+    let move_mode=travel(mut m.motion.mode,mode,t,snap)
+    if move_left || move_right || move_mode || focusing || zooming {schedule(mut m.motion,t+18)}
+    // Give the empty Director a short entrance. A focused prompt left open
+    // overnight must not keep drawing at the playback rate.
+    let start=std.num.max(m.motion.born,std.num.max(m.motion.focus.since,m.motion.left.since))
+    if focused && !s.reduced_motion && !s.headless && !playing && m.drag=="" && t<start+760 {
+        let dt=std.num.min(38,t.saturating_sub(previous)).to_f32()
+        m.motion.phase+=dt*0.0017*(1.0-eased(t,start,760))
+        m.motion.until=std.num.max(m.motion.until,start+760)
+    }
+    if s.ai.id!=0 && !s.reduced_motion && !s.headless && !playing && s.panel=="director" && !s.show_native && !s.show_media && !s.model_open && !s.settings_open {
+        // The waiting strip also carries the current elapsed time.
+        m.motion.until=std.num.max(m.motion.until,t+30)
+    }
+    if s.chat.len()!=m.motion.chat {
+        m.motion.chat=s.chat.len()
+        m.motion.chat_since=if snap {0} else {t}
+    }
+    let shot=if s.project.shots.is_empty() {0} else {index_of(s)+1}
+    if m.motion.shot!=shot {
+        m.motion.shot=shot
+        m.motion.shot_since=if snap {0} else {t}
+    }
+    if m.motion.verdict!=s.verdict {
+        m.motion.verdict=s.verdict.clone()
+        m.motion.verdict_since=if snap {0} else {t}
+    }
+    schedule(mut m.motion,m.motion.shot_since+255)
+    schedule(mut m.motion,m.motion.verdict_since+280)
+    let over=mouse_cell(m) ?? Cell {action:"",r:ui.Rect.zero()}
+    animate_controls(mut m.motion,over)
+}
+
+pub fn hover_amount(m:Mouse) -> f32 {
+    if m.motion.instant {0.0} else {eased(m.motion.last,m.motion.over_since,HOVER_MS)}
+}
+pub fn pointer(mut sh:ui.Window,m:Mouse) needs {ui.WindowHost} {
+    let over=mouse_cell(m) ?? Cell {action:"",r:ui.Rect.zero()}
+    let kind=match over.action {
+        "prompt"|"media-prompt"|"native-prompt"|"native-range-field"|"number"|"title"|"name"|"project-name"|"lib-search"|"media-path"|"model-id"=>ui.PointerCursor.Text
+        "scrub"|"slider"|"stage-light-slider"|"native-slide"|"media-move"|"media-edge-in"|"media-edge-out"|"media-scrub"|"drag-key"|"edge-in"|"edge-out"=>ui.PointerCursor.ResizeEW
+        ""=>ui.PointerCursor.Default
+        _=>ui.PointerCursor.Pointer
+    }
+    let _=sh.set_cursor(kind)
+}
+
+test "interrupted transitions continue from the current visible position" {
+    let a=Glide {}
+    assert travel(mut a,2.0,1000,false)
+    assert travel(mut a,2.0,1090,false)
+    let mid=a.pos
+    assert mid>0.0 && mid<2.0
+    assert travel(mut a,0.0,1090,false)
+    assert a.pos==mid
+    assert !travel(mut a,0.0,1301,false)
+    assert a.pos==0.0
+}

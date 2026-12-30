@@ -1,0 +1,90 @@
+namespace studio
+
+// Exercise real saved-cut startup and the merged Media worker. Compare every
+// monitor picture from the four decisions with sharing off and in Auto.
+// Multicam pictures must stay on the local decoder in both passes.
+priv fn switch_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,FolderHost} {
+    let sh=ui.Window.open(1360.0,846.0,"SwitchTrim QA",.Dark,.Headless {scale:.Scale1x})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    defer close_images(mut s,mut sh)
+    defer media_close(mut s,mut sh)
+    let m=Mouse {}
+    let before=std.json.encode(s.project)
+    let folder="../evidence/SwitchTrim"
+    s.startup_cut="$folder/absent.json"
+    s.start_media=true
+    s.show_media=false
+    open_startup_media(mut s)
+    if s.media.pending!=0 || s.show_media {return 3}
+    let source:Vec<str>=[]
+    let manual:Vec<str>=[]
+    let report="cut,mode,frame,rgba_sha256,draw_us\n"
+    for name in ["Original","Manual","Local","Earlier"] {
+        if s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+        media_close(mut s,mut sh)
+        s.startup_cut=std.sys.Fs.resolve("$folder/$name.json") ?? ""
+        s.show_media=false
+        open_startup_media(mut s)
+        if !s.show_media || s.media.pending==0 {return 4}
+        let start=now_ms()
+        loop {
+            media_tick(mut s,mut sh)
+            if s.media.err!="" || now_ms()-start>45000 {
+                std.sys.Stdio.eprintln("$name open failed ${s.media.err}")
+                return 5
+            }
+            if !s.media.busy && !s.media.need {break}
+            std.sys.Clock.sleep(std.time.Duration {ns:1000000})
+        }
+        if s.media.frames!=72 || s.media.cut.rate!=24 || s.media.cut.scale!=1 ||
+            !s.media.cut.audio || s.media.cut.cameras.len()!=5 {return 6}
+        let rev=s.media.cut.revision
+        let checks:Vec<str>=[]
+        for mode in ["off","auto"] {
+            if mode=="auto" {shared_control(mut s,"shared-enable",0)}
+            let samples:Vec<u64>=[]
+            for n in 0..72u64 {
+                pump_ranges(mut s,m,jobs,returns)
+                pilot_tick(mut s,jobs)
+                let elapsed=visit_footage(mut s,mut sh,mut m,n)
+                if elapsed==0 || s.media.cut.revision!=rev || s.media.seen!=n || s.shared.footage.id!=0 ||
+                    s.shared.pilot.ticket!=0 || s.shared.active.id!=0 {return 7}
+                samples.push(elapsed)
+                let hash=dispatch.digest(s.media.monitor.pixels.view_of())
+                report.push("$name,$mode,$n,$hash,$elapsed\n")
+                if mode=="off" {checks.push(hash.clone())}
+                else if checks[n]!=hash {return 8}
+                if name=="Original" && mode=="off" {source.push(hash.clone())}
+                if name=="Manual" && mode=="off" {manual.push(hash.clone())}
+                if name=="Local" && manual[n]!=hash {return 9}
+                let change=if name=="Earlier" {n>=20 && n<24} else {name!="Original" && n>=24 && n<28}
+                if (source[n]!=hash)!=change {
+                    std.sys.Stdio.eprintln("Unexpected $name frame $n")
+                    return 10
+                }
+                if mode=="auto" && n==27 && !sh.screenshot("$PROOF_DIR/switch-$name.png") {return 11}
+            }
+            samples.sort()
+            std.sys.Stdio.eprintln("$name $mode · 72/72 · p50 ${samples[35]} us · p95 ${samples[68]} us")
+        }
+    }
+    if before!=std.json.encode(s.project) || !put_local("$PROOF_DIR/switch-frames.csv",report) {return 12}
+    0
+}
+
+test "foreground Media jobs keep priority when returning to Studio" {
+    for i in 0..6u64 {
+        let s=Studio {project:initial()}
+        assert !foreground_media(s)
+        if i==0 {s.show_media=true}
+        if i==1 {s.media.busy=true}
+        if i==2 {s.media.pending=83}
+        if i==3 {s.media_job.submitting=true}
+        if i==4 {s.media.director.pending=true}
+        if i==5 {s.media.queued=.Some(MediaJob {seq:12,op:"seek",frame:0})}
+        assert foreground_media(s)
+    }
+}

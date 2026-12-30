@@ -1,0 +1,93 @@
+namespace studio
+
+priv fn shuttle_change(mut t:TrimShuttle,arg:u64) {
+    if arg==4 || arg==5 {
+        t.speed=0
+        t.phase=0
+        shuttle_advance(mut t,if arg==4 { -1} else {1})
+        return
+    }
+    let forward=arg==1
+    if (forward && t.delta==t.later.to_i64()) || (!forward && t.delta== -t.earlier.to_i64()) {return}
+    if (forward && t.speed>0) || (!forward && t.speed<0) {
+        if t.speed<8 && t.speed> -8 {t.speed*=2}
+    } else {
+        t.speed=if forward {1} else { -1}
+        t.phase=0
+    }
+}
+
+priv fn shuttle_action(mut s:Studio,action:str,arg:u64,now:u64) -> bool needs {std.sys.Fs} {
+    if !s.media.shuttle.active {
+        if action!="media-shuttle" {return false}
+        if arg<=1 {
+            let p=CutProposal {op:"shuttle",frame:s.media.frame,value:if arg==0 { -1} else {1},layer:0}
+            shuttle_start(mut s,p,now)
+        }
+        return true
+    }
+    let code=match action {
+        "media-shuttle"=>arg
+        "media-play"=>2
+        "media-prev"=>4
+        "media-next"=>5
+        _=>6
+    }
+    if code>5 {notify(mut s,"Press K to review or Esc to cancel the shuttle");return true}
+    if code==3 {shuttle_cancel(mut s);return true}
+    if !shuttle_current(s) {shuttle_cancel(mut s);return true}
+    shuttle_elapsed(mut s.media.shuttle,now)
+    if code==2 {shuttle_review(mut s);return true}
+    shuttle_change(mut s.media.shuttle,code)
+    shuttle_seek(mut s)
+    s.dirty=true
+    true
+}
+
+priv fn shuttle_key(mut s:Studio,key:i32,mods:u32,now:u64) -> bool needs {std.sys.Fs} {
+    if !s.show_media || s.model_open || s.settings_open || s.show_native || s.focus!="" {return false}
+    let active=s.media.shuttle.active
+    if (mods & 15)!=0 {return active}
+    if (mods & ui.engine.MOD_REPEAT)!=0 && key!=63234 && key!=63235 {return active}
+    if s.media.shuttle.review && s.media.director.review {
+        if key==27 {media_director_cancel(mut s);return true}
+        if key==13 {direction_commit(mut s);return true}
+        return false
+    }
+    if !active && (!s.media.precision || s.media.trim_clock.open || (key!=106 && key!=108)) {return false}
+    let arg:u64=match key {
+        106=>0
+        108=>1
+        107|32=>2
+        27=>3
+        63234=>4
+        63235=>5
+        _=>6
+    }
+    if arg==6 {return active}
+    shuttle_action(mut s,"media-shuttle",arg,now)
+}
+
+priv fn draw_shuttle(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if !v.shuttle.active || r.w<240.0 || r.h<72.0 {return}
+    let t=v.shuttle
+    let y=r.y+r.h-66.0
+    let edge=shuttle_boundary(t)
+    let side=if v.seen<t.edge {"Out"} else {"In"}
+    let sign=if t.delta>0 {"+"} else {""}
+    let limit=t.delta==t.later.to_i64() || t.delta== -t.earlier.to_i64()
+    let speed=if limit {"Limit"} else if t.speed==0 {"Jog"} else {"${t.speed}×"}
+    let note=if r.w>=410.0 {"   ·   $side f${v.seen}"} else {""}
+    bar(mut sh,r.x,y,r.w,66.0,0x171921)
+    txt(mut sh,"ROLL   $speed   $sign${t.delta}f",r.x+10.0,y+15.0,r.w*0.50-10.0,12.0,if limit {GOLD} else {INK},3)
+    txt(mut sh,"Cut f$edge$note",r.x+r.w*0.50,y+15.0,r.w*0.50-10.0,12.0,SKY,4,2)
+    let w=(r.w-36.0)/6.0
+    let labels=if r.w>=455.0 {["J  Back","−1","K  Review","+1","L  Next","Cancel"]} else {["J","−1","K","+1","L","Esc"]}
+    let tips=["Reverse · repeat for up to 8×","Jog back one frame","Stop to review both sides",
+        "Jog ahead one frame","Forward · repeat for up to 8×","Restore the original playhead"]
+    let order=[0u64,4,2,5,1,3]
+    for i in 0..6u64 {
+        let lit=(i==0 && t.speed<0) || (i==4 && t.speed>0) || (i==2 && t.speed==0)
+        button(mut sh,mut m,rr(r.x+8.0+i.to_f32()*(w+4.0),y+30.0,w,28.0),labels[i],"media-shuttle",order[i],lit,tips[i])
+    }
+}

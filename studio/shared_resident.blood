@@ -1,0 +1,92 @@
+namespace studio
+
+// Worker-local. Retain two authenticated change columns, never images,
+// source bytes, CSV text, paths or edit-specific candidate lists. The bound
+// is (252 + 247) * 8 = 3,992 bytes of scores plus fixed identity metadata.
+priv struct ResidentScores {
+    stamp:Option<PilotStamp>=.None,scores:Vec<u64>=[]
+}
+priv struct ResidentPilot {
+    session:u64=0,latest:PilotRequest=PilotRequest {}
+    full:ResidentScores=ResidentScores {},trimmed:ResidentScores=ResidentScores {}
+    hits:u64=0,misses:u64=0,hit:bool=false
+}
+
+priv fn resident_bytes(c:ResidentPilot) -> u64 {
+    (c.full.scores.len()+c.trimmed.scores.len())*8
+}
+
+// Virtual filesystems may not expose a status-change time or stable file
+// numbers. Never store or reuse a score column under a partial identity.
+priv fn resident_cacheable(q:PilotRequest) -> bool {
+    if q.stamps.len()!=3 {return false}
+    for i in 0..3u64 {
+        let a=q.stamps[i]
+        if a.slot!=i || a.changed==0 || (a.inode==0 && a.inode_hi==0) {return false}
+    }
+    true
+}
+
+priv fn resident_gate(mut c:ResidentPilot,job:RangeTask) {
+    // Zero is the existing lane interrupt, including cancel, disable,
+    // purge, pause, disconnect and revoke. The renderer can consume its
+    // own interrupts, so relinquish this cache before entering that loop.
+    if job.id==0 || job.session!=c.session || (job.pilot.is_none() && job.forecast.is_none()) {
+        c=ResidentPilot {}
+    }
+}
+
+// A revision change may reuse source-space scores, never a prior window.
+// A different file under the same revision is a replacement, not an edit.
+priv fn resident_identity(c:ResidentPilot,session:u64,q:PilotRequest) -> bool {
+    let last=c.latest
+    if session==0 || c.session!=session || q.media!=last.media || !resident_cacheable(last) ||
+        !resident_cacheable(q) || last.stamps[0]!=q.stamps[0] {return false}
+    if q.rev==last.rev && (q.frames!=last.frames || q.trim!=last.trim ||
+        last.stamps[2]!=q.stamps[2]) {return false}
+    let index=if pilot_base(q.trim,q.frames)==0 {c.full.stamp} else {c.trimmed.stamp}
+    if index is .Some(stamp) {return stamp==q.stamps[1]}
+    true
+}
+
+priv fn resident_read(mut c:ResidentPilot,job:RangeTask,q:PilotRequest) -> Option<Vec<u64>> needs {std.sys.Fs} {
+    if job.id==0 || job.session==0 || job.rev!=q.rev || job.first!=q.trim || job.attempt!=1 ||
+        job.target.is_some() || job.simulated || job.width!=640 {return .None}
+    if !resident_cacheable(q) {
+        c=ResidentPilot {}
+        return pilot_worker(q)
+    }
+    if !pilot_current(q) {return .None}
+    if !resident_identity(c,job.session,q) {
+        c=ResidentPilot {}
+        if pilot_open_source().is_none() {return .None}
+        c.session=job.session
+    }
+    let base=pilot_base(q.trim,q.frames)
+    c.hit=if base==0 {c.full.stamp.is_some()} else {c.trimmed.stamp.is_some()}
+    if c.hit {c.hits+=1} else {
+        let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(pilot_csv(q.trim,q.frames),24576) else {return .None}
+        let scores=verified_scores(raw.view_of(),base)?
+        if scores.len()!=252-base {return .None}
+        let table=ResidentScores {stamp:.Some(q.stamps[1].clone()),scores:move scores}
+        if base==0 {c.full=move table} else {c.trimmed=move table}
+        c.misses+=1
+    }
+    let marks=if base==0 {pilot_window(c.full.scores,q.trim,q.frames)?}
+        else {pilot_window(c.trimmed.scores,q.trim-base,q.frames)?}
+    if !pilot_anchors(marks,q.trim,q.frames) || !pilot_current(q) {return .None}
+    c.latest=q.clone()
+    .Some(move marks)
+}
+
+priv fn resident_reply(mut c:ResidentPilot,job:RangeTask,q:PilotRequest,mut packet:RangePacket) needs {std.sys.Fs} {
+    let result=if job.pilot_uncached {pilot_worker(q)} else {resident_read(mut c,job,q)}
+    if result.is_none() {c=ResidentPilot {}}
+    packet.pilot_failed=result.is_none()
+    packet.pilot=.Some(result ?? [])
+    if job.pilot_uncached {return}
+    packet.pilot_hits=c.hits
+    packet.pilot_misses=c.misses
+    packet.pilot_hit=c.hit
+    packet.pilot_bytes=resident_bytes(c)
+}

@@ -1,0 +1,23 @@
+namespace setup
+
+test "Native medium patches only the interior glass and shadow paths on CPU and wgpu" {
+    let cpu = "#include \"air.h\"\nunsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];\nif (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z) {"
+    let light = "#include \"air.h\"\nif (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*hi(0,h.t-start));"
+    let path = "let maxDepth=u32(cam.quality.y);\nif(sigmaS.x!=sigmaS.y || sigmaS.y!=sigmaS.z) {"
+    let pane = "if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}"
+    cpu.push("\nfloat clear=m->medium.w>1 ? m->lamp.w : 0;")
+    path.push("\nlet clear=select(0.,m.lamp.w,hasGlass && m.medium.w>1.);")
+    let changed = "#include \"air.h\"\nif (other) {"
+    assert (try medium_hooks(mut changed,mut light,mut path,mut pane)).is_err()
+    light = "#include \"air.h\"\nif (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*hi(0,h.t-start));"
+    medium_hooks(mut cpu,mut light,mut path,mut pane)?
+    assert cpu.contains("sum+=weight*integral.light;") && cpu.contains("else if (sigma_s.x!=sigma_s.y")
+    assert light.contains("tau*=bl_segment(w,o,p+d*start") && light.contains("else if (peak(m->medium.xyz)>0)")
+    assert path.contains("sample.light+=weight*result.light;") && path.contains("else if(sigmaS.x!=sigmaS.y")
+    assert pane.contains("trans*=blSegment(h.id,r.o+r.d*start") && pane.contains("else if(peak(m.medium.xyz)>0.)")
+    assert cpu.contains("flight=integral.flight;") && cpu.contains("++limit; ++bl_scatters;")
+    assert path.contains("flight=result.flight;") && path.contains("maxDepth++;blScatters++;")
+    assert cpu.contains("s.front && bl_medium(m)") && cpu.contains("clear*=1-bl_frost(")
+    assert path.contains("s.front && blMedium(m)") && path.contains("clear*=1.-blFrost(")
+    assert (try medium_hooks(mut cpu,mut light,mut path,mut pane)).is_err()
+}

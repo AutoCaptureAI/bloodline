@@ -1,0 +1,32 @@
+namespace studio
+
+// Seed the Windows file cache sequentially, outside the editor's frame loop.
+// Only the producer's known JPEG outputs are eligible. Read one picture at a
+// time, stop at a changed take or closed session, never pin a movie in RAM.
+pub fn warm_playback(id:u64,count:u64,session:u64,first:u64) -> u8 needs {std.sys.Fs} {
+    if id==0 || count==0 || count>FULL_TAKE || first>=count || session==0 {return 2}
+    let base=".runtime/$id"
+    let folder="$base/transport"
+    if !project_directory(".runtime") || !project_directory(".runtime/.receipts") ||
+        !project_directory(base) || !project_directory(folder) {return 3}
+    let .Some(stamp)=preview_stamp(TRANSPORT_LEASE,0) else {return 4}
+    let .Some(json)=preview_text(TRANSPORT_LEASE,262144) else {return 4}
+    let .Ok(proof)=try std.json.decode<PreviewReceipt>(json) else {return 4}
+    if proof.id!=id || proof.files.len()!=count {return 4}
+    let left=536870912u64
+    for k in 0..count {
+        if k%12==0 {
+            let stop=(preview_text(".runtime/worker.stop",128) ?? "").trim()
+            if stop=="$session" || stop=="stop" || !project_directory(base) ||
+                !project_directory(folder) || !transport_same(stamp,TRANSPORT_LEASE) {return 0}
+        }
+        let i=(first+k)%count
+        let file="$folder/$i.jpg"
+        let item=proof.files[i]
+        if item.len>left {break}
+        if item.slot!=i || item.len==0 || item.len>4194304 || !transport_same(item,file) {continue}
+        let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(file,item.len) else {continue}
+        left-=data.len()
+    }
+    0
+}

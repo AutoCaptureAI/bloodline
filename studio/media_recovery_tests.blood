@@ -1,0 +1,231 @@
+namespace studio
+
+test "media recovery offers valid contiguous local cuts only" {
+    let raw = r#"{"version":1,"size":[1280,720],"rate":"24000/1001","media":{"src1":"/Volumes/Movies/a shot.mp4"},"clips":[{"id":"clip1","src":"src1","track":0,"at":0,"in":2,"duration":10},{"id":"part2","src":"src1","track":0,"at":10,"in":20,"duration":3}]}"#
+    assert recovery_movie(raw)? == r#"/Volumes/Movies/a shot.mp4"#
+    assert recovery_movie(raw.replace("24000/1001","24/0"))?.is_empty()
+    assert recovery_movie(raw.replace("24000/1001","24/1000000001"))?.is_empty()
+    for dims in ["1281,720","1280,721","8000,720","1280,720,2","1280"] {
+        assert recovery_movie(raw.replace("1280,720",dims))?.is_empty()
+    }
+    assert recovery_movie(raw.replace("\"at\":10","\"at\":11"))?.is_empty()
+    assert recovery_movie(raw.replace("\"duration\":3","\"duration\":0"))?.is_empty()
+    assert recovery_movie(raw.replace("\"track\":0","\"track\":1"))?.is_empty()
+    assert recovery_movie(raw.replace("a shot.mp4","nested.json"))?.is_empty()
+    assert recovery_movie(raw.replace(r#"/Volumes/Movies/a shot.mp4"#,"https://example.invalid/movie.mp4"))?.is_empty()
+    assert (try recovery_movie("{")).is_err()
+}
+
+test "media recovery accepts typed picture links without treating JSON as a movie" {
+    let raw=r#"{"version":1,"size":[960,540],"rate":"60","media":{"src1":"/Volumes/D/A.mp4","child":{"type":"comp","path":"/Volumes/D/Cuts/Scene.json"}},"clips":[{"id":"clip1","src":"src1","track":0,"at":0,"in":0,"duration":12},{"id":"linked","src":"child","track":1,"at":3,"in":1,"duration":7,"audio":false}]}"#
+    assert recovery_movie(raw)?=="/Volumes/D/A.mp4"
+    assert recovery_movie(raw.replace(",\"audio\":false",""))?=="/Volumes/D/A.mp4"
+    for path in ["../Scene.json","/Volumes/D/Cuts/../Scene.json","/Volumes/D/Cuts/Scene.mp4","C:Scene.json","/Volumes/D/Cuts/.runtime/x.json",
+        "/Volumes/D/Cuts/Scene.json:copy.json","/Volumes/D/Cuts/nul.json","//host/share/Scene.json","https://example.invalid/a.json"] {
+        assert (recovery_movie(raw.replace("/Volumes/D/Cuts/Scene.json",path)) ?? "")==""
+    }
+    for field in [r#""audio":true"#,r#""video":false"#] {
+        assert recovery_movie(raw.replace("\"audio\":false",field))?==""
+    }
+    assert recovery_movie(raw.replace("\"track\":1","\"track\":0"))?==""
+    assert recovery_movie(raw.replace("\"comp\"","\"movie\""))?==""
+    assert recovery_movie(raw.replace("\"comp\"","\"comp\",\"type\":\"comp\""))?==""
+    assert recovery_movie(raw.replace("\"comp\"","\"comp\",\"other\":1"))?==""
+}
+
+priv fn recovery_fixture(n:u64) -> str {
+    let raw=r#"{"version":1,"size":[640,360],"rate":"24","media":{"src1":"/Movies/first.mp4"},"clips":[{"id":"a","src":"src1","track":0,"at":0,"in":0,"duration":24}]}"#
+    raw.replace("\"duration\":24","\"duration\":$n")
+}
+priv fn recovery_setup() needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".runtime")?
+    std.sys.Fs.make_dir_all("/Movies")?
+    std.sys.Fs.write_atomic("/Movies/first.mp4","source fixture")?
+}
+test "media recovery journal rotates five revisions and isolates proof from normal history" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let j=CutJournal {}
+        for n in 1..9u64 {assert append_version(false,mut j,n,recovery_fixture(n))}
+        let scanned=scan_slots(false)
+        assert scanned.len()==5 && j.versions.len()==5 && scan_slots(true).is_empty()
+        for i in 0..5u64 {
+            assert scanned[i].generation==8-i && scanned[i].revision==8-i
+            assert (read_checkpoint(scanned[i]) ?? "")==recovery_fixture(8-i)
+        }
+        assert (try std.sys.Fs.lstat(cut_slot(false,CUT_SLOTS))) is .Err
+        assert !append_version(false,mut j,9,"{")
+        assert !append_version(false,mut j,9,"")
+        assert scan_slots(false)[0].generation==8
+    }
+}
+test "media recovery skips truncated, corrupted and displaced slots and falls back after a crash" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let s=Studio {project:initial()}
+        for i in 1..5u64 {assert append_version(false,mut s.media.journal,i,recovery_fixture(i))}
+        let slots=scan_slots(false)
+        let newest=read_local(slots[0].path)
+        assert put_local(slots[0].path,newest.replace("\"duration\":4","\"duration\":9"))
+        assert put_local(slots[1].path,newest)
+        assert put_local(slots[2].path,"BL1 2 2")
+        assert put_local(recovery_file(s),"{")
+        find_media_recovery(mut s)
+        assert s.media.journal.latest.generation==1 && backup_offered(s)
+        assert s.media.recovery=="/Movies/first.mp4" && s.media.journal.versions.len()==1
+        assert (read_checkpoint(s.media.journal.latest) ?? "")==recovery_fixture(1)
+        assert put_local(recovery_file(s),recovery_fixture(8))
+        find_media_recovery(mut s)
+        assert !backup_offered(s) && (read_checkpoint(s.media.journal.latest) ?? "")==recovery_fixture(8)
+        assert put_local(recovery_file(s),recovery_fixture(7))
+        assert read_checkpoint(s.media.journal.latest) is .None
+    }
+}
+test "media recovery linked and replaced targets never overwrite unrelated work" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let j=CutJournal {}
+        assert put_local("original",recovery_fixture(1))
+        std.sys.Fs.symlink("../original",cut_slot(false,0))?
+        for i in 1..5u64 {assert append_version(false,mut j,i,recovery_fixture(i))}
+        assert read_local("original")==recovery_fixture(1)
+        assert (try std.sys.Fs.lstat(cut_slot(false,0))) is .Ok
+        let target=j.versions[3].path.clone()
+        assert put_local(target,"substituted")
+        assert !append_version(false,mut j,8,recovery_fixture(8))
+        assert read_local(target)=="substituted" && read_local("original")==recovery_fixture(1)
+        assert read_checkpoint(j.versions[3]) is .None
+    }
+}
+test "media recovery worker receipt must still match selection, staging and current live edit" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let s=Studio {project:initial()}
+        let dir=media_dir(10)
+        std.sys.Fs.make_dir_all(dir)?
+        assert put_local(recovery_file(s),recovery_fixture(5))
+        assert put_local("$dir/cut-5.json",recovery_fixture(5))
+        s.media.id=10
+        s.media.cut.revision=5
+        s.media.autosaved=true
+        record_checkpoint(mut s,dir,5)
+        assert !s.media.journal.paused && protected_cut(s.media)
+        let target=media_dir(11)
+        std.sys.Fs.make_dir_all(target)?
+        s.media.pending=11
+        s.media.restoring=true
+        s.media.journal.pending=s.media.journal.versions[0].clone()
+        assert put_local("$target/recovered.json",recovery_fixture(5))
+        assert put_local("$target/cut-1.json",recovery_fixture(5))
+        // Leaving and returning during preflight requests discovery again.
+        s.media.checked=false
+        find_media_recovery(mut s)
+        assert !s.media.checked && s.media.journal.pending.digest!=""
+        assert restored_exact(s.media,target,1)
+        assert put_local("$target/cut-1.json",recovery_fixture(6))
+        assert !restored_exact(s.media,target,1)
+        assert put_local("$target/cut-1.json",recovery_fixture(5))
+        assert put_local("$target/recovered.json",recovery_fixture(6))
+        assert !restored_exact(s.media,target,1)
+        assert put_local("$target/recovered.json",recovery_fixture(5))
+        assert put_local("$dir/cut-5.json",recovery_fixture(9))
+        assert !restored_exact(s.media,target,1) && !protected_cut(s.media)
+        media_error(mut s,"Restore rejected")
+        assert s.media.id==10 && s.media.pending==0 && !s.media.restoring && s.media.offline==""
+    }
+}
+
+test "media recovery rejects ambiguous JSON and has a verified previous session fallback" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let s=Studio {project:initial()}
+        let raw=recovery_fixture(12)
+        let double=raw.replace("\"media\":{","\"media\":{\"src1\":\"/Movies/other.mp4\",")
+        for bad in ["$raw$raw",double.clone(),raw.replace("\"version\":1","\"version\":1,\"version\":1"),"$raw trailing"] {
+            assert (recovery_movie(bad) ?? "")==""
+        }
+        assert put_local(previous_file(s),raw)
+        assert put_local(recovery_file(s),double)
+        find_media_recovery(mut s)
+        assert s.media.prior_available && backup_offered(s)
+        assert s.media.journal.latest.path==previous_file(s)
+        std.sys.Fs.remove("/Movies/first.mp4")?
+        assert read_checkpoint(s.media.journal.latest) is .None
+        find_media_recovery(mut s)
+        assert !s.media.prior_available && s.media.recovery==""
+    }
+}
+test "media recovery never archives a mismatch between the accepted revision and the worker autosave" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let s=Studio {project:initial()}
+        s.media.id=4
+        s.media.autosaved=true
+        let dir=media_dir(4)
+        std.sys.Fs.make_dir_all(dir)?
+        assert put_local(recovery_file(s),recovery_fixture(8))
+        assert put_local("$dir/cut-2.json",recovery_fixture(9))
+        record_checkpoint(mut s,dir,2)
+        assert s.media.journal.paused && scan_slots(false).is_empty()
+        assert s.media.recovery_unverified && s.media.autosaved
+        find_media_recovery(mut s)
+        assert s.media.recovery_unverified && s.media.autosaved
+        assert put_local("$dir/cut-2.json",recovery_fixture(8))
+        record_checkpoint(mut s,dir,2)
+        assert !s.media.journal.paused && scan_slots(false).len()==1
+        assert !s.media.recovery_unverified
+        assert put_local("$dir/cut-3.json",recovery_fixture(5)) && put_local(recovery_file(s),recovery_fixture(5))
+        s.media.op="undo"
+        record_checkpoint(mut s,dir,3)
+        assert s.media.journal.versions.len()==2
+        assert (read_checkpoint(s.media.journal.versions[0]) ?? "")==recovery_fixture(5)
+        assert (read_checkpoint(s.media.journal.versions[1]) ?? "")==recovery_fixture(8)
+    }
+}
+
+test "media recovery offers a different verified backup only after a failed empty-screen restore" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let s=Studio {project:initial()}
+        for n in 1..4u64 {assert append_version(false,mut s.media.journal,n,recovery_fixture(n))}
+        assert put_local(recovery_file(s),recovery_fixture(3))
+        assert put_local(previous_file(s),recovery_fixture(4))
+        find_media_recovery(mut s)
+        assert put_local(s.media.journal.versions[1].path,"tampered")
+        s.media.op="open"
+        s.media.restoring=true
+        s.media.pending=5
+        s.media.journal.pending=s.media.journal.latest.clone()
+        s.media.id=42
+        assert !offer_next_backup(mut s.media)
+        s.media.id=0
+        assert offer_next_backup(mut s.media)
+        assert backup_offered(s) && (read_checkpoint(s.media.journal.latest) ?? "")==recovery_fixture(1)
+        assert s.media.pending==5 && !s.media.busy && !offer_next_backup(mut s.media)
+        s.media.journal.pending=s.media.journal.latest.clone()
+        assert offer_next_backup(mut s.media)
+        assert (read_checkpoint(s.media.journal.latest) ?? "")==recovery_fixture(4)
+        s.media.journal.pending=s.media.journal.latest.clone()
+        assert !offer_next_backup(mut s.media)
+        assert s.media.journal.rejected.len()==3
+    }
+}
+
+test "media recovery distinguishes a missing primary from a verified cut without journal space" {
+    provide {std.sys.MemFs} {
+        recovery_setup()?
+        let s=Studio {project:initial()}
+        s.media.id=8
+        s.media.autosaved=true
+        let dir=media_dir(8)
+        std.sys.Fs.make_dir_all(dir)?
+        assert put_local("$dir/cut-9.json",recovery_fixture(9))
+        record_checkpoint(mut s,dir,9)
+        assert s.media.autosaved && s.media.recovery_unverified
+        for i in 0..CUT_SLOTS {assert put_local(cut_slot(false,i),"unreadable")}
+        assert put_local(recovery_file(s),recovery_fixture(9))
+        record_checkpoint(mut s,dir,9)
+        assert s.media.journal.paused && !s.media.recovery_unverified
+        assert (read_checkpoint(s.media.journal.latest) ?? "")==recovery_fixture(9)
+    }
+}

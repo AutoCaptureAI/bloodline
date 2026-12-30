@@ -1,0 +1,37 @@
+name: Mac source alpha
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: ci.noindex/Bloodline
+      - name: Build from pinned sources and run offline tests
+        working-directory: ci.noindex/Bloodline
+        run: |
+          test "$(uname -m)" = arm64
+          brew install ffmpeg-full
+          set -eu
+          mkdir -p .tools/blood/bin
+          curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o .tools/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+          printf '%s\n' 'f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  .tools/compiler.tar.gz' | /usr/bin/shasum -a 256 -c -
+          tar -xzf .tools/compiler.tar.gz -C .tools/blood/bin
+          export BLOOD_BIN="$PWD/.tools/blood/bin/blood"
+          export BLOOD_STD_STORE="$PWD/.tools/blood/bin/std-store"
+          (cd mac/manage && "$BLOOD_BIN" build manage.main -o ../manage-tools)
+          ./mac/manage-tools fetch
+          ./mac/manage-tools prepare
+          ./mac/manage-tools build
+          ./mac/manage-tools check
+      - name: Audit tracked source and verify generated files are ignored
+        working-directory: ci.noindex/Bloodline
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/source"
+          ./mac/manage-tools audit "$RUNNER_TEMP/source"
+          test -z "$(git status --porcelain)"

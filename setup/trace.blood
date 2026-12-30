@@ -1,0 +1,130 @@
+namespace setup
+
+priv const TRACE_PATCH: str = "compatibility/windows/cpu-trace.patch"
+priv const GPU_PATCH: str = "compatibility/windows/gpu-trace.patch"
+
+// Use a package-local archive under src/win alongside the staged canvas.
+priv fn trace_manifest(source: str) -> str fails { Problem } {
+    let libs = "libs: [\"delayimp\", \"wgpu_native\", \"zlib\","
+    require(source.split(libs).len() == 2 && source.contains("windows: Link {"),
+        "Bloodshot 0.1.1 Windows linker stanza was not found uniquely")?
+    source.replace(libs,
+        "lib_dirs: [\"win\"]\n            libs: [\"bloodline_trace\", \"delayimp\", \"wgpu_native\", \"zlib\",")
+}
+
+// Both modes use the row scheduler, film negative and aperture passes.
+priv fn trace_sources(linux: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = ["$linux/rows.c", "$linux/negative.c", "$linux/aperture.c"]
+    for folder in ["trace", "trace/fire"] {
+        for item in std.sys.Fs.list("$linux/$folder")? {
+            if item.kind == .File && item.name.ends_with(".c") {
+                paths.push("$linux/$folder/${item.name}")
+            }
+        }
+    }
+    paths.sort()
+    move paths
+}
+
+// The Windows manifest already builds linux/compute.c. Link the same
+// four units used by the pinned Linux path tracer exactly once.
+priv fn trace_bundle(linux: str) -> Vec<str>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let sources = trace_sources(linux)?
+    for name in ["dispatch", "packet", "pages", "plume"] {
+        let path = "$linux/trace/gpu/$name.c"
+        check_file(path)?
+        sources.push(move path)
+    }
+    move sources
+}
+
+priv fn compile_trace(stage: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let linux = "$stage/src/linux"
+    let sources = trace_bundle(linux)?
+    let obj = "$stage/objects"
+    dir(obj)?
+    let cc = std.sys.command(setting(read("$HOST/env.ps1")?, "CC")?)
+    cc.cwd = obj.clone()
+    cc.env = .Some(compiler_env(true)?)
+    cc.args = [
+        "-c", "-std=c23", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-DNOMINMAX", "-DNOGDI",
+        "-DWIN32_LEAN_AND_MEAN", "-D_CRT_SECURE_NO_WARNINGS", "-D_WIN32_WINNT=0x0A00",
+        "-DBLOODSHOT_TRACE_CPU", "-I$linux/trace/win32"
+    ]
+    for input in sources { cc.args.push(input.clone()) }
+    log("Compiling ${sources.len()} Bloodshot CPU and wgpu tracer sources")
+    let _ = run(cc)?
+    let objects: Vec<str> = []
+    for item in std.sys.Fs.list(obj)? {
+        if item.kind == .File && (item.name.ends_with(".o") || item.name.ends_with(".obj")) {
+            objects.push(item.name.clone())
+        }
+    }
+    require(objects.len() == sources.len(), "Missing tracer object files")?
+    objects.sort()
+    let archive = "$stage/src/win/bloodline_trace.lib"
+    let args: Vec<str> = ["/out:$archive"]
+    for name in objects { args.push(name.clone()) }
+    let _ = in_folder(obj, "llvm-lib.exe", args)?
+    check_file(archive)?
+    let manifest = "$stage/src/package.blood"
+    std.sys.write_text(manifest, trace_manifest(read(manifest)?)?)?
+}
+
+// Work on a fresh pinned tree. Never apply compatibility patches to the
+// developer's Bloodshot checkout, other native tools or staged UI packages.
+priv fn stage_trace(stage: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    pin(".engine", SHOT)?
+    pin(".tools/src", BLOOD)?
+    check_file(TRACE_PATCH)?
+    check_file(GPU_PATCH)?
+    check_file("$HOST/env.ps1")?
+    export_tree(".engine", stage, [SHOT, "--", "src", "tools", "workspace.blood"])?
+    let patch = "$stage/trace.patch"
+    std.sys.write_text(patch, read(TRACE_PATCH)?.replace("\r\n", "\n"))?
+    // Keep upstream pt_gpu dispatch in integrate.c and reuse the existing
+    // Windows threading, image decoding and C23 portability changes.
+    let _ = in_folder(stage, "git.exe", ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn",
+        "--exclude=src/linux/trace/integrate.c", "trace.patch"])?
+    std.sys.write_text("$stage/gpu.patch", read(GPU_PATCH)?.replace("\r\n", "\n"))?
+    let _ = in_folder(stage, "git.exe", ["-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "gpu.patch"])?
+    package_tree(stage, ["abi", "ui", "audio", "color", "timeline", "noise", "math", "materials", "motion"], true)?
+}
+
+// Both film entry points use the same staged Windows canvas and tracer.
+// Only setup selects the compiler, package manifest and entry point.
+priv fn compile_trace_film(stage: str, entry: str, target: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    patch_canvas("$stage/src", "$stage/src")?
+    compile_trace(stage)?
+    compile(stage, ["build", entry.clone(), "-o", target.clone()], true)?
+}
+
+priv fn release_trace(move temp: std.r#test.TempDir, keep: bool) needs { std.sys.Fs } {
+    if keep {
+        let _ = std.r#test.TempDir.keep(move temp)
+    } else {
+        std.r#test.TempDir.close_quiet(move temp)
+    }
+}
+
+priv fn build_trace(keep: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let build = "${local_build()?}/trace"
+    dir(build)?
+    let temp = std.r#test.TempDir.new_in(build, "engine")?
+    defer release_trace(move temp, keep)
+    let stage = temp.path()
+    log("Native workspace $stage")
+    stage_trace(stage)?
+    // Studio's existing glass finish writes transmission_roughness. Use the
+    // same solid dielectric path as trusted Native Films.
+    windows_rough(stage)?
+    place("film/bloodline.blood", "$stage/src/examples/flagship/bloodline.blood")?
+    let target = "$build/bloodline.exe"
+    compile_trace_film(stage, "bloodshot.bloodline.main", target)?
+    move target
+}

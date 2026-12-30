@@ -1,0 +1,19 @@
+namespace studio.agent
+
+test "grid selection can request only a declared preview size in an available bank" {
+    let (c,_,_)=media_input("$MEDIA_EXAMPLE\nShow 2 camera tiles")?
+    let p=r#"{"op":"camera-grid","frame":36,"layer":0,"value":2,"message":"Show two tiles"}"#
+    assert (try media_reply_json(c,p,false)).is_err()
+    c.can_show_grid=true
+    assert valid_context(c) && media_reply_json(c,p,false)?==p
+    assert (try media_reply_json(c,p,true)).is_err()
+    for bad in [p.replace(":2,",":3,"),p.replace(":2,",":0,"),p.replace(":2,",":8,"),
+        p.replace(":36,",":37,"),p.replace(":0,",":1,"),p.replace("camera-grid","camera-cut")] {
+        assert (try media_reply_json(c,bad,false)).is_err()
+    }
+    c.links_stale=true
+    assert !valid_context(c)
+    c.links_stale=false
+    c.layer=1
+    assert !valid_context(c)
+}

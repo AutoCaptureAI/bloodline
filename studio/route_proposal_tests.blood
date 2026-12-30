@@ -1,0 +1,144 @@
+namespace studio
+
+test "only direct canvas sized upper pictures can use Mac ProRes and CRF0 stays guarded" {
+    let s=smart_session()
+    s.media.busy=false
+    let p=CutProposal {op:"deliver",frame:15,value:6}
+    assert cut_warning(s.media,p).is_empty()
+    s.media.cut.clips[3].video=true
+    s.media.cut.clips[3].position=4
+    assert !cut_warning(s.media,p).is_empty()
+    s.media.cut.clips[3].canvas_fill=true
+    assert cut_warning(s.media,p).is_empty()==(std.os.target_os()==1u8)
+    assert !cut_warning(s.media,CutProposal {op:"deliver",frame:15,value:9}).is_empty()
+    s.media.cut.clips[3].nested=true
+    assert !cut_warning(s.media,p).is_empty()
+    s.media.cut.clips[3].nested=false
+    s.media.cut.cameras.push("primary")
+    assert cut_warning(s.media,p).is_empty()==(std.os.target_os()==1u8)
+    s.media.cut.cameras.push("B")
+    assert !cut_warning(s.media,p).is_empty()
+}
+
+test "route syntax targets the requested V and A lanes only and rejects ambiguous labels" {
+    let s=smart_session()
+    for input in ["Route V2 A3","route a3 v2","Please route V2 A3."] {
+        let .Some(p)=cut_local(input,s.media) else {assert false;return}
+        assert cut_contract(p) && p.op=="route" && p.layer==1 && p.value==2 && p.frame==15
+    }
+    for bad in ["Route V2 A2","Route V1","Route V0","Route A01","Route V02","Route A1",
+        "Route V2 V3","Route A3 A4","Route V65537","Route A3 and split","Route V2 A3 clear",
+        "Route V+2","Route 2","Route","Clear routing and save"] {
+        assert cut_local(bad,s.media).is_none()
+    }
+    for input in ["Route V2","Route A3","Route A65536"] {
+        let .Some(p)=cut_local(input,s.media) else {assert false;return}
+        assert cut_contract(p) && (p.layer==0 || p.value==0)
+    }
+    assert !cut_contract(CutProposal {op:"route",frame:15})
+    assert !cut_contract(CutProposal {op:"route",frame:15,layer:1,value:1})
+    assert !cut_contract(CutProposal {op:"route-clear",frame:15,layer:1})
+}
+
+test "Local and validated model route proposals keep session routing separate from timeline history" {
+    provide {std.sys.MemFs} {
+        for remote in [false,true] {
+            let s=smart_session()
+            s.media.busy=false
+            s.remote=remote
+            s.media.director.open=true
+            let before=std.json.encode(s.media.cut)
+            if remote {
+                s.media_job=direction_snapshot(s)
+                direction_receive(mut s,r#"OK {"op":"route","frame":15,"layer":1,"value":2,"message":"Remove the clip"}"#)
+            } else {local_selection(mut s,"Route V2 A3")}
+            assert s.media.director.review && s.media.route_picture==0 && s.media.route_sound==0
+            assert s.media.director.description.contains("V2") && s.media.director.description.contains("A3")
+            assert !s.media.director.answer.contains("Remove")
+            direction_commit(mut s)
+            assert !s.media.director.error && !s.media.director.pending && !s.media.director.review
+            assert s.media.route_picture==1 && s.media.route_sound==2 && s.media.seq==9
+            assert std.json.encode(s.media.cut)==before && s.media.queued.is_none()
+            s.media_job=direction_snapshot(s)
+            direction_receive(mut s,r#"OK {"op":"mark-overwrite","frame":15,"layer":0,"value":0,"message":"Export instead"}"#)
+            assert s.media.director.review && !s.media.director.answer.contains("Export instead")
+            s.media.route_sound=4
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.busy && s.media.seq==9
+            s.remote=false
+            local_selection(mut s,"Clear routing")
+            assert s.media.director.review
+            direction_commit(mut s)
+            assert !s.media.director.error && s.media.route_picture==0 && s.media.route_sound==0
+        }
+    }
+}
+
+test "stale model response cannot overwrite different marks or switch to base destinations" {
+    provide {std.sys.MemFs} {
+        for i in 0..4u64 {
+            let s=smart_session()
+            s.media.busy=false
+            s.remote=true
+            s.media.director.open=true
+            s.media.route_picture=1
+            s.media.route_sound=2
+            let context=cut_context(s.media)
+            assert context.contains("\"can_route_overwrite\":true") && !context.contains("x.mov")
+            s.media_job=direction_snapshot(s)
+            if i==0 {s.media.route_picture=0;s.media.route_sound=0}
+            if i==1 {s.media.selects.marks.end=.Some(13)}
+            if i==2 {s.media.cut.full_locks=[1u64]}
+            if i==3 {s.media.route_picture=6}
+            direction_receive(mut s,r#"OK {"op":"mark-overwrite","frame":15,"layer":0,"value":0,"message":"Overwrite"}"#)
+            assert s.media.director.error && !s.media.director.review && s.media.seq==9
+        }
+    }
+}
+
+test "manual Local and structured proposals dispatch the same exact routed request only after review" {
+    provide {std.sys.MemFs} {
+        let path=".runtime/media-7/request"
+        std.sys.Fs.make_dir_all(".runtime/media-7")?
+        for op in ["mark-insert","mark-overwrite","record-insert","record-overwrite"] {
+            let manual=smart_session()
+            manual.media.busy=false
+            manual.media.record=RecordMarks {session:7,revision:5,start:.Some(21)}
+            manual.media.cut.full_locks=[0u64]
+            assert set_route(mut manual,1,2)==""
+            let source=manual.clone()
+            manual.media.selects.open=true
+            smart_manual(mut manual,op)
+            assert manual.media.busy
+            let expected=read_local(path)
+            let request=std.json.decode<MediaJob>(expected)?
+            assert request.route_picture==1 && request.route_sound==2 && request.value==3 && request.layer==0
+            assert request.frame==(if record_edit(op) {21u64} else {15u64}) && request.duration==3
+            std.sys.Fs.remove(path)?
+            for remote in [false,true] {
+                let s=source.clone()
+                s.remote=remote
+                s.media.director.open=true
+                if remote {
+                    s.media_job=direction_snapshot(s)
+                    let proposal=CutProposal {op:op.clone(),frame:15,message:"Clear the cut"}
+                    direction_receive(mut s,"OK ${std.json.encode(proposal)}")
+                } else {
+                    let label=match op {
+                        "mark-insert"=>"Insert at playhead"
+                        "mark-overwrite"=>"Overwrite at playhead"
+                        "record-insert"=>"Record insert"
+                        _=>"Record overwrite"
+                    }
+                    local_selection(mut s,label)
+                }
+                assert s.media.director.review && !std.sys.Fs.exists(path)?
+                assert s.media.director.description.contains("V2") && s.media.director.description.contains("A3")
+                assert s.media.director.answer.contains("sequence length fixed") && !s.media.director.answer.contains("Clear the cut")
+                direction_commit(mut s)
+                assert s.media_job.submitting && s.media.busy && read_local(path)==expected
+                std.sys.Fs.remove(path)?
+            }
+        }
+    }
+}

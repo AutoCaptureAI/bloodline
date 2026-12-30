@@ -1,0 +1,61 @@
+namespace studio
+
+test "nine delivery choices need review and create only path-free local jobs on the current cut" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all(".runtime/media-5")?
+        for prompt in ["save cut","export png","export mp4","export edl","collect media","export prores","export csv","export wav","export mp4 crf 0"] {
+            let s=direction_fixture()
+            s.media.cut.audio=true
+            s.media.cut.clips.clear()
+            s.media.cut.clips.push(MediaClip {id:"V",layer:0,frames:s.media.frames,video:true})
+            let .Some(p)=cut_local(prompt,s.media) else {assert false;return}
+            assert p.op=="deliver" && media_tool_allowed(p.op,p.value)
+            direction_receive(mut s,"OK ${std.json.encode(p)}")
+            assert s.media.director.review && !s.media.busy
+            assert !std.sys.Fs.exists(".runtime/media-5/request")?
+            direction_commit(mut s)
+            assert s.media_job.submitting && s.media.busy && s.media.director.pending
+            let job=std.json.decode<MediaJob>(read_local(".runtime/media-5/request"))?
+            assert delivery_number(job.op)==p.value.to_u64() && job.revision==s.media.cut.revision
+            assert job.frame==s.media.frame && job.path.is_empty()
+            std.sys.Fs.remove(".runtime/media-5/request")?
+        }
+    }
+}
+
+test "output, audio link and folder proposals refuse stale or invented targets" {
+    provide {std.sys.MemFs} {
+        let s=direction_fixture()
+        for prompt in ["export mp4 to /tmp/file","export prores then undo","export","save cut && open",
+            "link audio layer 1.5","relink sources at /tmp","short shots ms 175","long shots seconds 0"] {
+            assert cut_local(prompt,s.media).is_none()
+        }
+        assert cut_apply(mut s,CutProposal {op:"audio-link",frame:s.media.frame,value:345})!=""
+        let .Some(output)=cut_local("export mp4",s.media) else {assert false;return}
+        direction_receive(mut s,"OK ${std.json.encode(output)}")
+        assert s.media.director.review
+        s.media.cut.revision+=1
+        direction_commit(mut s)
+        assert !s.media.busy && !s.media.director.review && s.media.director.error
+        let other=direction_fixture()
+        let .Some(find)=cut_local("relink sources",other.media) else {assert false;return}
+        direction_receive(mut other,"OK ${std.json.encode(find)}")
+        assert other.media.director.review && !other.media.browse
+        direction_commit(mut other)
+        assert other.media.browse && other.media.browse_op=="relink" && !other.media.busy
+    }
+}
+
+test "index and clock commands use the local viewer without touching the undo stack" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        let before=std.json.encode(s.media.cut)
+        for text in ["show index","long shots seconds 18","short shots ms 350","show duplicates","show samples"] {
+            let .Some(p)=cut_local(text,s.media) else {assert false;return}
+            assert cut_apply(mut s,p)==""
+        }
+        assert s.media.long_seconds==18 && s.media.short_ms==350
+        assert s.media.index_filter==6 && s.media.clock_mode==3
+        assert std.json.encode(s.media.cut)==before && s.media.queued.is_none()
+    }
+}

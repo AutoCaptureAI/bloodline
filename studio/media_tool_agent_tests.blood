@@ -1,0 +1,62 @@
+namespace studio.agent
+
+test "the provider cannot use private selects, log text or interactive trims" {
+    let (cut,_,_)=media_input("$MEDIA_EXAMPLE\nSplit here")?
+    for op in ["selects","source-log","source-find","smart-insert","shuttle","solo-slip"] {
+        let n=if op=="source-log" {13i64} else if op=="selects" {1001i64} else if op=="smart-insert" {0i64} else {1i64}
+        let p=studio.CutProposal {op:op.clone(),value:n,frame:36,layer:0,message:"007"}
+        assert !media_edit_ok(cut,p)
+    }
+    let zoom=studio.CutProposal {op:"zoom",value:1,frame:36,layer:0,message:"Zoom in"}
+    assert media_edit_ok(cut,zoom)
+    zoom.value=3
+    assert !media_edit_ok(cut,zoom)
+}
+
+test "provider group requests only choose a count and never forward clip identifiers" {
+    let (cut,_,_)=media_input("$MEDIA_EXAMPLE\nGroup 2 clips")?
+    cut.clips[0].frames=72
+    cut.clips[1].layer=0
+    cut.clips[1].at=72
+    let action=r#"{"op":"group-size","frame":36,"layer":0,"value":2,"message":"Group two base shots."}"#
+    assert media_reply_json(cut,action,false)?==action
+    for other in [action.replace(":2,",":1,"),action.replace(":2,",":65,"),action.replace("36,","35,"),
+        action.replace("\"op\"","\"slip_ids\":[\"shot\"],\"op\"")] {
+        assert (try media_reply_json(cut,other,false)).is_err()
+    }
+    cut.group_size=2
+    assert valid_context(cut)
+    let clear=action.replace(":2,",":1,")
+    assert media_reply_json(cut,clear,false)?==clear
+    cut.group_size=1
+    assert !valid_context(cut)
+}
+
+test "ripple hold proposals name an existing upper layer at the same view" {
+    let (cut,_,_)=media_input("$MEDIA_EXAMPLE\nHold layer 1")?
+    let hold=r#"{"op":"ripple-hold","frame":36,"layer":0,"value":1,"message":"Hold the overlay."}"#
+    let follow=hold.replace("ripple-hold","ripple-follow")
+    assert media_reply_json(cut,hold,false)?==hold
+    for bad in [follow.clone(),hold.replace("36,","35,"),hold.replace(":1,",":2,"),hold.replace(":1,",":0,")] {
+        assert (try media_reply_json(cut,bad,false)).is_err()
+    }
+    cut.ripple_hold=[1]
+    assert valid_context(cut) && media_reply_json(cut,follow,false)?==follow
+    assert (try media_reply_json(cut,hold,false)).is_err()
+    cut.ripple_hold=[0]
+    assert !valid_context(cut)
+    cut.ripple_hold=[1,1]
+    assert !valid_context(cut)
+}
+
+test "model tool requests are single typed choices bounded by the current view" {
+    let (cut,_,_)=media_input("$MEDIA_EXAMPLE\nExport a ProRes movie")?
+    let action=r#"{"op":"deliver","frame":36,"layer":0,"value":6,"message":"Review the ProRes export."}"#
+    assert media_reply_json(cut,action,false)?==action
+    assert (try media_reply_json(cut,action,true)).is_err()
+    for raw in [action.replace("36,","37,"),action.replace("6,\"message","10,\"message"),
+        action.replace("deliver","export"),action.replace("deliver","scope").replace("36,","10,"),
+        action.replace("\"layer\"","\"path\":\"elsewhere\",\"layer\"")] {
+        assert (try media_reply_json(cut,raw,false)).is_err()
+    }
+}

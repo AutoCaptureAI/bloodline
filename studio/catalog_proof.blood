@@ -1,0 +1,62 @@
+namespace studio
+
+priv fn precision_session() -> Studio {
+    let s=Studio {project:initial(),show_media:true}
+    s.media=Media {id:7,seq:9,busy:true,op:"seek",frame:15,frames:30,precision:true,
+        cut:MediaCut {revision:5,rate:24000,scale:1001,frames:30,starts:[0,10,20],clips:[
+        MediaClip {id:"one",path:"/x.mov",frames:10,offset:2,source_frames:50,video:true}
+        MediaClip {id:"two",path:"/x.mov",at:10,frames:10,offset:12,source_frames:50,video:true}
+        MediaClip {id:"three",path:"/x.mov",at:20,frames:10,offset:24,source_frames:50,video:true}
+        MediaClip {id:"A",path:"/x.mov",layer:3,at:10,frames:10,offset:12,source_frames:50,audio:true}
+    ]}}
+    media_ready(mut s.media)
+    move s
+}
+
+
+// One synthetic session exposes examples that would be absent on a short
+// timeline. Every example still passes through the real Local parser. Keep
+// examples of unavailable actions and the reason the UI disables them.
+priv fn catalog_fixture() -> Studio {
+    let s=precision_session()
+    s.media.frames=330
+    s.media.cut.frames=330
+    s.media.cut.rate=30000
+    s.media.cut.audio=true
+    s.media.cut.starts.push(30)
+    let bed=s.media.cut.clips[3].clone()
+    s.media.cut.clips[3]=MediaClip {id:"later",at:30,frames:300,offset:2,source_frames:320,
+        path:"/x.mov",video:true}
+    s.media.cut.clips.push(move bed)
+    s.media.cut.source_ids=["source","source","source","source","bed"]
+    media_ready(mut s.media)
+    move s
+}
+
+priv fn catalog_receipt() -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    let s=catalog_fixture()
+    let rows=media_catalog(s.media,"")
+    let result="Category\tLocal example\tOperation\tValue\tFixture availability or reason\n"
+    let ops=Set.new<str>()
+    let available=0u64
+    for row in rows {
+        let .Some(p)=cut_local(row.phrase,s.media) else {return 2}
+        if !cut_contract(p) || cut_warning(s.media,p)!=row.reason {return 3}
+        let _=ops.insert(p.op.clone())
+        let note=if row.reason=="" {"Ready"} else {row.reason.clone()}
+        if row.reason=="" {available+=1}
+        if note.contains("\t") || note.contains("\n") || note.contains("/x.mov") {return 4}
+        result.push("${row.section}\t${row.phrase}\t${p.op}\t${p.value}\t$note\n")
+    }
+    // Group-only syntax is intentionally absent until a selection exists.
+    s.media.slip_ids=["two","three"]
+    let extra=media_catalog(s.media,"Slide group +1")
+    if extra.len()!=1 || extra[0].reason!="" {return 6}
+    let .Some(slide)=cut_local(extra[0].phrase,s.media) else {return 7}
+    if !cut_contract(slide) || slide.op!="slide" || cut_warning(s.media,slide)!="" {return 8}
+    let _=ops.insert(slide.op.clone())
+    result.push("Group\t${extra[0].phrase}\t${slide.op}\t${slide.value}\tReady with two adjacent interior shots selected\n")
+    if !put_local(".runtime/local-commands.tsv",result) {return 5}
+    std.sys.Stdio.eprintln("Local · ${rows.len()+1} examples · ${ops.len()} operation names · $available ready before grouping · 1 additional phrase tested with a group")
+    0
+}

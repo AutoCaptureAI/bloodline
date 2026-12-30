@@ -1,0 +1,127 @@
+namespace setup
+
+// AetherVol's non-coupled solver operates before single-scatter shading.
+// Both Windows trace paths consume the same fixed-clock thermal grids.
+// Adapt the pinned kernels only in the temporary Native Film workspace.
+priv fn plume_validate(mut scene: str) fails {Problem} {
+    let old = host_section(scene, "    if (m->scatter.x!=0 || m->scatter.y!=0", "    if (!finite3(m->media.xyz)")?
+    require(old.contains("extended solver/render/curl/droplet fields"), "Unexpected plume validation block")?
+    let checks = "    if (m->detail.x==BS_PLUME_EXHAUST || m->detail.x==BS_PLUME_STEAM_BOX)\n"
+    checks.push("      return mat_fail(reason,cap,\"Scene3D exhaust and steam_box require coupled plume transport on Metal\");\n")
+    checks.push("    if (!integer(m->scatter.x,0,BS_PLUME_SOLVER_MASK) ||\n")
+    checks.push("        ((unsigned)m->scatter.x & ~(BS_PLUME_OPEN_BOUNDS|BS_PLUME_SCALE_INVARIANT|BS_PLUME_MULTIGRID|BS_PLUME_FLOW_MAP)))\n")
+    checks.push("      return mat_fail(reason,cap,\"Windows plume solver supports open_bounds, scale_invariant, multigrid and flow_map\");\n")
+    checks.push("    if (m->scatter.y!=BS_PLUME_RENDER_LEGACY)\n")
+    checks.push("      return mat_fail(reason,cap,\"Windows plume render requires SingleScatter\");\n")
+    checks.push("    if (m->scatter.z!=0 || m->scatter.w!=0)\n")
+    checks.push("      return mat_fail(reason,cap,\"Windows plume requires curl_detail and droplet_um to be zero\");\n")
+    host_change(mut scene,old,checks)?
+}
+
+// Use the same unsigned avalanche and mantissa as ae_hash4. Preserve the
+// four lattice offsets and two octave rotation from the reference shader.
+priv fn plume_grain(metal: str) -> str fails {Problem} {
+    let hash = host_section(metal, "inline float4 ae_hash4(", "inline float ae_grain3(")?
+    require(hash.contains("uint4(0u, 1u, 1319u, 1320u)") && hash.contains("0x1p-23f"), "Unexpected Aether noise basis")?
+    let code = host_section(metal, "inline float ae_grain3(", "kernel void ae_zero3(")?
+    let lattice = host_section(code, "    uint3 i =", "    float3 f =")?
+    require(lattice.contains("1319u * i.y + 195017u * i.z"), "Unexpected Aether grain strides")?
+    let base = "    V cell=__builtin_elementwise_floor(p);\n"
+    base.push("    unsigned b=(int)bound(cell.x,-2.e9f,2.e9f)+1319u*(int)bound(cell.y,-2.e9f,2.e9f)+195017u*(int)bound(cell.z,-2.e9f,2.e9f);\n")
+    host_change(mut code,lattice,base)?
+    host_change(mut code,"fract(p)","p-cell")?
+    host_change(mut code,"mix(ae_hash4(b),","lerp4(ae_hash4(b),")?
+    host_change(mut code,"mix(pl.xz, pl.yw, f.x)","pl.xz+(pl.yw-pl.xz)*f.x")?
+    host_change(mut code,"mix(rw.x, rw.y, f.y)","lerp(rw.x,rw.y,f.y)")?
+    code.push(host_section(metal,"inline float3 ae_curl_pot(","kernel void ae_fm_predict(")?)
+    code=code.replace("inline ","static inline ").replace("float3(","v3(").replace("float3 ","V ")
+    code=code.replace("float4 ","V4 ").replace("float2 ","V2 ")
+    let noise="static inline V4 ae_hash4(unsigned b) {\n"
+    noise.push("  return 2.f*(V4){rand1(b),rand1(b+1u),rand1(b+1319u),rand1(b+1320u)}-1.f;\n}\n")
+    noise.push(code)
+    move noise
+}
+
+priv fn plume_flow(mut flow: str, metal: str) fails {Problem} {
+    let grain = plume_grain(metal)?
+    let body = host_section(metal,"    float rho = g.y + g.z;","        if (ml.meta.z > 0.5f)")?
+    host_change(mut body,"float3 pos = s.lo.xyz + s.span.xyz * ((float3(i) + 0.5f) / s.grid.xyz);","V pos = center(f->box,i);")?
+    body=body.replace("float3(","v3(").replace("float3 ","V ").replace("smoothstep(","smooth(")
+    body=body.replace("max(","hi(").replace("s.tip.w","f->radius").replace("s.jet.w","f->turbulence")
+    body=body.replace("s.grid.w","f->dt").replace("s.clock.x","age").replace("w.xyz +=","velocity +=")
+    require(body.contains("ae_curl_pot") && body.contains("velocity +=") && !body.contains("s."),"Unexpected Aether curl kernel")?
+    let fn_start = "void fire_react(const Slab *s) {"
+    let helper = "static V ae_turbulence(const Fire *f,unsigned i,float age,V velocity,V4 g) {\n"
+    helper.push(body)
+    helper.push("    }\n    return velocity;\n}\n")
+    host_change(mut flow,fn_start,"$grain$helper$fn_start")?
+    let commit="    f->motion[i]=v4(walls(n,v,x,y,z),temp);"
+    let step="    v=walls(n,v,x,y,z);\n"
+    step.push("    if (f->plume_mode & BS_PLUME_SCALE_INVARIANT) {\n")
+    step.push("      v=ae_turbulence(f,i,age,v,b->gas[i]);\n")
+    step.push("      v=plume_walls(f,n,v,x,y,z);\n    }\n    f->motion[i]=v4(v,temp);")
+    host_change(mut flow,commit,step)?
+}
+
+// The Linux stencil clamps missing neighbors to the current index. Equality
+// therefore identifies a boundary exactly. Keep the bottom face and interior
+// obstacles Neumann while the other five faces receive zero pressure.
+priv fn plume_bounds(mut clock: str,mut pressure: str,metal: str) fails {Problem} {
+    let vent=host_section(metal,"    if (open) {\n        if (i.y == 0u)", "    return select(v,")?
+    vent=vent.replace("if (open)","if (f->plume_mode & BS_PLUME_OPEN_BOUNDS)").replace("i.y","y").replace("max(","hi(")
+    clock.push("\nstatic inline V plume_walls(const Fire *f,Size3 n,V v,unsigned x,unsigned y,unsigned z) {\n")
+    clock.push(vent)
+    clock.push("    return walls(n,v,x,y,z);\n}\n")
+    require(metal.contains("(open && q.y >= 0) ? 0.0f : own") && metal.contains("mix(own, jac, ml.meta.y)"),
+        "Unexpected Aether boundary or smoother")?
+    let outer="if (zin && y>0 && y+1<n.y && n.x>=2)"
+    require(pressure.split(outer).len()==3,"Unexpected pressure row layout")?
+    pressure=pressure.replace(outer,"if (!f->plume_mode && zin && y>0 && y+1<n.y && n.x>=2)")
+    for side in ["l","r","t","f","k"] {
+        let current="pressure(f,p,h.$side,"
+        require(pressure.split(current).len()==4,"Unexpected pressure taps for $side")?
+        for value in ["v","d"] {
+            let tap="$current$value)"
+            pressure=pressure.replace(tap,"((f->plume_mode & BS_PLUME_OPEN_BOUNDS) && h.$side==i ? 0.f : $tap)")
+        }
+    }
+    pressure=pressure.replace("wind.xyz=walls(n,","wind.xyz=plume_walls(f,n,")
+    let original="        out[i]=(sum-rhs[i])/6;\n      }\n    }\n  }\n}\nvoid fire_project"
+    let update="        out[i]=f->plume_mode ? lerp(v,(sum-rhs[i])*(1.f/6.f),.80f) : (sum-rhs[i])/6;"
+    host_change(mut pressure,original,"$update\n      }\n    }\n  }\n}\nvoid fire_project")?
+    // At the floor the exterior velocity is mirrored. Other open faces
+    // already use their own velocity through the clamped Linux stencil.
+    host_change(mut pressure,"-wall(f,h.b,1,v.y)","-((f->plume_mode && !y) ? -v.y : wall(f,h.b,1,v.y))")?
+}
+
+priv fn windows_plume(stage: str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let dir = "$stage/src/linux/trace"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(dir)?,std.sys.Fs.resolve(".engine/src/linux/trace")?),
+        "Use a staged workspace for the plume solver")?
+    let metal=read("$stage/src/mac/shaders/pathtrace_aether_sim.metal.inc")?.replace("\r\n","\n")
+    let scene=read("$dir/scene.c")?.replace("\r\n","\n")
+    let header=read("$dir/fire/domain.h")?.replace("\r\n","\n")
+    let domain=read("$dir/fire/domain.c")?.replace("\r\n","\n")
+    let clock=read("$dir/fire/clock.h")?.replace("\r\n","\n")
+    let ticks=read("$dir/fire/clock.c")?.replace("\r\n","\n")
+    let mac=read("$stage/src/mac/pathtrace_aether_mac.m")?.replace("\r\n","\n")
+    let pressure=read("$dir/fire/pressure.c")?.replace("\r\n","\n")
+    let flow=read("$dir/fire/flow.c")?.replace("\r\n","\n")
+    // The full draw packet, including scatter.x, already participates in
+    // checkpoint identity. Switching flags must invalidate the solve.
+    require(domain.contains("memcpy(key,m,sizeof *m);"),"Unexpected plume checkpoint key")?
+    host_change(mut header,"unsigned hz,jets;","unsigned hz,jets,plume_mode;")?
+    host_change(mut domain,"  f->jets=jets;","  f->jets=jets;\n  f->plume_mode=(unsigned)m->scatter.x;")?
+    plume_validate(mut scene)?
+    plume_bounds(mut clock,mut pressure,metal)?
+    plume_flow(mut flow,metal)?
+    plume_grid(mut header,mut domain,mut ticks,pressure,metal,mac)?
+    plume_maps(mut header,mut domain,mut ticks,mut flow,metal,mac)?
+    std.sys.write_text("$dir/scene.c",scene)?
+    std.sys.write_text("$dir/fire/domain.h",header)?
+    std.sys.write_text("$dir/fire/domain.c",domain)?
+    std.sys.write_text("$dir/fire/clock.h",clock)?
+    std.sys.write_text("$dir/fire/clock.c",ticks)?
+    std.sys.write_text("$dir/fire/pressure.c",pressure)?
+    std.sys.write_text("$dir/fire/flow.c",flow)?
+}

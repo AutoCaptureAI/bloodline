@@ -1,0 +1,172 @@
+namespace setup
+
+// In the disposable tracer only, bridge the upstream first-hit API to a
+// needs-free Blood compositor. No frame-sized diagnostic buffers. Each row
+// job sends at most eight beauty pixels and four shutter-midpoint hits each.
+// Derive the rotated-grid sample locations from Bloodshot's Metal kernel.
+priv fn reveal_bridge(metal:str, guide:str) -> str fails {Problem} {
+    let samples=host_section(metal,"    constexpr float2 rgss[4] = {","    float inside_sum")?
+    require(samples.contains("float2(0.125f, 0.375f)") && samples.contains("float2(0.375f, 0.875f)") &&
+        samples.split("float2(").len()==5 && metal.contains("float wire_avg = wire_sum * inv_hits;") &&
+        metal.contains("float3 out_rgb = mix(beauty, pass_rgb, inside_avg * strength)"),
+        "Bloodshot pass-reveal kernel changed")?
+    host_change(mut samples,"constexpr float2","const V2")?
+    samples=samples.replace("float2(","{").replace(")", "}")
+    let ray=host_section(guide,"    Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))};","    slot->guide[p]=")?
+    require(ray.contains("pt_hit(e->world,r,.5f,Primary,0,FLT_MAX)"),"Bloodshot first-hit guide changed")?
+    host_change(mut ray,"unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))","unit(axis)")?
+    let surface=host_section(guide,"  Surface s=pt_surface(w,h,r,.5f,2*l.slope*h.t/e->height","  Guide g=")?
+    let bridge=r#"
+#include <stdatomic.h>
+extern uint64_t bloodshot_reveal_mix(const float*,uint64_t,const float*,uint64_t,float*,uint64_t);
+typedef struct { Exposure *e; Lens lens; float cfg[26]; atomic_bool failed; } RevealRows;
+static inline V4 reveal_vec(V v,float f) { return (V4){v.x,v.y,v.z,f}; }
+static void reveal_row(void *context,unsigned y) {
+  RevealRows *rows=context;
+  Exposure *e=rows->e;
+  const World *w=e->world;
+  Lens l=rows->lens;
+  /*RGSS*/
+  for (unsigned first=0;first<e->width;first+=8) {
+    unsigned n=e->width-first<8 ? e->width-first : 8;
+    V4 samples[8][4][6]={0};
+    for (unsigned j=0;j<n;j++) for (unsigned k=0;k<4;k++) {
+      V4 *p=samples[j][k];
+      V axis=axis_ray(l,first+j+rgss[k].x,y+rgss[k].y,e->width,e->height);
+      /*RAY*/
+      p[0]=reveal_vec(axis,found(h) ? h.t : 0.f);
+      if (!found(h)) continue;
+      /*SURFACE*/
+      Face f=face(w,h,.5f);
+      p[1]=reveal_vec(s.p,h.t*dot(l.fwd,r.d));
+      p[2]=reveal_vec(s.frame.z,w->objects[h.id].m.medium.w>1.f && w->objects[h.id].m.lamp.w>.5f ? 0.f : s.rough);
+      p[3]=reveal_vec(s.base,(f.span.count&GroomBit) ? 0.f : 1.f);
+      p[4]=reveal_vec(f.t.edge,h.u);
+      p[5]=reveal_vec(f.t.other,h.v);
+    }
+    if (!bloodshot_reveal_mix(rows->cfg,26,(const float*)samples,n*96,(float*)(e->output+y*e->width+first),n*4))
+      atomic_store(&rows->failed,true);
+  }
+}
+const char *pt_bloodline_reveal(Exposure *e,const float *params) {
+  Lens l=pt_lens(e->world->c,.5f);
+  RevealRows rows={.e=e,.lens=l};
+  V dx=l.right*(2.f*l.slope/e->height),dy=l.up*(-2.f*l.slope/e->height);
+  memcpy(rows.cfg,params,20*sizeof(float));
+  memcpy(rows.cfg+20,&dx,3*sizeof(float));
+  memcpy(rows.cfg+23,&dy,3*sizeof(float));
+  bs_rows(e->height,reveal_row,&rows);
+  return atomic_load(&rows.failed) ? "invalid Bloodline pass reveal packet" : NULL;
+}
+"#
+    host_change(mut bridge,"/*RGSS*/",samples)?
+    host_change(mut bridge,"/*RAY*/",ray)?
+    host_change(mut bridge,"/*SURFACE*/",surface)?
+    move bridge
+}
+
+priv fn reveal_hooks(mut header:str,mut prepare:str,mut render:str,mut canvas:str,mut unsupported:str) fails {Problem} {
+    let scene="  struct Fire *fire;\n} Scene;"
+    host_change(mut header,scene,"  struct Fire *fire;\n  float reveal[20];\n} Scene;")?
+    let ready="const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {"
+    host_change(mut prepare,ready,"$ready\n  memset(s->reveal,0,sizeof s->reveal);")?
+    let shafts="  if ((error=pt_shafts(&e))) goto done;"
+    let composite="  extern const char *pt_bloodline_reveal(Exposure*,const float*);\n  if (s->reveal[7] && (error=pt_bloodline_reveal(&e,s->reveal))) goto done;"
+    host_change(mut render,shafts,"$shafts\n$composite")?
+    let stub=host_section(unsupported,"// Pass reveal-pulse compositing","// Hardware MetalRT sphere clouds")?
+    require(stub.contains("bloodshot_canvas_pass_reveal("),"Unexpected Windows reveal stub")?
+    host_change(mut unsupported,stub,"")?
+    let arm="uint64_t bloodshot_canvas_arm_base("
+    let forward=r#"static uint64_t bloodline_reveal_state(const float*,uint64_t);
+uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t n) {
+  uint64_t state=bloodline_reveal_state(p,n);
+  if (!state) return 0;
+  if (state==1) { memset(frame.film.scene.reveal,0,sizeof frame.film.scene.reveal); return 1; }
+  if (!frame.film.traced) return fail("pass reveal requires a traced Scene3D");
+  memcpy(frame.film.scene.reveal,p,sizeof frame.film.scene.reveal);
+  return 1;
+}
+"#
+    host_change(mut canvas,arm,"$forward$arm")?
+}
+
+// Reuse Metal's raw packet checks for both FFI entrances. The portable
+// compositor consumes the original 20 words rather than Metal uniforms.
+// 0 = validation error, 1 = beauty only, 2 = active.
+priv fn reveal_packet_guard(metal:str) -> str fails {Problem} {
+    let guard=host_section(metal,"    if (n == 0u) return true;","    simd_float3 pn =")?
+    require(guard.contains("floorf(mode_f) != mode_f") && guard.contains("!isfinite(p[i])") &&
+        guard.contains("edge_w < 0.0f") && guard.contains("strength > 1.0f") &&
+        guard.contains("edge_color must be non-negative") && guard.contains("wire_color must be non-negative"),
+        "Unexpected Bloodshot reveal validation")?
+    host_change(mut guard,"BsPassRevealWords","20u")?
+    host_change(mut guard,"BsRevealMax","7u")?
+    host_change(mut guard,"BsRevealOff","0u")?
+    guard=guard.replace("reveal_err(err, cap, ","fail(").replace("return true;","return 1;")
+    "static uint64_t bloodline_reveal_state(const float *p,uint64_t n) {\n${guard}    return 2;\n}\n"
+}
+
+// windows_camera copies this reference range into the staged Windows host.
+// Both entry points use one thread-local Scene. pt_prepare resets any prior
+// reveal, then the enabled direct call supplies its own validated packet.
+priv fn reveal_direct(mut reference:str,guard:str) fails {Problem} {
+    let start="uint64_t bloodshot_pathtrace_control("
+    let control=host_section(reference,start,"uint64_t bloodshot_pathtrace_linear(")?
+    let signature=host_section(control,start,"  static _Thread_local Scene sensor;")?
+    let inner=control.clone()
+    host_change(mut inner,start,"static uint64_t bloodline_linear_control(")?
+    host_change(mut inner,"float *out, uint64_t len) {","float *out, uint64_t len, const float *reveal) {")?
+    let trace="  if (!e) e = pt_render(&sensor, w, h, NULL, out);"
+    host_change(mut inner,trace,"  if (!e && reveal) memcpy(sensor.reveal,reveal,sizeof sensor.reveal);\n$trace")?
+    let call="bloodline_linear_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h"
+    let wrapper="${signature}  return $call,control,out,len,NULL);\n}\n"
+    host_change(mut reference,control,"$guard$inner$wrapper")?
+    let raw="uint64_t bloodshot_pathtrace_linear_reveal("
+    let reveal=host_section(reference,raw,"uint64_t bloodshot_pathtrace_linear_spheres(")?
+    let direct=host_section(reveal,raw,"  if (nr != 0u")?
+    require(reveal.contains("return bloodshot_pathtrace_control("),"Unexpected Bloodshot linear reveal readback")?
+    direct.push("  uint64_t state=bloodline_reveal_state(reveal,nr);\n  if (!state) return 0;\n")
+    direct.push("  return $call,0,out,len,state==2 ? reveal : NULL);\n}\n")
+    host_change(mut reference,reveal,direct)?
+}
+
+priv fn reveal_validate(mut audit:str,mut capture:str) fails {Problem} {
+    let check="    st.stage.scene3d.patch.check()?"
+    host_change(mut audit,check,"$check\n    bloodline_reveal_check(st.stage.scene3d)?")?
+    let plate="    current.patch.check()?"
+    host_change(mut capture,plate,"$plate\n    bloodline_reveal_check(current)?")?
+}
+
+priv fn windows_reveal(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let root="$stage/src"
+    let dir="$root/linux/trace"
+    let helper="$root/shading/grade/bloodline_reveal.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(root)?,std.sys.Fs.resolve(".engine/src")?) &&
+        !std.sys.Fs.exists(helper)?,"Use a fresh private Windows stage for pass reveal")?
+    let header=read("$dir/world.h")?.replace("\r\n","\n")
+    let prepare=read("$dir/scene.c")?.replace("\r\n","\n")
+    let render=read("$dir/integrate.c")?.replace("\r\n","\n")
+    let canvas=read("$root/win/canvas.c")?.replace("\r\n","\n")
+    let unsupported=read("$root/linux/unsupported.c")?.replace("\r\n","\n")
+    let surface=read("$dir/surface.c")?.replace("\r\n","\n")
+    let metal=read("$root/mac/shaders/pathtrace_reveal.metal.inc")?.replace("\r\n","\n")
+    let parser=read("$root/mac/pathtrace_reveal_mac.m")?.replace("\r\n","\n")
+    let reference=read("$root/linux/canvas.c")?.replace("\r\n","\n")
+    let guide=read("$dir/guide.c")?.replace("\r\n","\n")
+    let audit=read("$root/verify/check.blood")?
+    let capture=read("$root/host/ffi/history3d.blood")?
+    reveal_hooks(mut header,mut prepare,mut render,mut canvas,mut unsupported)?
+    reveal_direct(mut reference,reveal_packet_guard(parser)?)?
+    reveal_validate(mut audit,mut capture)?
+    let bridge=reveal_bridge(metal,guide)?
+    std.sys.write_text(helper,read("compatibility/windows/bloodline_reveal.blood")?)?
+    std.sys.write_text("$dir/world.h",header)?
+    std.sys.write_text("$dir/scene.c",prepare)?
+    std.sys.write_text("$dir/integrate.c",render)?
+    std.sys.write_text("$root/win/canvas.c",canvas)?
+    std.sys.write_text("$root/linux/canvas.c",reference)?
+    std.sys.write_text("$root/linux/unsupported.c",unsupported)?
+    std.sys.write_text("$dir/surface.c","$surface\n$bridge")?
+    std.sys.write_text("$root/verify/check.blood",audit)?
+    std.sys.write_text("$root/host/ffi/history3d.blood",capture)?
+}

@@ -1,0 +1,178 @@
+namespace studio
+
+// A read-only candidate lives beside the actual monitor. Neither the playback
+// texture nor its measured scopes ever consume a candidate frame.
+priv struct SlipView {
+    op:str=""
+    outgoing:u64=0
+    incoming:u64=0
+    stamp:str=""
+    edge:u64=0
+    end:u64=0
+    valid:bool=false
+    seq:u64=0
+    delta:i64=0
+    span:SlipPreview=SlipPreview {}
+    plates:Vec<Display>=[]
+    message:str=""
+}
+
+priv fn slip_note(v:Media,p:CutProposal) -> str {
+    if p.layer==0 && !v.slip_ids.is_empty() {
+        return "Slip all ${v.slip_ids.len()} selected shots together. One undo restores the group. Frame comparison is available for a single shot."
+    }
+    let span=slip_preview(v,p)
+    if span.error!="" {return span.error}
+    let .Some(i)=cut_target(v,p) else {return ""}
+    let c=v.cut.clips[i]
+    let text="Keep the edit at f${c.at}–${c.at+c.frames-1} and change the source range."
+    if c.path.is_empty() {return text}
+    for other in v.cut.clips {
+        if other.layer!=c.layer || other.path!=c.path {continue}
+        if other.at==c.at+c.frames && span.after==.Some(span.out_frame) {
+            text.push("\n\nSource f${span.out_frame} will repeat at the next cut.")
+        }
+        if other.at+other.frames==c.at && span.before==.Some(span.in_frame) {
+            text.push("\n\nSource f${span.in_frame} will repeat at the previous cut.")
+        }
+    }
+    move text
+}
+
+priv fn close_slip(mut v:Media,mut sh:ui.Window) needs {ui.WindowHost} {
+    for plate in mut v.slip_view.plates {plate.close(mut sh)}
+    v.slip_view=SlipView {}
+}
+
+priv fn review_slip(mut s:Studio,arg:u64,op:str="slip") needs {std.sys.Fs} {
+    if s.media.director.pending || s.media.director.review || s.media_job.submitting {
+        notify(mut s,"Finish the current Director request first")
+        return
+    }
+    let n=s.media.step.to_i64()
+    let p=CutProposal {op:op.clone(),frame:s.media.frame,layer:s.media.layer,value:if arg==0 { -n} else {n}}
+    let issue=cut_warning(s.media,p)
+    if issue!="" {notify(mut s,issue);return}
+    p.message=cut_local_note(s.media,p)
+    s.media.playing=false
+    s.media.director.open=true
+    s.media.director.attach=false
+    s.media.director.details=false
+    s.media.director.sent="Preview $op · ${p.value}f"
+    s.media.director.provider="Trim tools"
+    s.media_job=direction_snapshot(s)
+    direction_intent(mut s,p)
+}
+
+priv fn update_slip(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+    if !s.show_media || !s.media.director.open || !s.media.director.review ||
+        !direction_matches(s) || s.media.playing || !s.media.slip_view.valid {
+        if s.media.slip_view.seq!=0 || s.media.slip_view.valid {close_slip(mut s.media,mut sh)}
+    }
+    if s.media.slip_view.valid || s.media.playing || !s.show_media || !s.media.director.open ||
+        !s.media.director.review || s.media.busy || s.media.need || s.media.queued.is_some() ||
+        !direction_matches(s) {return}
+    let .Some(request)=s.media_job.proposal else {return}
+    if request.op=="camera-roll" {
+        if !same_switch(s) {direction_fail(mut s,"The switch changed. Select it again.");return}
+        let proposed=request.clone()
+        switch_preview(mut s,proposed)
+        return
+    }
+    let p=solo_base(request)
+    if (p.op!="slip" && p.op!="roll" && p.op!="slide") || p.layer!=0 || media_has_links(s.media.cut) {return}
+    if (p.op=="slip" || p.op=="slide") && !s.media.slip_ids.is_empty() {return}
+    for c in s.media.cut.clips {if c.layer>0 && c.video {return}}
+    let span=if solo_op(request.op) {solo_span(s.media,request)}
+        else if p.op=="slip" {slip_preview(s.media,p)} else {boundary_preview(s.media,p)}
+    if span.error!="" {return}
+    let .Some(i)=cut_target(s.media,p) else {return}
+    let c=s.media.cut.clips[i]
+    let edge=if p.op=="slide" {(c.at.to_i64()+p.value).to_u64()} else {c.at}
+    let end=if p.op=="roll" {((c.at+c.frames).to_i64()+p.value).to_u64()} else {edge+c.frames}
+    let seq=s.media.seq+1
+    let job=MediaJob {op:"${p.op}-preview",frame:p.frame,delta:p.value,value:if solo_op(request.op) {0} else {s.media.sync_layer},seq,
+        rate:s.media.cut.rate,scale:s.media.cut.scale,revision:s.media.cut.revision,clip_id:s.media.cut.clips[i].id.clone()}
+    s.media.slip_view=SlipView {op:p.op.clone(),edge,end,valid:true,seq,span:move span,delta:p.value,message:"Decoding ${p.op} preview…"}
+    media_send(mut s,job)
+    if !s.media.busy {direction_fail(mut s,"Preview request failed. The cut is unchanged.")}
+}
+
+priv fn load_slip_plate(mut plate:Display,mut sh:ui.Window,path:str,w:u64,h:u64) -> bool
+    needs {ui.WindowHost,std.sys.Fs} {
+    if w==0 || h==0 || w>960 || h>540 {return false}
+    let .Some(bytes)=read_monitor_pixels(path,w,h) else {return false}
+    let texture=sh.replace_image(plate.id,bytes.view_of(),w,h)
+    if texture.is_none() {return false}
+    plate.id=texture
+    plate.w=w
+    plate.h=h
+    plate.pixels=move bytes
+    true
+}
+
+priv fn receive_slip(mut s:Studio,mut sh:ui.Window,status:str) needs {ui.WindowHost,std.sys.Fs} {
+    if !s.media.slip_view.valid || !s.media.director.review || !direction_matches(s) ||
+        s.media.slip_view.seq!=s.media.seq {return}
+    if status!="SLIP" {
+        direction_fail(mut s,"Preview unavailable. The cut is unchanged. $status")
+        return
+    }
+    let w=s.media.cut.pixels_w
+    let h=s.media.cut.pixels_h
+    for i in 0..4u64 {
+        s.media.slip_view.plates.push(Display {})
+        if (i==0 && s.media.slip_view.span.before.is_none()) || (i==3 && s.media.slip_view.span.after.is_none()) {continue}
+        let path="${media_dir(s.media.id)}/slip-$i.bgra"
+        if !load_slip_plate(mut s.media.slip_view.plates[i],mut sh,path,w,h) {
+            direction_fail(mut s,"Incomplete preview. The cut is unchanged.")
+            return
+        }
+    }
+    s.media.slip_view.message=""
+}
+
+priv fn draw_slip(v:Media,mut sh:ui.Window,r:ui.Rect) {
+    let panel=v.slip_view
+    if panel.message!="" || panel.plates.len()!=4 || r.h<138.0 || r.w<300.0 {
+        let _=v.monitor.draw(mut sh,r)
+        bar(mut sh,r.x,r.y,r.w,25.0,0x181922)
+        txt(mut sh,if panel.message=="" {"Enlarge the viewer for the trim monitor"} else {panel.message},
+            r.x+9.0,r.y+12.5,r.w-18.0,12.0,GOLD,2)
+        return
+    }
+    let span=panel.span
+    let w=(r.w-8.0)/2.0
+    let camera=panel.op=="camera-roll"
+    let pair=panel.op=="roll" || camera
+    let h=if pair {r.h-36.0} else {(r.h-38.0)/2.0}
+    let sign=if panel.delta>0 {"+"} else {""}
+    let link=if span.linked {"   ·   Linked audio"} else {""}
+    let kind=match panel.op {"camera-roll"=>"SWITCH","roll"=>"ROLL","slide"=>"SLIDE",_=>"SLIP"}
+    txt(mut sh,"$kind   $sign${panel.delta}f$link",r.x+2.0,r.y+11.0,r.w*0.5,12.5,INK,3)
+    let timing=match panel.op {
+        "camera-roll"=>"f${panel.edge} → f${panel.end}"
+        "roll"=>"Cut   f${panel.end-1} / f${panel.end}"
+        "slide"=>"Record   f${panel.edge}–${panel.end-1}"
+        _=>"Handles   −${span.earlier}   +${span.later}"
+    }
+    txt(mut sh,timing,r.x+r.w*0.5,r.y+11.0,r.w*0.5-2.0,12.0,SKY,4,2)
+    let order:Vec<u64>=if pair {[1u64,2]} else {[0u64,3,1,2]}
+    let words=if camera {["","Cam ${panel.outgoing} · Out","Cam ${panel.incoming} · In",""]} else if pair {["","Outgoing","Incoming",""]} else {["Previous out","Source in","Source out","Next in"]}
+    let offsets=[span.before ?? 0,span.in_frame,span.out_frame,span.after ?? 0]
+    for slot in 0..order.len() {
+        let i=order[slot]
+        let x=r.x+(slot%2).to_f32()*(w+8.0)
+        let y=r.y+28.0+(slot/2).to_f32()*(h+8.0)
+        let active=pair || if panel.op=="slide" {slot<2} else {slot>=2}
+        let shade=if camera {camera_color(if i==1 {panel.outgoing-1} else {panel.incoming-1})} else if active {SKY} else {SOFT}
+        fill(mut sh,rr(x,y,w,h),0x07080B,4.0,if active {0x365674} else {LINE})
+        let area=rr(x+2.0,y+2.0,w-4.0,h-26.0)
+        let exists= !panel.plates[i].id.is_none()
+        if exists {let _=panel.plates[i].draw(mut sh,area)}
+        else {txt(mut sh,"No adjacent clip",x,y+(h-22.0)*0.5,w,12.0,SUB,2,1)}
+        txt(mut sh,words[i],x+9.0,y+h-12.0,w*0.54,12.0,shade,2)
+        let source=if camera && w>270.0 {"Source f${offsets[i]}"} else {"f${offsets[i]}"}
+        if exists {txt(mut sh,source,x+w*0.54,y+h-12.0,w*0.46-9.0,12.0,INK,4,2)}
+    }
+}

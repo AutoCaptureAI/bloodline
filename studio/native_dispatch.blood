@@ -1,0 +1,259 @@
+namespace studio
+
+priv fn native_status(mut s:Studio,text:str,error:bool=false) {
+    s.native.report=text.clone()
+    s.native.report_scroll=0
+    if error {s.native.tab="report"}
+    notify(mut s,text)
+    s.dirty=true
+}
+
+// Drafts and local forks never overwrite an existing film or inherit trust.
+priv fn native_create(mut s:Studio,source:str,prefix:str) needs {std.sys.Fs} {
+    if source.is_empty() || source.len()>2097152 || !project_directory("native") {
+        native_status(mut s,"No readable starter. Check native/FirstLight/film.blood.",true)
+        return
+    }
+    for i in 1..10000u64 {
+        let slug="$prefix$i"
+        let folder="native/$slug"
+        if std.sys.Fs.exists(folder) ?? true {continue}
+        std.sys.Fs.create_dir(folder) catch {std.sys.IoError {..}=>break}
+        if !project_directory(folder) || !put_local("$folder/film.blood",source) {break}
+        native_refresh(mut s,slug)
+        s.native.tab="source"
+        s.input=""
+        notify(mut s,"$slug created  ·  Review the source before building")
+        return
+    }
+    native_status(mut s,"Could not create a film. Check permissions and free space.",true)
+}
+
+priv fn trusted_film(n:NativeView) -> bool needs {std.sys.Fs} {
+    if !n.built || !native_slug(n.slug) || n.source=="" || n.trusted_source!=n.source ||
+        native_source(n.slug)!=n.source || n.trusted_binary.is_none() {return false}
+    let info=std.sys.Fs.lstat("native/${n.slug}/film") catch {std.sys.IoError {..}=>return false}
+    info.kind is .File && info.len>0 && n.trusted_binary==.Some(info)
+}
+
+priv fn native_dispatch(mut s:Studio,action:str,delivery:Option<NativeDelivery>=.None,span:str="") needs {std.sys.Fs,std.sys.Process} {
+    if !s.show_native {return}
+    s.focus=""
+    s.replace=false
+    if action=="native-close" {s.show_native=false;s.input="";s.native.armed=false;return}
+    if s.native.job.id!=0 {return}
+    if action=="native-mocap" {s.native.tab="capture";s.native.armed=false;s.dirty=true;return}
+    if action=="native-baku" {baku_start(mut s);return}
+    if action=="native-new" {native_create(mut s,native_source("FirstLight"),"Film");return}
+    if action=="native-media" {
+        let path=std.sys.Fs.resolve(s.native.movie) ?? ""
+        if path=="" {native_status(mut s,"Render a film before opening Media.",true);return}
+        s.show_native=false
+        s.show_media=true
+        s.input=""
+        media_import(mut s,path)
+        return
+    }
+    let kind=match action {
+        "native-pick"=>"pick","native-direct"=>"draft","native-build"=>"build","native-verify"=>"verify",
+        "native-render"=>"render","native-still"=>if s.native.negative {"negative"} else {"still"},
+        "native-params"=>"params",_=>return
+    }
+    let slug=s.native.slug.clone()
+    let source=s.native.source.clone()
+    if source=="" || native_source(slug)!=source {native_status(mut s,"Source changed. Refresh and review this film.",true);return}
+    let task=next_task(mut s,kind)
+    let id=task.id
+    let base=".runtime/$id"
+    let exe=NATIVE_TOOL
+    let args:Vec<str>=["$id",slug.clone(),kind.clone(),s.trace_mode.clone()]
+    if kind=="build" && s.native.geometry_candidate {args[3]="metal-ties"}
+    if kind=="draft" {
+        if !s.remote {native_status(mut s,"Choose a connected Director in Settings first. No source sent.",true);return}
+        let brief=catalog_prompt(s.native.feature,s.input)
+        if s.input.trim()=="" || source.len()>131072 || brief.len()>3000 {
+            native_status(mut s,"Drafts require a prompt up to 3,000 bytes and source up to 128 KiB.",true);return
+        }
+        exe=DIRECTOR_TOOL
+        args=["--draft","$id",s.provider.clone(),wait_flag(task.wait_minutes)]
+        if !put_local("$base.prompt",brief) {native_status(mut s,"Cannot stage draft request.",true);return}
+    } else if kind=="build" {
+        if !(std.sys.Fs.exists(NATIVE_TOOL) ?? false) || !(std.sys.Fs.exists(BLOOD_TOOL) ?? false) {
+            native_status(mut s,"Building needs a source checkout with the Blood compiler and setup tool. See docs/setup.md.",true);return
+        }
+        native_forget(mut s.native)
+    } else if !trusted_film(s.native) {
+        native_forget(mut s.native)
+        native_status(mut s,"The film changed. Review and rebuild it.",true)
+        return
+    } else if kind=="params" {
+        if s.native.params.loaded {return}
+    } else {
+        let values=native_values(s.native.params)
+        if values.len()>64 {
+            native_status(mut s,"A take can have up to 64 overrides. Reset some values first.",true)
+            return
+        }
+        task.preview_inputs=std.json.encode(values)
+        if kind=="render" && (!s.native.clean || s.native.clean_source!=source || task.preview_inputs!=s.native.clean_values) {
+            native_clear_check(mut s.native)
+            native_status(mut s,"Verify the current source and parameters before rendering.",true)
+            return
+        }
+        if kind=="verify" {native_clear_check(mut s.native)}
+        if kind=="render" && delivery is .Some(fmt) {args.push(delivery_argument(fmt))}
+        if !span.is_empty() {
+            if kind!="render" || film_span(span,90000).is_none() {return}
+            args.push("@range=$span")
+        }
+        for item in values {args.push(item.clone())}
+        if kind=="pick" {
+            if !meter_available(s.native) || !s.native.meter.armed || !s.native.meter.marked {return}
+            let p=s.native.meter
+            task.frame=p.frame
+            if task.frame!=0 {args.push("@frame=${task.frame}")}
+            args.push("@pick=${p.x},${p.y}")
+        } else if kind=="still" || kind=="negative" {
+            task.frame=s.native.params.frame
+            if task.frame!=0 {args.push("@frame=${task.frame}")}
+        }
+    }
+    if !put_local("$base.source",source) || !spawn_local(exe,move args,"$base.native.log") {
+        std.sys.Fs.remove("$base.source") ?? ()
+        std.sys.Fs.remove("$base.prompt") ?? ()
+        native_status(mut s,"Could not start $exe. Check installation and permissions.",true);return
+    }
+    s.native.request_slug=slug.clone()
+    s.native.range_local= !span.is_empty()
+    s.native.repair=""
+    s.native.job=move task
+    if kind=="draft" {
+        s.native.draft_provider=provider_name(s.provider)
+        s.native.draft_brief=draft_subject(s.input)
+        s.native.tab="report"
+        native_status(mut s,"Waiting for ${s.native.draft_provider} to return a draft.")
+    } else if kind=="render" && delivery is .Some(fmt) {
+        native_status(mut s,"$slug  ·  Verifying and rendering ${fmt.width}x${fmt.height} at ${fmt.fps} fps")
+    } else {native_status(mut s,"$slug  ·  $kind in progress")}
+}
+
+priv fn poll_native(mut s:Studio,mut sh:ui.Window) needs {std.sys.Fs,ui.WindowHost} {
+    let id=s.native.job.id
+    if id==0 || now_ms()<s.native.job.active_since+200 {return}
+    let now=now_ms()
+    if s.native.job.kind=="draft" && now/1000!=s.native.job.active_since/1000 {s.dirty=true}
+    s.native.job.active_since=now
+    if review_poll(mut s,mut sh) {return}
+    if mocap_poll(mut s) || baku_poll(mut s) || tool_poll(mut s) {return}
+    let base=".runtime/$id"
+    let kind=s.native.job.kind.clone()
+    let slug=s.native.request_slug.clone()
+    let result=preview_text("$base.reply",65536) ?? ""
+    if result=="" && now_ms()-s.native.job.started<if kind=="draft" {director_wait_ms(s.native.job.wait_minutes)} else {43200000} {return}
+    let inputs=s.native.job.preview_inputs.clone()
+    let local_range=s.native.range_local
+    s.native.range_local=false
+    let frame=s.native.job.frame
+    s.native.job=TaskInfo {}
+    if kind=="draft" {
+        s.native.draft_provider=""
+        s.native.draft_brief=""
+    }
+    s.dirty=true
+    if slug!=s.native.slug || s.native.source!=native_source(slug) {
+        native_forget(mut s.native)
+        native_status(mut s,"Source changed while working. Review the new version.",true)
+        return
+    }
+    if kind!="draft" && kind!="build" && !trusted_film(s.native) {
+        native_forget(mut s.native)
+        native_status(mut s,"The film changed during the job. Review and rebuild it.",true)
+        return
+    }
+    let output=kind=="verify" || kind=="render" || kind=="still" || kind=="negative"
+    if output && inputs!=std.json.encode(native_values(s.native.params)) {
+        native_change(mut s.native)
+        native_status(mut s,"The settings changed during the job. Verify the current take.",true)
+        return
+    }
+    if kind=="pick" {
+        s.native.meter.armed=false
+        if !result.starts_with("OK ") {
+            native_status(mut s,if result=="" {"No light probe reply. Check the native log."} else {result.clone()},true)
+            return
+        }
+        let raw=preview_text("$base.pick",1048576) ?? ""
+        if frame!=s.native.meter.frame || inputs!=s.native.meter.settings || !meter_available(s.native) ||
+            !meter_response(mut s.native.meter,raw) {
+            native_status(mut s,"Could not match the light probe to this still. Render a fresh still and try again.",true)
+            return
+        }
+        s.native.report=s.native.meter.detail.clone()
+        s.native.report_scroll=0
+        s.native.column=0
+        notify(mut s,"Pixel lighting ready  ·  Details for individual lights")
+        return
+    }
+    if !result.starts_with("OK ") {
+        if output {native_clear_check(mut s.native)}
+        let message=if result.is_empty() {"No response. Inspect $base.native.log."} else {result.clone()}
+        native_status(mut s,message,true)
+    } else if kind=="draft" {
+        let code=preview_text("$base.draft",131072) ?? ""
+        native_create(mut s,code,"Draft")
+        return
+    } else {
+        native_status(mut s,result[3..].trim())
+        if output {
+            let frames=native_clean_frames(result)
+            if frames==0 {
+                native_clear_check(mut s.native)
+                native_status(mut s,"Missing verification frame count. Check the native log.",true)
+                return
+            }
+            // A delivery at another frame rate must not retime the 24 fps still picker.
+            if kind!="render" {
+                s.native.params.frames=frames
+                s.native.params.frame=std.num.min(s.native.params.frame,frames-1)
+            }
+        }
+        if kind=="params" {
+            let raw=preview_text("$base.params",1048576) ?? ""
+            let .Some(page)=native_parameters(raw) else {
+                native_status(mut s,"Unable to read the film parameter schema. Inspect the native log.",true)
+                return
+            }
+            page.frames=s.native.params.frames
+            s.native.params=move page
+            s.native.tab="params"
+        } else if kind=="build" {
+            let binary=std.sys.Fs.lstat("native/$slug/film") catch {std.sys.IoError {..}=>return}
+            s.native.trusted_source=s.native.source.clone()
+            s.native.trusted_binary=.Some(binary)
+            s.native.built=true
+            s.native.tab="report"
+        } else if kind=="verify" || kind=="render" {
+            s.native.clean=true
+            s.native.clean_source=s.native.source.clone()
+            s.native.clean_values=move inputs
+            if kind=="render" {
+                s.native.movie="exports/$id-native.mp4"
+                s.native.mac_movie=s.native.movie.clone()
+                if !local_range {s.native.remote_movie="";s.native.range_open=false}
+            }
+            s.native.tab="report"
+        } else if kind=="still" || kind=="negative" {
+            let path="exports/$id-native/f$frame.png"
+            if s.native.poster.load(mut sh,path) {
+                s.native.still=move path
+                s.native.meter=NativeMeter {frame,settings:inputs.clone()}
+                s.native.tab="still"
+            } else {native_status(mut s,"Still could not be decoded.",true)}
+        }
+    }
+    let log=preview_text("$base.native.log",524288) ?? ""
+    if (kind=="build" || kind=="verify") && result.starts_with("ERROR ") {
+        s.native.repair=film_diagnostic(kind,result,log)
+    }
+    if log!="" {s.native.report.push("\n\n$log")}
+}

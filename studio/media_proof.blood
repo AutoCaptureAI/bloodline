@@ -1,0 +1,102 @@
+namespace studio
+
+/// Optional native check. Run from the repository root after building the
+/// worker and project tools. The source should contain at least eight frames.
+priv fn proof_step(mut s:Studio,mut sh:ui.Window,op:str,frame:u64=0) -> bool
+    needs {ui.WindowHost,SoundHost,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    if op=="plate-media" {
+        plate_action(mut s,op,0)
+        if s.show_native || !s.show_media {return false}
+    } else {media_action(mut s,mut sh,op,frame)}
+    let start=now_ms()
+    loop {
+        media_tick(mut s,mut sh)
+        if s.media.err!="" || now_ms()>start+45_000 {
+            std.sys.Stdio.eprintln("$op failed · ${s.media.err}")
+            return false
+        }
+        if !s.media.busy && !s.media.need {break}
+        std.sys.Clock.sleep(std.time.Duration {ns:10_000_000})
+    }
+    std.sys.Stdio.eprintln("$op · f${s.media.frame} · ${s.media.frames} frames · ${s.media.cut.starts.len()} clips")
+    !s.media.monitor.id.is_none() && s.media.seen==s.media.frame
+}
+
+pub fn exercise_media(args:Vec<str>) -> u8 needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+    let input=args.get(0) ?? "exports/Into-the-Quiet.mp4"
+    let w=(std.num.parse_u64(args.get(1) ?? "1360") ?? 1360).to_f32()
+    let h=(std.num.parse_u64(args.get(2) ?? "846") ?? 846).to_f32()
+    let sh=ui.Window.open(w,h,"Media",.Dark,.Headless {})
+    defer sh.close()
+    if !sh.is_open() {return 2}
+    let s=init_studio(mut sh,true)
+    let m=Mouse {}
+    s.show_media=true
+    std.sys.Fs.make_dir_all(".runtime") ?? ()
+    let initial=std.json.encode(s.project)
+    let success=try {
+        draw_studio(mut s,mut sh,mut m,w,h)
+        if !sh.screenshot(".runtime/media-open.png") {fail std.sys.io(.Invalid,"Empty workspace")}
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve(input)?
+        let from_plate=(args.get(3) ?? "")=="plate"
+        if from_plate {
+            s.show_native=true
+            s.show_media=false
+            s.native.tab="baku"
+            s.plate.ready=std.path.parent_in(std.path.host_flavor(),s.input) ?? ""
+            s.plate.count=8
+        }
+        if !proof_step(mut s,mut sh,if from_plate {"plate-media"} else {"media-open"}) || s.media.frames<8 {fail std.sys.io(.Invalid,"Source")}
+        let n=s.media.frames
+        let before=s.media.monitor.pixels.clone()
+        if !proof_step(mut s,mut sh,"media-scrub",n/2) || !proof_step(mut s,mut sh,"media-split") ||
+            !proof_step(mut s,mut sh,"media-scrub",n/2+1) || !proof_step(mut s,mut sh,"media-trim-in") ||
+            s.media.frames!=n-1 || !proof_step(mut s,mut sh,"media-undo") || s.media.frames!=n ||
+            !proof_step(mut s,mut sh,"media-redo") || s.media.frames!=n-1 ||
+            !proof_step(mut s,mut sh,"media-scrub",n/4) || s.media.cut.starts.len()!=2 {
+            fail std.sys.io(.Invalid,"Sequence")
+        }
+        if s.media.sound.mix=="cold" {
+            start_mix(mut s.media,now_ms())
+            while s.media.sound.mix=="preparing" {
+                poll_mix(mut s,now_ms())
+                std.sys.Clock.sleep(std.time.Duration {ns:30_000_000})
+            }
+            if s.media.sound.mix!="ready" || !media_open_monitor(s.media.sound.path) {
+                fail std.sys.io(.Invalid,"Audio monitor")
+            }
+            let at=media_offset(s.media.cut,s.media.frame.saturating_sub(s.media.sound.current.first))
+            let played=audio_start(1,at)!=0
+            audio_stop(1)
+            if !played {fail std.sys.io(.Invalid,"Monitor seek")}
+            std.sys.Stdio.eprintln("Monitor · 48000 Hz · seek to sample $at · ${s.media.sound.peaks.len()} peak bins")
+        }
+        draw_studio(mut s,mut sh,mut m,w,h)
+        if !sh.screenshot(".runtime/media-cut.png") {fail std.sys.io(.Invalid,"Cut workspace")}
+        if !proof_step(mut s,mut sh,"media-head") || !std.bytes.eq(before,s.media.monitor.pixels) ||
+            std.json.encode(s.project)!=initial {fail std.sys.io(.Invalid,"Round trip")}
+        let prior=recoverable_movie(s)
+        if prior=="" || !s.media.autosaved {fail std.sys.io(.Invalid,"Missing recovery copy")}
+        // Opening the raw source must leave the last edited cut available.
+        s.focus="media-path"
+        s.input=std.sys.Fs.resolve(input)?
+        if !proof_step(mut s,mut sh,"media-open") || s.media.frames!=n ||
+            s.media.autosaved || recoverable_movie(s)!=prior {fail std.sys.io(.Invalid,"Recovery after import")}
+        if !proof_step(mut s,mut sh,"media-recover") || s.media.frames!=n-1 ||
+            s.media.cut.starts.len()!=2 {fail std.sys.io(.Invalid,"Reopen after import")}
+        media_close(mut s,mut sh)
+        media_tick(mut s,mut sh)
+        if s.media.recovery!=prior {fail std.sys.io(.Invalid,"Recovery after close")}
+        draw_studio(mut s,mut sh,mut m,w,h)
+        if !sh.screenshot(".runtime/media-resume.png") {fail std.sys.io(.Invalid,"Recovery workspace")}
+        if !proof_step(mut s,mut sh,"media-recover") || s.media.frames!=n-1 ||
+            !std.bytes.eq(before,s.media.monitor.pixels) {fail std.sys.io(.Invalid,"Reopen after close")}
+        true
+    } catch {
+        std.sys.IoError {path,..} => {std.sys.Stdio.eprintln(path);false}
+    }
+    media_close(mut s,mut sh)
+    close_images(mut s,mut sh)
+    if success {0} else {3}
+}

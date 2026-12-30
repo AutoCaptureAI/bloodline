@@ -1,0 +1,196 @@
+namespace studio
+
+/// Only the focused field owns an editor, including composition and local undo history.
+/// The project, search index and director only receive committed text.
+pub struct TextCursor {
+    field: str = ""
+    editor: ui.TextField = ui.TextField {}
+}
+
+priv fn direction_editor(field:str) -> bool {
+    field=="prompt" || field=="media-prompt"
+}
+
+priv fn field_text(s: Studio) -> str {
+    if s.focus=="native-range-field" {return s.native.range_text.clone()}
+    if plate_field(s.focus) {return s.plate.edit.clone()}
+    if s.focus=="prompt" {return s.prompt.clone()}
+    if s.focus=="media-prompt" {return s.media.director.prompt.clone()}
+    if s.focus=="library" {return lib_term(s.query)}
+    s.input.clone()
+}
+
+priv fn prepare_editor(mut s: Studio) {
+    let text=field_text(s)
+    if s.replace || s.cursor.field!=s.focus || s.cursor.editor.value!=text {
+        s.cursor.field=s.focus.clone()
+        s.cursor.editor.set(text)
+        if direction_editor(s.focus) && text.contains("\n") {
+            s.cursor.editor.value=text.clone()
+            s.cursor.editor.select(text.len(),text.len())
+        }
+        if s.replace {s.cursor.editor.select_all()}
+        s.replace=false
+    }
+}
+
+priv fn field_changed(mut s: Studio,action: ui.FieldAction) {
+    s.dirty=true
+    if s.focus=="prompt" {s.prompt_scroll=0}
+    if s.focus=="media-prompt" {s.media.director.draft_scroll=0}
+    if !(action is .Changed) {return}
+    let text=s.cursor.editor.value.clone()
+    if s.focus=="model-id" {
+        s.model_offset=0
+        if s.model_note.starts_with("Enter") || s.model_note.starts_with("Wait") {s.model_note=if s.models.is_empty() {""} else {"${s.models.len()} available  ·  Scroll to browse"}}
+    }
+    if plate_field(s.focus) {s.plate.edit=move text}
+    else if s.focus=="native-range-field" {s.native.range_text=move text}
+    else if s.focus=="prompt" {s.prompt=move text}
+    else if s.focus=="media-prompt" {s.media.director.prompt=move text}
+    else if s.focus=="library" {
+        // Keep the tab's hidden prefix outside the editable range.
+        let prefix=s.query.len()-lib_term(s.query).len()
+        let query=s.query[0..prefix].clone()
+        query.push(text)
+        s.query=move query
+        library_search(mut s)
+    } else {s.input=move text}
+}
+
+priv fn decimal_entry(text: str) -> bool {
+    let point=false
+    let first=true
+    for c in text.chars() {
+        if c=='.' && !point {point=true}
+        else if !(first && (c=='-' || c=='+')) && (c<'0' || c>'9') {return false}
+        first=false
+    }
+    true
+}
+
+priv fn insert_text(mut s: Studio,body: str,ns: u64,paste: bool,composed: bool) {
+    prepare_editor(mut s)
+    let text=if direction_editor(s.focus) && (body.contains("\n") || body.contains("\r")) {
+        let normalized=body.replace("\r\n","\n").replace("\r","\n")
+        let result=""
+        for line in normalized.split("\n") {result.push(ui.field_single_line(line));result.push("\n")}
+        if result.is_empty() {""} else {result[0..result.len()-1].clone()}
+    } else {ui.field_single_line(body)}
+    let limit:u64=match s.focus {"prompt"|"media-prompt"|"native-prompt"=>3000,"number"=>8,"name"|"project-name"=>80,"title"=>512,"media-path"=>4096,"model-id"=>192,_=>120}
+    let sel=s.cursor.editor.selection
+    let kept=s.cursor.editor.value.len()-(sel.end()-sel.start())
+    if text.is_empty() || kept+text.len()>limit {
+        s.cursor.editor.unmark()
+        s.dirty=true
+        if !text.is_empty() {notify(mut s,"Text exceeds the $limit byte limit")}
+        return
+    }
+    if s.focus=="number" {
+        let n=s.cursor.editor.value
+        let candidate=n[0..sel.start()].clone()
+        candidate.push(text)
+        candidate.push(n[sel.end()..n.len()])
+        if !decimal_entry(candidate) {s.cursor.editor.unmark();s.dirty=true;return}
+    }
+    // Preserve hard breaks in Director only. TextField sanitizes the inserted
+    // bytes, but records the entire original document for undo. Keep that
+    // undo transaction and restore the breaks before publishing the change.
+    if direction_editor(s.focus) && text.contains("\n") {
+        let value=s.cursor.editor.value
+        let next=value[0..sel.start()].clone()
+        next.push(text)
+        next.push(value[sel.end()..value.len()])
+        let flattened=ui.field_single_line(text)
+        let marker=if s.cursor.editor.selected()==flattened {"."} else {flattened}
+        let change=s.cursor.editor.paste(marker)
+        if change is .Changed {
+            s.cursor.editor.value=move next
+            let end=sel.start()+text.len()
+            s.cursor.editor.select(end,end)
+        }
+        field_changed(mut s,change)
+        return
+    }
+    let action=if paste {s.cursor.editor.paste(text)}
+        else if composed {s.cursor.editor.commit_ime(text,ns)}
+        else {s.cursor.editor.commit(text,ns)}
+    field_changed(mut s,action)
+}
+
+priv fn edit_key(mut s: Studio,ev: ui.engine.HostEvent) -> ui.FieldAction {
+    // The host sends ordinary space as EV_KEY, printable characters as EV_TEXT.
+    // Both paths feed the same validation, once per host event.
+    if ev.kind==ui.engine.EV_TEXT || ev.a==32 {
+        if (ev.mods&9)!=0 {return .Pass}
+        let code=if ev.kind==ui.engine.EV_TEXT {ev.b} else {32}
+        if code<32 || code==127 || code>0x10ffff || (code>=0xd800 && code<=0xdfff) {return .Pass}
+        insert_text(mut s,std.text.from_scalar(code.to_u32()),ev.t_ns,false,false)
+        return .Handled
+    }
+    prepare_editor(mut s)
+    // Support the original redo shortcut as well as native Command-Shift-Z.
+    let key=if ev.kind==ui.engine.EV_KEY && ev.mods==1 && ev.a==121 {
+        ui.engine.HostEvent {a:122,mods:3,..ev}
+    } else {ev}
+    let action=s.cursor.editor.key(key)
+    field_changed(mut s,action)
+    action
+}
+
+priv fn edit_clipboard(mut s:Studio,mut sh:ui.Window,action:ui.FieldAction) needs {ui.WindowHost} {
+    if action is .Paste {
+        if sh.clipboard_read() is .Some(v) {insert_text(mut s,v,0,true,false)}
+    } else if action is .Copy || action is .Cut {
+        if sh.clipboard_write(s.cursor.editor.selected()) && action is .Cut {
+            let cut=s.cursor.editor.cut()
+            field_changed(mut s,cut)
+        }
+    }
+}
+
+/// Keep the moving end in view. Clip only on grapheme boundaries, even for a long
+/// search term, emoji sequence or file path. Markers never enter the saved text.
+priv fn marked_window(text:str,sel:ui.FieldSelection,cap:u64) -> str {
+    if cap==0 {return ""}
+    if cap==1 {return "│"}
+    let size=cap-(if sel.empty() {1u64} else {2u64})
+    let lo=0u64
+    let hi=text.len()
+    let count=std.text.grapheme_count(text)
+    if count>size {
+        let at=std.text.grapheme_count(text[0..sel.caret])
+        let skip=std.num.min(at.saturating_sub(size/2),count-size)
+        for _ in 0..skip {lo=std.text.next_grapheme(text,lo)}
+        hi=lo
+        for _ in 0..size {hi=std.text.next_grapheme(text,hi)}
+        if size>=4 && lo>0 {lo=std.text.next_grapheme(text,lo)}
+        if size>=4 && hi<text.len() {hi=std.text.prev_grapheme(text,hi)}
+    }
+    let start=std.num.clamp(sel.start(),lo,hi)
+    let end=std.num.clamp(sel.end(),lo,hi)
+    let out=""
+    if size>=4 && lo>0 {out.push("…")}
+    out.push(text[lo..start])
+    if sel.empty() {out.push("│")} else {
+        out.push("‹")
+        out.push(text[start..end])
+        out.push("›")
+    }
+    out.push(text[end..hi])
+    if size>=4 && hi<text.len() {out.push("…")}
+    out
+}
+
+pub fn caret_text(s: Studio,text: str,cap: u64) -> str {
+    if !s.replace && s.cursor.field==s.focus && s.cursor.editor.value==text {
+        if !s.cursor.editor.marked_line.is_empty() {
+            let body=s.cursor.editor.marked_line
+            let caret=ui.edit_snap(body,0,body.len(),s.cursor.editor.clause.caret)
+            return marked_window(body,ui.FieldSelection {anchor:caret,caret},cap)
+        }
+        return marked_window(text,s.cursor.editor.selection,cap)
+    }
+    let anchor=if s.replace {0u64} else {text.len()}
+    marked_window(text,ui.FieldSelection {anchor,caret:text.len()},cap)
+}

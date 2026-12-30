@@ -1,0 +1,240 @@
+namespace setup
+
+// Reuse Bloodshot's indexed free flights, HG phase function, object poses,
+// visibility and map loader. Match pathtrace_light.metal.inc's trilinear
+// RGBA semantics. Integrate piecewise-constant coefficients at bounded
+// midpoints. Ordinary flights sample the first scattering collision in
+// optical depth, so survival accounts for scattering. Terminal and shadow
+// rays instead integrate total extinction. Emission is integrated up to
+// the collision or exit, analytically within each step.
+priv fn medium_cpu() -> str {
+    r#"
+#include "maps.h"
+typedef struct { V trans,light; float flight; } BlIntegral;
+static inline bool bl_medium(const Material *m) {
+  return m->finish.w==0 && m->cone.w>8192 && m->cone.w<=8448 && m->aux_maps.z>=1;
+}
+static inline V bl_volume(const V *p,V dims,V uv) {
+  V q=vmax(rgb(0),vmin(dims-1,clip(uv)*dims-.5f));
+  unsigned nx=(unsigned)dims.x,ny=(unsigned)dims.y;
+  unsigned x=(unsigned)q.x,y=(unsigned)q.y,z=(unsigned)q.z;
+  unsigned dx=x+1<nx,dy=(y+1<ny)*nx,dz=(z+1<(unsigned)dims.z)*nx*ny;
+  V f=q-v3(x,y,z);
+  p+=x+nx*(y+ny*z);
+  return mix(mix(mix(p[0],p[dx],f.x),mix(p[dy],p[dy+dx],f.x),f.y),
+             mix(mix(p[dz],p[dz+dx],f.x),mix(p[dz+dy],p[dz+dy+dx],f.x),f.y),f.z);
+}
+static inline const V *bl_data(const World *w,const Material *m) {
+  if (!w->maps || !(m->aux_maps.z>=1 && m->aux_maps.z<=w->maps->used)) return NULL;
+  const Mips *tex=&w->maps->images[(unsigned)m->aux_maps.z-1].role[0];
+  const V *p=tex->pixels[0];
+  if (!p || tex->width*tex->height<8) return NULL;
+  V dims=p[3];
+  if (!finite3(dims) || peak(dims)>512 || peak(-dims)>-1 || peak(-p[2])>=0 ||
+      dims.x!=(unsigned)dims.x || dims.y!=(unsigned)dims.y || dims.z!=(unsigned)dims.z) return NULL;
+  unsigned cells=(unsigned)dims.x*(unsigned)dims.y*(unsigned)dims.z;
+  if ((m->cone.x>0 ? 2*cells : cells)+7>tex->width*tex->height) return NULL;
+  return p;
+}
+static inline float bl_frost(const World *w,const Object *o,V pos,V normal,float time) {
+  const Material *m=&o->m;
+  const V *p=bl_data(w,m);
+  if (!p) return 0;
+  Pose pose=at_time(o,time);
+  Axes inv=dual(pose.b);
+  V local=project(inv,pos-pose.o),ln=project(inv,normal);
+  float len=norm(ln);
+  if (len>1.e-8f) local-=(ln/len)*(.012f*(-peak(-p[2])));
+  V uv=(local-(p[0]-p[1]))/(2*p[2])+.5f;
+  V dims=p[3];
+  unsigned cells=(unsigned)dims.x*(unsigned)dims.y*(unsigned)dims.z;
+  float a=sat(bl_volume(p+7,dims,uv).z);
+  float rate=bl_volume(p+7+cells,dims,uv).x*a*m->cone.x;
+  float majorant=hi(m->optic.w,1.e-6f);
+  return sat(m->cone.z*smooth(.15f*majorant,.9f*majorant,rate));
+}
+static inline BlIntegral bl_segment(const World *w,const Object *o,V origin,V d,float dist,float time,float optical) {
+  BlIntegral result={rgb(1),rgb(0),dist};
+  const Material *m=&o->m;
+  const V *p=bl_data(w,m);
+  if (!p) return result;
+  V dims=p[3];
+  unsigned cells=(unsigned)dims.x*(unsigned)dims.y*(unsigned)dims.z;
+  Pose pose=at_time(o,time);
+  Axes inv=dual(pose.b);
+  V a=(project(inv,origin-pose.o)-(p[0]-p[1]))/(2*p[2])+.5f;
+  V delta=project(inv,d)*dist/(2*p[2]);
+  unsigned n=(unsigned)lo(m->cone.w-8192,hi(1,ceilf(2*peak(vabs(delta)*dims))));
+  float step=dist/n;
+  for (unsigned k=0;k<n;k++) {
+    V uv=a+delta*((k+.5f)/n);
+    V gba=bl_volume(p+7,dims,uv);
+    float density=sat(gba.z);
+    float rate=m->cone.x>0 ? bl_volume(p+7+cells,dims,uv).x*density*m->cone.x : 0;
+    bool hit=optical>=0 && optical<rate*step;
+    float size=hit ? optical/rate : step;
+    V tau=(p[4]+p[5]*(gba.x*density)+(optical<0 ? rate : 0))*size, t=exp3(-tau);
+    V avg=(tau>1.e-3f) ? (1-t)/vmax(tau,rgb(1.e-3f)) : 1-tau*.5f;
+    result.light+=result.trans*avg*p[6]*(size*gba.y*density);
+    result.trans*=t;
+    if (hit) { result.flight=lo(dist,k*step+size); break; }
+    if (optical>=0) optical=hi(0,optical-rate*step);
+  }
+  return result;
+}
+"#
+}
+
+priv fn medium_gpu() -> str {
+    r#"
+struct BlIntegral { trans:vec3f, light:vec3f, flight:f32, }
+fn blMedium(m:Object)->bool {
+    return m.finish.w==0. && m.cone.w>8192. && m.cone.w<=8448. && m.aux_maps.z>=1.;
+}
+fn blCell(i:u32)->vec3f {return bitcast<vec4f>(texelAt(i)).xyz;}
+fn blVolume(base:u32,dims:vec3f,uv:vec3f)->vec3f {
+    let q=clamp(uv*dims-.5,vec3f(0),dims-1.);
+    let lo=vec3u(q);
+    let stride=vec3u(1u,u32(dims.x),u32(dims.x*dims.y));
+    let offset3=select(vec3u(0),stride,lo+1u<vec3u(dims));
+    let dx=offset3.x;let dy=offset3.y;let dz=offset3.z;
+    let f=fract(q);
+    let i=base+lo.x+lo.y*stride.y+lo.z*stride.z;
+    return mix(mix(mix(blCell(i),blCell(i+dx),f.x),mix(blCell(i+dy),blCell(i+dy+dx),f.x),f.y),
+               mix(mix(blCell(i+dz),blCell(i+dz+dx),f.x),mix(blCell(i+dz+dy),blCell(i+dz+dy+dx),f.x),f.y),f.z);
+}
+fn blFrost(id:u32,pos:vec3f,normal:vec3f,time:f32)->f32 {
+    let m=objects[id];
+    let base=texelAt(2u*(u32(m.aux_maps.z)-1u)).z;
+    let center=blCell(base)-blCell(base+1u);
+    let halfSize=blCell(base+2u);
+    let dims=blCell(base+3u);
+    let cells=u32(dims.x)*u32(dims.y)*u32(dims.z);
+    let tr=pose(id,time);
+    var lp=(pos-tr.origin)*tr.dual;
+    let ln=normal*tr.dual;
+    let len=length(ln);
+    if(len>1.e-8) {lp-=(ln/len)*(.012*(-peak(-halfSize)));}
+    let uv=(lp-center)/(2.*halfSize)+.5;
+    let a=saturate(blVolume(base+7u,dims,uv).z);
+    let rate=blVolume(base+7u+cells,dims,uv).x*a*m.cone.x;
+    let majorant=max(m.optic.w,1.e-6);
+    return saturate(m.cone.z*smoothstep(.15*majorant,.9*majorant,rate));
+}
+fn blSegment(id:u32,origin:vec3f,d:vec3f,dist:f32,time:f32,threshold:f32)->BlIntegral {
+    var result=BlIntegral(vec3f(1),vec3f(0),dist);
+    let m=objects[id];
+    let info=texelAt(2u*(u32(m.aux_maps.z)-1u));
+    let base=info.z;
+    let center=blCell(base)-blCell(base+1u);
+    let extent=2.*blCell(base+2u);
+    let dims=blCell(base+3u);
+    let absorption=blCell(base+4u);
+    let scaleA=blCell(base+5u);
+    let emitB=blCell(base+6u);
+    let tr=pose(id,time);
+    let a=((origin-tr.origin)*tr.dual-center)/extent+.5;
+    let delta=(d*tr.dual)*dist/extent;
+    let n=u32(min(m.cone.w-8192.,max(1.,ceil(2.*peak(abs(delta)*dims)))));
+    let stepSize=dist/f32(n);
+    let cells=u32(dims.x)*u32(dims.y)*u32(dims.z);
+    var optical=threshold;
+    for(var k=0u;k<n;k++) {
+        let uv=a+delta*((f32(k)+.5)/f32(n));
+        let gba=blVolume(base+7u,dims,uv);
+        let density=saturate(gba.z);
+        var rate=0.;
+        if(m.cone.x>0.) {rate=blVolume(base+7u+cells,dims,uv).x*density*m.cone.x;}
+        let hit=optical>=0. && optical<rate*stepSize;
+        var size=stepSize;
+        if(hit) {size=optical/rate;}
+        let tau=(absorption+scaleA*(gba.x*density)+select(0.,rate,optical<0.))*size;
+        let t=exp(-tau);
+        let avg=select(1.-tau*.5,(1.-t)/max(tau,vec3f(1.e-3)),tau>vec3f(1.e-3));
+        result.light+=result.trans*avg*emitB*(size*gba.y*density);
+        result.trans*=t;
+        if(hit) {result.flight=min(dist,f32(k)*stepSize+size);break;}
+        if(optical>=0.) {optical=max(0.,optical-rate*stepSize);}
+    }
+    return result;
+}
+"#
+}
+
+priv fn medium_hooks(mut cpu:str,mut light:str,mut path:str,mut pane:str) fails {Problem} {
+    let cpu_test="if (sigma_s.x!=sigma_s.y || sigma_s.y!=sigma_s.z) {"
+    let gpu_test="if(sigmaS.x!=sigmaS.y || sigmaS.y!=sigmaS.z) {"
+    let cpu_shadow="if (peak(m->medium.xyz)>0) tau*=exp3(-m->medium.xyz*hi(0,h.t-start));"
+    let gpu_shadow="if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}"
+    require(!cpu.contains("bl_segment(") && !path.contains("blSegment("),"Repeated Windows Medium3D patch")?
+    let header="#include \"air.h\""
+    let defs=medium_cpu()
+    host_change(mut cpu,header,"$header\n$defs")?
+    let skin=host_section(defs,"static inline float bl_frost(","static inline BlIntegral bl_segment(")?
+    host_change(mut defs,skin,"")?
+    host_change(mut light,header,"$header\n$defs")?
+    let limit="unsigned limit=simple ? 1 : (unsigned)c[BS_CAM_BOUNCES];"
+    host_change(mut cpu,limit,"$limit\n  unsigned bl_scatters=0;")?
+    host_change(mut path,"let maxDepth=u32(cam.quality.y);","var maxDepth=u32(cam.quality.y);\n    var blScatters=0u;")?
+    // Match the pinned Metal response on the entry face. Reuse the
+    // ordinary transmission lottery and residual remapping on both paths.
+    let clear="float clear=m->medium.w>1 ? m->lamp.w : 0;"
+    host_change(mut cpu,clear,"$clear\n    if (s.front && bl_medium(m) && m->cone.x>0 && m->cone.z>0) clear*=1-bl_frost(w,o,s.p,s.geometric,time);")?
+    let trans="let clear=select(0.,m.lamp.w,hasGlass && m.medium.w>1.);"
+    let gate="if(s.front && blMedium(m) && m.cone.x>0. && m.cone.z>0.) {clear*=1.-blFrost(hit.id,s.point,s.geometric,time);}"
+    host_change(mut path,trans,"${trans.replace("let clear","var clear")}\n        $gate")?
+    let c=r#"if (bl_medium(inside)) {
+        float optical=!terminal && inside->cone.x>0 ? -logf(draw(n,key+4)) : -1;
+        BlIntegral integral=bl_segment(w,(const Object *)inside,r.o,r.d,h.t,time,optical);
+        sum+=weight*integral.light;
+        weight*=integral.trans;
+        flight=integral.flight;
+        if (flight<h.t) {
+          caustic=false;
+          if (bl_scatters<256 && bl_scatters<inside->cone.y) { ++limit; ++bl_scatters; }
+        }
+      } else "#
+    let g=r#"if(blMedium(medium)) {
+                var optical=-1.;
+                if(!terminal && medium.cone.x>0.) {optical=-log(draw(n,key+4u));}
+                let result=blSegment(inside,r.o,r.d,hit.t,time,optical);
+                sample.light+=weight*result.light;
+                weight*=result.trans;
+                flight=result.flight;
+                if(flight<hit.t) {
+                    caustic=false;
+                    if(blScatters<256u && f32(blScatters)<medium.cone.y) {maxDepth++;blScatters++;}
+                }
+            } else "#
+    host_change(mut cpu,cpu_test,"$c$cpu_test")?
+    host_change(mut light,cpu_shadow,"if (bl_medium(m)) tau*=bl_segment(w,o,p+d*start,d,hi(0,h.t-start),time,-1).trans;\n          else $cpu_shadow")?
+    host_change(mut path,gpu_test,"$g$gpu_test")?
+    host_change(mut pane,gpu_shadow,"if(blMedium(m)) {trans*=blSegment(h.id,r.o+r.d*start,r.d,max(0.,h.t-start),time,-1.).trans;}\n                    else $gpu_shadow")?
+    pane.push(medium_gpu())
+}
+
+priv fn windows_medium(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let root="$stage/src"
+    let dir="$root/linux/trace"
+    let dest="$root/scene/bloodline_medium.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(root)?,std.sys.Fs.resolve(".engine/src")?) &&
+        !std.sys.Fs.exists(dest)?,"Use an unpatched, staged package for Windows Medium3D")?
+    let verify=read("$root/verify/check.blood")?
+    let capture=read("$root/host/ffi/history3d.blood")?
+    let check="    bloodline_masks_validate(scene.geometry, st.stage.scene3d)?"
+    let draw="    let ok = if bloodline_masks_active(current) {"
+    host_change(mut verify,check,"$check\n    bloodline_medium_validate(scene.geometry, st.stage.scene3d)?")?
+    host_change(mut capture,draw,"    let ok = if bloodline_medium_active(current) {\n        bloodline_medium_submit(scene.geometry,current)?\n    } else if bloodline_masks_active(current) {")?
+    let cpu=read("$dir/integrate.c")?.replace("\r\n","\n")
+    let light=read("$dir/light.c")?.replace("\r\n","\n")
+    let path=read("$dir/gpu/path.wgsl.inc")?.replace("\r\n","\n")
+    let pane=read("$dir/gpu/pane.wgsl.inc")?.replace("\r\n","\n")
+    medium_hooks(mut cpu,mut light,mut path,mut pane)?
+    std.sys.write_text("$dir/integrate.c",cpu)?
+    std.sys.write_text("$dir/light.c",light)?
+    std.sys.write_text("$dir/gpu/path.wgsl.inc",path)?
+    std.sys.write_text("$dir/gpu/pane.wgsl.inc",pane)?
+    std.sys.write_text("$root/verify/check.blood",verify)?
+    std.sys.write_text("$root/host/ffi/history3d.blood",capture)?
+    std.sys.write_text(dest,read("compatibility/windows/bloodline_medium.blood")?)?
+}

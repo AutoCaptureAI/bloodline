@@ -1,0 +1,28 @@
+namespace setup
+
+// Hook the disposable native-film workspace after cloud staging. Masked
+// geometry goes through the same validation for checks and actual capture.
+priv fn masks_hooks(mut verify: str, mut capture: str) fails {Problem} {
+    let check = "    bloodline_cloud_check(scene.geometry, st.stage.scene3d)?"
+    let submit = "    let ok = if current.spheres.windows_count > 0 {"
+    require(!verify.contains("bloodline_masks_validate") && !capture.contains("bloodline_masks_submit"),
+        "Duplicate Windows material mask integration")?
+    host_change(mut verify,check,"$check\n    bloodline_masks_validate(scene.geometry, st.stage.scene3d)?")?
+    host_change(mut capture,submit,"    let ok = if bloodline_masks_active(current) {\n        bloodline_masks_submit(scene.geometry, current)?\n    } else if current.spheres.windows_count > 0 {")?
+}
+
+priv fn stage_native_masks(stage: str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let src = "$stage/src"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(src)?,std.sys.Fs.resolve(".engine/src")?),
+        "Use a private Windows staging workspace for material masks")?
+    let audit = read("$src/verify/check.blood")?
+    let capture = read("$src/host/ffi/history3d.blood")?
+    masks_hooks(mut audit,mut capture)?
+    for name in ["bloodline_masks","bloodline_masks_sample"] {
+        let out = "$src/scene/$name.blood"
+        require(!std.sys.Fs.exists(out)?, "The upstream workspace already contains $out")?
+        std.sys.write_text(out,read("compatibility/windows/$name.blood")?)?
+    }
+    std.sys.write_text("$src/verify/check.blood",audit)?
+    std.sys.write_text("$src/host/ffi/history3d.blood",capture)?
+}

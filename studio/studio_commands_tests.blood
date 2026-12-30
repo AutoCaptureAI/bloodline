@@ -1,0 +1,74 @@
+namespace studio
+
+priv fn command_matches(prompt:str,action:str,arg:u64=0) -> bool {
+    let .Some(cmd)=requested_studio_command(prompt) else {return false}
+    cmd.action==action && cmd.arg==arg
+}
+
+test "Studio command recognizes only complete local instructions" {
+    assert command_matches("  OpEN SETTINGS.  ","settings")
+    assert command_matches("show me the lights","lights")
+    assert command_matches("open library","library")
+    assert command_matches("Open Media Director","media-director")
+    assert command_matches("Open Bloodshot","native-open")
+    assert command_matches("Open Director models","mode")
+    assert requested_studio_command("Open Bloodshot and run the film").is_none()
+    assert command_matches("show report","report")
+    assert command_matches("show export","export")
+    assert command_matches("save a still","snapshot")
+    assert command_matches("render film","render")
+    assert command_matches("set preview to HD","preview-width",1280)
+    assert command_matches("set preview to draft","preview-width",640)
+    assert command_matches("show guides","guides",1)
+    assert command_matches("hide guides","guides")
+    assert command_matches("toggle loop","loop")
+    for op in ["play","pause","undo","redo","verify"] {assert command_matches(op,op)}
+    for prose in ["","open","save","save as","open settings.json","show me the lights above the car",
+        "render film and upload it","do not render film","save a still to D:/shot.png","undo\nredo",
+        "set preview to hd and play","play with the colors","go to shot 2 and make it warmer",
+        "go to frame -1","jump to frame 42.5","go to 01:10 and play","set title to play"] {
+        assert requested_studio_command(prose).is_none()
+    }
+}
+
+test "Studio command uses timeline positions and exact 24 fps boundaries" {
+    assert command_matches("go to shot 3","shot",3)
+    assert command_matches("jump to frame 50","seek",50)
+    assert command_matches("go to frame 0","seek",0)
+    assert command_matches("go to 00:12","seek",288)
+    assert command_matches("seek to 1:04:23","seek",1559)
+    assert command_matches("jump to 00:60","bad-time")
+    assert command_matches("go to 00:12:24","bad-time")
+    let s=Studio {project:initial()}
+    for text in ["go to shot 1","go to shot 3","jump to frame 287","go to 00:11:23"] {
+        let .Some(cmd)=requested_studio_command(text) else {assert false;return}
+        assert studio_request_guard(s,cmd).is_empty()
+    }
+    for text in ["go to shot 0","go to shot 4","go to 00:12","go to 00:60","jump to frame 18446744073709551616"] {
+        let .Some(cmd)=requested_studio_command(text) else {assert false;return}
+        assert !studio_request_guard(s,cmd).is_empty()
+    }
+}
+
+test "Studio command guards avoid redirecting actions and duplicating jobs" {
+    let s=Studio {project:Project {},frame:0}
+    for action in ["render","snapshot","verify","play","seek","shot","lights","undo","redo"] {
+        assert !studio_request_guard(s,StudioRequest {action:action.clone()}).is_empty()
+    }
+    let lamp=StudioRequest {action:"lights"}
+    s.project=initial()
+    assert !studio_request_guard(s,lamp).is_empty()
+    s.project.shots[0]=Shot {scene:"stage",stage:StagePlan {parts:[Part {}]}}
+    assert studio_request_guard(s,lamp).is_empty()
+    s.show_media=true
+    assert !studio_request_guard(s,StudioRequest {action:"export"}).is_empty()
+    s.show_media=false
+    let render=StudioRequest {action:"render"}
+    assert studio_request_guard(s,render).is_empty()
+    s.queued_export=true
+    assert !studio_request_guard(s,render).is_empty()
+    s.queued_export=false
+    s.batch=TaskInfo {id:7}
+    assert !studio_request_guard(s,render).is_empty()
+    assert !studio_request_guard(s,StudioRequest {action:"snapshot"}).is_empty()
+}

@@ -1,0 +1,154 @@
+namespace mediakit
+
+priv fn slip_fixture() -> Version fails {std.sys.IoError} {
+    let v=trim_fixture()?
+    let _=v.info.clips.pop() ?? MediaClip {}
+    let _=v.info.clips.pop() ?? MediaClip {}
+    v.info.pixels_w=320
+    v.info.pixels_h=180
+    v.hash="base"
+    move v
+}
+
+test "four-picture slip previews share the exact guarded edit including linked sound" {
+    let v=slip_fixture()?
+    let original=std.json.encode(v.info)
+    let j=trim_job("slip-preview",2,4)
+    let review=slip_review(v,j)?
+    assert review.edit.op=="slip" && review.ops==precision_edit(v,trim_job("slip",2,4))?.0
+    assert review.frames[0]==.Some(9) && review.frames[1]==.Some(10)
+    assert review.frames[2]==.Some(19) && review.frames[3]==.Some(20)
+    let first=slip_review(v,Job {frame:0,clip_id:"one",..j.clone()})?
+    assert first.frames[0].is_none() && first.frames[1]==.Some(0) && first.frames[3]==.Some(10)
+    let last=slip_review(v,Job {frame:29,clip_id:"three",..j.clone()})?
+    assert last.frames[0]==.Some(19) && last.frames[2]==.Some(29) && last.frames[3].is_none()
+    assert std.json.encode(v.info)==original
+    v.info.frames=1
+    v.info.clips=[MediaClip {id:"still",frames:1,source_frames:3}]
+    let only=slip_review(v,Job {frame:0,value:0,clip_id:"still",..j})?
+    assert only.frames[0].is_none() && only.frames[3].is_none()
+    assert only.frames[1]==.Some(0) && only.frames[2]==.Some(0)
+}
+
+test "slide previews use all four proposed boundaries even after passing the original playhead" {
+    let v=slip_fixture()?
+    let original=std.json.encode(v.info)
+    for d in [-2i64,2] {
+        let j=trim_job("slide-preview",d,4)
+        j.frame=if d<0 {19} else {10}
+        let p=slip_review(v,j)?
+        let first=(10i64+d).to_u64()
+        assert p.edit.op=="slide" && p.frames[0]==.Some(first-1) && p.frames[1]==.Some(first)
+        assert p.frames[2]==.Some(first+9) && p.frames[3]==.Some(first+10)
+        let (ops,focus)=precision_edit(v,Job {op:"slide",..j.clone()})?
+        assert p.ops==ops && p.focus==focus && p.focus==(j.frame.to_i64()+d).to_u64()
+        assert std.json.encode(v.info)==original
+    }
+}
+
+test "roll previews reserve only the central slots for the new outgoing and incoming frames" {
+    let v=slip_fixture()?
+    for d in [-2i64,2] {
+        let j=trim_job("roll-preview",d,4)
+        j.frame=19
+        let p=slip_review(v,j)?
+        let at=(20i64+d).to_u64()
+        assert p.edit.op=="roll" && p.frames[0].is_none() && p.frames[3].is_none()
+        assert p.frames[1]==.Some(at-1) && p.frames[2]==.Some(at)
+        let (ops,focus)=precision_edit(v,Job {op:"roll",..j})?
+        assert p.ops==ops && p.focus==focus && p.focus==at-1
+    }
+}
+
+test "roll and slide previews reject missing neighbors, linked gaps and exhausted handles" {
+    for op in ["roll-preview","slide-preview"] {
+        let v=slip_fixture()?
+        let j=trim_job(op,1,4)
+        for bad in [Job {delta:10,..j.clone()},Job {delta: -10,..j.clone()},
+            Job {frame:22,clip_id:"three",..j.clone()},Job {clip_id:"one",..j.clone()},
+            Job {ripple_hold:[4],..j.clone()},Job {revision:16,..j.clone()}] {
+            assert (try slip_review(v,bad)).is_err()
+        }
+        v.info.clips[5].at+=1
+        assert (try slip_review(v,j)).is_err()
+        let solo=Job {value:0,..j.clone()}
+        assert slip_review(v,solo)?.edit.value==0
+        v.info.clips[2].offset=0
+        assert (try slip_review(v,Job {delta: -1,..solo})).is_err()
+    }
+    let first=trim_job("slide-preview",1)
+    first.clip_id="one"
+    first.frame=0
+    assert (try slip_review(slip_fixture()?,first)).is_err()
+}
+
+test "slip preview rejects stale selections, bad source handles, layered pictures and linked cuts" {
+    let v=slip_fixture()?
+    let j=trim_job("slip-preview",1,4)
+    for bad in [Job {seq:17,..j.clone()},Job {revision:16,..j.clone()},Job {clip_id:"one",..j.clone()},
+        Job {frame:30,..j.clone()},Job {rate:24,..j.clone()},Job {delta:0,..j.clone()},
+        Job {op:"slip",..j.clone()},Job {path:"somewhere",..j.clone()},Job {duration:2,..j.clone()},
+        Job {ripple_hold:[4],..j.clone()},Job {layer:4,clip_id:"B",value:0,..j.clone()},
+        Job {value:99,..j.clone()},Job {delta:3,..j.clone()},Job {delta: -6,..j.clone()}] {
+        assert (try slip_review(v,bad)).is_err()
+    }
+    v.info.clips[3].video=true
+    assert (try slip_review(v,j)).is_err()
+    v.info.clips[3].video=false
+    v.info.clips[0].path="/show/linked.json"
+    assert (try slip_review(v,j)).is_err()
+    v.info.clips[0].path="/show/source.mov"
+    v.info.pixels_w=318
+    assert (try slip_review(v,j)).is_err()
+}
+
+test "slip publication checks all staged plates before replacing slots and clears absent neighbors" {
+    provide {std.sys.MemFs} {
+        let rt=Runtime {id:1,root:"",env:[],dir:"session",target:""}
+        let work=Runtime {dir:"session/work",..rt.clone()}
+        std.sys.Fs.make_dir_all(work.dir)?
+        let review=slip_review(slip_fixture()?,trim_job("slip-preview",1))?
+        std.sys.Fs.write_atomic("session/frame.bgra","active")?
+        for i in 0..4u64 {
+            std.sys.Fs.write_atomic(slip_plate(rt,i),"old$i")?
+            std.sys.Fs.write_atomic(slip_plate(work,i),if i==3 {"x"} else {"new$i"})?
+        }
+        assert (try slip_publish(rt,work,review,4)).is_err()
+        for i in 0..4u64 {assert portable_read(slip_plate(rt,i))?=="old$i"}
+        std.sys.Fs.write_atomic(slip_plate(work,3),"new3")?
+        slip_publish(rt,work,review,4)?
+        for i in 0..4u64 {assert portable_read(slip_plate(rt,i))?=="new$i"}
+        review=slip_review(slip_fixture()?,trim_job("roll-preview",1))?
+        for i in 1..3u64 {std.sys.Fs.write_atomic(slip_plate(work,i),"one$i")?}
+        std.sys.Fs.remove(slip_plate(rt,2))?
+        std.sys.Fs.symlink("frame.bgra",slip_plate(rt,2))?
+        assert (try slip_publish(rt,work,review,4)).is_err()
+        std.sys.Fs.remove(slip_plate(rt,2))?
+        slip_publish(rt,work,review,4)?
+        assert !std.sys.Fs.exists(slip_plate(rt,0))? && !std.sys.Fs.exists(slip_plate(rt,3))?
+        assert portable_read(slip_plate(rt,1))?=="one1" && portable_read(slip_plate(rt,2))?=="one2"
+        assert portable_read("session/frame.bgra")?=="active"
+    }
+}
+
+test "failed slip preview cleans only its private scratch directory" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Stdio.Capture} {
+        let rt=Runtime {id:1,root:"",env:[],dir:"session",target:""}
+        let v=slip_fixture()?
+        let j=trim_job("slip-preview",1)
+        std.sys.Fs.make_dir_all(rt.dir)?
+        std.sys.Fs.write_atomic(project(rt,v.rev),"unchanged")?
+        std.sys.Fs.write_atomic("session/plan-17.json","current")?
+        let dir="session/slip-preview-18"
+        // Process.Test supplies no preflight reply. No decoder is launched.
+        let failed:Option<()>=try slip_monitor(rt,v,j)
+        assert failed.is_none()
+        assert !std.sys.Fs.exists(dir)? && !std.sys.Fs.exists(project(rt,18))?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/keep","existing")?
+        let collision:Option<()>=try slip_monitor(rt,v,j)
+        assert collision.is_none()
+        assert portable_read("$dir/keep")?=="existing"
+        assert portable_read(project(rt,v.rev))?=="unchanged" && portable_read("session/plan-17.json")?=="current"
+    }
+}

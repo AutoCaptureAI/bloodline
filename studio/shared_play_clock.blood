@@ -1,0 +1,24 @@
+namespace studio
+
+// Pure wakeup hint. The ordinary transport still owns position and sound.
+// Never advance before the existing Record frame boundary or increase a wait.
+priv fn monitor_wait(s:Studio,m:Mouse,t:u64) -> u64 {
+    let usual=stock_wait(s,m,t)
+    let v=s.media
+    if usual==0 || m.drag!="" || !s.show_media || s.playing || !v.playing || v.busy || v.need ||
+        v.prime_record || v.seen!=v.frame || v.frame<v.base || t<v.started ||
+        !play_rate(v.cut.rate,v.cut.scale) || v.frames!=v.cut.frames ||
+        v.frame>=v.frames || v.frames-v.frame<2 || v.frames>1000000000 ||
+        (!v.sound.muted && v.sound.mix!="ready" && v.sound.mix!="quiet" && v.sound.mix!="silent") ||
+        s.shared.paused || s.shared.suspended || !maximum_ready(s.shared,t) ||
+        !s.shared.load.power_known || s.shared.load.battery || !shared_record(s) {return usual}
+    let c=s.shared.footage
+    if c.blocked || c.id!=v.id || c.rev!=v.cut.revision || c.session!=s.shared.session ||
+        c.request!=0 || !forecast_contains(c,v.frame+1) {return usual}
+    if (v.cut.rate!=24 || v.cut.scale!=1) &&
+        (c.direct_frames!=v.frames || c.rate!=v.cut.rate || c.scale!=v.cut.scale) {return usual}
+    let boundary=play_boundary(v.frame-v.base+1,v.cut.rate,v.cut.scale)
+    // If processing overran a boundary, yield for one millisecond. Never
+    // spin on a delayed audio transition or a temporarily stale picture.
+    std.num.min(usual,std.num.max(1u64,boundary.saturating_sub(t-v.started)))
+}

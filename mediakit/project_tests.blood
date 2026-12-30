@@ -1,0 +1,90 @@
+namespace mediakit
+
+test "native movie paths and saved cuts stay local" {
+    assert local_media(r#"/Volumes/Media/Users/Me/Example Clip.MP4"#, false)
+    assert local_media(r#"/Volumes/Media/cut.json"#, true)
+    assert !local_media(r#"/Volumes/Media/cut.json"#, false)
+    assert !local_media("https://example.invalid/clip.mp4", true)
+    assert !local_media(r#"\\server\share\clip.mp4"#, false)
+    assert !local_media(r#"/Volumes/Media/clip.mp4:stream.mp4"#, false)
+    assert !local_media(r#"/Volumes/Media/Films/../clip.mov"#, false)
+    assert !local_media(r#"/Volumes/Media/Films/NUL.mp4"#, false)
+}
+
+test "saved cuts keep video references and reject missing or unsupported layers" {
+    let saved = r#"{"version":1,"size":[1280,720],"rate":"24000/1001","media":{"src1":"/Volumes/Media/movie.mp4"},"clips":[{"id":"clip1","src":"src1","track":0,"at":0,"in":4,"duration":6}]}"#
+    assert saved_source(saved)? == r#"/Volumes/Media/movie.mp4"#
+    assert rejected(saved.replace("\"track\":0", "\"track\":1"))
+    assert rejected(saved.replace("\"at\":0", "\"at\":2"))
+    assert rejected(saved.replace("\"at\":0", "\"at\":0,\"opacity\":0.5"))
+    assert rejected(saved.replace("movie.mp4","nested.json"))
+}
+
+test "ripple edits use sequence positions, inclusive out and collision-free split names" {
+    let version = Version { names:["clip1","part2"], info:MediaCut {frames:120,starts:[0,64],clips:[MediaClip {id:"clip1",at:0,frames:64},MediaClip {id:"part2",at:64,frames:56}]} }
+    let split = edit_op(version, Job {op:"split",seq:2,frame:77})?
+    assert split.0.contains("\"new_id\":\"part3\"")
+    assert split.0.contains("\"id\":\"part2\"")
+    assert split.1 == 77
+    let trim = edit_op(version, Job {op:"trim-out",seq:3,frame:79})?
+    assert trim.0.contains("\"end\":80") && trim.1 == 79
+    let start = edit_op(version, Job {op:"trim-in",seq:4,frame:75})?
+    assert start.0.contains("\"start\":75") && start.1 == 64
+    assert (try edit_op(version, Job {op:"split",seq:5,frame:64})).is_err()
+    assert (try edit_op(version, Job {op:"trim-out",seq:6,frame:119})).is_err()
+}
+
+test "preview dimensions fit the monitor and stay even for upright footage" {
+    assert preview_size(3840,2160) == (960u64,540u64)
+    assert preview_size(1080,1920) == (302u64,540u64)
+    assert preview_size(320,240) == (320u64,240u64)
+}
+
+priv fn rejected(raw:str) -> bool {
+    let valid: Option<str> = try saved_source(raw)
+    valid.is_none()
+}
+
+test "monitor envelope reads signed stereo PCM24 and rejects incomplete payloads" {
+    let b=std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(48)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(48000)
+    b.push_u32_le(288000)
+    b.push_u16_le(6)
+    b.push_u16_le(24)
+    b.push_str("data")
+    b.push_u32_le(12)
+    b.push_u16_le(0)
+    b.push_u16_le(64)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(32768)
+    let values=envelope(b.view_of())
+    assert values.len()==2 && values[0]==16384 && values[1]==32768
+    assert envelope(b.view_of()[0..55]).is_empty()
+}
+
+test "delivered movie requires picture, exact rate, length, dimensions and linked sound" {
+    let result=r#"{"ok":true,"sources":[{"width":640,"height":360,"video":true,"audio":true,"frames":8,"rate":"24000/1001","video_codec":"h264"}]}"#
+    let cut=MediaCut {width:640,height:360,frames:8,audio:true,rate:24000,scale:1001}
+    assert correct_output(result,cut,true)?
+    assert !correct_output(result.replace("1001","1000"),cut,true)?
+    assert !correct_output(result.replace("true","false"),cut,true)?
+    assert !correct_output(result.replace("640","1280"),cut,true)?
+    assert !correct_output(result.replace("8,","9,"),cut,true)?
+}
+
+test "Mac media paths reject foreign drives, mixed separators and ambiguous roots" {
+    for path in [r#"C:\Users\Me\Example Clip.MP4"#, "D:/cut.json", r#"/Volumes/Media\clip.mov"#,
+                 "//server/share/movie.mp4", "/Volumes//Media/clip.mov", "/Volumes/Media/./clip.mov"] {
+        assert !local_media(path,true)
+    }
+    assert !audio_file(r#"D:\Audio\VO Take 4.WAV"#)
+    assert !linked_path(r#"D:\video\scene.json"#)
+}

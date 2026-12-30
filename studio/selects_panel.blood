@@ -1,0 +1,199 @@
+namespace studio
+
+priv fn selects_field(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,naming:bool) {
+    let action=if naming {"media-select-name"} else {"media-select-search"}
+    let focused=if naming {s.focus=="select-name"} else {s.focus=="select-search"}
+    let body=if naming {s.media.selects.name.clone()} else {s.media.selects.search.clone()}
+    let hint=if naming {"Name this range"} else {"Search selects"}
+    let hot=hit(mut m,r,action,0,if naming {"Give the range a name"} else {"Find by name or source film"})
+    fill(mut sh,r,BASE,6.0,if focused {ACCENT} else if hot {FAINT} else {LINE})
+    let text_w=r.w-16.0-if !naming && (focused || !body.is_empty()) {19.0} else {0.0}
+    let cap=(text_w/7.5).to_u64()
+    let text=if focused {caret_text(s,s.input,cap)} else if body.is_empty() {hint.clone()} else {body.clone()}
+    txt(mut sh,text,r.x+9.0,r.y+r.h*0.5,text_w,12.0,if focused || !body.is_empty() {INK} else {SOFT})
+}
+
+priv fn selects_range_button(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,first:bool,value:Option<u64>) {
+    let action=if first {"media-select-in"} else {"media-select-out"}
+    let tip=if first {"First included frame  ·  I"} else {"Last included frame  ·  O"}
+    let hot=hit(mut m,r,action,0,tip)
+    let color=if first {SKY} else {GOLD}
+    let label=if value is .Some(n) {"f$n"} else if first {"Mark In"} else {"Mark Out"}
+    fill(mut sh,r,if hot {HOVER} else {FIELD},5.0,if hot {color} else {LINE})
+    let cy=r.y+r.h*0.5
+    bar(mut sh,r.x+6.0,cy-9.0,18.0,18.0,if first {0x243C5A} else {0x4B3923},4.0)
+    txt(mut sh,if first {"I"} else {"O"},r.x+6.0,cy,18.0,11.5,color,4,1)
+    txt(mut sh,label,r.x+30.0,cy,r.w-33.0,11.8,if value.is_some() {color} else {INK},2)
+}
+
+priv fn selects_icon(mut sh:ui.Window,mut m:Mouse,r:ui.Rect,code:u32,action:str,arg:u64,hint:str,enabled:bool=true) {
+    let hover=enabled && hit(mut m,r,action,arg,hint)
+    if hover {fill(mut sh,r,HOVER,5.0)}
+    symbol(mut sh,code,r.x+r.w*0.5,r.y+r.h*0.5,13.0,if hover {INK} else if enabled {SOFT} else {FAINT})
+}
+
+pub fn draw_selects(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let v=s.media
+    let b=v.selects
+    let x=r.x+12.0
+    let w=r.w-24.0
+    let right=x+w
+    let y=r.y
+    let bottom=y+r.h
+    let active=selects_active(v)
+    let marks=if active {b.marks} else {SelectMarks {}}
+    let query=if s.focus=="select-search" {s.input.clone()} else {b.search.clone()}
+    let matches=selects_match(b,query)
+    let num=matches.len()
+    let record=r.h>=377.0
+    let patch:f32=if r.h<305.0 {0.0} else if r.h<388.0 {29.0} else {34.0}
+    let extra=patch+if record {102.0} else if r.h>=305.0 {34.0} else {0.0}
+    let top=y+156.0+extra
+    let footer=bottom-44.0
+    let detail=footer-top>=229.0
+    let reserve=if detail {86.0} else {0.0}
+    let rows=std.num.max(1,((footer-top-reserve)/47.0).to_u64())
+    let start=if query.trim()!=b.search || b.offset>=num {0u64} else {b.offset}
+    if query.trim()==b.search && start+rows<num {
+        for ix in start+rows..num {if matches[ix]==b.pick {start=ix+1-rows;break}}
+    }
+    let end=std.num.min(num,start+rows)
+    let pick=if start<end && (query.trim()!=b.search || !matches.contains(b.pick)) {matches[start]} else {b.pick}
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,y,1.0,r.h,LINE)
+    txt(mut sh,"Selects",x,y+18.0,55.0,if w<250.0 {13.0} else {15.0},INK,3)
+    let total=b.bin.ranges.len()
+    let count=if query.trim()=="" {"$total"} else {"$num / $total"}
+    if w>=251.0 {txt(mut sh,count,x+61.0,y+18.0,w-224.0,11.5,SOFT,4)}
+    button(mut sh,mut m,rr(right-161.0,y+4.0,60.0,26.0),"Source",
+        if v.source_view.open {"media-source-close"} else {"media-source-open"},0,v.source_view.open,
+        if v.source_view.open {"Close source viewer   Esc"} else {"Compare this base shot with the record timeline"})
+    handles_button(v,mut sh,mut m,rr(right-96.0,y+4.0,64.0,26.0))
+    selects_icon(mut sh,mut m,rr(right-25.0,y+5.0,25.0,25.0),0xE711,"media-selects",0,"Back to clip controls")
+    if b.unreadable {
+        txt(mut sh,"Bin unavailable",x,y+86.0,w,14.0,GOLD,2)
+        txt(mut sh,"Check selects/bin.json and reopen.",x,y+110.0,w,12.0,SOFT)
+        return
+    }
+    let range=selects_current(v)
+    let file=if active {media_name(v.cut.clips[marks.clip].path)}
+        else if source_current(v) {media_name(v.cut.clips[v.source_view.clip].path)}
+        else if media_selected(v) is .Some(i) && v.cut.clips[i].video {media_name(v.cut.clips[i].path)}
+        else {"Choose a picture clip"}
+    let info=if range is .Some(c) {"${c.frames}f"} else {"I / O"}
+    txt(mut sh,file,x,y+39.0,w-66.0,12.0,SOFT,1)
+    txt(mut sh,info,right-65.0,y+39.0,65.0,11.5,if range.is_some() {OKAY} else {SUB},4,2)
+    let half=(w-34.0)*0.5
+    if handles_full(v) {handles_label(v,mut sh,rr(x,y+53.0,w-32.0,28.0))}
+    else {
+        selects_range_button(mut sh,mut m,rr(x,y+53.0,half,28.0),true,source_mark_label(v,marks,true))
+        selects_range_button(mut sh,mut m,rr(x+half+6.0,y+53.0,half,28.0),false,source_mark_label(v,marks,false))
+    }
+    selects_icon(mut sh,mut m,rr(right-24.0,y+55.0,24.0,24.0),0xE75C,"media-select-clear",0,"Clear In and Out",active)
+    selects_field(s,mut sh,mut m,rr(x,y+87.0,w-132.0,29.0),true)
+    let proposal=CutProposal {op:"smart-insert",layer:0,frame:v.frame}
+    let smart=smart_warning(v,proposal)==""
+    button(mut sh,mut m,rr(right-127.0,y+87.0,62.0,29.0),"Smart","media-select-smart",0,smart,smart_description(v,proposal))
+    button(mut sh,mut m,rr(right-60.0,y+87.0,60.0,29.0),"Save","media-select-save",0,range.is_some(),"Save this source range in the local bin")
+    if extra>0.0 {
+        route_panel(v,mut sh,mut m,rr(x,y+122.0,w,patch-4.0))
+        let width=(w-10.0)*0.29
+        let overwrite=CutProposal {op:"mark-overwrite",layer:0,frame:v.frame}
+        let insert=CutProposal {op:"mark-insert",layer:0,frame:v.frame}
+        let above=CutProposal {op:"mark-above",layer:0,frame:v.frame}
+        button(mut sh,mut m,rr(x,y+122.0+patch,width,27.0),"Insert","media-select-insert",0,false,smart_description(v,insert))
+        button(mut sh,mut m,rr(x+width+5.0,y+122.0+patch,w-2.0*width-10.0,27.0),"Overwrite","media-select-overwrite",0,false,smart_description(v,overwrite))
+        button(mut sh,mut m,rr(right-width,y+122.0+patch,width,27.0),"Above","media-select-above",0,false,smart_description(v,above))
+    }
+    if record {
+        record_panel(v,mut sh,mut m,rr(x,y+156.0+patch,w,28.0))
+        let size=(w-5.0)*0.5
+        let rec_in=CutProposal {op:"record-insert",frame:v.frame}
+        let rec_over=CutProposal {op:"record-overwrite",frame:v.frame}
+        button(mut sh,mut m,rr(x,y+190.0+patch,size,27.0),"Rec insert","media-select-record-insert",0,false,smart_description(v,rec_in))
+        button(mut sh,mut m,rr(x+size+5.0,y+190.0+patch,size,27.0),"Rec overwrite","media-select-record-overwrite",0,false,smart_description(v,rec_over))
+    }
+    selects_field(s,mut sh,mut m,rr(x,y+123.0+extra,w-60.0,27.0),false)
+    if !query.is_empty() {
+        selects_icon(mut sh,mut m,rr(right-85.0,y+124.0+extra,23.0,24.0),0xE711,"media-select-unfilter",0,"Clear search")
+    }
+    selects_icon(mut sh,mut m,rr(right-56.0,y+123.0+extra,26.0,27.0),0xE76B,"media-select-page",start.saturating_sub(rows),"Previous selects",start>0)
+    selects_icon(mut sh,mut m,rr(right-27.0,y+123.0+extra,26.0,27.0),0xE76C,"media-select-page",end,"Next selects",end<num)
+    if num==0 {
+        let cy=(top+bottom)*0.5-12.0
+        if total==0 && route_active(v) {
+            txt(mut sh,route_title(v.route_picture,v.route_sound),x,cy-10.0,w,14.0,SKY,2,1)
+            txt(mut sh,"Base timing stays fixed",x,cy+12.0,w,11.7,SOFT,1,1)
+            return
+        }
+        if total==0 && smart && range is .Some(marked) {
+            let at=smart_boundary(v) ?? 0
+            txt(mut sh,"Smart Insert at cut f$at",x,cy-10.0,w,14.0,SKY,2,1)
+            txt(mut sh,"All tracks shift by ${marked.frames} frames",x,cy+12.0,w,11.7,SOFT,1,1)
+            return
+        }
+        txt(mut sh,if total==0 {"Keep your best takes"} else {"No matching selects"},x,cy-10.0,w,13.0,INK,2,1)
+        txt(mut sh,if total==0 {"Mark I and O on one picture clip."} else {"Try a name or source file."},x,cy+12.0,w,11.7,SOFT,1,1)
+        return
+    }
+    for k in start..end {
+        let n=matches[k]
+        let item=b.bin.ranges[n]
+        let on=pick==n
+        let ry=top+(k-start).to_f32()*47.0
+        let rect=rr(x,ry,w,43.0)
+        let last=item.first+item.frames-1
+        let filename=media_name(item.path)
+        let hot=hit(mut m,rect,"media-select-pick",n,"Locate ${item.name} · $filename · f${item.first}–$last at ${item.rate}/${item.scale} fps")
+        fill(mut sh,rect,if on {0x24364D} else if hot {HOVER} else {FIELD},6.0,if on {0x436386} else {LINE})
+        if on {bar(mut sh,x+1.0,ry+8.0,2.0,27.0,SKY,1.0)}
+        txt(mut sh,item.name,x+10.0,ry+13.0,w-70.0,12.5,INK,2)
+        txt(mut sh,"${item.frames}f",right-60.0,ry+13.0,51.0,11.0,if on {SKY} else {SOFT},4,2)
+        txt(mut sh,"f${item.first}–$last  ·  $filename",x+10.0,ry+30.0,w-18.0,11.5,if on {0xBFD6ED} else {SOFT})
+    }
+    if pick>=total {return}
+    let item=b.bin.ranges[pick]
+    let same=selects_rate(v,item)
+    if detail {
+        let sy=footer-83.0
+        let rate=if item.scale==1 {"${item.rate} fps"} else {"${item.rate}/${item.scale} fps"}
+        let duration=movie_time(MediaCut {rate:item.rate,scale:item.scale},item.frames)
+        bar(mut sh,x,sy,w,1.0,LINE)
+        txt(mut sh,"Source range",x,sy+17.0,w-107.0,12.0,SOFT,2)
+        txt(mut sh,rate,right-108.0,sy+17.0,108.0,11.5,if same {SOFT} else {GOLD},4,2)
+        txt(mut sh,media_name(item.path),x,sy+39.0,w,13.0,INK,2)
+        txt(mut sh,"f${item.first} – f${item.first+item.frames-1}",x,sy+62.0,w-79.0,12.0,SKY,4)
+        txt(mut sh,duration,right-80.0,sy+62.0,80.0,12.0,INK,4,2)
+    }
+    bar(mut sh,x,footer,w,1.0,LINE)
+    if b.confirming && pick==b.pick {
+        button(mut sh,mut m,rr(x,footer+7.0,w-80.0,29.0),"Remove entry","media-select-delete",pick,true)
+        button(mut sh,mut m,rr(right-74.0,footer+7.0,74.0,29.0),"Cancel","media-select-cancel")
+    } else {
+        button(mut sh,mut m,rr(x,footer+7.0,w-70.0,29.0),if same {"+  Append"} else {"Rate mismatch"},"media-select-append",pick,same,"Add the original range to the end of this sequence")
+        selects_icon(mut sh,mut m,rr(right-64.0,footer+7.0,28.0,29.0),0xE8C8,"media-select-copy",pick,"Copy source path")
+        selects_icon(mut sh,mut m,rr(right-31.0,footer+7.0,30.0,29.0),0xE74D,"media-select-delete",pick,"Remove from bin only")
+    }
+}
+
+pub fn draw_selects_marks(v:Media,mut sh:ui.Window,r:ui.Rect) {
+    if handles_full(v) {return}
+    if (!v.selects.open && !v.director.open) || !selects_active(v) || media_span(v)==0 {return}
+    let m=v.selects.marks
+    let last=v.first+media_span(v)
+    let step=r.w/media_span(v).to_f32()
+    if m.start is .Some(a) && m.end is .Some(z) && z>=v.first && a<last {
+        let lo=std.num.max(v.first,a)
+        let hi=std.num.min(z+1,last)
+        bar(mut sh,r.x+step*(lo-v.first).to_f32(),r.y+r.h-3.0,std.num.max(1.0,step*(hi-lo).to_f32()),3.0,SKY,1.0)
+    }
+    for side in 0..2u64 {
+        let .Some(frame)=if side==0 {m.start} else {m.end} else {continue}
+        if frame<v.first || frame>=last {continue}
+        let delta=if side==0 {frame-v.first} else {frame+1-v.first}
+        let x=std.num.clamp(r.x+step*delta.to_f32(),r.x+1.0,r.x+r.w-1.0)
+        let shade=if side==0 {SKY} else {GOLD}
+        bar(mut sh,x-1.0,r.y+r.h-12.0,2.0,12.0,shade)
+        bar(mut sh,if side==0 {x-1.0} else {x-6.0},r.y+r.h-12.0,7.0,3.0,shade,1.0)
+    }
+}

@@ -1,0 +1,69 @@
+namespace studio
+
+priv fn contact_case(t:u64,total:u64) -> VisualReview {
+    let request=contact_request(ContactCursor {frame:t,mode:.Adjacent},total) ?? ReviewRequest {}
+    VisualReview {id:7,checked_frames:total,cursor:request.cursor,packet:request.packet.clone()}
+}
+
+test "acting review centers the handoff on both sides of the support change" {
+    let settings=NativeSettings {frame:36,frames:96}
+    let .Some(r)=first_handoff(settings) else {assert false;return}
+    assert r.packet.frames==[80,89,90,99] && r.packet.fps==60 && r.packet.controls.is_empty()
+    assert r.cursor.frame==90 && r.cursor.mode==.Handoff
+    for t in [152u64,461] {
+        let review=contact_case(t,720)
+        let .Some(req)=contact_step(review,"native-review-transfer") else {assert false;return}
+        assert req.packet.frames==[t-10,t-1,t,t+9] && req.allow.is_empty()
+        assert review.packet.frames==[t-1,t,t+1,t+2]
+        assert req.packet.intent.contains("f$t") && contact_notes(req.cursor).contains("thumb")
+    }
+}
+
+test "acting review nudges on the delivery clock and reads across the real render end" {
+    let r=contact_case(460,720)
+    let .Some(q)=contact_step(r,"native-review-later") else {assert false;return}
+    assert q.cursor.frame==461 && q.packet.frames==[460,461,462,463]
+    let .Some(wrap)=contact_step(r,"native-review-wrap") else {assert false;return}
+    assert wrap.packet.frames==[0,1,718,719] && wrap.packet.intent.contains("bottom row")
+    r.cursor=wrap.cursor
+    r.packet=wrap.packet.clone()
+    assert contact_step(r,"native-review-later").is_none()
+    let .Some(back)=contact_step(r,"native-review-detail") else {assert false;return}
+    assert back.packet.frames==[459,460,461,462] && back.cursor.frame==460
+    assert contact_step(contact_case(719,720),"native-review-later").is_none()
+    assert contact_step(contact_case(0,720),"native-review-earlier").is_none()
+}
+
+test "acting review only requests four ordered exposures from valid clocks" {
+    for n in 0..48u64 {
+        for t in 0..n+1 {
+            for kind in [ContactMode.Handoff,ContactMode.Join,ContactMode.Adjacent] {
+                let q=contact_request(ContactCursor {frame:t,mode:kind},n)
+                if n<4 || t>=n || (kind==.Handoff && (t<2 || t+1>=n)) {assert q.is_none();continue}
+                let .Some(p)=q else {assert false;return}
+                let f=p.packet.frames
+                assert f.len()==4 && f[0]<f[1] && f[1]<f[2] && f[2]<f[3] && f[3]<n
+                if kind==.Handoff {assert f[1]+1==t && f[2]==t}
+                if kind==.Adjacent {assert f[3]-f[0]==3 && f.contains(t)}
+                if kind==.Join {assert f==[0,1,n-2,n-1]}
+            }
+        }
+    }
+    assert first_handoff(NativeSettings {frame:4294967295,frames:4294967296}).is_none()
+    assert first_handoff(NativeSettings {frame:1,frames:4294967297}).is_none()
+    assert contact_request(ContactCursor {frame:0,mode:.Join},4294967297).is_none()
+    assert contact_request(ContactCursor {frame:4294967294,mode:.Handoff},4294967296).is_some()
+}
+
+test "acting review recapture cannot discard a suggestion or widen a custom request" {
+    let r=contact_case(90,240)
+    assert contact_step(r,"native-review-send").is_none()
+    let a="native-review-wrap"
+    assert contact_step(VisualReview {trial:8,..r.clone()},a).is_none()
+    assert contact_step(VisualReview {applied:true,..r.clone()},a).is_none()
+    assert contact_step(VisualReview {note:ReviewNote {take:7},..r.clone()},a).is_none()
+    assert contact_step(VisualReview {cursor:ContactCursor {},..r.clone()},a).is_none()
+    assert contact_step(VisualReview {checked_frames:89,..r.clone()},a).is_none()
+    r.packet.controls.push(ReviewControl {name:"glow",value:"1",min:"0",max:"4"})
+    assert contact_step(r,a).is_none()
+}

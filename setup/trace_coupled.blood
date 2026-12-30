@@ -1,0 +1,118 @@
+namespace setup
+
+// R0 (SingleScatter) keeps heat and the cached soot term in emitted
+// radiance per metre. Cryo returns sigma_c times its source. Both can
+// therefore be integrated against one Beer factor, including clear steps
+// with emission. Never blend two independently resolved images.
+priv fn coupled_march(segment:str,rays:str) -> str fails {Problem} {
+    let heat=host_section(rays,"static inline V4 field(","float pt_soot(")?
+    host_change(mut heat,"V4 field(","V4 cold_heat(")?
+    let nodes=host_section(segment,"                float ds = min(until-tc,max(wish,floorDs));","                float3 wp =")?
+    nodes=nodes.replace("max(","hi(").replace("min(","lo(").replace("fract(","cold_frac1(")
+    let span=host_section(segment,"                        float spanInt = (tau < 0.001f)","                        light += T *")?
+    host_change(mut span,"absorb / cv.a","absorb / sigma")?
+    require(segment.contains("float sigma = cv.a+cc.a;") && segment.contains("if (cv.a>1e-4f && !grid)"),
+        "Pinned Aether SingleScatter source units changed")?
+    let src="\n$heat\n"
+    src.push(r#"
+void pt_coupled(const World *w,Ray r,float end,float time,Net n,unsigned turn,float pitch,float width,
+                float phase,V share,V *power,V *radiance) {
+    CryoRay q=cryo_ray(&w->cold,r,end,pitch,width);
+    if (!q.mask || !(peak(share)>0)) {
+        pt_flame(w,r,end,time,phase,share,power,radiance);
+        if (!(peak(share)>0)) *power*=expf(-cryo_tau(&w->cold,r.o,r.d,end));
+        return;
+    }
+    Chord h=pt_thermal_chord(w->c,r,end);
+    if (h.end<=h.start) {
+        pt_cold(w,r,end,time,n,turn,pitch,width,share,power,radiance);
+        return;
+    }
+    const Fire *f=w->fire;
+    V axis=(h.end-h.start)*r.d/f->box.pitch;
+    float step=(h.end-h.start)/bound(ceilf(peak(vabs(axis))*1.62f),1,144);
+    n.seed+=0x882du+turn*5963u;
+    float uj=draw(n,3),tc=lo(q.span.x,h.start),finish=hi(q.span.y,h.end),T=1.f;
+    V light=rgb(0);
+    CryoLight cache={0};
+    // Up to three intervals separated by the four support boundaries.
+    // Do not place a thermal sample outside its grid by clamping a query.
+    for (unsigned part=0;part<3 && tc<finish && T>.0005f;part++) {
+        float until=finish;
+        if (tc<q.span.x) until=lo(until,q.span.x);
+        else if (tc<q.span.y) until=lo(until,q.span.y);
+        if (tc<h.start) until=lo(until,h.start);
+        else if (tc<h.end) until=lo(until,h.end);
+        bool hot=tc>=h.start && tc<h.end,cold=tc>=q.span.x && tc<q.span.y;
+        if (!hot && !cold) {tc=until;continue;}
+        for (unsigned sub=0;sub<384 && tc<until && T>.0005f;sub++) {
+            float floorDs=sub<192 ? hi(1.e-8f,tc*1.2e-7f) : (until-tc)/(384-sub);
+            float wish=hot ? lo(until-tc,step) : until-tc;
+            if (cold) wish=cryo_step(q,r.o+r.d*tc,width+tc*pitch,wish);
+"#)
+    src.push(nodes)
+    src.push(r#"
+            V4 cc=cold ? cryo_sample(w,q,r,tm,time,&cache) : (V4){0};
+            V4 cv={0};
+            if (hot) {
+                V p=grid(f->box,r.o+r.d*tm);
+                cv=cold_heat(f,p,time);
+                if (cv.w>.0001f) cv.xyz+=sample4(f->scatter,stencil(f->box.n,p)).xyz;
+            }
+            float sigma=cv.w+cc.w,tau=ds*sigma,tr=expf(-tau),absorb=1.f-tr;
+"#)
+    src.push(span)
+    src.push(r#"
+            light+=T*spanInt*(cv.xyz+cc.xyz);
+            T*=tr;
+            tc+=ds;
+        }
+        tc=until;
+    }
+    *radiance+=*power*share*light;
+    *power*=T;
+}
+"#)
+    move src
+}
+
+// The same CPU illumination cache is packed for Vulkan. Attenuate its sky,
+// point/area keys and hot clusters before either backend samples the grid.
+priv fn coupled_shadow(mut lighting:str,mut rays:str) fails {Problem} {
+    host_change(mut lighting,"#include \"domain.h\"","#include \"domain.h\"\n#include \"../air.h\"")?
+    let sky="        float sky=shadow_up(s,x,y,z,sky_h);"
+    host_change(mut lighting,sky,"$sky\n        if (s->w->cold.lo.w) sky*=expf(-cryo_tau(&s->w->cold,p,v3(0,1,0),FLT_MAX));")?
+    let direct="float vis=f->slope ? vent_transmission(f,q,d) : shadow_len(s,q,d,d2>=1.e-9f ? dist : sqrtf(d2));"
+    require(lighting.split(direct).len()==3,"Unexpected thermal light connectors")?
+    let attenuation="if (s->w->cold.lo.w && d2>=1.e-9f) vis*=expf(-cryo_tau(&s->w->cold,p,d/dist,dist));"
+    lighting=lighting.replace(direct,"$direct\n            $attenuation")
+    let cluster="          fill+=c.power*(shadow_len(s,q,d,sqrtf(d2))/(d2+c.radius2+.0051f));"
+    let value="          float dist=sqrtf(d2),vis=shadow_len(s,q,d,dist);\n          $attenuation"
+    host_change(mut lighting,cluster,"$value\n          fill+=c.power*(vis/(d2+c.radius2+.0051f));")?
+    let connection="  float t=pt_soot(w,p,d,length,time,draw(n,dim+3));"
+    host_change(mut rays,connection,"$connection\n  if (w->cold.lo.w) t*=expf(-cryo_tau(&w->cold,p,d,length));")?
+}
+
+priv fn windows_coupled(dir:str,segment:str,mut path:str,mut pane:str,mut air:str,mut api:str)
+    needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let lighting=read("$dir/fire/lighting.c")?.replace("\r\n","\n")
+    let rays=read("$dir/fire/rays.c")?.replace("\r\n","\n")
+    coupled_shadow(mut lighting,mut rays)?
+    let march=coupled_march(segment,rays)?
+    host_change(mut air,"#include \"air.h\"","#include \"air.h\"\n#include \"fire/domain.h\"")?
+    air.push(march)
+    let params="void pt_coupled(const World *,Ray,float,float,Net,unsigned,float,float,float,V,V *,V *);"
+    host_change(mut api,"void pt_cold(","$params\nvoid pt_cold(")?
+    // Defer fire only when the exterior segment can also contain droplets.
+    // Keep primary and post-pane draws on their original dimensions.
+    host_change(mut path,"if (!simple && !inside && w->fire)","if (!simple && !inside && w->fire && !w->cold.lo.w)")?
+    host_change(mut pane,"if (w->fire) pt_flame(","if (w->fire && (!w->cold.lo.w || !exterior)) pt_flame(")?
+    let hook="    if (w->cold.lo.w && exterior) pt_cold("
+    let route="    if (w->cold.lo.w && exterior && w->fire) {\n"
+    route.push("      unsigned dim=i ? PaneDimensions+(depth*32+i-1)*6+5 : (depth+1)*BounceDims;\n")
+    route.push("      pt_coupled(w,*r,h.t,time,n,i,pitch,incoming+walked*pitch,draw(n,dim),*pdf ? share : rgb(1),weight,sum);\n")
+    route.push("    } else if (w->cold.lo.w && exterior) pt_cold(")
+    host_change(mut pane,hook,route)?
+    std.sys.write_text("$dir/fire/lighting.c",lighting)?
+    std.sys.write_text("$dir/fire/rays.c",rays)?
+}

@@ -1,0 +1,320 @@
+namespace studio
+
+// An in-memory portable take with two outstanding frames. One earlier
+// Helios frame, two Mac frames and one cache hit are already verified.
+priv fn failover_fixture() -> Studio needs {std.sys.Fs} fails {std.sys.IoError} {
+    let s=quiet_fixture()
+    let t=now_ms()
+    let root=take_root("Shot",77)
+    for dir in [root.clone(),"exports/Helios","native/Shot",".runtime/quiet-17",".runtime/peer-91"] {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write_atomic("native/Shot/film.blood","take")?
+    std.sys.Fs.write_atomic("native/Shot/film","binary")?
+    let files:Vec<TakeFile>=[]
+    for name in ["take.json","film.blood"] {
+        std.sys.Fs.write_atomic("$root/$name","take")?
+        let _=take_record(mut files,"$root/$name")
+    }
+    let bin:Option<std.sys.Stat>=.Some(std.sys.Fs.lstat("native/Shot/film")?)
+    let stamp=dispatch.digest("review")
+    let take=ReadyTake {id:77,frames:360,files:move files,image:bin,source:dispatch.digest("take"),
+        values:"[]",key:stamp.clone()}
+    s.native=NativeView {slug:"Shot",built:true,source:"take",trusted_source:"take",trusted_binary:bin,
+        clean:true,clean_source:"take",clean_values:"[]",take:move take,movie:"prior.mp4",range_open:true}
+    s.show_native=true
+    s.trace_mode="auto"
+    s.pc.serial=8
+    s.pc.auto=true
+    s.pc.job=91
+    s.pc.seen=t
+    s.pc.measured=t
+    s.shared.sample_at=t
+    s.shared.session=45
+    s.quiet=QuietJob {id:17,peer:8,session:45,started:t,seen:t,frames:360,first:230,count:6,
+        round:2,ticket:91,binary:bin,stamp:stamp.clone(),next:t+10000,
+        progress:QuietProgress {phase:"peer",hits:1,pc:1,mac:2,round:2,first:234,count:2}}
+    s.exchange=Exchange {link:8,ticket:91,stamp:move stamp,sent:true,issued:1,requested:t,poll:t+10000,
+        film:FilmRange {slug:"Shot",session:45,first:234,count:2,binary:bin}}
+    std.sys.Fs.write_atomic(".runtime/compute-91.request","range")?
+    std.sys.Fs.write_atomic(".runtime/quiet-17/plan","active")?
+    std.sys.Fs.write_atomic(".runtime/quiet-17/state",std.json.encode(s.quiet.progress))?
+    move s
+}
+
+priv fn failover_step(mut s:Studio,r:QuietProgress) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(".runtime/quiet-17/state",std.json.encode(r))?
+    s.quiet.next=0
+    quiet_tick(mut s)
+}
+
+priv fn failover_ready(s:Studio) -> ExchangeReply {
+    ExchangeReply {state:"ready",stamp:s.quiet.stamp.clone(),cuts:[],encoder:"NVIDIA-wgpu",name:"native-91.mp4"}
+}
+
+test "authenticated loss releases only the outstanding range immediately and finishes on Mac" {
+    for mode in ["Auto","Both"] {
+        provide {std.sys.MemFs,std.sys.Process.Test} {
+            let s=failover_fixture()?
+            s.shared.mode=mode.clone()
+            assert film_fresh(s) && quiet_current(s)
+            let reason=desk_end("stage=tls_authenticated x stage=peer_lost x")
+            desk_accept(mut s,DeskEvent {owner:8,kind:"end",text:move reason})
+            assert s.pc.want && !s.pc.online && s.pc.active==0
+            exchange_tick(mut s)
+            assert s.quiet.id==17 && s.quiet.peer_failed && s.quiet.ticket==0 && s.exchange.ticket==0
+            assert s.quiet.next==0 && !std.sys.Fs.exists(".runtime/compute-91.request")?
+            assert read_local(".runtime/quiet-17/round-2")=="0" && read_local(".runtime/quiet-17/plan")=="active"
+            quiet_tick(mut s)
+            assert s.quiet.progress.pc==1 && s.quiet.progress.mac==2 && s.quiet.progress.hits==1
+            assert quiet_budget(s,now_ms()).mac && !quiet_budget(s,now_ms()).pc
+            let r=QuietProgress {phase:"render",round:2,pc:1,mac:3,hits:1,failed:true}
+            failover_step(mut s,r)?
+            assert s.quiet.status.contains("Mac") && s.native.movie=="prior.mp4"
+            let movie=".runtime/quiet-17/review.mp4"
+            std.sys.Fs.write_atomic(movie,"checked")?
+            let .Some(st)=pilot_stamp(movie,0) else {assert false;return}
+            std.sys.Fs.write_atomic(".runtime/quiet-17/verified",exchange_stamp(movie,st))?
+            r.mac=4
+            r.phase="ready"
+            failover_step(mut s,r)?
+            assert s.quiet.id==0 && s.native.movie=="exports/background-17.mp4"
+            assert read_local(s.native.movie)=="checked" && !std.sys.Fs.exists(".runtime/quiet-17/plan")?
+            assert s.quiet.progress.pc==1 && s.quiet.progress.hits==1 && s.quiet.progress.mac==4
+        }
+    }
+}
+
+test "a reconnect never replays the old ticket or takes over a retired background run" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=failover_fixture()?
+        let jobs=std.sync.Channel.new<DeskCommand>(2)
+        let events=std.sync.Channel.new<DeskEvent>(2)
+        defer std.sync.Channel.release<DeskCommand>(move jobs)
+        defer std.sync.Channel.release<DeskEvent>(move events)
+        desk_finish(mut s,"Link lost")
+        s.pc.next=0
+        desk_tick(mut s,jobs,events)
+        let .Ok(link)=jobs.try_recv() else {assert false;return}
+        assert link.kind=="connect" && link.owner==9
+        desk_accept(mut s,DeskEvent {owner:9,kind:"stats",values:[12,16,8192,32768]})
+        desk_accept(mut s,DeskEvent {owner:8,kind:"compute",id:91,text:"checked"})
+        std.sys.Fs.write_atomic(".runtime/peer-91/verified.mp4","late")?
+        std.sys.Fs.write_atomic(".runtime/compute-91.result",std.json.encode(failover_ready(s)))?
+        exchange_tick(mut s)
+        quiet_tick(mut s)
+        desk_tick(mut s,jobs,events)
+        assert s.pc.online && s.pc.active==9 && s.pc.job==0 && jobs.len()==0 && !s.exchange.checked
+        assert s.quiet.peer_failed && !quiet_budget(s,now_ms()).pc && quiet_budget(s,now_ms()).mac
+        assert !std.sys.Fs.exists(".runtime/peer-91/verified.mp4")? && s.native.movie=="prior.mp4"
+        let reply=failover_ready(s)
+        s.exchange=Exchange {ticket:99,link:9,sample:true,waiting:true}
+        film_accept(mut s,reply,91,20)
+        quiet_reply(mut s,91)
+        assert read_local(".runtime/quiet-17/round-2")=="0" && s.exchange.ticket==99
+        desk_tick(mut s,jobs,events)
+        let .Ok(job)=jobs.try_recv() else {assert false;return}
+        assert job.kind=="compute" && job.owner==9 && job.id==99 && job.pixels.is_empty()
+    }
+}
+
+test "Windows Only stops missing work and keeps an already verified sequence for encoding" {
+    for complete in [false,true] {
+        provide {std.sys.MemFs,std.sys.Process.Test} {
+            let s=failover_fixture()?
+            s.shared.mode="Windows Only"
+            s.quiet.progress.mac=0
+            s.quiet.progress.pc=3
+            if complete {
+                s.pc.job=0
+                s.exchange.checked=true
+                std.sys.Fs.write_atomic(".runtime/peer-91/verified.mp4","checked")?
+                let reply=failover_ready(s)
+                film_accept(mut s,reply,91,20)
+                assert s.quiet.checked_pc==5 && s.quiet.ticket==0
+            }
+            desk_finish(mut s,"Link lost")
+            exchange_tick(mut s)
+            assert !quiet_budget(s,now_ms()).mac
+            let r=QuietProgress {phase:"hold",round:2,pc:if complete {5u64} else {3u64},hits:1,failed:!complete}
+            failover_step(mut s,r)?
+            assert s.native.movie=="prior.mp4" && !quiet_budget(s,now_ms()).mac
+            if complete {
+                assert s.quiet.id==17 && s.quiet.status.contains("encode") && quiet_budget(s,now_ms()).pack
+            } else {
+                assert s.quiet.id==0 && s.quiet.status.contains("choose Auto")
+                assert !std.sys.Fs.exists(".runtime/quiet-17/plan")?
+            }
+        }
+    }
+}
+
+test "pause holds new work and preserves a verified in-flight return through later link loss" {
+    for global in [false,true] {
+        provide {std.sys.MemFs,std.sys.Process.Test} {
+            let s=failover_fixture()?
+            if global {shared_control(mut s,"shared-pause",0)}
+            else {film_action(mut s,"native-range-hold")}
+            film_guard(mut s)
+            assert s.exchange.ticket==91 && !quiet_budget(s,now_ms()).mac && !quiet_can_send(s,now_ms())
+            std.sys.Fs.write_atomic(".runtime/peer-91/verified.mp4","verified")?
+            std.sys.Fs.write_atomic(".runtime/compute-91.result",std.json.encode(failover_ready(s)))?
+            s.exchange.poll=0
+            exchange_tick(mut s)
+            assert s.exchange.ticket==91 && !std.sys.Fs.exists(".runtime/quiet-17/round-2")?
+            desk_accept(mut s,DeskEvent {owner:8,kind:"compute",id:91,text:"checked"})
+            s.exchange.poll=0
+            exchange_tick(mut s)
+            assert s.quiet.ticket==0 && !s.quiet.peer_failed && read_local(".runtime/quiet-17/round-2")=="91"
+            desk_finish(mut s,"Link lost")
+            let r=QuietProgress {phase:"hold",round:2,mac:2,pc:3,hits:1}
+            failover_step(mut s,r)?
+            assert s.quiet.peer_failed && s.quiet.status.starts_with("Paused")
+            assert read_local(".runtime/quiet-17/round-2")=="91" && s.quiet.progress.pc==3
+            assert s.native.movie=="prior.mp4" && !quiet_budget(s,now_ms()).pack
+            if global {shared_control(mut s,"shared-pause",0)}
+            else {film_action(mut s,"native-range-hold")}
+            assert quiet_budget(s,now_ms()).pack
+        }
+    }
+}
+
+test "manual disconnect and refusal release a paused claim without defeating playback limits" {
+    for manual in [true,false] {
+        provide {std.sys.MemFs,std.sys.Process.Test} {
+            let s=failover_fixture()?
+            film_action(mut s,"native-range-hold")
+            s.media.playing=true
+            if manual {pc_release(mut s,false)}
+            else {desk_accept(mut s,DeskEvent {owner:8,kind:"compute",id:91,text:"refused"})}
+            exchange_tick(mut s)
+            let r=QuietProgress {phase:"hold",round:2,mac:2,pc:1,hits:1,failed:true}
+            failover_step(mut s,r)?
+            assert s.quiet.id==17 && s.quiet.paused && s.quiet.peer_failed
+            assert read_local(".runtime/quiet-17/round-2")=="0" && !quiet_budget(s,now_ms()).mac
+            film_action(mut s,"native-range-hold")
+            failover_step(mut s,r)?
+            assert s.quiet.status.contains("Mac capacity") && !quiet_budget(s,now_ms()).mac
+            s.media.playing=false
+            s.quiet.rest_until=0
+            assert quiet_budget(s,now_ms()).mac && !quiet_budget(s,now_ms()).pc
+            assert s.pc.online!=manual && s.pc.want!=manual
+        }
+    }
+}
+
+test "cancel, revoke, disabling sharing and changed inputs withdraw the plan without failover" {
+    for cause in ["stop","shared-cancel","shared-revoke","shared-enable","session","take","source"] {
+        provide {std.sys.MemFs,std.sys.Process.Test} {
+            let s=failover_fixture()?
+            if cause=="stop" {film_action(mut s,"native-range-end")}
+            else if cause=="session" {s.shared.session+=1}
+            else if cause=="take" {s.native.take.key=dispatch.digest("new take")}
+            else if cause=="source" {std.sys.Fs.write_atomic("native/Shot/film.blood","changed")?}
+            else {shared_control(mut s,cause,0)}
+            desk_finish(mut s,"Link lost")
+            exchange_tick(mut s)
+            quiet_tick(mut s)
+            assert s.quiet.id==0 && s.exchange.ticket==0 && !s.quiet.peer_failed
+            assert s.native.movie=="prior.mp4" && !std.sys.Fs.exists(".runtime/quiet-17/plan")?
+            assert !std.sys.Fs.exists(".runtime/quiet-17/round-2")? && !std.sys.Fs.exists(".runtime/compute-91.request")?
+        }
+    }
+}
+
+test "a claim created on the last lease cannot cross a disconnect between rounds" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=failover_fixture()?
+        s.quiet.ticket=0
+        s.quiet.round=1
+        s.exchange=Exchange {}
+        let next=s.quiet.progress.clone()
+        s.quiet.progress=QuietProgress {phase:"render",round:1,hits:1,mac:2,pc:1}
+        s.quiet.paused=true
+        desk_finish(mut s,"Link lost")
+        failover_step(mut s,next)?
+        assert s.quiet.round==2 && s.quiet.peer_failed && s.quiet.id==17 && s.exchange.ticket==0
+        assert read_local(".runtime/quiet-17/round-2")=="0"
+        failover_step(mut s,next)?
+        assert s.quiet.id==17 && s.quiet.ticket==0 && s.native.movie=="prior.mp4"
+    }
+}
+
+test "the native exchange binds the exact outstanding interval and sends it only once" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=failover_fixture()?
+        assert quiet_owns(s.quiet,s.exchange)
+        let r=s.quiet.progress.clone()
+        r.first-=1
+        assert !quiet_progress_valid(s.quiet,r)
+        r.first+=1
+        r.round+=1
+        assert !quiet_progress_valid(s.quiet,r)
+        let jobs=std.sync.Channel.new<DeskCommand>(2)
+        let events=std.sync.Channel.new<DeskEvent>(2)
+        defer std.sync.Channel.release<DeskCommand>(move jobs)
+        defer std.sync.Channel.release<DeskEvent>(move events)
+        s.pc.job=0
+        s.exchange.waiting=true
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==0 && s.pc.job==0
+        s.exchange.sent=false
+        s.exchange.issued=0
+        s.shared.paused=true
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==0 && s.pc.job==0
+        s.shared.paused=false
+        s.exchange.film.first-=1
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==0 && !quiet_owns(s.quiet,s.exchange)
+        s.exchange.film.first+=1
+        desk_tick(mut s,jobs,events)
+        let .Ok(cmd)=jobs.try_recv() else {assert false;return}
+        assert cmd.owner==8 && cmd.id==91 && cmd.kind=="compute" && cmd.pixels.is_empty()
+        desk_accept(mut s,DeskEvent {owner:8,kind:"compute",id:91,text:"checked"})
+        s.exchange.waiting=true
+        desk_tick(mut s,jobs,events)
+        assert jobs.len()==0 && s.exchange.issued==1
+    }
+}
+
+test "a failed round credits only the verified prefix of a previously checked return" {
+    for checked in [false,true] {
+        provide {std.sys.MemFs,std.sys.Process.Test} {
+            let s=failover_fixture()?
+            if checked {
+                s.pc.job=0
+                s.exchange.checked=true
+                std.sys.Fs.write_atomic(".runtime/peer-91/verified.mp4","checked")?
+                let reply=failover_ready(s)
+                film_accept(mut s,reply,91,20)
+                assert s.quiet.checked_pc==3
+            }
+            desk_finish(mut s,"Link lost")
+            exchange_tick(mut s)
+            let r=QuietProgress {phase:"render",round:2,mac:2,pc:2,hits:1,failed:true}
+            failover_step(mut s,r)?
+            if checked {
+                assert s.quiet.id==17 && s.quiet.progress.pc==2 && quiet_budget(s,now_ms()).mac
+                r.failed=false
+                assert !quiet_progress_valid(s.quiet,r)
+                r.failed=true
+                r.pc=3
+                failover_step(mut s,r)?
+            }
+            assert s.quiet.id==0 && s.quiet.status=="Unexpected frame counts" && s.native.movie=="prior.mp4"
+        }
+    }
+}
+
+test "Windows Only rejects a worker attempting to count any local render" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        let s=failover_fixture()?
+        s.shared.mode="Windows Only"
+        s.quiet.progress.mac=0
+        desk_finish(mut s,"Link lost")
+        exchange_tick(mut s)
+        failover_step(mut s,QuietProgress {phase:"render",round:2,mac:1,pc:1,hits:1,failed:true})?
+        assert s.quiet.id==0 && s.quiet.status=="Unexpected frame counts" && s.native.movie=="prior.mp4"
+    }
+}

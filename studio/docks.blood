@@ -1,0 +1,69 @@
+namespace studio
+
+/// Wrap on word boundaries and keep unbroken file paths readable on narrow docks.
+pub fn wrapped(body:str,cap:u64) -> Vec<str> {
+    let rows:Vec<str>=[]
+    for part in body.lines() {
+        let rest=part.trim()
+        while rest.len()>cap {
+            let cut=rest.floor_char_boundary(cap)
+            let skip=cut
+            while skip>cap/2 && rest.byte(skip)!=' ' {skip-=1}
+            if skip>cap/2 {cut=skip}
+            rows.push(rest[0..cut].clone())
+            rest=rest[cut..rest.len()].trim()
+            if rows.len()>800 {return rows}
+        }
+        rows.push(rest.clone())
+    }
+    rows
+}
+pub fn short_end(body:str,cap:u64) -> str {
+    if body.len()<=cap {return body.clone()}
+    let off=body.floor_char_boundary(body.len()-cap)
+    "…${body[off..body.len()]}"
+}
+pub fn entry_box(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect,field:str,body:str,blank:str) {
+    let hot=hit(mut m,r,field)
+    let active=s.focus==field
+    fill(mut sh,r,BASE,6.0,if active {ACCENT} else if hot {FAINT} else {LINE})
+    let cap=((r.w-22.0)/7.2).to_u64()
+    let value=if active {caret_text(s,if field=="native-range-field" {body} else if plate_field(field) {s.plate.edit} else {s.input},cap)} else if body=="" {blank.clone()} else {body.clone()}
+    txt(mut sh,value,r.x+10.0,r.y+r.h/2.0,r.w-20.0,12.0,if active || body!="" {INK} else {SUB},1)
+}
+pub fn left_dock(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) needs {ui.WindowHost} {
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,r.y+37.0,r.w,1.0,LINE)
+    let w=r.w/3.0
+    tab(mut sh,mut m,r.x,r.y+18.0,w,"Director","director",s.panel=="director")
+    tab(mut sh,mut m,r.x+w,r.y+18.0,w,"Shots","shots",s.panel=="shots")
+    tab(mut sh,mut m,r.x+w*2.0,r.y+18.0,w,"Projects","projects",s.panel=="projects")
+    let x=r.x+13.0
+    let ww=r.w-26.0
+    let end=r.y+r.h
+    let y=r.y+53.0
+    if s.panel=="director" {
+        chat_card(s,mut sh,mut m,rr(r.x,r.y+38.0,r.w,r.h-38.0))
+    } else if s.panel=="shots" {
+        draw_shots(s,mut sh,mut m,rr(x,y,ww,end-y-10.0))
+    } else {
+        entry_box(s,mut sh,mut m,rr(x,y,ww,32.0),"project-name",s.project.name,"Project name")
+        button(mut sh,mut m,rr(x,y+42.0,ww*0.5-4.0,30.0),"New project","new")
+        button(mut sh,mut m,rr(x+ww*0.5+4.0,y+42.0,ww*0.5-4.0,30.0),"Save as","save-as")
+        txt(mut sh,"LOCAL PROJECTS",x,y+103.0,ww-102.0,10.5,SUB,2)
+        button(mut sh,mut m,rr(x+ww-96.0,y+91.0,96.0,24.0),"Resume last","resume-last",0,s.resume_last,
+            if s.resume_last {"On launch, open your last saved project. Click to start with Premiere."}
+            else if s.start_media {"On launch, open the Media cut. Click to resume your last saved Studio project."}
+            else {"On launch, open Premiere. Click to resume your last saved project."})
+        for i in s.list_offset..s.projects.len() {
+            let top=y+120.0+(i-s.list_offset).to_f32()*38.0
+            if top+35.0>end-65.0 {break}
+            let hover=hit(mut m,rr(x,top,ww,35.0),"open",i)
+            if hover || s.projects[i]==s.project.name {bar(mut sh,x,top,ww,35.0,FIELD,6.0)}
+            symbol(mut sh,0xE8B7,x+15.0,top+17.0,13.0,SOFT)
+            txt(mut sh,s.projects[i],x+33.0,top+17.0,ww-40.0,12.5,INK,1)
+        }
+        button(mut sh,mut m,rr(x,end-47.0,ww,31.0),"Recover last autosave","recover")
+    }
+    bar(mut sh,r.x+r.w-1.0,r.y,1.0,r.h,LINE)
+}

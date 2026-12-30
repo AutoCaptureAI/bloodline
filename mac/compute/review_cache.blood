@@ -1,0 +1,43 @@
+namespace helios
+
+// The key describes the exact source interval and encoder contract, independent
+// of its position in the edit. A bounded private ring stores silent segments.
+// Missing space or a bad receipt is a cache miss, never a failed export.
+priv const REVIEW_CACHE:str=".runtime/review-cache"
+priv const REVIEW_CAP:u64=33554432
+priv const REVIEW_SLOTS:u64=64
+
+priv fn review_key(stamp:str,part:ReviewPiece,encoder:str,tool:str) -> str {
+    fingerprint("segment-v1|$stamp|${part.first}|${part.count}|1920x1080|24|silent|yuv420p|$encoder|$tool")
+}
+
+priv fn review_pool() -> bool needs {std.sys.Fs} {
+    if (std.sys.Fs.lstat(".runtime") ?? return false).kind!=.Dir {return false}
+    if !(std.sys.Fs.exists(REVIEW_CACHE) ?? true) {std.sys.Fs.create_dir_mode(REVIEW_CACHE,448) ?? return false}
+    (std.sys.Fs.lstat(REVIEW_CACHE) ?? return false).kind==.Dir
+}
+
+priv fn review_reuse(key:str,output:str) -> bool needs {std.sys.Fs} {
+    if !key_ok(key) || !review_pool() {return false}
+    for i in 0..REVIEW_SLOTS {
+        let base="$REVIEW_CACHE/$i"
+        let row=small_text("$base.ok") ?? continue
+        if !row.starts_with("$key,") {continue}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("$base.mp4",REVIEW_CAP) ?? continue
+        if bytes.is_empty() || row!="$key,${fingerprint(bytes.view_of())}" {continue}
+        return (try std.sys.Fs.write_atomic(output,bytes.view_of())) is .Ok
+    }
+    false
+}
+
+priv fn review_save(key:str,output:str,digest:str) needs {std.sys.Fs} {
+    if !key_ok(key) || !key_ok(digest) || !review_pool() {return}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(output,REVIEW_CAP) ?? return
+    if bytes.is_empty() || fingerprint(bytes.view_of())!=digest {return}
+    let cursor="$REVIEW_CACHE/next"
+    let i=(number(small_text(cursor) ?? "0") ?? 0)%REVIEW_SLOTS
+    let base="$REVIEW_CACHE/$i"
+    std.sys.Fs.write_atomic("$base.mp4",bytes.view_of()) ?? return
+    std.sys.Fs.write_atomic("$base.ok","$key,$digest") ?? return
+    std.sys.Fs.write_atomic(cursor,"${(i+1)%REVIEW_SLOTS}") ?? ()
+}

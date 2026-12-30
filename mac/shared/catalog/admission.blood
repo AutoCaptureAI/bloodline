@@ -1,0 +1,28 @@
+namespace nodecheck
+
+// Read the same closed path list as v1. Record identity before hashing and
+// compare it again on every dispatch and before publication.
+pub fn stamp() -> Option<str> needs {std.sys.Fs} {
+    for parent in ["assets","assets/film","assets/film/premiere",".engine",".engine/target"] {
+        if !directory(parent) {return .None}
+    }
+    let files=film_assets()
+    let out=""
+    for i in 0..files.len()+1 {
+        let path=if i==files.len() {".engine/target/bloodline"} else {"assets/film/${files[i]}"}
+        let .Ok(f)=try std.sys.Fs.lstat(path) else {return .None}
+        if f.kind!=.File || f.len==0 || f.len>16777216 {return .None}
+        out.push("${f.inode}/${f.modified.ns}/${f.len}\n")
+    }
+    .Some(move out)
+}
+
+pub fn approved(build:str) -> Option<str> needs {std.sys.Fs} {
+    let before=stamp()?
+    let .Ok(film)=try std.sys.Fs.read_regular_bounded_nofollow(".engine/target/bloodline",8388608) else {return .None}
+    if std.enc.hex_32(std.crypto.sha256(film.view_of()))!=build {return .None}
+    let catalog=manifest()?
+    if std.enc.hex_32(std.crypto.sha256(catalog))!="3f21e478ba94f783169f99e984de46ac5e2de4c48bbe20c6c0d7a015dd2ca56a" ||
+        before!=stamp()? {return .None}
+    .Some(move before)
+}

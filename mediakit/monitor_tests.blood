@@ -1,0 +1,62 @@
+namespace mediakit
+
+priv fn refused_monitor(raw:str,first:u64,count:u64)->bool {
+    let slice:Option<str>=try monitor_slice(raw,first,count)
+    slice.is_none()
+}
+
+test "documentary monitor slices hours at exact source in-points and preserves camera audio controls" {
+    let raw=r#"{"version":1,"size":[1920,1080],"rate":"30000/1001","media":{"src1":"/Volumes/Media/A.mp4","src2":"/Volumes/Media/B.mp4","unused":"/Volumes/Media/Unused.mov","dialog":"/Volumes/Media/Mic.wav"},"clips":[{"id":"one","src":"src1","at":0,"in":8,"duration":360000,"track":0,"audio":false},{"id":"anglepic_2","src":"src2","at":360000,"in":120,"duration":9000,"track":0,"audio":false},{"id":"mastercam_1","src":"dialog","at":348000,"in":300,"duration":20900,"track":3,"video":false,"audio":true,"gain_db":-4.5},{"id":"pip","src":"src1","at":360030,"in":2,"duration":60,"track":1,"rect":[40,80,320,180]},{"id":"old","src":"unused","at":0,"in":0,"duration":359940,"track":2}]}"#
+    let window=monitor_slice(raw,359940,120)?
+    let doc=std.json.Cursor.new(window)
+    assert doc.field("rate")?.as_str()?=="30000/1001"
+    assert !window.contains("unused")
+    let rows=doc.field("clips")?
+    let .Some(one)=rows.next_elem()? else {assert false;return}
+    assert one.field("at")?.as_u64()?==0 && one.field("duration")?.as_u64()?==60
+    assert one.field("in")?.as_u64()?==359948 && !one.field("audio")?.as_bool()?
+    let .Some(two)=rows.next_elem()? else {assert false;return}
+    assert two.field("at")?.as_u64()?==60 && two.field("duration")?.as_u64()?==60 && two.field("in")?.as_u64()?==120
+    let .Some(mic)=rows.next_elem()? else {assert false;return}
+    assert mic.field("in")?.as_u64()?==12240 && mic.field("duration")?.as_u64()?==120
+    assert mic.field("gain_db")?.as_f64()?== -4.5 && mic.field("audio")?.as_bool()? && !mic.field("video")?.as_bool()?
+    let .Some(pip)=rows.next_elem()? else {assert false;return}
+    assert pip.field("at")?.as_u64()?==90 && pip.field("duration")?.as_u64()?==30
+    assert pip.field("rect")?.decode<Vec<u64>>()?[2]==320
+    assert rows.next_elem()?.is_none()
+    assert refused_monitor(raw,0,0)
+    assert refused_monitor(raw,0,1000)
+    assert refused_monitor(raw,368999,2)
+}
+
+test "documentary monitor preserves original short bounce and bounds numeric cache paths" {
+    let raw=r#"{"version":1,"size":[1920,1080],"rate":"24","media":{"src1":"/Volumes/Media/A.mp4"},"clips":[{"id":"a","src":"src1","at":0,"in":0,"duration":2160,"track":0}]}"#
+    assert monitor_slice(raw,0,0)?==""
+    assert refused_monitor(raw,1,0)
+    assert refused_monitor(raw,1_000_000_001,4)
+    assert monitor_name(MonitorRange {rev:7,first:0,count:0})=="monitor-7"
+    assert monitor_name(MonitorRange {rev:7,first:15000,count:384})=="monitor-7-15000-384"
+}
+
+test "documentary monitor cache only retires old generated audio and keeps four most recent windows" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("session")?
+        std.sys.Fs.write_atomic("session/cut-1.json","original")?
+        std.sys.Fs.write_atomic("session/interview.wav","original")?
+        for i in 1..7u64 {
+            let range=MonitorRange {rev:1,first:i*384,count:432}
+            let base="session/${monitor_name(range)}"
+            std.sys.Fs.write_atomic("$base.wav","PCM")?
+            std.sys.Fs.write_atomic("$base.ready","[123]")?
+            retain_monitor("session",range)
+        }
+        assert !std.sys.Fs.exists("session/monitor-1-384-432.wav")?
+        assert !std.sys.Fs.exists("session/monitor-1-768-432.ready")?
+        for i in 3..7u64 {
+            assert std.sys.Fs.exists("session/monitor-1-${i*384}-432.wav")?
+            assert std.sys.Fs.exists("session/monitor-1-${i*384}-432.ready")?
+        }
+        assert std.sys.Fs.read_text("session/cut-1.json")?=="original"
+        assert std.sys.Fs.read_text("session/interview.wav")?=="original"
+    }
+}

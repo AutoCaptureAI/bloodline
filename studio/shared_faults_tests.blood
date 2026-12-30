@@ -1,0 +1,97 @@
+namespace studio
+
+priv fn fault_fixture() -> Studio {
+    let s=Studio {project:initial(),preview_width:640,revision:2,serial:81}
+    let t=RangeTask {id:81,session:80,rev:2,first:17,count:1,width:640,
+        simulated:true,snapshot:std.json.encode(s.project)}
+    s.shared=PreviewLane {enabled:true,simulation:true,session:80,rev:2,width:640,mode:"Both",active:move t}
+    s
+}
+
+test "stale or mismatched terminal packets cannot retire the active attempt" {
+    for variant in 0..8u64 {
+        let s=fault_fixture()
+        let p=range_reply(s.shared.active)
+        if variant==0 {p.id=0}
+        if variant==1 {p.id=80}
+        if variant==2 {p.rev=1}
+        if variant==3 {p.session=79}
+        if variant==4 {p.attempt=2}
+        if variant==5 {p.first=18}
+        if variant==6 {p.width=1280}
+        if variant==7 {p.simulated=false}
+        finish_range(mut s,move p)
+        assert s.shared.rejected==1 && s.shared.active.id==81
+        assert s.shared.simulation && s.shared.attempt==1 && s.shared.completed==0
+        assert s.shared.cache.is_empty() && s.shared.bytes==0
+    }
+}
+
+test "control changes invalidate old packets and purge the test session on revoke" {
+    for action in ["shared-pause","shared-cancel","shared-revoke","shared-disconnect","shared-purge","shared-enable"] {
+        let s=fault_fixture()
+        let p=range_reply(s.shared.active)
+        shared_control(mut s,action,0)
+        finish_range(mut s,move p)
+        assert fault_empty(s) && s.shared.cancel
+        if action=="shared-revoke" {
+            let id=s.shared.session
+            shared_control(mut s,"shared-test",0)
+            assert !s.shared.simulation && s.shared.revoked && s.shared.session==id
+        }
+        if action=="shared-purge" || action=="shared-cancel" {assert s.shared.suspended}
+        if action=="shared-enable" {assert !s.shared.enabled}
+        if action=="shared-pause" {assert s.shared.paused}
+    }
+}
+
+test "incomplete current packets never publish and only one local recovery is allowed" {
+    for mode in ["Both","Auto","Windows Only"] {
+        let s=fault_fixture()
+        s.shared.mode=mode.clone()
+        let p=range_reply(s.shared.active)
+        p.receipt="incomplete"
+        p.frames.push([0,0,0,255])
+        finish_range(mut s,move p)
+        assert fault_empty(s) && !s.shared.simulation
+        if mode=="Windows Only" {
+            assert s.shared.failed && s.shared.reason.contains("Mac Only")
+            shared_control(mut s,"shared-mode",0)
+            assert !s.shared.failed && s.shared.mode=="Mac Only"
+        } else {
+            assert !s.shared.failed && s.shared.attempt==2
+            s.shared.active=RangeTask {id:82,session:80,rev:2,first:17,count:1,width:640,attempt:2}
+            let retry=range_reply(s.shared.active)
+            retry.problem="Worker unavailable"
+            finish_range(mut s,move retry)
+            assert s.shared.failed && s.shared.rejected==2 && s.shared.cache.is_empty()
+            assert s.shared.attempt==2 && s.shared.active.id==0
+        }
+    }
+}
+
+test "a same-content undo and redo cannot accept a late response" {
+    let s=fault_fixture()
+    let p=range_reply(s.shared.active)
+    let original=std.json.encode(s.project)
+    let old=snapshot(s)
+    s.project.shots[0].muted= !s.project.shots[0].muted
+    commit(mut s,move old)
+    assert s.revision==3
+    history(mut s,false)
+    assert s.revision==4 && std.json.encode(s.project)==original
+    finish_range(mut s,move p)
+    assert s.shared.rejected==1 && s.shared.cache.is_empty() && s.shared.completed==0
+    assert s.shared.active.id==81 && !range_cached(s,17)
+}
+
+test "explicit UI fault selections match the adapter" {
+    for name in ["delay","reject","disconnect","duplicate","corrupt","late-undo-redo","revoke","strict"] {
+        let s=fault_fixture()
+        fault_start(mut s,name)
+        let fault=if name=="late-undo-redo" {"late"} else if name=="revoke" {"delay"}
+            else if name=="strict" {"reject"} else {name.clone()}
+        assert s.shared.enabled && s.shared.simulation && !s.shared.revoked && s.shared.fault==fault
+        assert s.shared.mode==if name=="strict" || name=="revoke" {"Windows Only"} else {"Both"}
+    }
+}

@@ -1,0 +1,283 @@
+namespace studio
+
+// Local shortcuts are whole utterances. Never pick out an action embedded
+// in a request for a different or compound edit.
+priv fn cut_uint(text:str) -> Option<u64> {
+    if !command_digits(text) {return .None}
+    let n=std.num.parse_u64(text) ?? 1_000_000_001
+    if n>1_000_000_000 {return .None}
+    .Some(n)
+}
+
+priv fn cut_local_frame(v:Media,text:str) -> Option<u64> {
+    if text=="here" || text=="playhead" || text=="the playhead" {return .Some(v.frame)}
+    if text=="start" || text=="beginning" {return .Some(0)}
+    if text=="end" || text=="last frame" {return .Some(v.frames.saturating_sub(1))}
+    if clock_seek(v.cut,text) is .Some(frame) {return .Some(frame)}
+    if text.starts_with("frame ") {return cut_uint(text[6..])}
+    if text.starts_with("f") {return cut_uint(text[1..])}
+    if command_digits(text) {return cut_uint(text)}
+    if v.cut.scale==0 || v.cut.rate==0 {return .None}
+    // Decimal seconds and MM:SS(.sss) use the cut's own rational clock.
+    let seconds=text.clone()
+    let minutes=0u64
+    if text.contains(":") {
+        let parts=text.split(":")
+        if parts.len()!=2 {return .None}
+        let .Some(mm)=cut_uint(parts[0]) else {return .None}
+        minutes=mm
+        seconds=parts[1].clone()
+    } else {
+        let matched=false
+        for suffix in [" seconds"," second"," sec","s"] {
+            if text.ends_with(suffix) {
+                seconds=text[0..text.len()-suffix.len()].trim()
+                matched=true
+                break
+            }
+        }
+        if !matched {return .None}
+    }
+    let parts=seconds.split(".")
+    if parts.len()>2 || parts.is_empty() || !command_digits(parts[0]) {return .None}
+    if parts.len()==2 && (!command_digits(parts[1]) || parts[1].len()>3) {return .None}
+    let secs=std.num.parse_f64(seconds) ?? -1.0
+    if secs<0.0 || secs>1_000_000_000.0 || (text.contains(":") && secs>=60.0) {return .None}
+    let n=(minutes.to_f64()*60.0+secs)*v.cut.rate.to_f64()/v.cut.scale.to_f64()
+    if n>1_000_000_000.0 {return .None}
+    .Some((n+0.5).to_u64())
+}
+
+priv fn cut_local_nudge(input:str) -> Option<i64> {
+    let part=input.clone()
+    let sign=1i64
+    let suffix=false
+    for mark in [" earlier"," later"," left"," right"] {
+        if part.ends_with(mark) {
+            if mark==" earlier" || mark==" left" {sign= -1}
+            part=part[0..part.len()-mark.len()].clone()
+            suffix=true
+            break
+        }
+    }
+    for mark in [" frames"," frame"] {
+        if part.ends_with(mark) {part=part[0..part.len()-mark.len()].clone();break}
+    }
+    if part.starts_with("+") || part.starts_with("-") {
+        if suffix {return .None}
+        if part.starts_with("-") {sign= -1}
+        part=part[1..].clone()
+    }
+    let .Some(n)=cut_uint(part) else {return .None}
+    .Some(sign*n.to_i64())
+}
+
+priv fn cut_local_placement(input:str) -> Option<i64> {
+    for prefix in ["position ","place ","pip ","move overlay ","move pip ","place overlay "] {
+        if !input.starts_with(prefix) {continue}
+        let place=input[prefix.len()..].clone()
+        if place.starts_with("to ") {place=place[3..].clone()}
+        return match place {
+            "top right"|"upper right"=>.Some(0)
+            "top left"|"upper left"=>.Some(1)
+            "bottom left"|"lower left"=>.Some(2)
+            "bottom right"|"lower right"=>.Some(3)
+            "full"|"full frame"|"fullscreen"|"full screen"=>.Some(4)
+            _=>.None
+        }
+    }
+    .None
+}
+
+// Keep the review card precise and the accompanying text useful. Describe
+// the consequence of the edit, without claiming the worker has run.
+priv fn cut_local_note(v:Media,p:CutProposal) -> str {
+    if solo_op(p.op) {return solo_note(v,p)}
+    if p.op=="undo" {return "Restore the previous version of this cut."}
+    if p.op=="redo" {return "Reapply the last edit you undid."}
+    let .Some(i)=cut_target(v,p) else {return ""}
+    let c=v.cut.clips[i]
+    let first=c.at
+    let last=first+c.frames-1
+    match p.op {
+        "split"=>"Keep both sides of the cut. The new clip starts at frame ${p.frame}."
+        "slip"=>slip_note(v,p).replace("\n\n"," ")
+        "slide"=>if p.layer==0 && !v.slip_ids.is_empty() {
+            "Keep all selected source ranges and internal cuts. Adjust the two outer clips. One undo restores the group. Frame comparison is available for a single shot."
+        } else {cut_description(v,p)}
+        "trim-in"=>"Keep frames ${p.frame} through $last of this clip."
+        "trim-out"=>"Keep frames $first through ${p.frame} of this clip."
+        "remove"=>if p.layer==0 {"Close the gap on the picture track. The original source stays intact."}
+            else {"Remove this clip from the layer. Other clips keep their timing."}
+        "mute"|"gain"=>"Change this clip’s audio from ${c.gain}% to ${p.value}%. Other tracks keep their levels."
+        "position"=>"Fit this overlay to its new position and preserve the source aspect ratio."
+        "nudge"|"move"|"reorder"=>if p.layer==0 {"Reorder the picture track without changing the length of the cut."}
+            else {"Move the whole clip on its current layer and keep its source in-point."}
+        _=>cut_description(v,p)
+    }
+}
+
+pub fn cut_local(prompt:str,v:Media) -> Option<CutProposal> {
+    if prompt.is_empty() || prompt.len()>256 || v.frames==0 {return .None}
+    if source_log_local(prompt,v) is .Some(log) {return .Some(move log)}
+    let text=prompt.lower().trim()
+    if text.ends_with(".") || text.ends_with("!") || text.ends_with("?") {text=text[0..text.len()-1].trim()}
+    if text.starts_with("please ") {text=text[7..].trim()}
+    text=text.replace("picture-in-picture","pip").replace("picture in picture","pip")
+    let p=CutProposal {frame:v.frame,layer:v.layer}
+    if text.starts_with("trim switch ") || text.starts_with("roll camera cut ") {return switch_local(v,text)}
+    if text.starts_with("fit a copy ") || text.starts_with("fill a copy ") {return canvas_local(v,text)}
+    if text.starts_with("swap cameras ") {return swap_director_local(v,text)}
+    if routing_local(text,v) is .Some(dest) {return .Some(move dest)}
+    if track_lock_local(text,v) is .Some(lock) {return .Some(move lock)}
+    if text.ends_with(" picture only") {return solo_local(text,v)}
+    if select_local(text,v) is .Some(range) {return .Some(move range)}
+    if shuttle_local(text,v) is .Some(run) {return .Some(move run)}
+    let marked=marked_phrase(text)
+    if !marked.is_empty() {return .Some(CutProposal {op:move marked,frame:v.frame,layer:0})}
+    if local_media_tool(text,v) is .Some(tool) {return .Some(move tool)}
+    if text=="remove unused sources" {
+        return .Some(CutProposal {op:"prune",frame:v.frame,layer:0,message:"Remove unused source entries from this cut. Keep the original files."})
+    }
+    let summaries:Vec<str>=["summary","summarize","summarize cut","summarize the cut","summarize timeline",
+        "summarize the timeline","what's on the timeline","describe the cut","describe this cut"]
+    if summaries.contains(text) {
+        p.op="summary"
+        p.message=cut_summary(v)
+        return .Some(move p)
+    }
+    if text=="undo" || text=="redo" {
+        p.op=text.clone()
+        p.message=cut_local_note(v,p)
+        return .Some(move p)
+    }
+    let layers=text.split(" on layer ")
+    if layers.len()>2 {return .None}
+    if layers.len()==2 {
+        let .Some(layer)=cut_uint(layers[1]) else {return .None}
+        p.layer=layer
+        text=layers[0].clone()
+    }
+    for prefix in ["select layer ","layer ","switch to layer "] {
+        if text.starts_with(prefix) {
+            if layers.len()!=1 {return .None}
+            let .Some(layer)=cut_uint(text[prefix.len()..]) else {return .None}
+            p.op="layer"
+            p.layer=layer
+        }
+    }
+    if text.starts_with("go to shot ") {
+        if layers.len()!=1 {return .None}
+        let number=cut_uint(text[11..])?
+        if number==0 || number>v.cut.starts.len() {return .None}
+        return .Some(CutProposal {op:"seek",layer:0,frame:v.cut.starts[number-1]})
+    }
+    for prefix in ["go to ","seek to ","seek ","jump to ","frame "] {
+        if text.starts_with(prefix) {
+            let .Some(frame)=cut_local_frame(v,text[prefix.len()..]) else {return .None}
+            p.op="seek"
+            p.frame=frame
+        }
+    }
+    if text=="next frame" || text=="previous frame" {
+        if layers.len()!=1 || (text=="previous frame" && v.frame==0) {return .None}
+        p.op="seek"
+        p.frame=if text=="next frame" {v.frame+1} else {v.frame-1}
+    }
+    if text=="clip start" || text=="clip end" {
+        let i=cut_target(v,p)?
+        let clip=v.cut.clips[i]
+        p.op="seek"
+        p.frame=if text=="clip start" {clip.at} else {clip.at+clip.frames-1}
+    }
+    if text=="next clip" || text=="previous clip" {
+        if layers.len()!=1 {return .None}
+        let .Some(frame)=media_jump(v,text=="next clip") else {return .None}
+        p.op="seek"
+        p.frame=frame
+    }
+    if text=="next jump cut" || text=="next long shot" || text=="next short shot" || text=="next duplicate" {
+        if layers.len()!=1 {return .None}
+        let filter=match text {"next jump cut"=>3u64,"next long shot"=>4,"next short shot"=>5,_=>6}
+        let .Some(at)=next_event(v,filter) else {return .None}
+        p.op="seek"
+        p.layer=0
+        p.frame=at
+    }
+    if p.op!="" {p.message=cut_description(v,p);return .Some(move p)}
+    let parts=text.split(" at ")
+    if parts.len()>2 {return .None}
+    if parts.len()==2 {
+        let .Some(frame)=cut_local_frame(v,parts[1]) else {return .None}
+        p.frame=frame
+        text=parts[0].clone()
+    }
+    if text.ends_with(" here") && parts.len()==1 {text=text[0..text.len()-5].clone()}
+    let side=match text {
+        "extend edit"|"extend nearest edit"|"roll to playhead"|"roll nearest to playhead"=>0u64
+        "roll left to playhead"=>1
+        "roll right to playhead"=>2
+        _=>3
+    }
+    if side!=3 {
+        if parts.len()!=1 {return .None}
+        return nearest_roll(v,p.layer,p.frame,side)
+    }
+    p.op=match text {
+        "split"|"split clip"|"split this clip"|"cut"=>"split"
+        "trim in"|"trim-in"|"trim start"=>"trim-in"
+        "trim out"|"trim-out"|"trim end"=>"trim-out"
+        "ripple in"|"ripple-in"=>"ripple-in"
+        "ripple out"|"ripple-out"=>"ripple-out"
+        "separate base audio"|"detach base audio"=>"detach-audio"
+        "sync audio"|"sync to picture"|"sync audio to picture"=>"sync-audio"
+        "move to sync"|"move audio to sync"|"align audio"|"move audio to picture"|"move audio to match picture"=>"align-audio"
+        "remove"|"remove clip"|"remove this clip"|"delete clip"|"delete this clip"=>"remove"
+        "mute"|"mute clip"|"mute selected clip"|"silence"=>"mute"
+        "unmute"|"unmute clip"|"reset gain"=>{p.value=100;"gain"}
+        "move earlier"|"move later"|"reorder earlier"|"reorder later"|"earlier"|"later"=>{
+            p.value=if text.ends_with("earlier") { -1i64} else {1i64}
+            if p.layer==0 {"reorder"} else {"nudge"}
+        }
+        _=>""
+    }
+    if p.op=="" && cut_local_placement(text) is .Some(position) {
+        p.op="position"
+        p.value=position
+    }
+    for prefix in ["slide group ","group slide "] {
+        if text.starts_with(prefix) {
+            if v.slip_ids.is_empty() || p.layer!=0 || v.layer!=0 || p.frame!=v.frame {return .None}
+            text="slide ${text[prefix.len()..]}"
+            break
+        }
+    }
+    for op in ["nudge","roll","slip","slide"] {
+        if !text.starts_with("$op ") {continue}
+        if text.contains(":") {return relative_trim(v,op,p.layer,p.frame,text[op.len()+1..])}
+        let .Some(by)=cut_local_nudge(text[op.len()+1..]) else {return .None}
+        p.op=op.clone()
+        p.value=by
+    }
+    for prefix in ["gain ","set gain ","set gain to ","volume ","set volume to "] {
+        if !text.starts_with(prefix) {continue}
+        let n=text[prefix.len()..].clone()
+        if n.starts_with("to ") {n=n[3..].clone()}
+        if n.ends_with("%") {n=n[0..n.len()-1].trim()}
+        let .Some(gain)=cut_uint(n) else {return .None}
+        p.op="gain"
+        p.value=gain.to_i64()
+        break
+    }
+    for prefix in ["move to ","move clip to "] {
+        if p.op!="" {break}
+        if !text.starts_with(prefix) {continue}
+        let .Some(to)=cut_local_frame(v,text[prefix.len()..]) else {return .None}
+        p.op="move"
+        p.value=to.to_i64()
+    }
+    if p.op=="" {return .None}
+    if layers.len()==1 && (p.op=="ripple-in" || p.op=="ripple-out") {p.layer=0}
+    p.message=cut_local_note(v,p)
+    .Some(move p)
+}

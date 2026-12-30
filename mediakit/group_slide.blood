@@ -1,0 +1,84 @@
+namespace mediakit
+
+// Group Slide is an explicit exception to the usual single-shot slide.
+// Never let a missing group, stale selection or cross-mode job fall through
+// to a different edit. The selection ID field is shared with Group Slip.
+priv fn validate_group_slide(j:Job) fails {std.sys.IoError} {
+    if j.op!="slide" || !j.group_slide || j.layer!=0 || j.slip_ids.len()<2 || j.slip_ids.len()>64 ||
+        j.value>65535 || !j.path.is_empty() || !j.log_text.is_empty() || !j.ripple_hold.is_empty() ||
+        j.duration!=0 || j.undo_cursor!=0 || j.seq<=j.revision || j.seq>=2_000_000_000 {
+        fail std.sys.io(.Invalid,"Select 2 to 64 consecutive picture clips for a group slide")
+    }
+    if j.delta==0 || j.delta< -10000 || j.delta>10000 {
+        fail std.sys.io(.Invalid,"Slide the group by 1 to 10000 frames in either direction")
+    }
+}
+
+// The caller has resolved the cursor and checked timeline-wide uniqueness.
+// The two exterior clips supply the only handles. The selected clips can
+// use their entire source and can be shorter than the requested slide.
+priv fn group_slide_lane(mut plan:PrecisionPlan,cut:MediaCut,j:Job,first:u64,picture:u64)
+    fails {std.sys.IoError} {
+    let count=j.slip_ids.len()
+    if first==0 || first>=cut.clips.len() || count>=cut.clips.len()-first {
+        fail std.sys.io(.Invalid,"Group slide needs a neighboring clip on each side")
+    }
+    let sound=first!=picture
+    let at=cut.clips[first-1].at
+    for slot in 0..count+2 {
+        let c=cut.clips[first-1+slot]
+        if !media_key(c.id) || c.nested || c.path.lower().ends_with(".json") ||
+            c.id.starts_with("anglepic_") || c.id.starts_with("mastercam_") ||
+            c.at!=at || c.at>=cut.frames || c.frames==0 || c.frames>cut.frames-c.at {
+            fail std.sys.io(.Invalid,"Choose direct touching clips and neighbors for the group slide")
+        }
+        if sound {
+            if c.layer!=j.value || !c.audio || c.video || !same_span(c,cut.clips[picture-1+slot]) {
+                fail std.sys.io(.Invalid,"Match every sound boundary including both neighbors or turn off Audio link")
+            }
+        } else if c.layer!=0 || !c.video || (slot>0 && slot<=count && c.id!=j.slip_ids[slot-1]) {
+            fail std.sys.io(.Invalid,"Select consecutive picture clips in timeline order with a clip on each side")
+        }
+        checked_source(c)?
+        at+=c.frames
+    }
+    let left=cut.clips[first-1]
+    let right=cut.clips[first+count]
+    let d=j.delta
+    if d<= -left.frames.to_i64() || d>=right.frames.to_i64() {
+        fail std.sys.io(.Invalid,"Leave at least one frame in each neighboring clip")
+    }
+    if right.offset.to_i64()+d<0 {
+        fail std.sys.io(.Invalid,"Not enough source frames before the right neighbor")
+    }
+    let length=(left.frames.to_i64()+d).to_u64()
+    let tail=(right.frames.to_i64()-d).to_u64()
+    let start=(right.at.to_i64()+d).to_u64()
+    let offset=(right.offset.to_i64()+d).to_u64()
+    plan.clips[first-1].frames=length
+    plan.clips[first+count].frames=tail
+    plan.clips[first+count].at=start
+    plan.clips[first+count].offset=offset
+    checked_source(plan.clips[first-1])?
+    checked_source(plan.clips[first+count])?
+
+    // Apply one host transaction at absolute coordinates. Chaining single
+    // slides would spend handles on interior cuts and change source In.
+    plan.ops.push("{\"op\":\"set\",\"id\":${std.json.encode(left.id)},\"fields\":{\"duration\":$length}}")
+    for n in first..first+count {
+        let next=(cut.clips[n].at.to_i64()+d).to_u64()
+        plan.clips[n].at=next
+        plan.ops.push("{\"op\":\"set\",\"id\":${std.json.encode(cut.clips[n].id)},\"fields\":{\"at\":$next}}")
+    }
+    plan.ops.push("{\"op\":\"set\",\"id\":${std.json.encode(right.id)},\"fields\":{\"at\":$start,\"duration\":$tail,\"in\":$offset}}")
+}
+
+priv fn group_slide(mut plan:PrecisionPlan,cut:MediaCut,j:Job,first:u64,audio:u64)
+    fails {std.sys.IoError} {
+    if cut.frames>1_000_000_000 || cut.rate==0 || cut.scale==0 {
+        fail std.sys.io(.Invalid,"Choose a current cut with valid frame timing")
+    }
+    group_slide_lane(mut plan,cut,j,first,first)?
+    if j.value!=0 {group_slide_lane(mut plan,cut,j,audio,first)?}
+    plan.focus=(j.frame.to_i64()+j.delta).to_u64()
+}

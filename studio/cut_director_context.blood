@@ -1,0 +1,149 @@
+namespace studio
+
+// A separate wire format makes accidental forwarding of paths, clip names,
+// user notes, provider settings and recovery data impossible.
+@derive(std.Json)
+priv struct CutContextClip {
+    layer:u64, at:u64, frames:u64, offset:u64
+    video:bool, audio:bool, gain:u64, position:u64, linked:bool
+}
+
+@derive(std.Json)
+priv struct CutContext {
+    frames:u64, frame:u64, layer:u64
+    width:u64, height:u64, rate:u64, scale:u64
+    layer_count:u64, clip_count:u64
+    undo:bool, redo:bool, links_stale:bool
+    clips:Vec<CutContextClip>=[]
+    ripple_hold:Vec<u64>=[]
+    group_size:u64=0
+    can_show_grid:bool=false
+    can_copy_canvas:bool=false
+    swappable_slots:Vec<u64>=[]
+    switch_from:u64=0,switch_to:u64=0,switch_at:u64=0
+    switch_earlier:u64=0,switch_later:u64=0
+    camera_choices:Vec<u64>=[]
+    audio_choices:Vec<u64>=[]
+    master_layer:u64=0
+    viewer_ops:Vec<u64>=[]
+    source_first:u64=0
+    source_count:u64=0
+    source_cursor:u64=0
+    route_picture:u64=0
+    route_sound:u64=0
+    can_route_insert:bool=false
+    can_route_overwrite:bool=false
+    can_record_insert:bool=false
+    can_record_overwrite:bool=false
+}
+
+// Prefer the selected clip, then all tracks at the playhead, then the
+// nearest cuts on either side. Bound memory even on documentary edits.
+priv fn cut_context_window(v:Media) -> Vec<u64> {
+    let indices:Vec<u64>=[]
+    let ranks:Vec<u64>=[]
+    for i in 0..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        let distance=if c.at>v.frame {c.at-v.frame} else {(v.frame-c.at+1).saturating_sub(c.frames)}
+        let score=distance*2+if c.layer==v.layer {0u64} else {1u64}
+        if indices.len()==64 && score>=ranks[63] {continue}
+        if indices.len()<64 {indices.push(i);ranks.push(score)}
+        let j=indices.len()-1
+        while j>0 && score<ranks[j-1] {
+            indices[j]=indices[j-1]
+            ranks[j]=ranks[j-1]
+            j-=1
+        }
+        indices[j]=i
+        ranks[j]=score
+    }
+    // Return the window in timeline order regardless of receipt ordering.
+    for j in 1..indices.len() {
+        let index=indices[j]
+        let c=v.cut.clips[index]
+        let i=j
+        while i>0 {
+            let prev=v.cut.clips[indices[i-1]]
+            if prev.layer<c.layer || (prev.layer==c.layer && prev.at<=c.at) {break}
+            indices[i]=indices[i-1]
+            i-=1
+        }
+        indices[i]=index
+    }
+    move indices
+}
+
+pub fn cut_context(v:Media) -> str {
+    let t=v.cut
+    let data=CutContext {
+        frames:v.frames, frame:v.frame, layer:v.layer, width:t.width, height:t.height
+        rate:t.rate, scale:t.scale, layer_count:v.layers.len()+1, clip_count:t.clips.len()
+        undo:t.undo, redo:t.redo, links_stale:v.links_stale
+        ripple_hold:v.ripple_hold.clone()
+        group_size:v.slip_ids.len()
+        can_show_grid:grid_available(v)
+        can_copy_canvas:canvas_setup_warning(v)==""
+        swappable_slots:swap_choices(v)
+        route_picture:v.route_picture,route_sound:v.route_sound
+        can_route_insert:routed_available(v,"mark-insert")
+        can_route_overwrite:routed_available(v,"mark-overwrite")
+        can_record_insert:routed_available(v,"record-insert")
+        can_record_overwrite:routed_available(v,"record-overwrite")
+    }
+    if v.layer==0 && (v.multicam.angles.len()>1 || v.cut.cameras.len()>1) {
+        for n in 1..9u64 {
+            let p=CutProposal {op:"camera-cut",frame:v.frame,layer:0,value:n.to_i64()}
+            if camera_warning(v,p)=="" {data.camera_choices.push(n)}
+        }
+    }
+    for i in 0..9u64 {
+        let p=CutProposal {op:"source-view",frame:v.frame,layer:v.layer,value:i.to_i64()}
+        if source_warning(v,p).is_empty() {data.viewer_ops.push(i)}
+    }
+    if source_decoded(v) && !v.busy && !v.links_stale {
+        let c=v.cut.clips[v.source_view.clip]
+        data.source_first=c.offset
+        data.source_count=c.frames
+        data.source_cursor=c.offset+v.source_view.frame-c.at
+    }
+    for i in cut_context_window(v) {
+        let c=t.clips[i]
+        data.clips.push(CutContextClip {
+            layer:c.layer, at:c.at, frames:c.frames, offset:c.offset, video:c.video, audio:c.audio
+            gain:c.gain, position:c.position, linked:media_linked(c)
+        })
+    }
+    switch_context(v,mut data)
+    if v.cut.banked && !v.multicam.open && sound_bed(v) is .Some(b) {
+        let lane=t.clips[b].layer
+        for c in data.clips {
+            if (v.layer!=0 && v.layer!=lane) || c.layer!=lane || c.at!=t.clips[b].at {continue}
+            for n in 1..9u64 {
+                if sound_warning(v,n-1)=="" {data.audio_choices.push(n)}
+            }
+            if !data.audio_choices.is_empty() {data.master_layer=lane}
+            break
+        }
+    }
+    let text=std.json.encode(data)
+    if text.len()>16384 {return ""}
+    move text
+}
+
+pub fn cut_summary(v:Media) -> str {
+    if v.frames==0 || v.cut.clips.is_empty() {return "Open a movie or saved cut to inspect its timeline."}
+    let rate=v.cut.rate
+    let scale=v.cut.scale
+    let seconds=if rate>0 {v.frames*scale/rate} else {0u64}
+    let fps=if scale==1 {"$rate"} else {"$rate/$scale"}
+    let count=v.cut.clips.len()
+    let clips=if count==1 {"1 clip"} else {"$count clips"}
+    let layers=if v.layers.is_empty() {"1 layer"} else {"${v.layers.len()+1} layers"}
+    let summary="$clips · $layers · ${v.frames} frames (${seconds/60}:${pair(seconds%60)}) · ${v.cut.width}×${v.cut.height} at $fps fps."
+    let .Some(i)=media_selected(v) else {return "$summary No clip on L${v.layer} at f${v.frame}."}
+    let c=v.cut.clips[i]
+    let kind=if media_linked(c) {"linked picture"} else if !c.video {"sound"} else if c.layer>0 {"overlay"} else {"picture"}
+    let sound=if !c.audio {""} else if c.gain==0 {" · muted"} else {" · gain ${c.gain}%"}
+    let stale=if v.links_stale {" Refresh links before editing."} else {""}
+    "$summary L${c.layer} $kind · f${c.at}–${c.at+c.frames-1}$sound.$stale"
+}

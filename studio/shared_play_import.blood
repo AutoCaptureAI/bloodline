@@ -1,0 +1,106 @@
+namespace studio
+
+// Timelines use rational clocks. Split whole seconds before multiplying
+// by 1,000 so even MediaKit's largest accepted frame count stays exact.
+priv fn play_rate(rate:u64,scale:u64) -> bool {
+    scale!=0 && scale<=1000000000 && rate<=1000000000 && rate>=scale && rate<=240*scale
+}
+priv fn play_boundary(frames:u64,rate:u64,scale:u64) -> u64 {
+    if frames>1000000000 || !play_rate(rate,scale) {return 0}
+    let ticks=frames*scale
+    (ticks/rate)*1000+((ticks%rate)*1000+rate-1)/rate
+}
+priv fn play_horizon(rate:u64,scale:u64) -> u64 {
+    if !play_rate(rate,scale) {return 0}
+    std.num.min(96u64,(4*rate+scale-1)/scale)
+}
+
+// Revision-local metadata, never proof of a remote result or a Clarity
+// digest. All frame positions stay on the accepted Record timeline.
+@derive(std.Eq)
+priv struct ImportClock {
+    timeline:TimelineSources=TimelineSources {}
+    width:u64=0,height:u64=0,rate:u64=0,scale:u64=0
+    starts:Vec<u64>=[],offsets:Vec<u64>=[]
+}
+
+// Only the four ASCII suffix bytes matter. No lowercased copy of a
+// potentially very long path on every foreground Record frame.
+priv fn import_suffix(path:str) -> bool {
+    let n=path.len()
+    if n<5 || path.byte(n-4)!=46 || (path.byte(n-3) | 32u8)!=109 {return false}
+    let a=path.byte(n-2)
+    let b=path.byte(n-1)
+    ((a | 32u8)==112 && b==52) ||
+        (((a | 32u8)==111 || (a | 32u8)==107 || a==52) && (b | 32u8)==118)
+}
+
+test "direct clip suffix accepts mixed case safely without folding digits or path bytes" {
+    for file in ["🎬.Mp4","/Users/Film.MkV","a.M4v","i.mOV"] {assert import_suffix(file)}
+    for file in ["",".","x","mp4","videomov","x.m4x","a.mP5","a.mp4.bak","🎬"] {assert !import_suffix(file)}
+}
+
+priv fn import_shape(v:Media) -> bool {
+    let cut=v.cut
+    if v.id==0 || cut.revision==0 || v.frames==0 || v.frames>1000000000 || v.frames!=cut.frames ||
+        v.path!=cut.primary || !v.path.starts_with("/Users/") || v.path.contains("/../") ||
+        cut.banked || cut.canvas_fitted || cut.width<2 || cut.height<2 ||
+        cut.pixels_w<2 || cut.pixels_h<2 || cut.pixels_w>960 || cut.pixels_h>540 ||
+        !play_rate(cut.rate,cut.scale) || cut.clips.is_empty() || cut.clips.len()>128 ||
+        cut.starts.len()!=cut.clips.len() || cut.offsets.len()!=cut.starts.len() ||
+        cut.cameras.len()!=1 || cut.cameras[0]!=cut.primary || cut.camera_offsets.len()!=1 ||
+        cut.offsets[0]>1000000000 || cut.camera_offsets[0]!=cut.offsets[0].to_i64() {return false}
+    if !import_suffix(v.path) {return false}
+    let next=0u64
+    for i in 0..cut.clips.len() {
+        let row=cut.clips[i]
+        if !row.video || row.layer!=0 || row.nested || row.path!=cut.primary ||
+            row.at!=next || cut.starts[i]!=next || cut.offsets[i]!=row.offset || row.offset>1000000000 ||
+            row.frames==0 || row.frames>cut.frames-next {return false}
+        next+=row.frames
+    }
+    next==cut.frames
+}
+
+priv fn import_stamped(stamps:Vec<PilotStamp>) -> bool {
+    if stamps.len()!=3 {return false}
+    for i in 0..3u64 {
+        if stamps[i].slot!=i || stamps[i].changed==0 || stamps[i].len==0 {return false}
+    }
+    true
+}
+
+priv fn import_current(c:FootageCache,v:Media) -> bool {
+    let clock=c.direct
+    let multi= !clock.timeline.files.is_empty()
+    c.direct_frames!=0 && !c.verified && !c.blocked && c.edit.is_none() && c.document.is_empty() &&
+        c.direct_frames==v.frames && c.id==v.id && c.rev==v.cut.revision && c.path==v.cut.primary &&
+        c.width==v.cut.pixels_w && c.height==v.cut.pixels_h &&
+        clock.width==v.cut.width && clock.height==v.cut.height && c.rate==clock.rate && c.scale==clock.scale &&
+        clock.rate==v.cut.rate && clock.scale==v.cut.scale && clock.starts==v.cut.starts &&
+        clock.offsets==v.cut.offsets && import_stamped(c.stamps) &&
+        (if multi {timeline_matches(clock.timeline,v) && clock.timeline.stamps[0]==c.stamps[0]}
+            else {c.path==v.path && import_shape(v)})
+}
+
+priv fn play_extent(c:FootageCache) -> u64 {
+    if c.blocked {return 0}
+    if c.verified && c.direct_frames==0 {return 2256}
+    if c.verified || c.edit.is_some() || c.direct_frames>1000000000 || !play_rate(c.rate,c.scale) {return 0}
+    c.direct_frames
+}
+
+priv fn play_span(c:FootageCache,at:u64) -> u64 {
+    let end=play_extent(c)
+    if at>=end {return 0}
+    let span=if c.verified {96u64} else {play_horizon(c.rate,c.scale)}
+    std.num.min(end-at-1,span)
+}
+
+// Tests and old saved-cut fixtures may omit the dimensions on a cold
+// ring. Use the existing largest charge for that case.
+priv fn play_charge(c:FootageCache) -> u64 {
+    if c.direct_frames==0 {return PLAY_BYTES}
+    if c.width<2 || c.height<2 || c.width>960 || c.height>540 {return 0}
+    c.width*c.height*4
+}

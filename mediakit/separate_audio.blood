@@ -1,0 +1,250 @@
+namespace mediakit
+
+// Extract the base track's audible sound into one editable layer. Keep the
+// original media ID on each sound duplicate so the host copies full-precision
+// gain and every source setting. Picture-only aliases refer to the same
+// file, survive splits/relinks, and keep gain controls off the picture.
+priv fn audible_picture(c:MediaClip) -> bool {
+    c.layer==0 && c.video && c.audio && c.gain>0
+}
+
+priv fn audio_lane(cut:MediaCut,j:Job) -> u64 fails {std.sys.IoError} {
+    if j.op!="detach-audio" || j.layer!=0 || j.revision==0 || j.revision!=cut.revision || j.frame>=cut.frames {
+        fail std.sys.io(.Invalid,"Select a frame on the current base picture")
+    }
+    let .Some(c)=selected(cut,0,j.frame) else {fail std.sys.io(.Invalid,"Select the base picture")}
+    if j.clip_id.is_empty() || c.id!=j.clip_id || !audible_picture(c) {
+        fail std.sys.io(.Invalid,"Select a base clip with audible embedded sound")
+    }
+    let layer=level_after(cut)
+    if layer>65535 {fail std.sys.io(.Invalid,"No new audio layer available")}
+    layer
+}
+
+priv fn sound_ids(cut:MediaCut,seq:u64) -> Vec<str> {
+    let known=Set.new<str>()
+    for c in cut.clips {let _=known.insert(c.id.clone())}
+    let ids:Vec<str>=[]
+    for c in cut.clips {
+        if !audible_picture(c) {continue}
+        let prefix=if c.nested {"nest_bl_sound"} else {"bl_sound"}
+        let stem="${prefix}_${seq}_${ids.len()}"
+        let id=stem.clone()
+        let n=0u64
+        while known.contains(id) {n+=1;id="${stem}_$n"}
+        ids.push(move id)
+    }
+    move ids
+}
+
+// Active receipts carry the source ID of each sorted clip. Repeated uses
+// share one alias, while two IDs pointing at the same file remain distinct.
+priv fn split_aliases(v:Version,j:Job) -> Vec<str> fails {std.sys.IoError} {
+    let cut=v.info
+    let legacy=cut.source_ids.is_empty() && cut.logs.is_empty()
+    if !legacy && cut.source_ids.len()!=cut.clips.len() {
+        fail std.sys.io(.Invalid,"Refresh the source list before separating sound")
+    }
+    let known=Set.new<str>()
+    for key in v.sources {let _=known.insert(key.clone())}
+    let first=Map.new<str,u64>()
+    let aliases:Vec<str>=[]
+    let serial=0u64
+    for i in 0..cut.clips.len() {
+        let c=cut.clips[i]
+        if !audible_picture(c) {aliases.push("");continue}
+        if !local_media(c.path,false) {fail std.sys.io(.Invalid,"Choose a local movie with embedded audio")}
+        let key=if legacy {c.path} else {cut.source_ids[i]}
+        if !legacy && (!media_key(key) || !known.contains(key)) {fail std.sys.io(.Invalid,"Missing source ID")}
+        if first.lookup(key) is .Some(previous) {
+            if cut.clips[previous].path!=c.path {fail std.sys.io(.Invalid,"Conflicting source references")}
+            let alias=aliases[previous].clone()
+            aliases.push(move alias)
+            continue
+        }
+        first.insert(key.clone(),i)
+        loop {
+            serial+=1
+            let alias="bl_picture_${j.seq}_$serial"
+            if known.contains(alias) {continue}
+            aliases.push(move alias)
+            break
+        }
+    }
+    move aliases
+}
+
+priv fn separate_audio(v:Version,j:Job) -> (str,u64) fails {std.sys.IoError} {
+    if v.rev!=j.revision {fail std.sys.io(.Invalid,"Select the current cut before separating sound")}
+    let layer=audio_lane(v.info,j)?
+    let ids=sound_ids(v.info,j.seq)
+    let aliases=split_aliases(v,j)?
+    let emitted=Set.new<str>()
+    let ops:Vec<str>=[]
+    let index=0u64
+    for i in 0..v.info.clips.len() {
+        let c=v.info.clips[i]
+        let alias=aliases[i]
+        if alias=="" {continue}
+        if emitted.insert(alias.clone()) {
+            ops.push("{\"op\":\"media\",\"id\":\"$alias\",\"path\":${std.json.encode(c.path)}}")
+        }
+        let picture=std.json.encode(c.id)
+        let audio=std.json.encode(ids[index])
+        ops.push("{\"op\":\"duplicate\",\"id\":$picture,\"new_id\":$audio,\"at\":${c.at},\"track\":$layer}")
+        ops.push("{\"op\":\"set\",\"id\":$audio,\"fields\":{\"video\":false,\"audio\":true}}")
+        ops.push("{\"op\":\"set\",\"id\":$picture,\"fields\":{\"src\":\"$alias\",\"audio\":false}}")
+        index+=1
+    }
+    ("[${std.text.join(ops,",")}]",layer)
+}
+
+// The project host moves pictures to fresh media IDs. It keeps events
+// under the sound source. Copy each supported list without re-encoding
+// its metadata, including extensions not present in the Studio receipt.
+priv fn split_log_document(v:Version,j:Job,before:str,applied:str) -> str
+    fails {std.sys.IoError,std.json.Bad} {
+    let aliases=split_aliases(v,j)?
+    let doc=std.json.Cursor.new(before)
+    let rows=source_log_rows(doc)?
+    let target=std.json.Cursor.new(applied)
+    let kept=source_log_rows(target)?
+    if rows.is_empty() || rows.len()!=v.info.logs.len() || rows.len()!=kept.len() {
+        fail std.sys.io(.Invalid,"Unexpected source logs during audio separation")
+    }
+    let payload=Map.new<str,str>()
+    let events=doc.field("events")?
+    while events.next_field()? is .Some(entry) {
+        let list=std.text.from_utf8_slice(entry.value.raw()?) ?? ""
+        payload.insert(entry.key_str()?,move list)
+    }
+    for row in kept {
+        if !payload.contains(row.key) {fail std.sys.io(.Invalid,"Source log changed during audio separation")}
+    }
+    let text=log_member(doc,"events","")?
+    let joined=text[0..text.len()-1].clone()
+    let copied=Set.new<str>()
+    let media=target.field("media")?
+    for i in 0..aliases.len() {
+        let alias=aliases[i]
+        if alias=="" || !copied.insert(alias.clone()) {continue}
+        let key=v.info.source_ids[i]
+        let .Some(list)=payload.lookup(key) else {continue}
+        if payload.contains(alias) || media.field(alias)?.as_str()?!=v.info.clips[i].path {
+            fail std.sys.io(.Invalid,"Picture alias does not match its original source")
+        }
+        joined.push(",\"$alias\":")
+        joined.push(list)
+        if joined.len()>16_777_216 {fail std.sys.io(.Invalid,"Separated logs exceed the cut size limit")}
+    }
+    joined.push("}")
+    let next=log_set(applied,"events",joined)?
+    if next.len()>16_777_216 {fail std.sys.io(.Invalid,"Separated cut exceeds 16 MiB")}
+    let _=source_log_rows(std.json.Cursor.new(next))?
+    move next
+}
+
+priv fn restore_split_logs(rt:Runtime,v:Version,j:Job) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let _=audio_lane(v.info,j)?
+    if v.rev!=j.revision || j.seq<=v.rev || j.seq>=2_000_000_000 {
+        fail std.sys.io(.Invalid,"Reopen the cut before separating sound")
+    }
+    let source=project(rt,v.rev)
+    let out=project(rt,j.seq)
+    let before=portable_read(source)?
+    let applied=portable_read(out)?
+    let next=split_log_document(v,j,before,applied)?
+    // Bind the bytes used for copying, even if the live path is replaced
+    // during the operation. Only the new, uncommitted revision is written.
+    let temp=std.r#test.TempDir.new_in(rt.dir,"separate")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let base=temp.join("before.json")?
+    std.sys.Fs.write_atomic(base,before)?
+    let report=invoke(rt,["fingerprint",base])?
+    if std.json.Cursor.new(report).field("revision")?.as_str()?!=v.hash ||
+        portable_read(source)?!=before || portable_read(out)?!=applied {
+        fail std.sys.io(.Invalid,"Cut changed during audio separation")
+    }
+    std.sys.Fs.write_atomic(out,next)?
+    let verified=invoke(rt,["fingerprint",out.clone()])?
+    let hash=std.json.Cursor.new(verified).field("revision")?.as_str()?
+    if hash==v.hash || portable_read(out)?!=next {fail std.sys.io(.Invalid,"Separated log readback failed")}
+    move hash
+}
+
+priv fn verify_split_ids(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    if before.source_ids.is_empty() && after.source_ids.is_empty() &&
+        before.logs.is_empty() && after.logs.is_empty() {return}
+    if before.source_ids.len()!=before.clips.len() || after.source_ids.len()!=after.clips.len() {
+        fail std.sys.io(.Invalid,"Incomplete source map during separation")
+    }
+    let aliases=Map.new<str,str>()
+    let used=Set.new<str>()
+    for key in before.source_ids {let _=used.insert(key.clone())}
+    let k=before.clips.len()
+    for i in 0..before.clips.len() {
+        let key=before.source_ids[i]
+        let alias=after.source_ids[i]
+        if !audible_picture(before.clips[i]) {
+            if key!=alias {fail std.sys.io(.Invalid,"Unrelated source changed")}
+            continue
+        }
+        if k>=after.source_ids.len() || after.source_ids[k]!=key || !alias.starts_with("bl_picture_${j.seq}_") {
+            fail std.sys.io(.Invalid,"Separated sources lost their identity")
+        }
+        if aliases.lookup(key) is .Some(prior) {
+            if prior!=alias {fail std.sys.io(.Invalid,"Repeated source split across picture IDs")}
+        } else {
+            if !used.insert(alias.clone()) {fail std.sys.io(.Invalid,"Picture sources merged")}
+            aliases.insert(key.clone(),alias.clone())
+        }
+        k+=1
+    }
+    let logs=Map.new<str,u64>()
+    for i in 0..after.logs.len() {logs.insert(after.logs[i].key.clone(),i)}
+    let count=0u64
+    for row in before.logs {
+        let keys:Vec<str>=[row.key.clone()]
+        if aliases.lookup(row.key) is .Some(alias) {keys.push(alias.clone())}
+        for key in keys {
+            let .Some(i)=logs.lookup(key) else {fail std.sys.io(.Invalid,"Missing source log after separation")}
+            let expected=SourceLog {key:key.clone(),..row.clone()}
+            if std.json.encode(expected)!=std.json.encode(after.logs[i]) {
+                fail std.sys.io(.Invalid,"Source log changed during audio separation")
+            }
+            count+=1
+        }
+    }
+    if count!=after.logs.len() {fail std.sys.io(.Invalid,"Unexpected log after audio separation")}
+}
+
+priv fn verify_separation(before:MediaCut,after:MediaCut,j:Job) fails {std.sys.IoError} {
+    let layer=audio_lane(before,j)?
+    let ids=sound_ids(before,j.seq)
+    if after.clips.len()!=before.clips.len()+ids.len() || after.frames!=before.frames || after.frame!=j.frame ||
+        after.width!=before.width || after.height!=before.height || after.rate!=before.rate || after.scale!=before.scale ||
+        after.primary!=before.primary || after.audio!=before.audio ||
+        std.json.encode(after.cameras)!=std.json.encode(before.cameras) ||
+        std.json.encode(after.camera_offsets)!=std.json.encode(before.camera_offsets) {
+        fail std.sys.io(.Invalid,"Audio separation changed the sequence or camera routing")
+    }
+    verify_split_ids(before,after,j)?
+    let k=0u64
+    for i in 0..before.clips.len() {
+        let c=before.clips[i]
+        let pic=c.clone()
+        if audible_picture(c) {
+            pic.audio=false
+            pic.gain=0
+            let sound=MediaClip {id:ids[k].clone(),video:false,layer,..c}
+            if std.json.encode(sound)!=std.json.encode(after.clips[before.clips.len()+k]) {
+                fail std.sys.io(.Invalid,"Separated sound differs from the original")
+            }
+            k+=1
+        }
+        if std.json.encode(pic)!=std.json.encode(after.clips[i]) {
+            fail std.sys.io(.Invalid,"Unexpected clip change during audio separation")
+        }
+    }
+}

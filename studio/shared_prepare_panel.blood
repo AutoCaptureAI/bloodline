@@ -1,0 +1,52 @@
+namespace studio
+
+priv fn preparation_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,l:f32,t:f32,w:f32) {
+    let p=s.preparation
+    let review=p.reviewing
+    let map=p.map
+    let n=map.files.len()
+    let size=(preparation_bytes(map)+SHARED_MIB-1)/SHARED_MIB
+    let peer=if p.link!=0 {"Helios"} else {"the folder queue"}
+    let page=if p.link!=0 {1u64} else {2u64}
+    let x=l+19.0
+    let row=w-38.0
+    fill(mut sh,rr(l,t,w,204.0),0x101116,11.0,LINE)
+    let title=if p.render {"Silent cut review   ·   1080p24   ·   ${p.pieces} ranges"}
+        else if review {"Prepare $n sources on $peer"} else {"Preparing sources   ·   ${p.ready.len()} of $n ready"}
+    txt(mut sh,title,x,t+25.0,row-122.0,16.0,INK,2)
+    txt(mut sh,"$size MiB",x+row-110.0,t+25.0,110.0,13.0,SKY,2,2)
+    let sub=if review && p.render {"Missing ranges can send each full silent video, including unused footage. Verified ranges stay cached on this Mac."}
+        else if review {"Sends every listed video in full, including unused parts. Audio and project files stay on this Mac."}
+        else if p.render {"Helios encodes missing ranges. This Mac verifies and joins the movie."}
+        else {"Keep editing while the worker builds proxies and checks scene changes. The next source follows the playhead."}
+    txt(mut sh,sub,x,t+51.0,row,12.5,SOFT)
+    let col=(row-46.0)*0.5
+    for i in 0..n {
+        let left=x+(i%2).to_f32()*(col+46.0)
+        let top=t+80.0+(i/2).to_f32()*24.0
+        let done=prepared(p,i)
+        let active=p.running && !p.render && p.ticket!=0 && p.slot==i
+        let label=if done {"Ready"} else if active {"Working"} else {"${map.lengths[i]} fr"}
+        let color=if done {OKAY} else if active {GOLD} else {SUB}
+        txt(mut sh,media_name(map.files[i]),left,top,col-87.0,13.0,INK,2)
+        txt(mut sh,label,left+col-82.0,top,82.0,12.0,color,1,2)
+    }
+    let hint=if review {
+        if p.render {"Requires a segment-capable Helios worker with video jobs allowed. This movie has no audio."}
+        else if p.link!=0 {"Allow video jobs on Windows first. This approval covers one batch."} else {p.folder.clone()}
+    } else if p.ticket!=0 {s.exchange.status.clone()} else {p.status.clone()}
+    txt(mut sh,hint,x,t+184.0,row,12.5,if review {SOFT} else {SKY})
+    if s.compute_page!=page {
+        let name=if page==1 {"Helios jobs"} else {"Folder queue"}
+        button(mut sh,mut m,rr(l+w-171.0,t+218.0,171.0,36.0),"Go to $name","shared-section",page)
+        return
+    }
+    if review {
+        txt(mut sh,"You can stop the queue at any time.",l,t+238.0,w-320.0,12.5,SUB)
+        button(mut sh,mut m,rr(l+w-290.0,t+218.0,96.0,36.0),"Cancel","shared-prepare",2)
+        button(mut sh,mut m,rr(l+w-182.0,t+218.0,182.0,36.0),"Send $n videos","shared-prepare",1,true)
+    } else {
+        txt(mut sh,"Stopping prevents further jobs. Dispatched work may finish.",l,t+238.0,w-165.0,12.5,SUB)
+        button(mut sh,mut m,rr(l+w-144.0,t+218.0,144.0,36.0),"Stop queue","shared-prepare",2)
+    }
+}

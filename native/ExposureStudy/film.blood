@@ -1,0 +1,47 @@
+/// Windows Native Film example. The source is Bloodline's 1920x1080 hero.
+namespace bloodshot.custom_film
+
+@derive(Copy)
+priv struct ExposureStudy { opacity:f32 }
+
+impl bloodshot.Painter for ExposureStudy {
+    fn draw(r:ExposureStudy,sample:bloodshot.Sample,mut stage:bloodshot.Stage,mut view:ui.View<bloodshot.PreviewMsg>) {
+        view.stack("Exposure",ui.Box {w:ui.Sizing.Fill,h:ui.Sizing.Fill}) {mut _v =>
+            let t=bloodshot.secs(sample.t_ns)
+            let framing:bloodshot.Framing=if t<1.0 {.Full} else if t<2.0 {
+                .Crop {x:0.5,y:0.5,width:0.8}
+            } else {.Inset {size:1.28,grey:0.18}}
+            stage.cards.expose(bloodshot.Exposure {source:1u32,frame:0u32,framing,opacity:r.opacity})
+        }
+    }
+}
+
+priv fn exposure_study(opacity:f32) -> bloodshot.Scene<ExposureStudy> fails {bloodshot.Error} {
+    let seq=bloodshot.Seq.new()
+    let _=seq.beat("Full")
+    seq.seek(bloodshot.ms(1000))
+    let _=seq.beat("Crop")
+    seq.seek(bloodshot.ms(2000))
+    let _=seq.beat("Inset")
+    seq.seek(bloodshot.ms(3000))
+    let base=bloodshot.CanvasSpec.hd1080p60()
+    let spec=bloodshot.CanvasSpec {width_px:bloodshot.EvenPx(1280u32),height_px:bloodshot.EvenPx(720u32),scale:.OneX,..base}
+    bloodshot.Scene<ExposureStudy> {
+        title:"Exposure Study",duration_ns:bloodshot.ms(3000),spec,rig:ExposureStudy {opacity}
+        tl:seq.compile_timeline()?,audio:[],card_sources:["../assets/hero.png"]
+    }
+}
+
+pub fn main() -> u8 {
+    provide {bloodshot.FilmHost} {
+        let params=try {bloodshot.FilmParams.parse(std.os.args())?} catch {u=>return cli.report(u)}
+        try {
+            params.apply_cli_overrides()?
+            let opacity=params.float(bloodshot.FloatParam {name:"opacity",domain:.Look,initial:1.0,min:0.0,max:1.0,help:"Source opacity"})?
+            match params.finish()? {
+                .Some(opts)=>bloodshot.run_scene_cli(exposure_study(opacity.to_f32())?,opts)
+                .None=>0u8
+            }
+        } catch {e=>{std.sys.Stdio.eprintln(e.detail);1u8}}
+    }
+}

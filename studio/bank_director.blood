@@ -1,0 +1,96 @@
+namespace studio
+
+// The worker receives the ordered local paths and exact timeline offsets.
+// The model receives only the allowed, one-based camera numbers.
+@derive(std.Json)
+priv struct BankSlot {path:str,shift:i64}
+
+priv fn camera_slots(v:Media) -> Vec<BankSlot> {
+    let slots:Vec<BankSlot>=[]
+    if v.multicam.session==v.id && v.id!=0 && !v.multicam.angles.is_empty() {
+        for i in 0..v.multicam.angles.len() {
+            let camera=v.multicam.angles[i]
+            slots.push(BankSlot {path:camera.path.clone(),shift:angle_shift(v,i)})
+        }
+    } else {
+        for i in 0..v.cut.cameras.len() {
+            let path=v.cut.cameras[i]
+            let shift=bank_shift(v,i,path,v.cut.camera_offsets.get(i) ?? 0)
+            slots.push(BankSlot {path:path.clone(),shift})
+        }
+    }
+    move slots
+}
+
+priv fn camera_bank_wire(v:Media) -> str {
+    let slots=camera_slots(v)
+    if slots.is_empty() || slots.len()>8 {return ""}
+    std.json.encode(slots)
+}
+
+priv fn camera_identity(v:Media) -> str {
+    if v.multicam.angles.is_empty() && v.cut.cameras.len()<2 {return ""}
+    // A clean draft can mask a changed saved order. A master audio edit
+    // can likewise shadow the saved offset at the current playhead.
+    let key="${v.multicam.session}:${v.multicam.version}:${angle_capacity(v.multicam)}:${v.multicam.page}:${camera_bank_wire(v)}"
+    if v.cut.banked {
+        key.push(":${std.json.encode(v.cut.primary)}:${std.json.encode(v.cut.cameras)}:${std.json.encode(v.cut.camera_offsets)}")
+    }
+    move key
+}
+
+priv fn camera_warning(v:Media,p:CutProposal) -> str {
+    if p.op!="camera-cut" || p.frame!=v.frame || p.layer!=0 || v.layer!=0 || p.value<1 || p.value>8 ||
+        v.frame>=v.frames || v.links_stale || v.multicam.open || v.trim.active || v.playing ||
+        v.err!="" || v.seen!=v.frame || v.browse || v.shuttle.active ||
+        v.need || v.busy || v.queued.is_some() || v.pending!=0 || camera_recording(v) {
+        return "Pause on a base picture and wait for Record"
+    }
+    let issue=track_locked(v,0,true)
+    if issue!="" {return move issue}
+    let slots=camera_slots(v)
+    let i=p.value.to_u64()-1
+    if slots.len()<2 || slots.len()>8 || i>=slots.len() {return "Add camera ${p.value} in Multicam first"}
+    let .Some(k)=angle_base(v) else {return "Choose a base picture"}
+    let clip=v.cut.clips[k]
+    let slot=slots[i]
+    if clip.nested || !dropped_movie(slot.path) || slot.shift< -1_000_000_000 || slot.shift>1_000_000_000 {
+        return "Choose a direct movie angle"
+    }
+    let f=v.frame.to_i64()+slot.shift
+    if f<0 || f>1_000_000_000 {return "The chosen camera does not cover the playhead"}
+    if std.text.eq_fold(clip.path,slot.path) && clip.offset+v.frame-clip.at==f.to_u64() {
+        return "That picture is already on air"
+    }
+    if v.multicam.session==v.id && i<v.multicam.angles.len() {
+        let a=v.multicam.angles[i]
+        if !a.fault.is_empty() {return "Check this camera in Multicam before switching"}
+        if a.duration!=0 && f.to_u64()+clip.at+clip.frames-v.frame>a.duration {
+            return "This angle ends before the outgoing edit"
+        }
+    }
+    ""
+}
+
+priv fn camera_description(v:Media,p:CutProposal) -> str {
+    let .Some(k)=angle_base(v) else {return "Choose a base picture"}
+    let slots=camera_slots(v)
+    if p.value<1 || p.value.to_u64()>slots.len() {return "Choose an available camera"}
+    let clip=v.cut.clips[k]
+    let f=v.frame.to_i64()+slots[p.value.to_u64()-1].shift
+    "Camera ${p.value} · record f${p.frame}–${clip.at+clip.frames-1} · source f$f · keep sound"
+}
+
+priv fn camera_apply(mut s:Studio,p:CutProposal) -> str needs {std.sys.Fs} {
+    let issue=camera_warning(s.media,p)
+    if issue!="" {return move issue}
+    let .Some(k)=angle_base(s.media) else {return "Choose a base picture"}
+    let slots=camera_slots(s.media)
+    let slot=slots[p.value.to_u64()-1]
+    let j=MediaJob {seq:s.media.seq+1,op:"angle",frame:p.frame,layer:0,
+        value:(p.frame.to_i64()+slot.shift).to_u64(),path:slot.path.clone(),
+        revision:s.media.cut.revision,rate:s.media.cut.rate,scale:s.media.cut.scale,
+        clip_id:s.media.cut.clips[k].id.clone(),bank:camera_bank_wire(s.media)}
+    media_send(mut s,j)
+    if s.media.busy {""} else {"Camera cut was not submitted"}
+}

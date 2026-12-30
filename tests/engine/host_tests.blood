@@ -1,0 +1,177 @@
+namespace engine_tests
+
+/// Native, opt-in checks for the pinned Bloodshot tools. All user inputs and outputs
+/// stay in a new temporary directory. The working directory must be tests/engine.
+priv struct Runtime {
+    root: str
+    target: str
+    env: Vec<str>
+}
+
+priv fn runtime() -> Runtime needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve("../../.engine")?
+    let target = std.path.join(root, "target")
+    let bin = std.path.join(target, "win/bin")
+    let env: Vec<str> = [
+        "BLOODSHOT_NATIVE_ROOT=$root"
+        "BLOODSHOT_PROJECT_RENDER=$target\\project_render.exe"
+        "BLOODSHOT_PROJECT_VARISPEED=$target\\project_varispeed.exe"
+    ]
+    let path = std.sys.Env.var("PATH") ?? ""
+    env.push("PATH=$bin;$path")
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                "PROGRAMDATA", "ProgramFiles", "ProgramFiles(x86)", "COMSPEC", "PATHEXT",
+                "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    for tool in ["bloodline", "project", "project_render", "qa", "probe", "tool-catalog", "measure", "track_points"] {
+        let path = std.path.join(target, "$tool.exe")
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln("Missing $path. Build the film and optional tools first.")
+            fail std.sys.io(.NotFound, path)
+        }
+    }
+    Runtime { root: move root, target: move target, env: move env }
+}
+
+priv fn command(rt: Runtime, tool: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(std.path.join(rt.target, "$tool.exe"))
+    cmd.cwd = rt.root.clone()
+    cmd.env = .Some(rt.env.clone())
+    cmd.args = move args
+    cmd.timeout_ns = 90_000_000_000
+    move cmd
+}
+
+priv fn invoke(rt: Runtime, tool: str, move args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let result = std.sys.Process.run(command(rt, tool, move args)) catch {
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("$tool failed\n${output.stderr}\n${output.stdout}")
+            fail std.sys.Nonzero { output: move output }
+        }
+        _ => ?
+    }
+    result.stdout.trim()
+}
+
+test "engine limits and API catalog come from this checkout" {
+    provide { std.sys.Host } {
+        let rt = runtime()?
+        let limits = invoke(rt, "probe", ["--section", "limits", "--json"])?
+        assert std.json.Cursor.new(limits).field("limits")?.field("two_d")?.field("max_quads")?.as_u64()? > 0
+        let catalog = invoke(rt, "tool-catalog", ["Scene3D.diffuser", "--limit", "2", "--json"])?
+        assert std.json.Cursor.new(catalog).field("total")?.as_u64()? > 0
+    }
+}
+
+priv const CUT: str = r#"{"name":"Engine regression","shots":[{"name":"Beacon","scene":"relay","frames":144,"span":144}]}"#
+
+/// Windows lacks the project frontend's POSIX child-process bridge. Drive the
+/// same native renderer via Blood's own pipe and read the plate after each ack.
+priv fn request(mut child: std.sys.IoChild, path: str, index: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    child.write_all("$index 320 180\n")?
+    let reply = std.bytes.Bytes.new()
+    let expected = "ok $index\n"
+    while reply.len() < expected.len() {
+        if child.read_stdout_within(mut reply, 30_000_000_000)? == 0 {
+            fail std.sys.io(.Invalid, "Unexpected EOF from preview")
+        }
+    }
+    if !std.bytes.eq(reply.view_of(), expected) { fail std.sys.io(.Invalid, "Unexpected preview response") }
+    let picture = std.sys.Fs.read(path)?
+    if picture.len() != 320 * 180 * 4 { fail std.sys.io(.Invalid, "Truncated preview plate") }
+    move picture
+}
+
+priv fn replay(rt: Runtime, plan: str, frame_file: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(command(rt, "project_render", [plan.clone(), "--preview"]), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    })?
+    let matched = try {
+        let a = request(mut child, frame_file, 1)?
+        let b = request(mut child, frame_file, 4)?
+        let c = request(mut child, frame_file, 1)?
+        child.close_stdin()
+        !std.bytes.eq(a, b) && std.bytes.eq(a, c)
+    } catch {
+        err => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        }
+    }
+    let code = std.sys.IoChild.close_exit(move child)?
+    matched && code is .Code { code: 0 }
+}
+
+@timeout(ms: 240000)
+test "Bloodline verifies, exports, decodes and cuts a project with sound" {
+    provide { std.sys.Host } {
+        let rt = runtime()?
+        // Bloodshot's Windows project writer must stage and publish on one volume.
+        let dir = std.r#test.TempDir.new_in(rt.target, "bloodline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = dir.join("source shot.json")?
+        let wav = dir.join("audio.wav")?
+        let still = dir.join("contact.png")?
+        let movie = dir.join("contact.mp4")?
+        let edit = dir.join("sequence.json")?
+        let split = dir.join("split.json")?
+        std.sys.Fs.write_atomic(input, CUT)?
+        let report = invoke(rt, "bloodline", ["--set", "project=$input", "--set", "wav=$wav", "--lint", "--json"])?
+        assert std.json.Cursor.new(report).field("clean")?.as_bool()?
+        assert std.json.Cursor.new(report).field("frames")?.as_u64()? == 144
+        let audio = invoke(rt, "qa", ["--audio", wav.clone(), "--json"])?
+        assert std.json.Cursor.new(audio).field("passed")?.as_bool()?
+        assert std.json.Cursor.new(audio).field("audio")?.field("frames")?.as_u64()? == 288000
+        let _ = invoke(rt, "bloodline", [
+            "--set", "project=$input", "--still", still.clone(), "--size", "640x360", "--scale", "1", "--at", "f86"
+        ])?
+        let readout = invoke(rt, "measure", ["probe", still, "--at", "0.5,0.5", "--radius", "0", "--json"])?
+        let probes = std.json.Cursor.new(readout).field("probes")?
+        let .Some(center) = probes.next_elem()? else { fail std.sys.io(.Invalid, "Missing center sample") }
+        assert center.field("count")?.as_u64()? == 1
+        let _ = invoke(rt, "bloodline", [
+            "--set", "project=$input", "-o", movie.clone(), "--from", "f84", "--to", "f90",
+            "--backend", "ffmpeg", "--shutter-samples", "1", "--size", "640x360", "--scale", "1"
+        ])?
+        let _ = invoke(rt, "win/bin/ffmpeg", ["-v", "error", "-xerror", "-nostdin", "-i", movie.clone(), "-map", "0", "-f", "null", "-"])?
+        let probe = invoke(rt, "project", ["probe", movie.clone()])?
+        let sources = std.json.Cursor.new(probe).field("sources")?
+        let .Some(first) = sources.next_elem()? else { fail std.sys.io(.Invalid, movie) }
+        assert first.field("frames")?.as_u64()? == 6
+        assert first.field("width")?.as_u64()? == 640
+        assert first.field("height")?.as_u64()? == 360
+        assert first.field("audio_codec")?.as_str()? == "aac"
+        assert first.field("sample_rate")?.as_u64()? == 48000
+        assert first.field("rate")?.as_str()? == "24/1"
+        // Low-confidence matches are a valid result. Require one report per
+        // decoded frame, including frames that the tracker marks as lost.
+        let tracks = invoke(rt, "track_points", [
+            "--input", movie.clone(), "--from", "0", "--to", "6", "--reference", "3", "--roi", "360,96,160,160"
+        ])?
+        let frames = std.json.Cursor.new(tracks).field("frames")?
+        let n: u64 = 0
+        while frames.next_elem()? is .Some(row) {
+            assert row.field("frame")?.as_u64()? == n
+            n += 1
+        }
+        assert n == 6
+        let init = invoke(rt, "project", ["init", movie.clone(), "--rate", "24", "--size", "640x360", "-o", edit.clone()])?
+        let base = std.json.Cursor.new(init).field("revision")?.as_str()?
+        let ops = r#"[{"op":"split","id":"clip1","at":3,"new_id":"after"}]"#
+        let change = invoke(rt, "project", ["apply", edit, "--base", base.clone(), "--ops", ops, "--with-undo", "-o", split.clone()])?
+        assert std.json.Cursor.new(change).field("clips")?.as_u64()? == 2
+        assert std.json.Cursor.new(change).field("revision")?.as_str()? != base
+        let undo = std.json.Cursor.new(change).field("undo")?
+        assert undo.next_elem()?.is_some()
+        let valid = invoke(rt, "project", ["validate", split.clone(), "--preflight"])?
+        assert std.json.Cursor.new(valid).field("ok")?.as_bool()?
+        assert std.json.Cursor.new(valid).field("frames")?.as_u64()? == 6
+        let plan = dir.join("plan.json")?
+        std.sys.Fs.write_atomic(plan, invoke(rt, "project", ["manifest", split])?)?
+        assert replay(rt, plan, dir.join("frame.bgra")?)?
+    }
+}

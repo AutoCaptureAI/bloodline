@@ -1,0 +1,79 @@
+namespace studio
+
+// Record marks live on the accepted edit clock, independent of source
+// selection. Give a jump to a marked frame one of the first two hints.
+priv fn forecast_marked(v:Media,c:FootageCache,cuts:Vec<u64>) -> Vec<u64> {
+    if !record_active(v) {return cuts.clone()}
+    let out:Vec<u64>=[]
+    for mark in [v.record.start,v.record.end] {
+        if mark is .Some(at) && at!=v.frame && !out.contains(at) && !forecast_contains(c,at) {
+            out.push(at)
+        }
+    }
+    for at in cuts {
+        if out.len()==2 {break}
+        if at<v.frames && at!=v.frame && !out.contains(at) && !forecast_contains(c,at) {out.push(at)}
+    }
+    move out
+}
+
+// Called after the same source, session, load and queue checks as the
+// play buffer. No more than three four-picture packets per settled pause.
+priv fn forecast_edits(mut s:Studio,m:Mouse,t:u64,jobs:std.sync.Channel<RangeTask>) {
+    let a=s.shared.forecast
+    if !a.buffered || a.edit_batches>=3 || a.token!=0 {return}
+    let capacity=edit_capacity(s,m,t)
+    let positions=edit_targets(s.shared.footage,s.media,a.reverse,a.anchors,capacity)
+    if !positions.is_empty() {forecast_submit(mut s,jobs,t,move positions,false,true)}
+}
+
+// Only after the contiguous playback window is ready. Keep the same
+// speculative half of the ring, including already prepared shot starts.
+// Never reclaim a frame in order to make room for an edit prediction.
+priv fn edit_capacity(s:Studio,m:Mouse,t:u64) -> u64 {
+    let c=s.shared.footage
+    let at=s.media.frame
+    if !play_buffer_ready(s,m,t) || play_extent(c)!=s.media.frames ||
+        buffer_depth(c,at)!=play_span(c,at) {return 0}
+    std.num.min(4u64,play_capacity(s.shared,t))
+}
+
+// A cut at f is the last outgoing picture f-1 and first incoming picture f.
+// Record Out is inclusive. A returned scene change is only a frame number.
+// The same local Bloodshot job must decode every picture, even on a peer hit.
+priv fn edit_targets(c:FootageCache,v:Media,back:bool,hints:Vec<u64>,limit:u64) -> Vec<u64> {
+    if limit==0 || limit>4 || hints.len()>2 || v.frame>=v.frames ||
+        play_extent(c)!=v.frames || v.cut.starts.len()>128 {return []}
+    let candidates:Vec<u64>=[]
+    if record_active(v) {
+        if v.record.start is .Some(n) {candidates.push(n);if n>0 {candidates.push(n-1)}}
+        if v.record.end is .Some(n) {candidates.push(n);candidates.push(n+1)}
+    }
+    // Find one transition on either side. At the first incoming picture,
+    // the immediately preceding frame still belongs to the other shot.
+    let starts=v.cut.starts
+    for reverse in [back,!back] {
+        for i in 0..starts.len() {
+            let cut=starts[if reverse {starts.len()-1-i} else {i}]
+            if cut==0 || cut>=v.frames || (cut<=v.frame)!=reverse {continue}
+            candidates.push(cut-1)
+            candidates.push(cut)
+            break
+        }
+    }
+    for cut in hints {
+        if cut>0 && cut<v.frames {candidates.push(cut-1);candidates.push(cut)}
+    }
+    // Even a single unmarked clip benefits from stepping back after a pause.
+    for d in 1..5u64 {
+        if d>v.frame {break}
+        candidates.push(v.frame-d)
+    }
+    let out:Vec<u64>=[]
+    for n in candidates {
+        if n==v.frame || n>=v.frames || out.contains(n) || forecast_contains(c,n) {continue}
+        out.push(n)
+        if out.len()==limit {break}
+    }
+    move out
+}

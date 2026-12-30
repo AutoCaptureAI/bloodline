@@ -1,0 +1,195 @@
+namespace mediakit
+
+// Two short edits between A and B test overwrite across multiple complete
+// clips. Separate recorder cues match the MOV. Place on Top also carries
+// embedded sound on B, with both streams attenuated to leave headroom.
+priv fn marked_clock(above:bool) -> str {
+    let clips:Vec<str>=[]
+    let frames=[0u64,10,14,20,44,58,72]
+    let names=["A","X","Y","B","C","D"]
+    for i in 0..6u64 {
+        let c=names[i]
+        let at=frames[i]
+        let n=frames[i+1]-at
+        let audio=above && c=="B"
+        let gain=if audio { -9i64} else {0i64}
+        clips.push("{\"id\":\"$c\",\"src\":\"src1\",\"track\":0,\"at\":$at,\"in\":$at,\"duration\":$n,\"audio\":$audio,\"gain_db\":$gain}")
+        clips.push("{\"id\":\"rec$c\",\"src\":\"tone\",\"track\":2,\"at\":$at,\"in\":$at,\"duration\":$n,\"video\":false,\"audio\":true,\"gain_db\":$gain}")
+    }
+    clips.push(r#"{"id":"bed","src":"tone","track":4,"at":0,"in":0,"duration":72,"video":false,"audio":true,"gain_db":-120}"#)
+    let header=r#"{"version":1,"size":[256,144],"rate":"24/1","media":{"src1":"Reference.mov","tone":"Cues.wav"},"clips":["#
+    "$header${std.text.join(clips,",")}]}"
+}
+
+priv fn marked_decode(rt:Runtime,movie:str,at:u64,insert:bool,cues:Vec<u64>)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let rgb=std.path.join(rt.dir,"clock.gray")
+    let wav=std.path.join(rt.dir,"clock.pcm")
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-filter_threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","gray","-threads","1","-fps_mode","passthrough","-f","rawvideo",rgb.clone(),
+        "-map","0:a:0","-acodec","pcm_s16le","-f","s16le",wav.clone()]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Decode failed · ${output.stderr}")
+        _=>?
+    }
+    let frames=if insert {86u64} else {72u64}
+    let samples=frames*2000
+    let image=std.sys.Fs.read_regular_bounded_nofollow(rgb,frames*256*144)?
+    let sound=std.sys.Fs.read_regular_bounded_nofollow(wav,samples*4)?
+    if image.len()!=frames*256*144 || sound.len()!=samples*4 {fail std.sys.io(.Invalid,"Unexpected export length")}
+    for f in 0..frames {
+        let src=if f<at {f} else if f<at+14 {22+f-at} else if insert {f-14} else {f}
+        let left=16+3*src
+        for x in 0..256u64 {
+            let tick=image.view_of()[(f*144+72)*256+x]>165
+            if tick!=(x>=left && x<left+5) {std.sys.Stdio.eprintln("Marker f$f expected f$src x=$x");fail std.sys.io(.Invalid,"Wrong tick at f$f, expected f$src")}
+        }
+    }
+    for cue in cues {
+        let sample=cue*2000
+        for channel in 0..2u64 {
+            let faint=sample+2000
+            let hit=for i in sample-2000..sample+2000 {
+                let v=std.bytes.load_i16_le(sound.view_of(),i*4+channel*2)
+                if faint==sample+2000 && (v>327 || v< -327) {faint=i}
+                if v>1024 || v< -1024 {break i}
+            } else {sample+2000}
+            std.sys.Stdio.eprintln("Stereo cue f$cue channel=$channel sample=$hit expected=$sample faint=$faint")
+            if hit+32<sample || hit>sample+32 {fail std.sys.io(.Invalid,"Wrong audio cue at f$cue")}
+        }
+    }
+    std.sys.Stdio.eprintln("$movie · $frames source ticks · $samples stereo sample pairs")
+}
+
+priv fn marked_yuv(rt:Runtime,movie:str,file:str) -> std.bytes.Bytes
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let dst=std.path.join(rt.dir,file)
+    let cmd=std.sys.command("ffmpeg")
+    cmd.args=["-nostdin","-n","-v","error","-xerror","-threads","1","-filter_threads","1","-i",movie.clone(),
+        "-map","0:v:0","-pix_fmt","yuv420p","-threads","1","-fps_mode","passthrough","-f","rawvideo",dst.clone()]
+    cmd.timeout_ns=30_000_000_000
+    let _=std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero {output}=>fail std.sys.io(.Invalid,"Decode failed · ${output.stderr}")
+        _=>?
+    }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(dst,72*256*144*3/2)?
+    if data.len()!=72*256*144*3/2 {fail std.sys.io(.Invalid,"Expected 72 YUV frames")}
+    move data
+}
+
+// The covered picture C is muted and exactly coextensive with the new
+// track. Change only those hidden source frames, preserving the entire
+// visible program, encoding history and sound, then compare every sample.
+priv fn marked_hidden(rt:Runtime,mut cut:Cut,movie:str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let clips=cut.current.info.clips.clone()
+    let hash=cut.current.hash.clone()
+    change(rt,mut cut,Job {seq:9,op:"slip",frame:44,clip_id:"C",rate:24,scale:1,delta: -44,revision:7},false)?
+    if clips[4].id!="C" || clips[4].at!=44 || clips[4].frames!=14 || clips[4].offset!=44 {
+        fail std.sys.io(.Invalid,"Invalid hidden source")
+    }
+    clips[4].offset=0
+    if std.json.encode(cut.current.info.clips)!=std.json.encode(clips) || cut.current.hash==hash {
+        fail std.sys.io(.Invalid,"Unexpected edit to hidden source")
+    }
+    let changed=export_cut(rt,cut,Job {seq:10,op:"export",revision:9},false)?
+    let first=marked_yuv(rt,movie,"base.yuv")?
+    let second=marked_yuv(rt,changed,"changed.yuv")?
+    let data1=first.view_of()
+    let data2=second.view_of()
+    let count=0u64
+    let biggest=0u64
+    for i in 0..first.len() {
+        if data1[i]==data2[i] {continue}
+        count+=1
+        let a=data1[i].to_u64()
+        let b=data2[i].to_u64()
+        biggest=std.num.max(biggest,if a>b {a-b} else {b-a})
+    }
+    std.sys.Stdio.eprintln("Covered C under L5 · f44–57 replaced with f0–13 · ${first.len()} YUV420 bytes · changed=$count max=$biggest")
+    if count!=0 {fail std.sys.io(.Invalid,"The hidden layer changed the exported picture")}
+    change(rt,mut cut,Job {seq:11,op:"undo",revision:9,frame:44},false)?
+    if cut.current.hash!=hash {fail std.sys.io(.Invalid,"Failed to restore hidden source")}
+}
+
+test "native marked edits preserve every expected picture and sound cue through recovered history" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_MARKED_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("marked.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "Reference.mov","Cues.wav"] {assert std.sys.Fs.lstat(p)?.kind==.File}
+        for p in [".runtime","exports","clock.json"] {assert (try std.sys.Fs.lstat(p)).is_err()}
+        std.sys.Fs.create_dir(".runtime")?
+        std.sys.Fs.create_dir("exports")?
+        let names=["mark-insert","mark-overwrite","mark-above","mark-overwrite"]
+        let positions=[27u64,8,44,26]
+        for n in 0..4u64 {
+            let at=positions[n]
+            let above=n==2
+            let id=951+n
+            let movie_cut=marked_clock(above)
+            std.sys.Fs.write_atomic("clock.json",movie_cut)?
+            std.sys.Fs.create_dir(".runtime/media-$id")?
+            let rt=runtime(id)?
+            let source=std.path.join(rt.dir,"source")
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve("clock.json")?)?
+            std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"marked")?
+            let cut=Cut {}
+            change(rt,mut cut,Job {seq:1,op:"open"},false)?
+            let original=cut.current.hash.clone()
+            let prior=std.sys.Fs.read_text(".runtime/media-proof-last.json") ?? ""
+            let job=Job {seq:3,op:names[n].clone(),frame:at,revision:1,clip_id:"B",delta:22,duration:14,
+                rate:24,scale:1,value:if above {0} else {2}}
+            let bad=if n==0 {Job {seq:2,clip_id:"A",..job.clone()}} else {Job {seq:2,frame:70,..job.clone()}}
+            let failed:Option<()>=try change(rt,mut cut,bad,false)
+            assert failed.is_none() && !std.sys.Fs.exists(project(rt,2))?
+            assert cut.current.hash==original && cut.past.is_empty() && cut.future.is_empty()
+            assert (std.sys.Fs.read_text(".runtime/media-proof-last.json") ?? "")==prior
+            std.sys.Stdio.eprintln("${job.op} · marked f22–35 · at f$at · linked layer ${job.value}")
+            change(rt,mut cut,std.json.decode<Job>(std.json.encode(job))?,false)?
+            let revised=cut.current.hash.clone()
+            let info=cut.current.info.clone()
+            assert revised!=original && info.frames==if n==0 {86} else {72}
+            assert info.frame==at && info.undo && info.layer==if above {5} else {0}
+            let .Some(c)=selected(info,info.layer,at) else {assert false;return}
+            assert c.id!="B" && c.offset==22 && c.frames==14 && c.at==at && c.video
+            let .Some(a)=selected(info,2,at) else {assert false;return}
+            let .Some(bed)=selected(info,4,0) else {assert false;return}
+            if above {
+                assert c.audio && c.gain>0 && a.id=="recC" && a.at==44 && a.frames==14
+            } else {
+                assert a.id!="recB" && a.at==at && a.frames==14 && a.offset==22 && a.audio && !a.video
+            }
+            if n==0 {assert bed.frames==27 && selected(info,4,at).is_none()}
+            else {assert bed.frames==72}
+            if n==1 {
+                for clip in info.clips {assert clip.id!="X" && clip.id!="Y" && clip.id!="recX" && clip.id!="recY"}
+            }
+            change(rt,mut cut,Job {seq:4,op:"undo",revision:3,frame:at,layer:info.layer},false)?
+            assert cut.current.hash==original && cut.current.info.frame==at && !cut.current.info.undo
+            change(rt,mut cut,Job {seq:5,op:"redo",revision:4,frame:at},false)?
+            assert cut.current.hash==revised && cut.current.info.layer==info.layer
+            let saved=export_cut(rt,cut,Job {seq:6,op:"save",revision:5,frame:at,layer:info.layer},false)?
+            std.sys.Fs.write_atomic(source,std.sys.Fs.resolve(saved)?)?
+            let reopened=Cut {}
+            change(rt,mut reopened,Job {seq:7,op:"open"},false)?
+            assert reopened.current.hash==revised && reopened.current.info.frame==at
+            assert reopened.current.info.undo && std.json.encode(reopened.current.info.clips)==std.json.encode(info.clips)
+            let movie=export_cut(rt,reopened,Job {seq:8,op:"export",revision:7},false)?
+            let cues:Vec<u64>=match n {0=>[24,29,62],1=>[10,24,48],2=>[24,46,48],_=>[24,28,48]}
+            marked_decode(rt,movie,at,n==0,cues)?
+            if above {marked_hidden(rt,mut reopened,movie)?}
+            let rev=reopened.current.rev
+            change(rt,mut reopened,Job {seq:12,op:"undo",revision:rev,frame:at},false)?
+            assert reopened.current.hash==original && !reopened.current.info.undo
+            assert portable_read("clock.json")?==movie_cut
+            std.sys.Stdio.eprintln("PASS · bad request rejected, undo, redo, save, reopen, delivery and recovered undo")
+        }
+    }
+}

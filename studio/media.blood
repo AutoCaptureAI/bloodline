@@ -1,0 +1,1317 @@
+namespace studio
+
+@derive(std.Json)
+pub struct MediaClip {
+    source_frames:u64 = 0
+    id:str = ""
+    path:str = ""
+    layer:u64 = 0
+    at:u64 = 0
+    offset:u64 = 0
+    frames:u64 = 0
+    audio:bool = false
+    video:bool = false
+    gain:u64 = 100
+    nested:bool = false
+    position:u64 = 0
+    canvas_fill:bool = false
+}
+
+/// Data returned only after a real project preflight and manifest compilation.
+@derive(std.Json)
+pub struct MediaCut {
+    rtx_profiles:u64=0
+    canvas_copy:bool=false
+    canvas_fitted:bool=false
+    position_locks:Vec<u64>=[]
+    full_locks:Vec<u64>=[]
+    logs:Vec<SourceLog>=[]
+    source_ids:Vec<str>=[]
+    unused:u64=0
+    primary:str = ""
+    banked:bool = false
+    cameras:Vec<str> = []
+    camera_offsets:Vec<i64> = []
+    revision:u64 = 0
+    path:str = ""
+    codec:str = ""
+    audio:bool = false
+    rate:u64 = 0
+    scale:u64 = 1
+    width:u64 = 0
+    height:u64 = 0
+    pixels_w:u64 = 0
+    pixels_h:u64 = 0
+    frames:u64 = 0
+    frame:u64 = 0
+    starts:Vec<u64> = []
+    offsets:Vec<u64> = []
+    clips:Vec<MediaClip> = []
+    layer:u64 = 0
+    undo:bool = false
+    redo:bool = false
+}
+
+@derive(std.Json)
+priv struct MediaJob {
+    review_epoch:u64=0
+    bank:str=""
+    route_picture:u64=0
+    route_sound:u64=0
+    group_slide:bool=false
+    log_text:str=""
+    undo_cursor:u64=0
+    slip_ids:Vec<str>=[]
+    ripple_hold:Vec<u64>=[]
+    delta:i64=0
+    seq:u64, op:str, frame:u64, layer:u64=0, value:u64=0, path:str=""
+    revision:u64=0, clip_id:str=""
+    duration:u64=0, rate:u64=0, scale:u64=0
+}
+
+pub struct Media {
+    rtx:RtxChoice=RtxChoice {}
+    review_gate:ReviewGate=ReviewGate {}
+    shape:CopyShape=CopyShape {}
+    source_view:SourceView=SourceView {}
+    source_cold:bool=false
+    prime_record:bool=false
+    prime_retried:bool=false
+    route_picture:u64=0
+    route_sound:u64=0
+    lock_layer:u64=0
+    lock_mode:u64=0
+    swap_a:u64=0
+    swap_b:u64=0
+    switch_commit:Option<MediaJob>=.None
+    record:RecordMarks=RecordMarks {}
+    log_open:bool=false
+    log_edit:SourceLogEdit=SourceLogEdit {}
+    shuttle:TrimShuttle=TrimShuttle {}
+    slip_ids:Vec<str>=[]
+    precision:bool=false
+    preview_trims:bool=false
+    index_open:bool=false
+    index_start:u64=0
+    index_filter:u64=0
+    deliver_open:bool=false
+    trim_clock:TrimClock=TrimClock {}
+    index_cache:EventIndex=EventIndex {}
+    long_seconds:u64=10
+    short_ms:u64=500
+    sync_layer:u64=0
+    ripple_hold:Vec<u64>=[]
+    step:u64=1
+    clock_mode:u64=0
+    scopes:MediaScopes=MediaScopes {}
+    saved_active:str=""
+    saved_document:str=""
+    saved_cut_path:str=""
+    offline:str=""
+    director:MediaPrompt = MediaPrompt {}
+    multicam:Multicam = Multicam {}
+    selects:Selects = Selects {}
+    trim:MediaTrim = MediaTrim {}
+    span:u64 = 0
+    first:u64 = 0
+    browse:bool = false
+    browse_op:str = ""
+    browse_value:u64 = 0
+    layer:u64 = 0
+    layers:Vec<u64> = []
+    layer_page:u64 = 0
+    path:str = ""
+    original_path:str = ""
+    recovery:str = ""
+    prior_available:bool=false
+    journal:CutJournal=CutJournal {}
+    checked:bool = false
+    restoring:bool = false
+    opening_startup:bool = false
+    autosaved:bool = false
+    recovery_unverified:bool = false
+    links_stale:bool = false
+    frame:u64 = 0
+    frames:u64 = 0
+    busy:bool = false
+    playing:bool = false
+    started:u64 = 0
+    base:u64 = 0
+    id:u64 = 0
+    pending:u64 = 0
+    seq:u64 = 0
+    sent:u64 = 0
+    seen:u64 = 0
+    // Single in-flight seek for the first or next kept picture.
+    next_record:u64 = 0
+    polled:u64 = 0
+    op:str = ""
+    queued:Option<MediaJob> = .None
+    need:bool = false
+    err:str = ""
+    saved:str = ""
+    cut:MediaCut = MediaCut {}
+    monitor:Display = Display {}
+    slip_view:SlipView=SlipView {}
+    sound:MediaSound = MediaSound {}
+}
+
+priv fn media_dir(id:u64) -> str {".runtime/media-$id"}
+priv fn stop_media(id:u64) needs {std.sys.Fs} {
+    if id>0 {let _=put_local("${media_dir(id)}/stop","close")}
+}
+pub fn media_close(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs,SoundHost} {
+    if s.media.director.pending || s.media.director.review {media_director_cancel(mut s)}
+    media_stop(mut s.media.sound)
+    retire_review(mut s.media)
+    multicam_reset(mut s.media,mut sh)
+    stop_media(s.media.pending)
+    stop_media(s.media.id)
+    close_slip(mut s.media,mut sh)
+    s.media.source_view.monitor.close(mut sh)
+    s.media.monitor.close(mut sh)
+    s.media=Media {}
+}
+
+priv fn media_error(mut s:Studio,body:str) needs {std.sys.Fs} {
+    if s.media.op=="rtx-review" {
+        s.media.rtx.note=if s.media.rtx.note=="Cancellation requested." {"Cancelled."} else {"No verified RTX copy. Try Mac."}
+    }
+    if s.media.opening_startup {
+        s.media.opening_startup=false
+        s.show_media=false
+    }
+    if s.media.pending>0 && !s.media.restoring && (s.media.path.lower().ends_with(".json") || s.media.path.lower().ends_with(".edl")) {
+        s.media.offline=s.media.path.clone()
+    }
+    if s.media.pending==0 && (body.contains("Linked cut changed") || s.media.op=="refresh") &&
+        media_has_links(s.media.cut) {s.media.links_stale=true}
+    if s.media.pending>0 && s.media.id>0 {s.media.path=s.media.original_path.clone()}
+    if s.media.restoring {
+        if s.media.id==0 {s.media.path=""}
+        s.media.restoring=false
+        s.media.journal.pending=CutStamp {}
+        s.media.journal.selected=0
+    }
+    stop_media(s.media.pending)
+    s.media.pending=0
+    s.shared.footage=FootageCache {}
+    s.media.busy=false
+    s.media.playing=false
+    s.media.need=false
+    s.media.queued=.None
+    if s.media.op=="source-view" {s.media.source_view.open=false;s.media.source_view.ready=false}
+    s.media.prime_record=false
+    s.media.err=body.clone()
+    notify(mut s,body)
+    media_director_result(mut s,false)
+}
+
+priv fn media_send(mut s:Studio,request:MediaJob) needs {std.sys.Fs} {
+    let v=s.media.pending
+    let id=if v>0 {v} else {s.media.id}
+    if id==0 {return}
+    if reject_locked_request(mut s,request) {return}
+    if canvas_op(request.op) && (!s.media_job.submitting || !current_canvas_job(s.media,request)) {
+        direction_fail(mut s,"Review the copy again on the current frame.")
+        return
+    }
+    if request.op=="camera-roll" || request.op=="camera-roll-preview" {
+        if !current_switch_request(s,request) {
+            direction_fail(mut s,"The camera switch changed. Review both frames again.")
+            return
+        }
+        if request.op=="camera-roll" {s.media.switch_commit=.Some(request.clone())}
+    }
+    if request.op=="camera-swap" {
+        if !current_swap_job(s.media,request) {
+            let reason="Camera setup changed. Review the swap again."
+            if s.media_job.submitting {direction_fail(mut s,reason)} else {notify(mut s,reason)}
+            return
+        }
+        s.media.swap_a=request.value
+        s.media.swap_b=request.duration
+    }
+    if request.op=="angle-sound" && !current_sound_job(s.media,request) {
+        let issue="Camera audio or selection changed. Review the switch again."
+        if s.media_job.submitting {direction_fail(mut s,issue)} else {notify(mut s,issue)}
+        return
+    }
+    if request.op=="angle" || request.op=="switches" {
+        if request.op=="angle" && s.media.multicam.open {
+            let i=angle_index(s.media.multicam,request.path) ?? 8
+            if !angle_fresh(s.media,i) {
+                notify(mut s,"Preview changed. Choose the camera again.")
+                return
+            }
+        }
+        let live=if request.op=="switches" {
+            live_bank_wire(s.media,std.json.decode<Vec<CameraDecision>>(request.path) ?? [])
+        } else {camera_bank_wire(s.media)}
+        if request.bank=="" || request.bank!=live || request.revision!=s.media.cut.revision ||
+            request.frame!=s.media.frame || request.seq!=s.media.seq+1 {
+            let issue="Camera order, sync or playhead changed. Choose the angle again."
+            if s.media_job.submitting {direction_fail(mut s,issue)} else {notify(mut s,issue)}
+            return
+        }
+    }
+    if request.op=="track-lock" {
+        s.media.lock_layer=request.layer
+        s.media.lock_mode=request.value
+    }
+    let wire=if request.op=="export" {
+        let output=request.clone()
+        output.review_epoch=review_export_epoch(mut s,id,request.seq)
+        std.json.encode(output)
+    } else {std.json.encode(request)}
+    s.media.next_record=0
+    s.media.seq=request.seq
+    if !put_local("${media_dir(id)}/request",wire) {
+        if request.op=="source-view" {s.media.source_view.open=false;s.media.source_view.ready=false}
+        media_error(mut s,"Could not send a request to the media worker")
+        return
+    }
+    s.media.sent=now_ms()
+    s.media.busy=true
+    s.media.op=request.op.clone()
+    if request.op=="source-view" {s.media.source_cold=true}
+    s.media.err=""
+    s.dirty=true
+}
+
+/// Capture the exact frame and layer at click time, including while a native
+/// seek is finishing. Only one request may own the worker's reply mailbox.
+priv fn media_submit(mut s:Studio,op:str,value:u64=0,path:str="") needs {std.sys.Fs} {
+    let request=MediaJob {seq:s.media.seq+1,op:op.clone(),frame:if op=="open" {0} else {s.media.frame},
+        layer:if op=="open" {0} else {s.media.layer},value,path:path.clone(),
+        revision:if op=="open" {0} else {s.media.cut.revision}}
+    if op!="open" && op!="seek" && media_selected(s.media) is .Some(i) {request.clip_id=s.media.cut.clips[i].id.clone()}
+    if s.media.busy {
+        if !reject_locked_request(mut s,request) {s.media.queued=.Some(move request)}
+        return
+    }
+    media_send(mut s,request)
+}
+
+/// Explorer's Copy as Path includes double quotes around absolute names.
+priv fn clean_movie(raw:str) -> str {
+    let text=raw.trim()
+    if text.len()>1 && text.starts_with("\"") && text.ends_with("\"") {
+        return text[1..text.len()-1].clone()
+    }
+    move text
+}
+
+priv fn media_import(mut s:Studio,raw:str,folder:str="",recovered:str="") needs {std.sys.Fs,std.sys.Process} {
+    let path=clean_movie(raw)
+    if path.is_empty() {
+        s.focus="media-path"
+        s.input=""
+        notify(mut s,"Paste a movie path and press Enter")
+        return
+    }
+    if s.media.busy {notify(mut s,"Finish the current operation before opening another file");return}
+    s.serial+=1
+    let id=s.serial
+    let dir=media_dir(id)
+    if !project_directory(".runtime") || (try std.sys.Fs.create_dir(dir)).is_err() || !project_directory(dir) {
+        media_error(mut s,"Cannot reserve a fresh private Media session")
+        return
+    }
+    if !recovered.is_empty() {
+        if !put_local("$dir/recovered.json",recovered) || cut_digest("$dir/recovered.json")!=cut_sha(recovered) {
+            media_error(mut s,"Could not stage a verified copy of this autosave")
+            return
+        }
+        path=std.sys.Fs.resolve("$dir/recovered.json") ?? ""
+        if path.is_empty() {media_error(mut s,"Cannot open the recovery copy");return}
+    }
+    if (s.headless && !put_local("$dir/proof","isolated")) || !put_local("$dir/source",path) ||
+        !spawn_local(MEDIA_TOOL,["$id"],"$dir/log") {
+        media_error(mut s,"Could not launch $MEDIA_TOOL")
+        return
+    }
+    s.media.path=move path
+    s.media.restoring=false
+    s.media.pending=id
+    s.media.playing=false
+    s.media.need=false
+    s.media.queued=.None
+    media_submit(mut s,"open",0,folder)
+    notify(mut s,"Probing source and validating the cut…")
+}
+
+priv fn media_add(mut s:Studio,op:str,path:str,value:u64) needs {std.sys.Fs} {
+    if s.media.frames==0 {notify(mut s,"Open the first video before adding a source.");return}
+    if s.media.queued.is_some() || (s.media.busy && s.media.op!="seek") {
+        notify(mut s,"Wait for the current operation to finish.");return
+    }
+    s.media.playing=false
+    s.focus=""
+    s.replace=false
+    media_submit(mut s,op,value,path)
+    notify(mut s,"Checking source and updating the sequence…")
+}
+
+priv fn bed_formats() -> Vec<str> {
+    ["wav","mp3","m4a","flac","aac","ogg","opus","aif","aiff"]
+}
+
+priv fn browse_movie(mut s:Studio) needs {std.sys.Fs,std.sys.Process,ui.desktop.Host,SoundHost} {
+    let op=s.media.browse_op.clone()
+    let value=s.media.browse_value
+    s.media.browse=false
+    s.media.browse_op=""
+    s.media.browse_value=0
+    if !s.show_media {return}
+    if op=="previous-cut" {open_previous_cut(mut s);return}
+    if s.media.queued.is_some() || (s.media.busy && (s.media.op!="seek" || op=="")) {
+        notify(mut s,"Wait for the current request to finish");return
+    }
+    s.media.playing=false
+    media_stop(mut s.media.sound)
+    if op=="relink" || op=="reconnect" {
+        let title=if op=="reconnect" {"Find missing files by exact name"} else {"Replace all movie and audio paths by exact name"}
+        let choice=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            title:.Some(move title),prompt:.Some("Relink"),can_choose_files:false,can_choose_directories:true
+        })
+        if choice is .Err(_) {notify(mut s,"Folder picker unavailable");return}
+        if choice is .Ok(files) && files is .Some(paths) && paths.len()==1 {
+            if op=="reconnect" {
+                let path=s.media.offline.clone()
+                media_import(mut s,path,paths[0])
+            } else {media_add(mut s,"relink",paths[0],0)}
+        }
+        return
+    }
+    let title=match op {
+        "angle"=>"Choose a camera angle"
+        "append"=>"Append video to the end"
+        "overlay"=>"Place a video layer at the playhead"
+        "bed"=>"Add a soundtrack at the playhead"
+        "nest"=>"Insert an editable copy of a saved Media cut"
+        "comp"=>"Link a cut at the playhead · Matching frame rate · No nested links or audio"
+        _=>"Open video, saved cut or Bloodline EDL"
+    }
+    let extensions:Vec<str>=match op {
+        "append"|"overlay"|"angle"=>["mp4","mov","m4v","mkv"]
+        "bed"=>bed_formats()
+        "nest"|"comp"=>["json"]
+        _=>["mp4","mov","m4v","mkv","json","edl"]
+    }
+    let result=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title:.Some(move title),allowed_extensions:move extensions
+    })
+    if result is .Err(_) {
+        notify(mut s,"Paste a path in the source field, then choose the action again.")
+        return
+    }
+    if result is .Ok(files) && files is .Some(paths) && !paths.is_empty() {
+        s.focus=""
+        s.replace=false
+        if op=="angle" {multicam_add(mut s,paths[0],value);return}
+        if op=="" {media_import(mut s,paths[0])}
+        else {media_add(mut s,op,paths[0],value)}
+    }
+}
+
+priv fn media_selected(v:Media) -> Option<u64> {
+    for i in 0..v.cut.clips.len() {
+        let c=v.cut.clips[i]
+        if c.layer==v.layer && v.frame>=c.at && v.frame-c.at<c.frames {return .Some(i)}
+    }
+    .None
+}
+
+priv fn media_select(mut v:Media,layer:u64) {
+    if layer==0 {v.layer=0;return}
+    for i in 0..v.layers.len() {
+        if v.layers[i]==layer {v.layer=layer;v.layer_page=i/3;return}
+    }
+}
+
+priv fn media_ready(mut v:Media) {
+    v.slip_ids.clear()
+    v.layers.clear()
+    for c in v.cut.clips {
+        if c.layer>0 && !v.layers.contains(c.layer) {v.layers.push(c.layer)}
+    }
+    v.layers.sort()
+    retain_ripple_holds(mut v)
+    v.layer_page=std.num.min(v.layer_page,v.layers.len().saturating_sub(1)/3)
+    v.layer=0
+    media_select(mut v,v.cut.layer)
+    refresh_event_index(mut v)
+}
+
+// Accept legacy single-source receipts and normalize the base row once.
+priv fn media_clips(mut cut:MediaCut) -> bool {
+    if cut.starts[0]!=0 || cut.frames>1_000_000_000 {return false}
+    if cut.clips.is_empty() {
+        for i in 0..cut.starts.len() {
+            let a=cut.starts[i]
+            let b=if i+1<cut.starts.len() {cut.starts[i+1]} else {cut.frames}
+            if a>=b || b>cut.frames {return false}
+            cut.clips.push(MediaClip {id:"clip$i",path:cut.path.clone(),at:a,offset:cut.offsets[i],
+                frames:b-a,audio:cut.audio,video:true})
+        }
+    }
+    for c in cut.clips {
+        if c.frames==0 || c.at>=cut.frames || c.frames>cut.frames-c.at || c.gain>200 ||
+            c.offset>1_000_000_000 || (!c.video && !c.audio) {return false}
+    }
+    true
+}
+
+pub fn media_action(mut s:Studio,mut sh:ui.Window,action:str,arg:u64)
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Process,SoundHost} {
+    if s.settings_open || s.model_open || s.show_native || s.media.trim.active {return}
+    if shuttle_action(mut s,action,arg,now_ms()) {return}
+    if s.focus=="source-log-input" && !action.starts_with("media-log") {
+        finish_field(mut s,0)
+        return
+    }
+    if s.media.multicam.open && multicam_intercept(mut s,action) {return}
+    s.dirty=true
+    if action=="media-director" || action=="media-precision" || action=="media-index" ||
+        action=="media-scopes" || action=="media-selects" {s.media.deliver_open=false}
+    if action=="media-switch-adjust" {switch_adjust(mut s,mut sh,arg);return}
+    if action.starts_with("media-director") || action=="media-prompt" {
+        if s.focus.starts_with("select-") {finish_field(mut s,0)}
+        media_prompt_action(mut s,mut sh,action,arg)
+        return
+    }
+    s.media.director.attach=false
+    if s.focus=="media-prompt" {media_prompt_blur(mut s)}
+    if action.starts_with("media-source-") {
+        if s.focus.starts_with("select-") {finish_field(mut s,0)}
+        if s.focus=="media-path" {s.focus="";s.replace=false;s.cursor=TextCursor {}}
+        source_action(mut s,action,arg)
+        return
+    }
+    if action.starts_with("media-log") {source_log_action(mut s,action,arg);return}
+    if action.starts_with("media-select") {
+        s.media.director.open=false
+        if s.media.multicam.open {multicam_action(mut s,mut sh,"media-cam-close",0)}
+        selects_action(mut s,mut sh,action,arg)
+        return
+    }
+    if s.focus.starts_with("select-") {finish_field(mut s,0)}
+    if action.starts_with("media-cam-") {
+        if action=="media-cam-open" {s.media.selects.open=false;s.media.director.open=false}
+        multicam_action(mut s,mut sh,action,arg)
+        return
+    }
+    let adding=match action {
+        "media-append"=>"append", "media-overlay"=>"overlay", "media-bed"=>"bed"
+        "media-nest"=>"nest", "media-link"=>"comp", _=>""
+    }
+    if adding!="" || action=="media-browse" {
+        let value=if adding=="overlay" || adding=="comp" {std.num.min(4,arg)} else {0u64}
+        if adding!="" && s.focus=="media-path" && !s.replace && !s.input.trim().is_empty() {
+            let path=clean_movie(s.input)
+            media_add(mut s,adding,path,value)
+        } else {
+            s.media.playing=false
+            s.media.browse=true
+            s.media.browse_op=adding.clone()
+            s.media.browse_value=value
+        }
+        return
+    }
+    if action=="media-path" {
+        if s.focus!="media-path" {s.input=s.media.path.clone();s.replace=true}
+        s.focus="media-path"
+        return
+    }
+    let path=if s.focus=="media-path" {s.input.clone()} else {s.media.path.clone()}
+    s.focus=""
+    s.replace=false
+    if action=="media-paste" {
+        let clipboard=sh.clipboard_read() ?? ""
+        s.focus="media-path"
+        s.input=clean_movie(clipboard)
+        s.replace=false
+        if s.input.is_empty() {notify(mut s,"Copy a file path from Explorer first")}
+        return
+    }
+    if action=="media-latest" {
+        let latest=std.sys.Fs.resolve(s.last_movie) ?? ""
+        media_import(mut s,latest)
+        return
+    }
+    if action=="media-versions" {
+        if !s.media.busy && s.media.pending==0 {
+            s.media.journal.open=!s.media.journal.open
+            s.media.journal.selected=0
+        }
+        return
+    }
+    if action=="media-version" {choose_version(mut s,arg);return}
+    if action=="media-recover" {resume_media(mut s);return}
+    if action=="media-previous" {open_previous_cut(mut s);return}
+    if action=="media-ignore-offline" {s.media.offline="";s.media.err="";return}
+    if action=="media-reconnect" || action=="media-relink" {
+        if s.media.busy || s.media.queued.is_some() {notify(mut s,"Wait for the current edit.");return}
+        if action=="media-reconnect" && s.media.offline.is_empty() {return}
+        if action=="media-relink" && s.media.frames==0 {return}
+        s.media.browse=true
+        s.media.browse_op=if action=="media-reconnect" {"reconnect"} else {"relink"}
+        return
+    }
+    if action=="media-scene-grid" || action=="media-scene-jump" {scene_action(mut s,mut sh,action,arg);return}
+    s.scenes.open=false
+    if action.starts_with("media-rtx-") {rtx_action(mut s,action,arg);return}
+    if action=="media-open-rtx" {
+        if !clarity_shortcut(s) {return}
+        let .Ok(root)=try std.sys.Fs.resolve("..") else {notify(mut s,"Cannot find the private review");return}
+        media_import(mut s,"$root/fixtures/Review/Afterburn-RTX.mp4","@bloodline-rtx-review-21")
+        return
+    }
+    if action=="media-clarity-max" {
+        if !clarity_shortcut(s) {return}
+        let .Some(clip)=clarity_open_source() else {notify(mut s,"Clarity copy unavailable");return}
+        if !s.shared.enabled {shared_control(mut s,"shared-enable",0)}
+        shared_control(mut s,"shared-preset",2)
+        media_import(mut s,clip)
+        return
+    }
+    if action=="media-clarity-open" {
+        if pilot_enabled(s) && s.media.frames==0 && s.media.pending==0 && s.media.offline.is_empty() {
+            if clarity_open_source() is .Some(clip) {media_import(mut s,clip)}
+            else {notify(mut s,"Clarity copy unavailable")}
+        }
+        return
+    }
+    if action=="media-pilot-open" {
+        if pilot_enabled(s) && s.media.frames==0 && s.media.pending==0 && s.media.offline.is_empty() {
+            if pilot_open_source() is .Some(clip) {media_import(mut s,clip)}
+            else {notify(mut s,"The offline pilot is unavailable")}
+        }
+        return
+    }
+    if action=="media-pilot-cut" {pilot_jump(mut s,arg);return}
+    if action=="media-open" {media_import(mut s,path);return}
+    if action=="media-prune" {
+        let reason=cut_apply(mut s,CutProposal {op:"prune",frame:s.media.frame})
+        if reason!="" {notify(mut s,reason)}
+        return
+    }
+    let n=s.media.frames
+    if n==0 {return}
+    if action=="media-track-lock" {track_lock_action(mut s,arg);return}
+    if action.starts_with("media-canvas-") {canvas_action(mut s,action,arg);return}
+    if action=="media-deliver" {
+        s.media.rtx.open=false
+        s.media.journal.open=false
+        s.media.journal.selected=0
+        s.media.shape.open=false
+        s.media.shape.edit=0
+        s.media.precision=false
+        s.media.index_open=false
+        s.media.scopes.open=false
+        s.media.selects.open=false
+        s.media.director.open=false
+        s.media.deliver_open= !s.media.deliver_open
+        return
+    }
+    if action=="media-deliver-format" {
+        if !s.media.deliver_open || arg<1 || arg>9 {return}
+        let p=CutProposal {op:"deliver",frame:s.media.frame,layer:s.media.layer,value:arg.to_i64()}
+        let reason=cut_apply(mut s,p)
+        if !reason.is_empty() {notify(mut s,reason)}
+        return
+    }
+    if action.starts_with("media-scopes") {
+        s.media.director.open=false
+        s.media.selects.open=false
+        s.media.index_open=false
+        s.media.precision=false
+        scopes_action(mut s.media,action,arg)
+        return
+    }
+    if action=="media-clock" {
+        s.media.clock_mode=(s.media.clock_mode+1)%4
+        if s.media.clock_mode==2 && skipped_labels(s.media.cut)==0 {s.media.clock_mode=3}
+        let labels=["Elapsed time","Non-drop timecode","Drop-frame timecode","Audio samples · 48 kHz"]
+        notify(mut s,labels[s.media.clock_mode])
+        return
+    }
+    if action.starts_with("media-precision") {s.media.scopes.open=false;precision_action(mut s,action,arg);return}
+    if action.starts_with("media-index") {s.media.scopes.open=false;index_action(mut s,action,arg);return}
+    if action=="media-mute" {
+        s.media.sound.muted = !s.media.sound.muted
+        return
+    }
+    if action=="media-copy" {
+        if s.media.saved!="" {
+            let full=std.sys.Fs.resolve(s.media.saved) ?? ""
+            if !full.is_empty() && sh.clipboard_write(full) {notify(mut s,"Copied export path")}
+        }
+        return
+    }
+    let source_transport=s.media.op=="source-view" && (action=="media-play" || action=="media-scrub" ||
+        action=="media-head" || action=="media-tail" || action=="media-next" || action=="media-prev")
+    if s.media.queued.is_some() || (s.media.busy && s.media.op!="seek" && !source_transport) {
+        notify(mut s,"Bloodshot is processing the cut…")
+        return
+    }
+    if action=="media-refresh-links" {
+        if !media_has_links(s.media.cut) {return}
+        s.media.playing=false
+        media_submit(mut s,"refresh")
+        notify(mut s,"Checking the saved cuts and refreshing linked pictures…")
+        return
+    }
+    if action=="media-zoom-in" || action=="media-zoom-out" || action=="media-fit" {
+        media_zoom(mut s.media,action)
+        return
+    }
+    if action=="media-layer-up" || action=="media-layer-down" {
+        media_change_layer(mut s.media,action=="media-layer-up")
+        return
+    }
+    if action=="media-earlier" || action=="media-later" {
+        media_nudge(mut s,action=="media-later")
+        return
+    }
+    if action=="media-prev-clip" || action=="media-next-clip" {
+        if media_jump(s.media,action=="media-next-clip") is .Some(frame) {media_seek(mut s.media,frame)}
+        else {notify(mut s,"No further clip on this layer")}
+        return
+    }
+    if action=="media-group-more" || action=="media-group-less" || action=="media-group-clear" {
+        adjust_slip_group(mut s,action)
+        return
+    }
+    if action=="media-ripple-hold" {
+        toggle_ripple_hold(mut s,arg)
+        return
+    }
+    if action=="media-layer" {
+        s.media.playing=false
+        media_select(mut s.media,arg)
+        return
+    }
+    if action=="media-page" {
+        s.media.layer_page=std.num.min(s.media.layers.len().saturating_sub(1)/3,arg)
+        s.media.layer=0
+        return
+    }
+    if action=="media-gain" || action=="media-gain-up" || action=="media-gain-down" ||
+        action=="media-silence" || action=="media-position" {
+        let .Some(ix)=media_selected(s.media) else {notify(mut s,"Select a clip at the playhead.");return}
+        let c=s.media.cut.clips[ix]
+        s.media.playing=false
+        if action=="media-position" {
+            if c.video && c.layer>0 && arg<=4 {media_submit(mut s,"position",arg)}
+            return
+        }
+        if !c.audio {notify(mut s,"The selected clip has no audio.");return}
+        let gain=match action {
+            "media-gain-up"=>std.num.min(200,c.gain+10)
+            "media-gain-down"=>c.gain.saturating_sub(10)
+            "media-silence"=>if c.gain==0 {100} else {0}
+            _=>std.num.min(200,arg)
+        }
+        if gain!=c.gain {media_submit(mut s,"gain",gain)}
+        return
+    }
+    let op=match action {
+        "media-split"=>"split","media-trim-in"=>"trim-in","media-trim-out"=>"trim-out"
+        "media-remove"=>"remove","media-undo"=>"undo","media-redo"=>"redo"
+        "media-export"=>"export","media-still"=>"still","media-save"=>"save","media-edl"=>"edl"
+        "media-collect"=>"collect","media-master"=>"master"
+        _=>""
+    }
+    if op!="" {
+        s.media.playing=false
+        let output=delivery_number(op)
+        if output!=0 {
+            let issue=cut_apply(mut s,CutProposal {op:"deliver",frame:s.media.frame,layer:s.media.layer,value:output.to_i64()})
+            if issue!="" {notify(mut s,issue)}
+            return
+        }
+        let warning=media_edit_warning(s.media,op)
+        if warning!="" {notify(mut s,warning);return}
+        media_submit(mut s,op)
+        return
+    }
+    if action=="media-play" {
+        s.media.playing = !s.media.playing
+        // The source decoder displaced Record. Reacquire the current
+        // picture before the transport or its audio clock starts advancing.
+        media_stop(mut s.media.sound)
+        s.media.prime_record=s.media.playing && (s.media.source_cold || s.media.busy || s.media.need ||
+            s.media.monitor.id.is_none() || s.media.err!="" || s.media.frame!=s.media.seen || s.media.frame+1>=n)
+        s.media.prime_retried=false
+        if s.media.prime_record {s.media.need=true}
+        if s.media.playing {
+            if s.media.frame+1>=n {
+                angle_reposition(mut s.media.multicam)
+                s.media.frame=0
+                s.media.need=true
+                media_follow(mut s.media)
+            }
+            s.media.started=now_ms()
+            s.media.base=s.media.frame
+        }
+        return
+    }
+    let target=match action {
+        "media-scrub"=>arg, "media-prev"=>s.media.frame.saturating_sub(1)
+        "media-next"=>s.media.frame+1, "media-head"=>0, "media-tail"=>n-1
+        _=>return
+    }
+    if s.shared.enabled && s.shared.suspended && !s.shared.paused && target!=s.media.frame {
+        s.shared.suspended=false
+        s.shared.reason="Local scrub cache resumed"
+    }
+    media_seek(mut s.media,target)
+}
+
+/// The UI owns the texture. Wait for the matching receipt before opening the
+/// plate, then submit another seek only after replacing the texture.
+priv fn media_plate(mut v:Media,mut sh:ui.Window,composite:bool) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    // Windows provides the composited timeline as a PNG. The same filename
+    // may be reused within a single filesystem timestamp tick.
+    v.monitor.stamp=.None
+    v.monitor.path=""
+    if composite {return v.monitor.load(mut sh,"${media_dir(v.id)}/plate.png")}
+    let w=v.cut.pixels_w
+    let h=v.cut.pixels_h
+    if w==0 || h==0 || w>960 || h>540 {return false}
+    let path="${media_dir(v.id)}/frame.bgra"
+    let .Some(rgba)=read_monitor_pixels(path,w,h) else {return false}
+    let texture=sh.replace_image(v.monitor.id,rgba.view_of(),w,h)
+    if texture.is_none() {return false}
+    v.monitor.id=texture
+    v.monitor.w=w
+    v.monitor.h=h
+    v.monitor.pixels=move rgba
+    true
+}
+
+priv fn record_presented(mut v:Media,n:u64,now:u64) {
+    v.seen=n
+    v.source_cold=false
+    if v.prime_record {
+        v.prime_record=false
+        if v.playing {v.started=now;v.base=n}
+    }
+    v.need=v.frame!=n
+    if v.scopes.open {update_scopes(mut v)}
+}
+
+priv fn media_reply(mut s:Studio,mut sh:ui.Window,dir:str,body:str) needs {ui.WindowHost,std.sys.Fs} {
+    let fields=body.lines()
+    if fields.len()<2 || fields[0]!="${s.media.seq}" {return}
+    s.media.busy=false
+    s.dirty=true
+    let status=fields[1]
+    if s.media.op=="source-view" {receive_source(mut s,mut sh,status);return}
+    if s.media.op=="camera-roll-preview" || s.media.op=="slip-preview" || s.media.op=="roll-preview" || s.media.op=="slide-preview" {
+        receive_slip(mut s,mut sh,status)
+        return
+    }
+    if status=="READY" {
+        s.shared.pilot=PilotCuts {}
+        let previous_ring=std.mem.replace(mut s.shared.footage,FootageCache {})
+        let .Ok(cut)=try std.json.decode<MediaCut>(read_local("$dir/current-${s.media.seq}")) else {
+            media_error(mut s,"Could not read the Bloodshot sequence")
+            return
+        }
+        if cut.revision!=s.media.seq || cut.frames==0 || cut.frame>=cut.frames || cut.starts.len()==0 || cut.offsets.len()!=cut.starts.len()
+            || cut.rate==0 || cut.scale==0 || cut.rate>1_000_000_000 || cut.scale>1_000_000_000 || !media_clips(mut cut) {
+            media_error(mut s,"Invalid sequence timing")
+            return
+        }
+        if !valid_lock_receipt(s.media,cut) {
+            media_error(mut s,"Track locks changed unexpectedly. Reopen the cut before editing.")
+            return
+        }
+        if !valid_bank_receipt(cut) || !valid_swap_receipt(s.media,cut) {
+            media_error(mut s,"Invalid camera order or offsets. Reopen the cut before editing.")
+            return
+        }
+        if !valid_switch_receipt(s.media,cut) {
+            media_error(mut s,"The switch result differed from the preview. Reopen the cut.")
+            return
+        }
+        s.media.switch_commit=.None
+        if !restored_exact(s.media,dir,cut.revision) {
+            media_error(mut s,"Restore cancelled. The autosave or active cut changed during preflight.")
+            return
+        }
+        s.media.rtx=RtxChoice {}
+        let retained=restore_camera_history(mut s.media,mut sh,cut)
+        if s.media.pending>0 {
+            if s.media.director.pending || s.media.director.review {media_director_cancel(mut s)}
+            s.media.director=MediaPrompt {}
+            if s.focus=="media-prompt" {media_prompt_blur(mut s)}
+            multicam_reset(mut s.media,mut sh)
+            s.media.span=0
+            s.media.first=0
+            stop_media(s.media.id)
+            s.media.id=s.media.pending
+            s.media.pending=0
+            s.media.saved=""
+            s.media.shape=CopyShape {}
+            s.media.saved_active=""
+            s.media.saved_document=""
+            s.media.saved_cut_path=""
+            s.media.offline=""
+            s.media.sync_layer=0
+            s.media.preview_trims=false
+            s.media.ripple_hold.clear()
+            s.media.route_picture=0
+            s.media.route_sound=0
+            s.media.precision=false
+            s.media.index_open=false
+            s.media.scopes=MediaScopes {}
+            s.media.index_filter=0
+            s.media.deliver_open=false
+            s.media.index_start=0
+            s.media.autosaved=s.media.restoring
+            s.media.recovery_unverified=false
+            s.media.restoring=false
+            s.media.opening_startup=false
+            s.media.original_path=s.media.path.clone()
+            find_media_recovery(mut s)
+        } else if s.media.op!="refresh" {
+            s.media.autosaved=true
+            s.media.recovery=cut.path.clone()
+            record_checkpoint(mut s,dir,cut.revision)
+        }
+        s.media.links_stale=false
+        s.media.director.attach=false
+        s.media.monitor.close(mut sh)
+        s.media.source_view.monitor.close(mut sh)
+        s.media.source_view=SourceView {}
+        s.media.playing=false
+        s.media.prime_record=false
+        s.media.source_cold=false
+        s.media.frame=cut.frame
+        s.media.frames=cut.frames
+        s.media.cut=cut.clone()
+        media_follow(mut s.media)
+        media_ready(mut s.media)
+        restore_play_buffer(mut s,move previous_ring)
+        if !s.media.layers.contains(s.media.sync_layer) {s.media.sync_layer=0}
+        media_director_result(mut s,true)
+        let can_meter=cut.audio && cut.frames*cut.scale*5>=cut.rate*2
+        let muted=s.media.sound.muted
+        s.media.sound=MediaSound {muted,mix:if can_meter {"cold"} else {"silent"}}
+        s.media.need=true
+        if s.media.recovery_unverified {
+            notify(mut s,"Could not verify this autosave. Use Deliver → Save cut before leaving.")
+        } else if s.media.journal.paused && s.media.op!="refresh" {
+            notify(mut s,"Edit accepted · Version history paused. Save the cut to keep a separate copy.")
+        } else if retained {
+            notify(mut s,"Restored the cut · Kept unsaved camera changes in Multicam")
+        } else if s.media.op=="move" && media_selected(s.media) is .Some(index) {
+            let start=cut.clips[index].at
+            notify(mut s,"Moved clip to frame $start · Preflight passed · Cmd+Z to undo")
+        } else if s.media.op=="comp" {
+            notify(mut s,"Linked picture only · No child audio · Refresh links after editing the saved cut")
+        } else if s.media.op=="refresh" {
+            notify(mut s,"Linked pictures refreshed · Preflight passed")
+        } else {
+            let count=if cut.clips.len()==1 {"1 clip"} else {"${cut.clips.len()} clips"}
+            notify(mut s,"Preflight passed · ${cut.frames} frames · $count")
+        }
+    } else if status.starts_with("FRAME ") || status.starts_with("PLATE ") {
+        let n=std.num.parse_u64(status[6..status.len()]) ?? s.media.frames
+        if (!s.media.playing || s.media.prime_record) && n<s.media.frames && n!=s.media.frame {
+            if s.media.prime_record && s.media.prime_retried {
+                media_error(mut s,"Record returned the wrong frame twice. Playback stopped.")
+                return
+            }
+            s.media.prime_retried=s.media.prime_record
+            s.media.need=true
+            return
+        }
+        if n>=s.media.frames || !media_plate(mut s.media,mut sh,status.starts_with("PLATE ")) {
+            media_error(mut s,"Could not display this frame")
+            return
+        }
+        record_presented(mut s.media,n,now_ms())
+        if status.starts_with("FRAME ") {remember_footage(mut s,n)}
+    } else if status.starts_with("SAVED ") {
+        if s.media.op=="rtx-review" {
+            let path=status[6..status.len()].clone()
+            if !rtx_accept(s,path) {
+                media_error(mut s,"RTX delivery expired. Check exports before trying again.")
+                return
+            }
+            s.media.rtx.saved=move path
+            s.media.rtx.note=""
+        }
+        s.media.saved=status[6..status.len()].clone()
+        if canvas_op(s.media.op) {
+            s.media.shape.latest=s.media.saved.clone()
+            s.media.shape.digest=cut_digest(s.media.saved)
+            s.media.shape.revision=s.media.cut.revision
+        }
+        if s.media.op=="save" || s.media.op=="collect" {
+            s.media.saved_cut_path=s.media.saved.clone()
+            s.media.saved_active=cut_digest("$dir/cut-${s.media.cut.revision}.json")
+            s.media.saved_document=cut_digest(s.media.saved)
+        }
+        notify(mut s,"Saved · ${s.media.saved}")
+        media_director_result(mut s,true)
+    } else {
+        let reason=if status.starts_with("ERROR ") {status[6..status.len()].clone()} else {status.clone()}
+        let backup=status.starts_with("ERROR ") && offer_next_backup(mut s.media)
+        media_error(mut s,reason)
+        if backup {notify(mut s,"This cut failed preflight. Select Recover backup to try another version.")}
+    }
+}
+
+// Program draws the selected camera until the next old join. Retain the
+// outstanding Record need so discard or close recovers the current frame.
+// Already submitted work, audio and queued edits are always serviced.
+priv fn record_seek_due(v:Media) -> bool {
+    v.need && !(v.playing && v.multicam.open && live_picture(v) && !v.prime_record)
+}
+
+// While Program is live, request the first original picture one tick
+// before the join. While it is showing Record, get the next frame only
+// once the current one is on screen. A late seek always gives priority
+// to the current frame. Leave the worker's reply untouched until due.
+priv fn record_ahead(v:Media) -> bool {
+    if !v.multicam.open || !v.playing || v.prime_record || v.busy || v.queued.is_some() ||
+        v.frame>=v.frames || v.frames-v.frame<2 || !camera_recording(v) ||
+        v.multicam.live.revision!=v.cut.revision || v.err!="" {return false}
+    if !live_picture(v) {return !v.need && v.seen==v.frame}
+    let entries=v.multicam.live.decisions
+    v.frame+1==entries[entries.len()-1].until
+}
+
+priv fn record_wait(v:Media) -> bool {
+    v.busy && v.op=="seek" && v.next_record>0 && v.next_record==v.frame+1 &&
+        v.playing && v.multicam.open && !v.prime_record && camera_recording(v) && v.queued.is_none()
+}
+
+priv fn record_next(mut s:Studio) needs {std.sys.Fs} {
+    let f=s.media.frame+1
+    media_send(mut s,MediaJob {seq:s.media.seq+1,op:"seek",frame:f,layer:s.media.layer,revision:s.media.cut.revision})
+    if s.media.busy {s.media.next_record=f}
+}
+
+pub fn media_tick(mut s:Studio,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs,std.sys.Process,SoundHost} {
+    sync_review_gate(mut s)
+    defer {refresh_commands(mut s)}
+    if !s.media.source_view.open && !s.media.source_view.monitor.id.is_none() {
+        s.media.source_view.monitor.close(mut sh)
+    }
+    defer {update_slip(mut s,mut sh)}
+    if !s.show_media && s.shared.footage.id!=0 {s.shared.footage=FootageCache {}}
+    let now=now_ms()
+    if s.media.director.attach && (!s.show_media || !s.remote || !direction_attachable(s.media)) {
+        s.media.director.attach=false
+    }
+    if s.media.director.pending || s.media.director.review {media_director_poll(mut s,mut sh)}
+    if s.show_media && !s.media.checked {find_media_recovery(mut s)}
+    if !s.show_media {s.media.checked=false}
+    if !s.show_media {s.media.playing=false}
+    shuttle_tick(mut s,now)
+    if !s.media.playing {s.media.prime_record=false}
+    let ready=if s.media.prime_record {media_stop(mut s.media.sound);false} else {media_audio_tick(mut s,now)}
+    if s.media.playing && s.media.frames>0 && ready {
+        let advance=now.saturating_sub(s.media.started)*s.media.cut.rate/(1000*s.media.cut.scale)
+        let n=std.num.min(s.media.frames-1,s.media.base+advance)
+        if n!=s.media.frame {s.media.frame=n;media_follow(mut s.media);s.media.need=true;s.dirty=true}
+        if advance+s.media.base>=s.media.frames {
+            s.media.playing=false
+            media_stop(mut s.media.sound)
+            if s.media.multicam.open {multicam_end(mut s)}
+            s.dirty=true
+        }
+    }
+    if s.media.busy && !record_wait(s.media) && now>=s.media.polled+record_poll_ms(s,now) {
+        s.media.polled=now
+        let dir=media_dir(if s.media.pending>0 {s.media.pending} else {s.media.id})
+        let failure=read_local("$dir/error")
+        if failure!="" {media_error(mut s,failure);return}
+        let body=read_local("$dir/reply")
+        media_reply(mut s,mut sh,dir,body)
+        let timeout:u64=if s.media.op=="export" || s.media.op=="master" || s.media.op=="mix" || s.media.op=="crf0" {3_620_000}
+            else if s.media.op=="seek" {35_000}
+            else if s.media.op=="collect" || s.media.op=="open" {450_000} else {120_000}
+        if s.media.busy && now>s.media.sent+timeout {media_error(mut s,"No response from Bloodshot. Reopen the source.")}
+    }
+    if s.media.busy {return}
+    if s.media.queued is .Some(next) {
+        let job=next.clone()
+        s.media.queued=.None
+        media_send(mut s,job)
+    } else if s.show_media && record_seek_due(s.media) {
+        s.media.need=false
+        if reuse_footage(mut s,mut sh) {return}
+        media_submit(mut s,"seek")
+    } else if s.show_media && record_ahead(s.media) {
+        record_next(mut s)
+    }
+}
+
+priv fn movie_path(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let editing=s.focus=="media-path"
+    // Keep personal folders out of playback captures. Focus still copies
+    // the full path into the editable field, including non-ASCII folders.
+    let path=if editing {s.input.clone()} else {media_name(s.media.path)}
+    let clip=rr(r.x,r.y,r.w-247.0,r.h)
+    let over=hit(mut m,clip,"media-path",0,"Paste a local file path   Cmd+V")
+    fill(mut sh,clip,BASE,6.0,if editing {ACCENT} else if over {FAINT} else {LINE})
+    let cy=r.y+r.h*0.5
+    symbol(mut sh,0xE8B7,clip.x+18.0,cy,13.0,SOFT)
+    let limit=((clip.w-46.0)/7.0).to_u64()
+    let label=if editing {caret_text(s,path,limit)} else if path.len()>limit {
+        let from=path.floor_char_boundary(path.len()-limit)
+        "…${path[from..path.len()]}"
+    } else if path=="" {"Paste the full path to a video"} else {path.clone()}
+    txt(mut sh,label,clip.x+35.0,cy,clip.w-41.0,12.0,if path=="" {SUB} else {INK},1)
+    button(mut sh,mut m,rr(r.x+r.w-239.0,r.y,74.0,r.h),"Browse…","media-browse")
+    button(mut sh,mut m,rr(r.x+r.w-157.0,r.y,67.0,r.h),"Paste","media-paste")
+    button(mut sh,mut m,rr(r.x+r.w-82.0,r.y,82.0,r.h),if s.media.pending>0 {"Probing…"} else {"Open"},"media-open",0,true)
+}
+
+priv fn media_empty(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let cx=r.x+r.w*0.5
+    let cy=r.y+r.h*0.47
+    let w=std.num.min(696.0,r.w-72.0)
+    let x=cx-w*0.5
+    fill(mut sh,rr(x,cy-144.0,w,286.0),PANEL,12.0,LINE)
+    let bx=x+28.0
+    let bw=w-56.0
+    fill(mut sh,rr(bx,cy-116.0,44.0,44.0),0x392425,10.0)
+    symbol(mut sh,0xE8B2,bx+22.0,cy-94.0,22.0,ACCENT)
+    txt(mut sh,"Local media",bx+60.0,cy-96.0,bw-60.0,23.0,INK,3)
+    if clarity_shortcut(s) && bw>=390.0 {
+        if bw>=556.0 {
+            button(mut sh,mut m,rr(bx+bw-334.0,cy-109.0,140.0,30.0),"RTX review","media-open-rtx",0,
+                false,"Open the verified local Helios render as one clip. The editable cut stays separate.")
+        }
+        button(mut sh,mut m,rr(bx+bw-184.0,cy-109.0,184.0,30.0),"Clarity · Maximum","media-clarity-max",0,
+            true,"Open the isolated copy with local RAM caching and verified Helios previews. No connection.")
+    } else if pilot_enabled(s) && s.media.pending==0 && s.media.offline.is_empty() {
+        button(mut sh,mut m,rr(bx+bw-306.0,cy-109.0,134.0,30.0),"Open Clarity","media-clarity-open",0,
+            true,"Open the isolated 94-second Afterburn Clarity edit")
+        button(mut sh,mut m,rr(bx+bw-164.0,cy-109.0,164.0,30.0),"Open Helios pilot","media-pilot-open",0,
+            false,"Try the offline cut markers on the 10.5 second Premiere sample")
+    }
+    txt(mut sh,"Cut a movie on its own timeline. Your studio project stays open.",bx,cy-45.0,bw,14.0,SOFT)
+    movie_path(s,mut sh,mut m,rr(bx,cy-13.0,bw,38.0))
+    let detail=if s.media.err!="" {s.media.err.clone()} else if s.media.pending>0 {"Reading source metadata and preparing the timeline…"}
+        else {"MP4    ·    MOV    ·    M4V    ·    MKV    ·    Saved cut JSON    ·    Bloodline EDL"}
+    txt(mut sh,detail,bx,cy+48.0,bw,12.0,if s.media.err!="" {ACCENT} else if s.media.pending>0 {GOLD} else {SUB},2)
+    bar(mut sh,bx,cy+74.0,bw,1.0,LINE)
+    if s.media.offline!="" {
+        button(mut sh,mut m,rr(bx,cy+92.0,152.0,30.0),"Relink folder…","media-reconnect",0,true)
+        txt(mut sh,media_name(s.media.offline),bx+168.0,cy+107.0,bw-260.0,12.0,SOFT)
+        button(mut sh,mut m,rr(bx+bw-80.0,cy+92.0,80.0,30.0),"Dismiss","media-ignore-offline")
+    } else if s.media.recovery!="" {
+        let name=std.path.file_name(s.media.recovery.replace("\\","/")) ?? s.media.recovery.clone()
+        button(mut sh,mut m,rr(bx,cy+92.0,143.0,30.0),if backup_offered(s) {"Recover backup"} else {"Reopen last cut"},"media-recover")
+        let more=s.last_movie.ends_with(".mp4")
+        txt(mut sh,name,bx+157.0,cy+107.0,if more {bw-320.0} else {bw-158.0},12.0,SOFT)
+        if more {button(mut sh,mut m,rr(bx+bw-149.0,cy+92.0,149.0,30.0),"Open last render","media-latest")}
+    } else if s.last_movie.ends_with(".mp4") {
+        button(mut sh,mut m,rr(bx,cy+92.0,149.0,30.0),"Open last render","media-latest")
+        txt(mut sh,s.last_movie,bx+164.0,cy+107.0,bw-165.0,12.0,SOFT)
+    } else {
+        symbol(mut sh,0xE8B7,bx+8.0,cy+106.0,14.0,SUB)
+        txt(mut sh,"Press Cmd+O to choose a file or paste a path from Finder.",bx+27.0,cy+106.0,bw-28.0,12.5,SOFT)
+    }
+}
+
+priv fn movie_time(c:MediaCut,n:u64) -> str {
+    let ms=n.to_f64()*1000.0*c.scale.to_f64()/c.rate.to_f64()
+    let secs=ms.to_u64()/1000
+    "${pair(secs/60)}:${pair(secs%60)}.${pair((ms.to_u64()/10)%100)}"
+}
+
+priv fn media_detail(mut sh:ui.Window,x:f32,y:f32,w:f32,k:str,t:str) {
+    txt(mut sh,k,x,y,86.0,12.0,SUB)
+    txt(mut sh,t,x+86.0,y,w-86.0,12.0,INK,2,2)
+}
+
+priv fn media_skip_button(mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,next:bool) {
+    let box=rr(x-14.0,y-14.0,28.0,28.0)
+    let op=if next {"media-next-clip"} else {"media-prev-clip"}
+    let tip=if next {"Next clip start   Shift+→"} else {"Previous clip start   Shift+←"}
+    let hot=hit(mut m,box,op,0,tip)
+    if hot {fill(mut sh,box,HOVER,5.0)}
+    let color=if hot {INK} else {SOFT}
+    let dx=if next {2.5f32} else {-2.5f32}
+    for a in [x-3.0,x+3.0] {
+        tl_line(mut sh,a-dx,y-5.0,a+dx,y,1.15,color)
+        tl_line(mut sh,a+dx,y,a-dx,y+5.0,1.15,color)
+    }
+}
+
+priv fn media_transport(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let v=s.media
+    let proposal=s.media_job.proposal
+    fill(mut sh,r,0x0C0D11)
+    let view=rr(r.x+12.0,r.y+12.0,r.w-24.0,r.h-65.0)
+    if v.links_stale {
+        let status=if v.busy && v.op=="refresh" {"Checking linked cuts…"}
+            else {"Check the saved cuts, then choose Refresh links to update the picture."}
+        txt(mut sh,status,view.x,view.y+view.h*0.5,view.w,14.0,GOLD,2,1)
+    } else if v.deliver_open && v.shape.open && !v.director.open && !v.shuttle.active {
+        canvas_guide(v,mut sh,view,cut_uint(v.shape.width) ?? 0,cut_uint(v.shape.height) ?? 0,v.shape.fill)
+    } else if v.director.open && v.director.review && proposal is .Some(p) && canvas_op(p.op) && p.value>0 {
+        canvas_guide(v,mut sh,view,p.layer,p.value.to_u64(),p.op=="canvas-fill")
+    } else if v.slip_view.valid && v.director.open && v.director.review && !v.playing {
+        draw_slip(v,mut sh,view)
+    } else if v.source_view.open && !v.shuttle.active {
+        draw_source_view(v,mut sh,mut m,view)
+    } else if s.scenes.open && scene_fits(view) && scene_ready(s) && s.scenes.tiles.len()==33 {
+        scene_grid(s,mut sh,mut m,view)
+    } else if v.monitor.id.is_none() {
+        txt(mut sh,if v.err=="" {"Decoding frame…"} else {"Preview unavailable"},view.x,view.y+view.h*0.5,view.w,15.0,SOFT,2,1)
+    } else {
+        let image=if v.shuttle.active && view.h>=72.0 {rr(view.x,view.y,view.w,view.h-70.0)} else {view}
+        let _=v.monitor.draw(mut sh,image)
+    }
+    if v.shuttle.active {draw_shuttle(v,mut sh,mut m,view)}
+    let bottom=r.y+r.h
+    let cx=r.x+r.w*0.5
+    let y=bottom-22.0
+    bar(mut sh,r.x,bottom-43.0,r.w,43.0,0x17181D)
+    txt(mut sh,"f${v.frame} / ${v.frames}",r.x+17.0,y,r.w*0.5-235.0,12.5,INK,4)
+    let span=media_span(v)
+    let label=if span==v.frames {"Fit"} else {"${(v.frames+span/2)/span}×"}
+    icon_btn(mut sh,mut m,cx-203.0,y,0xE738,"media-zoom-out","Zoom out   −")
+    button(mut sh,mut m,rr(cx-187.0,y-11.0,46.0,22.0),label,"media-fit",0,false,"Fit the entire cut   0")
+    icon_btn(mut sh,mut m,cx-125.0,y,0xE710,"media-zoom-in","Zoom around the playhead   +")
+    icon_btn(mut sh,mut m,cx-93.0,y,0xE892,"media-head","First frame   Home")
+    media_skip_button(mut sh,mut m,cx-64.0,y,false)
+    icon_btn(mut sh,mut m,cx-35.0,y,0xE76B,"media-prev","Previous frame   ←")
+    let play=rr(cx-15.0,y-15.0,30.0,30.0)
+    let hot=hit(mut m,play,"media-play",0,"Play or pause picture   Space")
+    fill(mut sh,play,if hot {ACCENT} else {INK},15.0)
+    if v.playing {
+        bar(mut sh,cx-5.0,y-6.0,3.5,12.0,BASE,1.0)
+        bar(mut sh,cx+1.5,y-6.0,3.5,12.0,BASE,1.0)
+    } else {tri(mut sh,cx-4.0,y-6.0,cx+6.0,y,cx-4.0,y+6.0,BASE)}
+    icon_btn(mut sh,mut m,cx+35.0,y,0xE76C,"media-next","Next frame   →")
+    media_skip_button(mut sh,mut m,cx+64.0,y,true)
+    icon_btn(mut sh,mut m,cx+93.0,y,0xE893,"media-tail","Last frame   End")
+    let state=if v.busy && v.op!="seek" {"Processing · ${v.op}"} else if v.sound.muted {"Muted"}
+        else if v.sound.mix=="preparing" {"Preparing audio…"} else if v.busy {"Decoding"}
+        else if v.sound.mix=="silent" {"Silent preview"} else {"Monitor · Stereo"}
+    button(mut sh,mut m,rr(cx+116.0,y-12.0,65.0,24.0),"Scopes","media-scopes",0,v.scopes.open,
+        "Inspect the current monitor image")
+    if scene_fits(view) && scene_ready(s) {
+        button(mut sh,mut m,rr(r.x+r.w-146.0,y-12.0,98.0,24.0),if s.scenes.open {"Monitor"} else {"Scenes · 33"},
+            "media-scene-grid",0,s.scenes.open,"Browse verified Clarity shot starts")
+    } else if pilot_visible(s) && r.w>=648.0 {pilot_nav(s,mut sh,mut m,r)}
+    else if pilot_bound(s) && s.shared.pilot.stage=="blocked" {
+        txt(mut sh,"Index unavailable",cx+189.0,y,r.w*0.5-201.0,11.5,GOLD,2,2)
+    } else {txt(mut sh,state,cx+189.0,y,r.w*0.5-237.0,11.5,if v.busy || v.sound.mix=="preparing" {GOLD} else {SUB},2,2)}
+    if v.cut.audio && v.sound.mix!="silent" {
+        icon_btn(mut sh,mut m,r.x+r.w-25.0,y,if v.sound.muted {0xE74F} else {0xE767},"media-mute","Mute monitor only   M",v.sound.muted)
+    }
+}
+
+priv fn media_timeline(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let cy=r.y+23.0
+    let x=r.x+122.0
+    let w=r.w-144.0
+    let right=r.x+r.w
+    let t=r.y+46.0
+    let cut=v.cut
+    fill(mut sh,r,PANEL)
+    bar(mut sh,r.x,r.y,r.w,1.0,LINE)
+    bar(mut sh,r.x,t,r.w,1.0,LINE)
+    let clock_label=edit_clock(cut,v.frame,v.clock_mode)
+    let hover=hit(mut m,rr(r.x+6.0,cy-14.0,111.0,28.0),"media-clock",0,
+        "Cycle elapsed time, timecode and 48 kHz samples")
+    let size=if clock_label.len()>12 {10.0} else if v.clock_mode!=0 {12.0} else {14.0}
+    txt(mut sh,clock_label,r.x+10.0,cy,107.0,size,if hover {INK} else {ACCENT},4)
+    media_toolbar(v,mut sh,mut m,x,cy,right-22.0)
+    let max_ticks=std.num.max(1,(w/95.0).to_u64())
+    let span=media_span(v)
+    let target=(span+max_ticks-1)/max_ticks
+    let step=target
+    let fps=std.num.max(1,(cut.rate+cut.scale/2)/cut.scale)
+    for seconds in [1u64,2,5,10,15,30,60,120,300,600,900,1800,3600] {
+        if target<=fps*seconds {step=fps*seconds;break}
+    }
+    if target<fps/2 {
+        for frames in [1u64,2,5,10,15,20,30,60] {
+            if target<=frames {step=frames;break}
+        }
+    }
+    let head=x+(v.frame-v.first).to_f32()*w/span.to_f32()
+    let spacing=w*step.to_f32()/span.to_f32()
+    for i in v.first/step..(v.first+span+step-1)/step {
+        let f=i*step
+        let a=x+w*(f.to_f64()-v.first.to_f64()).to_f32()/span.to_f32()
+        if a>=x && a+81.0<right && (head<a-1.0 || head>a+81.0) {
+            let label=edit_clock(cut,f,v.clock_mode)
+            txt(mut sh,label,a+4.0,t+13.0,84.0,if label.len()>12 {9.0} else {10.5},SUB,4)
+        }
+        for minor in 0..5u64 {
+            let k=a+minor.to_f32()*spacing*0.2
+            if k>=x && k<x+w {bar(mut sh,k,t+21.0,1.0,if minor==0 {7.0} else {3.0},if minor==0 {FAINT} else {LINE})}
+        }
+    }
+    media_tracks(v,mut sh,mut m,rr(x,t,w,r.h-46.0),head)
+    if v.selects.open || v.director.open {
+        draw_selects_marks(v,mut sh,rr(x,t,w,30.0))
+        draw_record_marks(v,mut sh,rr(x,t,w,30.0))
+    }
+}
+
+pub fn draw_media(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) needs {ui.WindowHost} {
+    fill(mut sh,r,BASE)
+    if s.media.frames==0 {media_empty(s,mut sh,mut m,r);return}
+    bar(mut sh,r.x,r.y,r.w,53.0,PANEL)
+    bar(mut sh,r.x,r.y+52.0,r.w,1.0,LINE)
+    symbol(mut sh,0xE8B2,r.x+24.0,r.y+26.0,15.0,ACCENT)
+    let compact=r.w<1160.0
+    if !compact {txt(mut sh,"Media",r.x+42.0,r.y+26.0,77.0,14.0,INK,3)}
+    let extra:f32=if s.media.autosaved {100.0} else if s.media.recovery!="" {146.0} else {0.0}
+    let modes=r.x+r.w-246.0-extra
+    let links=media_has_links(s.media.cut)
+    let gap:f32=if links {202.0} else {90.0}
+    let start=r.x+if compact {44.0} else {104.0}
+    movie_path(s,mut sh,mut m,rr(start,r.y+11.0,modes-start-gap-10.0,30.0))
+    if links {
+        button(mut sh,mut m,rr(modes-gap,r.y+11.0,105.0,30.0),"Refresh links","media-refresh-links",0,
+            s.media.links_stale,"Reload saved cuts · Picture only · Keep the playhead and selected layer")
+    }
+    media_prompt_toggle(s.media.director,mut sh,mut m,rr(modes-90.0,r.y+11.0,84.0,30.0))
+    button(mut sh,mut m,rr(modes,r.y+11.0,84.0,30.0),"Selects","media-selects",0,s.media.selects.open,"Save and find marked ranges   I / O")
+    button(mut sh,mut m,rr(modes+90.0,r.y+11.0,89.0,30.0),"Multicam",if s.media.multicam.open {"media-cam-close"} else {"media-cam-open"},0,s.media.multicam.open,"Up to 8 cameras · 1–4 switch the visible tiles")
+    if s.media.autosaved && s.media.recovery_unverified {
+        txt(mut sh,"Save cut",r.x+r.w-141.0,r.y+26.0,85.0,12.0,GOLD,3)
+    } else if s.media.autosaved {
+        symbol(mut sh,0xE73E,r.x+r.w-141.0,r.y+26.0,12.0,OKAY)
+        txt(mut sh,"Autosaved",r.x+r.w-130.0,r.y+26.0,76.0,12.0,OKAY,2)
+    } else if s.media.recovery!="" {
+        button(mut sh,mut m,rr(r.x+r.w-197.0,r.y+11.0,138.0,30.0),if backup_offered(s) {"Recover backup"} else {"Reopen last cut"},"media-recover")
+    }
+    icon_btn(mut sh,mut m,r.x+r.w-27.0,r.y+26.0,0xE711,"monitor","Return to studio   Esc")
+    if s.media.multicam.open {
+        draw_multicam(s,mut sh,mut m,rr(r.x,r.y+53.0,r.w,r.h-53.0))
+        return
+    }
+    let sidebar=if s.media.director.open {media_prompt_width(r.w)} else {std.num.clamp(r.w*0.219,244.0,324.0)}
+    let timeline=162.0+media_visible(s.media).to_f32()*30.0
+    let overview=overview_height(s.media)
+    let h=r.h-53.0-timeline-overview
+    media_transport(s,mut sh,mut m,rr(r.x,r.y+53.0,r.w-sidebar,h))
+    let side=rr(r.x+r.w-sidebar,r.y+53.0,sidebar,h)
+    if s.media.director.open {draw_media_prompt(s,mut sh,mut m,side)}
+    else if s.media.selects.open {draw_selects(s,mut sh,mut m,side)}
+    else if s.media.log_open && !s.media.precision && !s.media.index_open &&
+        !s.media.scopes.open && !s.media.deliver_open {draw_log_inspector(s,mut sh,mut m,side)}
+    else {media_inspector(s.media,mut sh,mut m,side)}
+    if overview>0.0 {draw_overview(s.media,mut sh,mut m,rr(r.x,r.y+r.h-timeline-overview,r.w,overview))}
+    media_timeline(s.media,mut sh,mut m,rr(r.x,r.y+r.h-timeline,r.w,timeline))
+    pilot_marks(s,mut sh,rr(r.x,r.y+r.h-timeline,r.w,timeline))
+}

@@ -1,0 +1,161 @@
+namespace mediakit
+
+priv fn canvas_host_fixture() -> str {
+    r#"{"version":1,"size":[256,144],"rate":"24/1","media":{
+        "src1":"Stage media/Camera 1.mov","camref_1_-3":"Stage media/Camera 2.mov",
+        "bl_cam_v1_2_2_0":"Stage media/Camera 1.mov","bl_cam_v1_2_1_-3":"Stage media/Camera 2.mov"},
+        "clips":[{"id":"anglepic_A","track":0,"src":"src1","at":0,"in":0,"duration":24,"audio":false},
+        {"id":"anglepic_B","track":0,"src":"camref_1_-3","at":24,"in":21,"duration":48,"audio":false,"rect":[0,0,256,144]},
+        {"id":"mastercam_1","track":2,"src":"src1","at":0,"in":0,"duration":72,"video":false,"audio":true,"gain_db":-3.125}],
+        "events":{"src1":[{"id":"bl_source_log_v1","kind":"bloodline.source_log","picture":0,"tags":["wide"],
+            "meta":{"take":"009","custom":"keep the original"}}]}}"#
+}
+
+priv fn canvas_refused(rt:Runtime,c:Cut,j:Job) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError} {
+    let rev=c.current.rev
+    let snapshot=portable_read(project(rt,rev))?
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let before=encode_history(rt,c,j)?
+    let result:Option<str>=try export_cut(rt,c,j,false)
+    assert result.is_none() && c.current.rev==rev && before==encode_history(rt,c,j)?
+    assert portable_read(".runtime/media-proof-last.json")?==recovery
+    assert portable_read(project(rt,rev))?==snapshot && portable_read("exports/source.json")?==canvas_host_fixture()
+    let n=j.seq
+    if n<12 {assert !std.sys.Fs.exists("exports/media-975-$n.json")?}
+}
+
+priv fn canvas_host_save(rt:Runtime) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    std.sys.Fs.write_atomic("exports/source.json",canvas_host_fixture())?
+    let source=std.sys.Fs.resolve("exports/source.json")?
+    std.sys.Fs.write_atomic(std.path.join(rt.dir,"source"),source)?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    let original=cut.current.hash.clone()
+    assert cut.current.info.canvas_copy && !cut.current.info.canvas_fitted
+    let lock=Job {op:"track-lock",frame:19}
+    let job=Job {op:"canvas-fill",value:144,duration:256,frame:30,rate:24,scale:1}
+    change(rt,mut cut,Job {seq:2,revision:1,value:1,..lock.clone()},false)?
+    canvas_refused(rt,cut,Job {seq:3,revision:2,..job.clone()})?
+    change(rt,mut cut,Job {seq:4,revision:2,value:2,..lock.clone()},false)?
+    canvas_refused(rt,cut,Job {seq:5,revision:4,..job.clone()})?
+    change(rt,mut cut,Job {seq:6,revision:4,value:0,..lock.clone()},false)?
+    change(rt,mut cut,Job {seq:7,revision:6,layer:2,value:2,..lock.clone()},false)?
+    assert cut.current.hash==original && cut.current.info.full_locks.contains(2) && cut.past.len()==4
+    let active=Job {revision:7,..job.clone()}
+    for rejected in [Job {seq:8,revision:6,..job.clone()},Job {seq:9,value:256,duration:144,..active.clone()},
+        Job {seq:10,rate:25,..active.clone()},Job {seq:11,frame:72,..active.clone()}] {
+        canvas_refused(rt,cut,rejected)?
+    }
+    std.sys.Stdio.eprintln("PASS · L0 position and full locks, stale revision, unchanged dimensions, wrong timebase and overrun refused")
+    let folder=std.sys.Fs.resolve("exports")?
+    let previous=std.path.join(folder,"media-975-12.json")
+    std.sys.Fs.write_atomic(previous,"previous cut")?
+    std.sys.Fs.write_atomic(history_path(previous),"previous history")?
+    canvas_refused(rt,cut,Job {seq:12,..active.clone()})?
+    assert portable_read(previous)?=="previous cut" && portable_read(history_path(previous))?=="previous history"
+    let next=std.path.join(folder,"media-975-13.json")
+    std.sys.Fs.write_atomic(history_path(next),"reserved history")?
+    canvas_refused(rt,cut,Job {seq:13,..active.clone()})?
+    assert (try std.sys.Fs.lstat(next)).is_err() && portable_read(history_path(next))?=="reserved history"
+    let link=std.path.join(folder,"media-975-14.json")
+    std.sys.Fs.symlink("missing.json",link)?
+    let original_link=std.sys.Fs.lstat(link)?
+    canvas_refused(rt,cut,Job {seq:14,..active.clone()})?
+    assert std.sys.Fs.lstat(link)?==original_link && !std.sys.Fs.exists("exports/missing.json")?
+    assert !std.sys.Fs.exists(history_path(link))?
+    // The compiler rejects package trees containing links on the next invocation.
+    std.sys.Fs.remove(link)?
+    std.sys.Stdio.eprintln("PASS · existing destination, existing history and dangling destination protected")
+    let prior=portable_read(project(rt,7))?
+    let recovery=portable_read(".runtime/media-proof-last.json")?
+    let before=encode_history(rt,cut,active)?
+    let saved=export_cut(rt,cut,Job {seq:15,..active.clone()},false)?
+    assert saved=="exports/media-975-15.json" && std.sys.Fs.lstat(saved)?.kind==.File
+    let published=std.sys.Fs.resolve(saved)?
+    let payload=portable_read(saved)?
+    assert !payload.contains(folder) && payload.contains("Stage media/Camera 2.mov")
+    assert payload.contains("keep the original") && payload.contains("\"gain_db\":-3.125")
+    verify_canvas_copy(cut.current,prior,portable_open(payload,published)?,144,256,"fill")?
+    let h=std.json.decode<SavedHistory>(portable_read(history_path(published))?)?
+    assert h.current!=original && h.past.len()==5 && h.past[0].body==prior && h.past[0].hash==original
+    assert h.frame==30 && h.locks.full.contains(2) && h.past[0].locks.full.contains(2) && h.future.is_empty()
+    assert !std.sys.Fs.exists(history_path(source))? && portable_read(source)?==canvas_host_fixture()
+    assert portable_read(project(rt,7))?==prior && recovery==portable_read(".runtime/media-proof-last.json")?
+    assert before==encode_history(rt,cut,active)? && cut.current.info.width==256
+    std.sys.Fs.write_atomic("saved-path",saved)?
+    std.sys.Stdio.eprintln("PASS · $saved · 144×256 Fill · 72f24 · original cut, history, recovery intact · 5 undo bookmarks")
+}
+
+priv fn canvas_host_reopen(rt:Runtime) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio}
+    fails {std.sys.IoError,std.json.Bad} {
+    let saved=portable_read("saved-path")?
+    assert saved=="exports/media-975-15.json"
+    let published=std.sys.Fs.resolve(saved)?
+    let history=portable_read(history_path(published))?
+    let h=std.json.decode<SavedHistory>(history)?
+    let payload=portable_read(saved)?
+    let note=std.path.join(rt.dir,"source")
+    std.sys.Fs.write_atomic(note,published)?
+    let cut=Cut {}
+    change(rt,mut cut,Job {seq:1,op:"open"},false)?
+    let info=cut.current.info
+    assert info.canvas_fitted && info.canvas_copy && info.width==144 && info.height==256 && info.frames==72
+    assert info.banked && info.cameras[1]==info.primary && info.camera_offsets[0]== -3
+    assert info.logs[0].take=="009" && info.source_ids[1]=="camref_1_-3" && info.clips[1].offset==21
+    assert info.frame==30 && info.full_locks.contains(2) && info.undo && !info.redo
+    assert cut.past.len()==5 && cut.current.hash==h.current
+    change(rt,mut cut,Job {seq:2,revision:1,op:"undo",frame:30},false)?
+    assert portable_read(project(rt,2))?==h.past[0].body && cut.current.hash==h.past[0].hash
+    assert cut.current.info.width==256 && cut.current.info.height==144 && !cut.current.info.canvas_fitted
+    assert cut.current.info.frame==30 && cut.current.info.full_locks.contains(2)
+    change(rt,mut cut,Job {seq:3,revision:2,op:"undo",frame:30},false)?
+    assert !has_locks(cut.current.info) && cut.current.info.width==256 && cut.current.info.frame==19
+    change(rt,mut cut,Job {seq:4,revision:3,op:"redo",frame:19},false)?
+    assert cut.current.info.full_locks.contains(2) && cut.current.info.width==256
+    change(rt,mut cut,Job {seq:5,revision:4,op:"redo",frame:30},false)?
+    assert cut.current.hash==h.current && cut.current.info.canvas_fitted && cut.current.info.full_locks.contains(2)
+    assert portable_read(history_path(published))?==history && portable_read(saved)?==payload
+    std.sys.Stdio.eprintln("PASS · new process f30, L2 full lock and camera bank restored · two Undo and Redo steps · matching revision hashes")
+    let other=std.path.join(std.sys.Fs.resolve("exports")?,"other.json")
+    std.sys.Fs.write_atomic(other,canvas_host_fixture())?
+    std.sys.Fs.write_atomic(history_path(other),history)?
+    std.sys.Fs.write_atomic(note,other)?
+    let distinct=Cut {}
+    change(rt,mut distinct,Job {seq:6,op:"open"},false)?
+    assert distinct.current.hash!=h.current && distinct.past.is_empty() && distinct.future.is_empty()
+    assert !has_locks(distinct.current.info) && distinct.current.info.frame==0
+    assert portable_read("exports/source.json")?==canvas_host_fixture()
+    std.sys.Stdio.eprintln("PASS · sidecar from a different project ignored · no inherited bookmarks, lock or playhead")
+}
+
+@timeout(ms:120000)
+test "portable Fill copy protects output names and preserves original trusted history across two worker processes" {
+    provide {std.sys.Host} {
+        let root=std.sys.Env.var("BLOODLINE_BANK_TEST_ROOT") ?? ""
+        let private=std.sys.Env.var("BL_PRIVATE") ?? ""
+        assert private!="" && root!="" && root==std.sys.Fs.resolve(".")?
+        assert (std.path.file_name(root) ?? "").starts_with("camera-bank.")
+        assert (std.path.parent(root) ?? "")==std.path.join(private,"tmp")
+        for p in [".engine",".engine/target","exports","exports/Stage media"] {assert std.sys.Fs.lstat(p)?.kind==.Dir}
+        for p in [".engine/target/project-mac",".engine/target/project_render",".engine/target/project_varispeed",
+            "exports/Stage media/Camera 1.mov","exports/Stage media/Camera 2.mov"] {
+            assert std.sys.Fs.lstat(p)?.kind==.File
+        }
+        let phase=std.sys.Env.var("BL_CANVAS_PHASE") ?? ""
+        assert phase=="save" || phase=="reopen"
+        let first=phase=="save"
+        if first {
+            assert (try std.sys.Fs.lstat(".runtime")).is_err() && (try std.sys.Fs.lstat("saved-path")).is_err()
+            assert std.sys.Fs.list("exports")?.len()==1
+            std.sys.Fs.create_dir(".runtime")?
+        }
+        assert std.sys.Fs.lstat(".runtime")?.kind==.Dir
+        let id=if first {975u64} else {976u64}
+        std.sys.Fs.create_dir(".runtime/media-$id")?
+        let rt=runtime(id)?
+        std.sys.Fs.write_atomic(std.path.join(rt.dir,"proof"),"canvas")?
+        if first {canvas_host_save(rt)?} else {canvas_host_reopen(rt)?}
+    }
+}

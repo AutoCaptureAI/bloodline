@@ -1,0 +1,94 @@
+namespace setup.native_jobs
+
+test "review keeps native size, scale, time and exact selected controls for one four-frame bake" {
+    let sel = selection("review",["@delivery=1920x1080@60","@frames=0,1,5,90","sweep=-32","scene=Blue Sky"])?
+    assert controls(CONTROL_FIXTURE,sel)? == 8
+    assert film_args("params","",Selection {delivery:sel.delivery}) == [
+        "--fps","60","--size","1920x1080","--scale","1","--params","--json"]
+    assert film_args("verify","",sel) == ["--fps","60","--size","1920x1080","--scale","1","--lint","--json",
+        "--set","sweep=-32","--set","scene=Blue Sky"]
+    assert film_args("review","dir",sel) == ["--fps","60","--size","1920x1080","--scale","1",
+        "--stills","../dir","--at","f0,f1,f5,f90","--set","sweep=-32","--set","scene=Blue Sky"]
+    let invalid = selection("review",["@frames=0,1,2,3","@delivery=1920x1080@60","sweep=-99"])?
+    let rejected:Option<u64> = try controls(CONTROL_FIXTURE,invalid)
+    assert rejected.is_none()
+}
+
+test "review accepts four canonical ordered and distinct numbers and no conflicting settings" {
+    let delivery = "@delivery=1080x1920@48"
+    let frames = "@frames=9,10,12,103"
+    for raw in ["","0,1,2","0,1,2,3,4","0,2,1,3","1,2,3,3","00,1,2,3","0,01,2,3","0,+1,2,3",
+                "-1,1,2,3","0,1,2,","0,1,2,3 ","0,1,2,4294967296","0,1,2,f3","0,1,2,3/4"] {
+        assert (try selection("review",[delivery.clone(),"@frames=$raw"])).is_err()
+    }
+    for extra in ["@range=0-1","@pick=1,2","@frame=2",delivery.clone(),frames.clone()] {
+        assert (try selection("review",[delivery.clone(),frames.clone(),extra.clone()])).is_err()
+    }
+    for op in ["verify","build","render","params","still","negative","pick"] {
+        assert (try selection(op,[frames.clone()])).is_err()
+    }
+    assert (try selection("review",[frames.clone()])).is_err()
+    assert (try selection("review",[delivery.clone()])).is_err()
+    for bad in ["3842x2160@60","1081x1920@24","3840x2160@0","1280x720@241","7680x7680@24"] {
+        assert (try selection("review",[frames.clone(),"@delivery=$bad"])).is_err()
+    }
+    let sel = selection("review",[frames.clone(),"@delivery=3840x2160@60"])?
+    assert sel.review == [9,10,12,103]
+    assert sheet_args("stage",sel.review,960) == ["--in","../stage/f9.png,../stage/f10.png,../stage/f12.png,../stage/f103.png",
+        "--cols","2","--tile-w","960","--gap","0","--out","../stage/sheet.png"]
+}
+
+test "review preview stays bounded in landscape portrait square and extreme shapes" {
+    for raw in ["3840x2160@60","1920x1080@60","960x540@24"] {
+        let (width,height) = review_tile(movie_format(raw)?)
+        assert width == 960 && height == 540
+    }
+    let (w,h) = review_tile(movie_format("1080x1920@60")?)
+    assert w == 540 && h == 960
+    for raw in ["7680x16@30","16x7680@60","550x992@30","208x104@24","1280x1280@24","16x16@1"] {
+        let fmt = movie_format(raw)?
+        let (x,y) = review_tile(fmt)
+        assert x >= 1 && y >= 1 && x <= fmt.width && y <= fmt.height && x <= 960 && y <= 960
+    }
+}
+
+test "review rejects missing, foreign or stale files in a review group" {
+    provide {std.sys.MemFs} {
+        let stage = ".runtime/92-review"
+        let frames:Vec<u64> = [0,1,5,9]
+        let params = r#"{"params":[]}"#
+        std.sys.Fs.make_dir_all(stage)?
+        for f in frames {std.sys.write_text("$stage/f$f.png","display")?}
+        std.sys.write_text("$stage/sheet.png","sheet")?
+        let missing:Option<()> = try review_contents(stage,frames,params)
+        assert missing.is_none()
+        std.sys.write_text("$stage/params.json",params)?
+        review_contents(stage,frames,params)?
+        let mismatch:Option<()> = try review_contents(stage,frames,"other")
+        let wrong:Option<()> = try review_contents(stage,[0,1,5,10],params)
+        assert mismatch.is_none() && wrong.is_none()
+        std.sys.write_text("$stage/other.png","extra")?
+        let foreign:Option<()> = try review_contents(stage,frames,params)
+        assert foreign.is_none()
+    }
+}
+
+test "review dispatch cannot replace an existing folder or accept an untrusted build" {
+    provide {std.sys.MemFs,std.sys.Process.Test,std.sys.Env.Test,std.sys.Stdio.Capture} {
+        let copy = "namespace bloodshot.custom_film\n"
+        for dir in [".runtime","native/Shot",".native-engine/target","exports/37-review"] {std.sys.Fs.make_dir_all(dir)?}
+        std.sys.write_text("exports/37-review/sheet.png","old")?
+        std.sys.write_text(".native-engine/target/sheet","sheet")?
+        std.sys.write_text("native/Shot/film.blood",copy)?
+        std.sys.write_text("native/Shot/film","not reviewed")?
+        for id in ["37","38"] {
+            std.sys.write_text(".runtime/$id.source",copy)?
+            assert dispatch([id.clone(),"Shot","review","auto","@delivery=1280x720@24","@frames=0,1,2,3"]) == 1
+            assert !std.sys.Fs.exists(".runtime/$id.source")?
+        }
+        assert text("exports/37-review/sheet.png",8) == "old"
+        assert text(".runtime/37.reply",512).contains("Existing files kept")
+        assert text(".runtime/38.reply",512).contains("changed")
+        assert unused("exports/38-review")
+    }
+}

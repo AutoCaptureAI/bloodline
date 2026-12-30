@@ -1,0 +1,318 @@
+namespace studio
+
+// Install a recipe on both machines only after reviewing source, assets,
+// independent seeking and a CLEAN full-resolution verify at the stated rate.
+// Only the recipe digest and the selected interval leave the editor.
+priv struct FilmAsset {name:str,hash:str}
+priv struct FilmRecipe {source:str,frames:u64,assets:Vec<FilmAsset>=[],take:u64=0}
+priv struct FilmRange {
+    values:str="[]"
+    slug:str="",session:u64=0,first:u64=0,count:u64=0
+    binary:Option<std.sys.Stat>=.None
+}
+priv fn approved_film(slug:str) -> Option<FilmRecipe> {
+    if slug=="FirstLight" {
+        return .Some(FilmRecipe {frames:240,source:"4c8d88b983a3a47abfd8bd42d1abec60e491fa8cfdcc0252a1642ef58a32a745"})
+    }
+    .None
+}
+
+priv fn film_assets(slug:str,assets:Vec<FilmAsset>) -> Option<str> needs {std.sys.Fs} {
+    if assets.is_empty() {return .Some("none")}
+    if !native_slug(slug) || assets.len()>32 || !project_directory("native") ||
+        !project_directory("native/$slug") || !project_directory("native/$slug/assets") {return .None}
+    let rows=""
+    let prior=""
+    let left=8388608u64
+    for asset in assets {
+        let name=asset.name
+        if name.is_empty() || name.len()>96 || name.starts_with(".") || name<=prior || !pilot_digest(asset.hash) {return .None}
+        for ch in name.chars() {
+            if !(ch>='0' && ch<='9') && !(ch>='a' && ch<='z') && !(ch>='A' && ch<='Z') &&
+                ch!='-' && ch!='_' && ch!='.' {return .None}
+        }
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow("native/$slug/assets/$name",left) else {return .None}
+        if bytes.is_empty() || bytes.len()>left || dispatch.digest(bytes.view_of())!=asset.hash {return .None}
+        left-=bytes.len()
+        rows.push("$name|${asset.hash}\n")
+        prior=name.clone()
+    }
+    .Some(dispatch.digest(rows))
+}
+
+priv fn film_key(n:NativeView,recipe:FilmRecipe) -> Option<str> needs {std.sys.Fs} {
+    if (n.job.id!=0 && !(n.range_local && n.job.kind=="render")) || n.armed || !n.clean || n.geometry_candidate || n.clean_source!=n.source ||
+        n.clean_values!=std.json.encode(native_values(n.params)) || !trusted_film(n) ||
+        recipe.frames==0 || recipe.frames>90000 || dispatch.digest(n.source.replace("\r\n","\n"))!=recipe.source {return .None}
+    if recipe.take!=0 {
+        if n.take.id!=recipe.take || n.take.frames!=recipe.frames || !take_present(n) {return .None}
+        return .Some(n.take.key.clone())
+    }
+    if n.clean_values!="[]" {return .None}
+    let assets=film_assets(n.slug,recipe.assets)?
+    .Some(dispatch.digest("bloodline-native-v1|${recipe.source}|$assets|defaults|1920x1080|60|${recipe.frames}|silent"))
+}
+
+// Artist-facing bounds are inclusive. The worker receives first + count.
+priv fn film_span(text:str,frames:u64) -> Option<FilmRange> {
+    let a=text.trim().split("-")
+    if a.len()!=2 || frames==0 || frames>90000 {return .None}
+    let first=std.num.parse_u64(a[0]) ?? return .None
+    let last=std.num.parse_u64(a[1]) ?? return .None
+    if "$first"!=a[0] || "$last"!=a[1] || last<first || last>=frames || last-first>=240 {return .None}
+    .Some(FilmRange {first,count:last-first+1})
+}
+
+priv fn film_online(s:Studio,background:bool=false) -> bool {
+    // Pausing a background render holds new sends and publication. Keep
+    // ownership of a range already in flight so its checked frames survive.
+    compute_available(s) && (background || !s.shared.paused) && !s.shared.suspended && s.shared.mode!="Mac Only"
+}
+
+priv fn film_current(s:Studio) -> bool {
+    let f=s.exchange.film
+    let n=s.native
+    let background=s.quiet.ticket!=0 && s.quiet.ticket==s.exchange.ticket
+    if background && !quiet_owns(s.quiet,s.exchange) {return false}
+    !f.slug.is_empty() && f.slug==n.slug && f.session==s.shared.session && film_online(s,background) &&
+        s.exchange.link==s.pc.active && n.clean && n.built && !n.armed && !n.geometry_candidate &&
+        n.trusted_binary==f.binary && (n.job.id==0 || (n.range_local && n.job.kind=="render")) &&
+        s.trace_mode=="auto" && n.clean_values==f.values
+}
+
+priv fn film_fresh(s:Studio) -> bool needs {std.sys.Fs} {
+    let .Some(recipe)=selected_recipe(s.native) else {return false}
+    film_current(s) && film_key(s.native,recipe)==.Some(s.exchange.stamp.clone())
+}
+
+priv fn film_stop(mut s:Studio,reason:str) needs {std.sys.Fs} {
+    let id=s.exchange.ticket
+    if id==0 || s.exchange.film.slug.is_empty() {return}
+    std.sys.Fs.remove(".runtime/compute-$id.request") ?? ()
+    std.sys.Fs.remove(".runtime/peer-$id/verified.mp4") ?? ()
+    s.exchange.ticket=0
+    s.exchange.waiting=false
+    s.exchange.status=reason.clone()
+    if id==s.quiet.ticket {
+        // Release the current claim before the next lease or state poll.
+        // Closing the whole job withdraws its plan instead.
+        if s.quiet.id!=0 {
+            if quiet_current(s) {quiet_reply(mut s,0)}
+            else {quiet_stop(mut s,"Film or session changed · background stopped")}
+        }
+        return
+    }
+    if s.native.slug==s.exchange.film.slug && s.native.job.id==0 {native_status(mut s,reason)}
+    s.dirty=true
+}
+
+priv fn film_guard(mut s:Studio) needs {std.sys.Fs} {
+    if s.exchange.ticket==0 || s.exchange.film.slug.is_empty() {return}
+    if s.exchange.refused {film_stop(mut s,"Helios declined the range. Check its approved film and settings.");return}
+    if !film_current(s) || (s.exchange.waiting && !film_fresh(s)) {
+        film_stop(mut s,"Film or session changed · range discarded")
+    }
+}
+
+priv fn film_accept(mut s:Studio,r:ExchangeReply,id:u64,elapsed:u64) needs {std.sys.Fs} {
+    if id==0 || id!=s.exchange.ticket {return}
+    let f=s.exchange.film
+    let name="native-$id.mp4"
+    let src=".runtime/peer-$id/verified.mp4"
+    let dest="exports/Helios/$name"
+    if r.state!="ready" || r.stamp!=s.exchange.stamp || r.name!=name ||
+        !r.cuts.is_empty() || r.encoder!="NVIDIA-wgpu" || !s.exchange.sent || s.exchange.issued!=1 ||
+        s.exchange.refused || s.pc.job!=0 || !s.exchange.checked || !film_fresh(s) ||
+        !project_directory(".runtime/peer-$id") || !project_directory("exports") ||
+        !project_directory("exports/Helios") || pilot_stamp(src,0).is_none() ||
+        (s.quiet.ticket!=id && ((std.sys.Fs.exists(dest) ?? true) || (try std.sys.Fs.rename(src,dest)) is .Err)) {
+        film_stop(mut s,if r.state=="ready" {"Film or return changed · range discarded"} else {exchange_error(id)})
+        return
+    }
+    if s.quiet.ticket==id {
+        s.exchange.ticket=0
+        s.exchange.waiting=false
+        s.exchange.status="Range checked"
+        if quiet_current(s) {quiet_reply(mut s,id)} else {quiet_stop(mut s,"Film changed")}
+        return
+    }
+    let msg="Helios · ${f.slug} · frames ${f.first}–${f.first+f.count-1} · silent 1080p60 · ${elapsed/1000}s"
+    s.exchange.output=name.clone()
+    s.exchange.status=msg.clone()
+    s.exchange.ticket=0
+    s.exchange.waiting=false
+    s.native.movie=dest.clone()
+    s.native.remote_movie=dest.clone()
+    if s.focus!="native-range-field" {s.native.range_open=false}
+    native_status(mut s,msg)
+}
+
+// A typed instruction opens the selection for review. Dispatch remains a
+// separate click in Native Film, including for text suggested by Director.
+priv fn film_direct(mut s:Studio,prompt:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let line=std.text.ascii_lower_str(prompt.trim())
+    let prefix="/bs helios "
+    if !line.starts_with(prefix) && line!="/bs helios" {return false}
+    if s.native.job.id!=0 || s.ai.id!=0 || s.exchange.ticket!=0 || creative_ready(s.native) {
+        notify(mut s,"Finish the active job or review first.");return true
+    }
+    if line.len()<=prefix.len() || film_span(line[prefix.len()..],90000).is_none() {
+        notify(mut s,"Use /bs helios 30-32 for frames 30 through 32, inclusive.");return true
+    }
+    let span=line[prefix.len()..].trim()
+    s.show_native=true
+    s.focus=""
+    s.model_open=false
+    s.attach_frame=false
+    native_refresh(mut s)
+    s.native.tab="source"
+    s.native.range_open=false
+    s.native.range_text=span.clone()
+    film_action(mut s,"native-range-open")
+    if s.native.range_open {
+        s.prompt=""
+        s.cursor=TextCursor {}
+        s.prompt_scroll=0
+    }
+    true
+}
+
+priv fn film_action(mut s:Studio,action:str) needs {std.sys.Fs,std.sys.Process} {
+    if !s.show_native {return}
+    s.focus=""
+    s.replace=false
+    s.dirty=true
+    if s.quiet.id!=0 {
+        if action=="native-range-end" {quiet_stop(mut s,"Background stopped · saved frames retained")}
+        if action=="native-range-hold" {
+            s.quiet.paused= !s.quiet.paused
+            s.quiet.next=0
+            if !quiet_pulse(mut s,now_ms()) {quiet_stop(mut s,"Background stopped")}
+        }
+        return
+    }
+    if s.take.id!=0 {
+        if action=="native-range-close" {take_end(mut s,"Package withdrawn")}
+        return
+    }
+    if action=="native-range-prepare" {take_start(mut s);return}
+    if action=="native-range-package" && take_present(s.native) {
+        let path=std.sys.Fs.resolve(take_root(s.native.slug,s.native.take.id)) ?? return
+        let _=spawn_local("/usr/bin/open",[path.clone()],".runtime/take-open.log")
+        return
+    }
+    if action=="native-range-auto" {quiet_start(mut s);return}
+    if action=="native-range-close" {s.native.range_open=false;return}
+    if action=="native-range-stop" {film_stop(mut s,"Range withdrawn · any late result will be ignored");return}
+    if s.native.job.id!=0 || s.native.armed || creative_ready(s.native) {return}
+    if action=="native-range-mac-open" || action=="native-range-pc-open" {
+        let file=if action=="native-range-mac-open" {s.native.mac_movie.clone()} else {s.native.remote_movie.clone()}
+        if !file.is_empty() {s.native.movie=move file;native_dispatch(mut s,"native-media")}
+        return
+    }
+    if action=="native-range-open" {
+        if !s.native.clean || !trusted_film(s.native) || s.native.clean_source!=s.native.source ||
+            s.native.clean_values!=std.json.encode(native_values(s.native.params)) {
+            native_status(mut s,"Build and verify the selected film and settings before rendering.");return
+        }
+        s.native.range_peer=false
+        if selected_recipe(s.native) is .Some(recipe) {
+            s.native.range_peer=s.trace_mode=="auto" && film_key(s.native,recipe).is_some()
+        }
+        s.native.range_open=true
+        if s.native.range_text.is_empty() {
+            s.native.range_text=if s.native.range_peer && selected_recipe(s.native) is .Some(plan) {
+                "0-${std.num.min(plan.frames,240u64)-1}"
+            } else {"0-0"}
+        }
+        s.focus="native-range-field"
+        s.replace=true
+        return
+    }
+    if !s.native.range_open {return}
+    if action=="native-range-field" {s.focus=action.clone();return}
+    if action=="native-range-mac" {
+        let bounds=s.native.range_text.trim()
+        if film_span(bounds,90000).is_none() {notify(mut s,"Use first-last for up to 240 frames.");return}
+        native_dispatch(mut s,"native-render",.Some(NativeDelivery {width:1920,height:1080,fps:60}),bounds)
+        return
+    }
+    if action!="native-range-send" {return}
+    let .Some(recipe)=selected_recipe(s.native) else {return}
+    let key=film_key(s.native,recipe)
+    if !s.native.range_peer || s.trace_mode!="auto" || key.is_none() {
+        s.native.range_peer=false
+        native_status(mut s,"The approved Helios take changed. Verify the current film and settings.");return
+    }
+    let .Some(span)=film_span(s.native.range_text,recipe.frames) else {
+        notify(mut s,"Enter first-last, up to 240 frames within 0–${recipe.frames-1}.");return
+    }
+    if !film_online(s) || preparation_busy(s.preparation) || s.exchange.ticket!=0 || s.pc.job!=0 {
+        notify(mut s,"Connect Helios and finish the active job first.");return
+    }
+    let .Some(digest)=key else {return}
+    span.slug=s.native.slug.clone()
+    span.values=s.native.clean_values.clone()
+    span.binary=s.native.trusted_binary
+    span.session=s.shared.session
+    exchange_start(mut s,ExchangeClip {folder:"@paired",source:"@native",stamp:digest.clone(),
+        frames:recipe.frames,first:span.first,count:span.count},false,true)
+    if s.exchange.ticket==0 {notify(mut s,s.exchange.status.clone());return}
+    s.exchange.film=move span
+    s.exchange.status="Requesting frames ${s.native.range_text} on Helios…"
+}
+
+priv fn film_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,x:f32,y:f32,w:f32) {
+    if s.take.id!=0 {
+        txt(mut sh,"Preparing local take   /   ${s.take.slug}",x,y+24.0,w-112.0,13.0,INK,2)
+        native_btn(mut sh,mut m,rr(x+w-100.0,y+9.0,100.0,29.0),"Cancel","native-range-close",true)
+        txt(mut sh,"Verifying source, controls and assets at 1080p60…",x,y+59.0,w,12.5,SKY)
+        txt(mut sh,"This step stays on the Mac.",x,y+86.0,w,11.5,SOFT)
+        return
+    }
+    let f=s.exchange.film
+    let working= !f.slug.is_empty() && s.exchange.ticket!=0
+    if working && (s.native.slug!=f.slug || !s.native.range_open || s.native.job.id!=0) {
+        txt(mut sh,"Helios    /    ${f.slug}    /    ${f.first}–${f.first+f.count-1}",x,y+21.0,w,13.0,INK,2)
+        txt(mut sh,s.exchange.status,x,y+51.0,w-112.0,12.5,SKY)
+        native_btn(mut sh,mut m,rr(x+w-98.0,y+36.0,98.0,32.0),"Withdraw","native-range-stop",true)
+        txt(mut sh,"Withdrawing discards the return. The PC may finish its current job.",x,y+84.0,w,11.5,SUB)
+        return
+    }
+    let n=s.native
+    let frames=if n.range_peer && selected_recipe(n) is .Some(recipe) {recipe.frames} else {90000u64}
+    let valid=film_span(n.range_text,frames)
+    let ready=n.range_peer && film_online(s) && s.pc.job==0 && s.exchange.ticket==0 && !preparation_busy(s.preparation)
+    let limit=if n.range_peer {"    /    0–${frames-1}"} else {""}
+    let count=if valid is .Some(v) {if v.count==1 {"1 frame"} else {"${v.count} frames"}} else {"First-last"}
+    let title=if working {"Helios · ${f.first}–${f.first+f.count-1} · ${s.exchange.status}"} else {"Silent 1080p60    /    $count$limit"}
+    let package=n.take.id!=0 && n.range_peer && !working
+    txt(mut sh,title,x,y+20.0,w-(if package {206.0f32} else {112.0f32}),12.5,INK,2)
+    if package {native_btn(mut sh,mut m,rr(x+w-199.0,y+6.0,118.0,25.0),"Show package","native-range-package",true)}
+    if working {native_btn(mut sh,mut m,rr(x+w-102.0,y+6.0,102.0,25.0),"Withdraw","native-range-stop",true)}
+    else {native_btn(mut sh,mut m,rr(x+w-72.0,y+6.0,72.0,25.0),"Close","native-range-close",true)}
+    let auto=n.range_peer && !working
+    entry_box(s,mut sh,mut m,rr(x,y+36.0,w-(if auto {331.0f32} else {260.0f32}),32.0),"native-range-field",n.range_text,"30-32")
+    let idle=n.job.id==0 && valid.is_some()
+    if auto {
+        native_btn(mut sh,mut m,rr(x+w-321.0,y+36.0,70.0,32.0),"Mac","native-range-mac",idle)
+        native_btn(mut sh,mut m,rr(x+w-243.0,y+36.0,80.0,32.0),"Helios","native-range-send",idle && ready)
+        native_btn(mut sh,mut m,rr(x+w-155.0,y+36.0,155.0,32.0),"Auto background","native-range-auto",idle,true)
+        let hint=if !idle {"Choose up to 240 frames within 0–${frames-1}, both ends included."}
+            else if ready {"Auto shares only the film ID and frame range with Helios."}
+            else {"Auto uses this Mac. Connect Helios first to share the work."}
+        txt(mut sh,hint,x,y+85.0,w,11.5,SOFT)
+        return
+    }
+    native_btn(mut sh,mut m,rr(x+w-250.0,y+36.0,116.0,32.0),"Render Mac","native-range-mac",idle,!ready)
+    if !working && !n.range_peer {
+        native_btn(mut sh,mut m,rr(x+w-125.0,y+36.0,125.0,32.0),"Prepare take","native-range-prepare",
+            n.job.id==0 && n.clean && !n.geometry_candidate && s.trace_mode=="auto",true)
+    } else {native_btn(mut sh,mut m,rr(x+w-125.0,y+36.0,125.0,32.0),"Render Helios","native-range-send",idle && ready,true)}
+    let tip=if valid.is_none() {"Use first-last, up to 240 frames including both ends."}
+        else if working {"Enter a second range to render on this Mac while Helios works."}
+        else if !n.range_peer {"Package source, settings and assets locally for independent frames."}
+        else if !ready {"Connect Helios in Shared computing to use the PC."}
+        else {"Both ends included · Only the film ID and frame range are sent."}
+    txt(mut sh,tip,x,y+85.0,w,11.5,if valid.is_some() {SOFT} else {GOLD})
+}

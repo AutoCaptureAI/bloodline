@@ -1,0 +1,39 @@
+namespace studio.agent
+
+test "an edit and a recap share one validated change even with a multi-line brief" {
+    let p=studio.Project {shots:[studio.Shot {scene:"optic",palette:"rose",frames:84,span:84}]}
+    let direction="Recut the camera move on shot 1. Apply the edit directly.\nSet haze to 8. Verify the result and tell me what changed."
+    let input="0\n${std.json.encode(p)}\n$direction"
+    let (_,payload)=prepare_direction(input)?
+    assert !payload.contains("READ ONLY") && payload.contains("tell me what changed")
+    let plan=r#"{"edits":[{"shot":1,"haze":8,"keys":[{"frame":0,"param":2,"value":165},{"frame":83,"param":2,"value":97},{"frame":35,"param":0,"value":100}]}]}"#
+    let result=interpret(p,0,review_request(direction),plan)?
+    let .Some(changed)=result.project else {assert false;return}
+    assert changed.shots[0].keys.len()==3 && changed.shots[0].haze==8.0
+    assert result.text.contains("2 Zoom keys") && result.text.contains("1 Light key") && result.text.contains("Haze 8")
+    assert p.shots[0].keys.is_empty()
+    for prompt in ["Tell me what changed.","Show me what changed","Review this and tell me what changed",
+        "If I set haze to 8, tell me what changed.","Set haze to 8 and tell me what changed. Don't apply it.",
+        "Read-only. Apply the edit and tell me what changed.", "Apply it?","Explain the edits.",
+        "Can you tell me what changed?", "Set haze to 8 and tell me what changed before you apply it."] {
+        assert review_request(prompt)
+        let reply=interpret(p,0,review_request(prompt),plan)?
+        assert reply.project.is_none()
+    }
+    for prompt in ["Apply it, then tell me what you changed!", "Can you set haze to 8 and tell me what changed?",
+        "Animate the camera. Explain the changes.", "Please split here and summarize the edits."] {
+        assert !review_request(prompt)
+    }
+    let (_,_,locked)=media_input("$MEDIA_EXAMPLE\nSplit here, then tell me what changed.")?
+    assert !locked
+}
+
+test "director counts actual changes after repeated partial edits and ignores unchanged shots" {
+    let stage=studio.StagePlan {parts:[studio.Part {},studio.Part {}],lamps:[studio.Lamp {}]}
+    let p=studio.Project {shots:[studio.Shot {},studio.Shot {scene:"stage",stage:move stage},studio.Shot {}]}
+    let plan=r#"{"edits":[{"shot":1,"light":78},{"shot":2,"stage":{"parts":[{"index":1,"color":"ABCDEF"}],"orbit":20}},{"shot":2,"stage":{"parts":[{"index":1,"roughness":0.12}],"lamps":[{"index":1,"power":60}]}},{"shot":3,"light":53}]}"#
+    let (_,note)=apply_plan(p,plan)?
+    assert !note.contains("Shot 1") && note.contains("Shot 2") && note.contains("Shot 3")
+    assert note.contains("1 part") && note.contains("1 lamp") && note.contains("camera")
+    assert note.contains("2 shots changed in one step")
+}

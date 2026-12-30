@@ -1,0 +1,115 @@
+namespace setup
+
+// Reuse the pinned record parser, pose checks and material limits. Metal's
+// resources are replaced by the host's immutable copy and record-start bitmap.
+priv fn warp_bank(mut bank:str,metal:str) fails {Problem} {
+    let layout=host_section(metal,"// Surface-bank record layouts","// Fail closed:")?
+    let scan=host_section(metal,"    for (NSUInteger i = 0; i < len;)","    if (cloth) {")?
+    scan=scan.replace("NSUInteger","uint64_t").replace("(const float *)copy.bytes","words")
+        .replace("cloth = true;","").replace("reject(err, cap, ","(")
+    let index="static const char *warp_index(const float *words,uint64_t len,uint8_t *bits) {\n${scan}    return NULL;\n}\n"
+    let before="// A bad replacement invalidates all offsets."
+    host_change(mut bank,before,"$layout\n$index\n$before")?
+    let old_scan=host_section(bank,"  for (unsigned i=0;i<n;)","  Grids b=")?
+    host_change(mut bank,old_scan,"")?
+    let offsets=host_section(bank,"  for (unsigned i=0;i<n;i+=","  *dst=b;")?
+    let validate="  const char *error=warp_index(b.words,n,b.starts);\n  if (error) { free(b.words); free(b.starts); return error; }\n"
+    host_change(mut bank,offsets,validate)?
+    let old=host_section(bank,"  if (a[0]!=b[0]","  if (!out)")?
+    let bind=host_section(metal,"    if (depth_mesh(a) != depth_mesh(b)","    bank->armed = true;")?
+    bind=bind.replace("NSUInteger","unsigned").replace("reject(err, cap, ","(")
+        .replace("BS_FX_STRIDE","16").replace("cloth_header(words +","cloth_header(bank->words +")
+    host_change(mut bank,old,"  const bool depth=depth_mesh(a);\n  for (int i=3;i<16;++i) if (!isfinite(p[i])) return \"invalid surface parameter\";\n$bind")?
+    host_change(mut bank,"pose(a,b,p[3],v,false)","pose(a,b,p[3],v,depth)")?
+    host_change(mut bank,"float q=v[i].q;","float q=depth ? 1.f : v[i].q;")?
+    host_change(mut bank,"(h-1),q};","(h-1),v[i].q};")?
+}
+
+// Extend the upstream scanline rasterizer without changing its XY fast
+// path. Z is linear in screen space. Nearest blank fabric must hide print
+// underneath. Metal uses GreaterEqual, so later triangles own ties.
+priv fn warp_raster(mut raster:str) fails {Problem} {
+    host_change(mut raster,"  bool edge[3];","  bool edge[3],back;\n  double za,zb,zc;")?
+    host_change(mut raster,"  bool folded;","  bool folded,cloth,depth;\n  const Grids *grids;\n  const float *fx;\n  unsigned skip;")?
+    let det="  if (det<=0) {u->folded=true; return;}"
+    let orient=r#"  bool back=det<0;
+  if (u->depth) {
+    if (det==0) return;
+    if (back) {
+      GridPoint tmp=b; b=c; c=tmp;
+      double tx=ax,ty=ay; ax=bx; ay=by; bx=tx; by=ty; det=-det;
+    }
+  }
+  double za=a.q,zb=b.q,zc=c.q;
+  if (u->depth) a.q=b.q=c.q=1.f;
+"#
+    host_change(mut raster,det,"$orient$det")?
+    host_change(mut raster,"*f=(Face){.origin=a","*f=(Face){.za=za,.zb=zb,.zc=zc,.back=back,.origin=a")?
+    let row="static void surface_row(void *context,unsigned row) {"
+    let abi=r#"extern uint64_t bloodshot_warp_ink(const float*,uint64_t,const float*,uint64_t,
+    const float*,uint64_t,const float*,uint64_t,float*,uint64_t,uint64_t,uint64_t);
+"#
+    host_change(mut raster,row,"$abi$row")?
+    // Allocate bounded scratch before traversing geometry. Each of the
+    // 32 independent scanline jobs owns one row of depth, reused by stride.
+    host_change(mut raster,"  unsigned skip;","  unsigned skip;\n  float *z;")?
+    let plain="      dst[i]=surface_filter(u,f,bc,cc,idet);"
+    let composite=r#"      if (u->depth) {
+        float *test=u->z+(row%32)*u->a.w+i;
+        float z=f->za+((f->zb-f->za)*bc+(f->zc-f->za)*cc)*idet;
+        if (z<*test) continue;
+        *test=z;
+        if (f->back) { dst[i]=(Pixel){0}; continue; }
+      }
+      if (u->cloth) {
+        RGB h=f->base*(float)(1-(bc+cc)*idet);
+        h+=f->b*(float)(bc*idet)+f->c*(float)(cc*idet);
+        float iz=1.f/h.z,s=h.x*iz,t=h.y*iz;
+        float uv[6]={s,t,(f->stepX.x-s*f->stepX.z)*iz,(f->stepX.y-t*f->stepX.z)*iz,
+                          (f->stepY.x-s*f->stepY.z)*iz,(f->stepY.y-t*f->stepY.z)*iz};
+        bloodshot_warp_ink((const float*)u->a.v,4ull*u->a.w*u->a.h,u->grids->words,u->grids->n,
+                           u->fx,16,uv,6,(float*)(dst+i),4,u->a.w,u->skip);
+        continue;
+      }
+"#
+    host_change(mut raster,plain,"$composite$plain")?
+    let before="  unsigned n=grid.cols;"
+    let params=r#"  float tag=in->grids->words[(unsigned)p[1]];
+  u.depth=tag==-2 || tag==-3;
+  u.cloth=tag==-1 || tag==-3;
+  u.grids=in->grids; u.fx=p;
+  u.skip=10+(u.depth ? 3 : 2)*grid.cols*grid.rows;
+"#
+    host_change(mut raster,before,"$params$before")?
+    let stripe=r#"static void surface_depth_rows(void *context,unsigned first) {
+  const Warp *u=context;
+  for (unsigned y=first;y<(unsigned)u->a.h;y+=32) {
+    memset(u->z+first*u->a.w,0,u->a.w*sizeof(float));
+    surface_row(context,y);
+  }
+}
+"#
+    let fits="static bool fits(double a,"
+    host_change(mut raster,fits,"$stripe$fits")?
+    let run="  bs_rows(a.h,surface_row,&u);"
+    let work=r#"  if (u.depth) {
+    u.z=calloc((size_t)a.w*32,sizeof(float));
+    if (!u.z) return reject("cannot allocate surface depth");
+    bs_rows(a.h<32 ? a.h : 32,surface_depth_rows,&u);
+    free(u.z);
+  } else bs_rows(a.h,surface_row,&u);"#
+    host_change(mut raster,run,work)?
+}
+
+priv fn windows_warps(stage:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let src="$stage/src"
+    let helper="$src/scene/bloodline_warp.blood"
+    require(!std.sys.Fs.exists(helper)?, "The upstream workspace already contains $helper")?
+    let bank=read("$src/linux/fx_banks.c")?.replace("\r\n","\n")
+    let raster=read("$src/linux/fx_surface.h")?.replace("\r\n","\n")
+    warp_bank(mut bank,read("$src/mac/fx_surface_mac.m")?.replace("\r\n","\n"))?
+    warp_raster(mut raster)?
+    std.sys.write_text(helper,read("compatibility/windows/bloodline_warp.blood")?)?
+    std.sys.write_text("$src/linux/fx_banks.c",bank)?
+    std.sys.write_text("$src/linux/fx_surface.h",raster)?
+}

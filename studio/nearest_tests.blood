@@ -1,0 +1,122 @@
+namespace studio
+
+test "nearest compares shared boundaries and moves the earlier one on ties" {
+    provide {std.sys.MemFs} {
+        for frame in [14u64,15,16] {
+            let s=precision_session()
+            let d=precision_session()
+            s.media.frame=frame
+            d.media.frame=frame
+            assert trim_clock_key(mut s,101,false,false)
+            let .Some(p)=cut_local("Roll nearest to playhead",d.media) else {assert false;return}
+            assert p.frame==if frame<=15 {9u64} else {19u64}
+            assert cut_apply(mut d,p)==""
+            let .Some(a)=s.media.queued else {assert false;return}
+            let .Some(b)=d.media.queued else {assert false;return}
+            assert std.json.encode(a)==std.json.encode(b)
+            assert a.op=="roll" && a.frame==p.frame && a.revision==5
+            assert a.delta==frame.to_i64()-p.frame.to_i64()-1
+            assert a.clip_id==if frame<=15 {"one"} else {"two"}
+            assert s.media.frame==frame
+        }
+    }
+}
+
+test "explicit neighbors never cross a gap and a short handle never retargets" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        let .Some(l)=cut_local("roll left to playhead",s.media) else {assert false;return}
+        let .Some(r)=cut_local("roll right to playhead",s.media) else {assert false;return}
+        assert l.frame==9 && l.value==5 && r.frame==19 && r.value== -5
+        s.media.cut.clips[0].source_frames=12
+        precision_action(mut s,"media-precision-near",0)
+        assert s.media.queued.is_none()
+        s.media.cut.clips[0].frames=9
+        assert cut_local("roll left to playhead",s.media).is_none()
+        let .Some(only)=cut_local("extend edit",s.media) else {assert false;return}
+        assert only.frame==19
+        s.media.frame=9
+        assert cut_local("extend edit",s.media).is_none()
+        s.media.frame=20
+        assert cut_local("extend edit",s.media).is_none()
+        assert cut_local("extend edit at 13",s.media).is_none()
+    }
+}
+
+test "keypad and signed Director labels enqueue the identical roll slip and slide" {
+    provide {std.sys.MemFs} {
+        let verbs=["roll","slip","slide"]
+        for i in 0..3u64 {
+            let s=precision_session()
+            let d=precision_session()
+            precision_action(mut s,"media-precision-clock",0)
+            precision_action(mut s,"media-precision-clock-mode",i)
+            for key in [45i32,49,50,127,51] {assert trim_clock_key(mut s,key,false,false)}
+            assert trim_clock_label(s.media)=="-00:00:00:13"
+            precision_action(mut s,"media-precision-clock-key",10)
+            assert trim_clock_key(mut s,50,false,false)
+            assert trim_clock_key(mut s,13,false,false)
+            assert !s.media.trim_clock.open
+            let .Some(p)=cut_local("${verbs[i]} -00:00:00:02",d.media) else {assert false;return}
+            assert cut_apply(mut d,p)==""
+            let .Some(a)=s.media.queued else {assert false;return}
+            let .Some(b)=d.media.queued else {assert false;return}
+            assert std.json.encode(a)==std.json.encode(b)
+            assert a.delta== -2 && a.op==verbs[i] && a.clip_id=="two"
+        }
+    }
+}
+
+test "bracket keys select opposite cuts and positive keypad values match Director" {
+    provide {std.sys.MemFs} {
+        for key in [91i32,93] {
+            let s=precision_session()
+            assert !trim_clock_key(mut s,key,true,false)
+            assert trim_clock_key(mut s,key,false,false)
+            let .Some(job)=s.media.queued else {assert false;return}
+            assert job.delta==if key==91 {5i64} else { -5i64}
+        }
+        let s=precision_session()
+        let d=precision_session()
+        precision_action(mut s,"media-precision-clock",0)
+        for key in [43i32,51,13] {assert trim_clock_key(mut s,key,false,false)}
+        let .Some(p)=cut_local("roll +00:00:00:03",d.media) else {assert false;return}
+        assert cut_apply(mut d,p)==""
+        let .Some(a)=s.media.queued else {assert false;return}
+        let .Some(b)=d.media.queued else {assert false;return}
+        assert a.delta==3 && std.json.encode(a)==std.json.encode(b)
+    }
+}
+
+test "drop-frame duration uses a zero origin and rejected durations cannot submit" {
+    let s=precision_session()
+    s.media.cut.rate=30000
+    let .Some(df)=cut_local("slip +00:01:00;02",s.media) else {assert false;return}
+    assert df.value==1800 && cut_warning(s.media,df)!=""
+    let .Some(ndf)=cut_local("slip -00:01:00:02",s.media) else {assert false;return}
+    assert ndf.value== -1802
+    for text in ["slip +00:01:00;01","slip 00:00:00:03","roll +00:00:00:30","slide +00:00:00:00",
+        "roll +00:06:00:00","slip + 00:00:00:02","roll +00:00:00:01 and save","roll +00:00:00:02 on layer -1"] {
+        assert cut_local(text,s.media).is_none()
+    }
+}
+
+test "stale keypad reservations and cancellation send no job" {
+    provide {std.sys.MemFs} {
+        let s=precision_session()
+        precision_action(mut s,"media-precision-clock",0)
+        precision_action(mut s,"media-precision-clock-key",2)
+        assert trim_clock_proposal(s.media).is_some()
+        s.media.cut.revision=6
+        precision_action(mut s,"media-precision-clock-apply",0)
+        assert s.media.queued.is_none()
+        s.media.cut.revision=5
+        s.media.frame=16
+        assert trim_clock_proposal(s.media).is_none()
+        s.media.frame=15
+        s.media.sync_layer=3
+        assert trim_clock_proposal(s.media).is_none()
+        assert trim_clock_key(mut s,27,false,false)
+        assert !s.media.trim_clock.open && s.media.queued.is_none()
+    }
+}

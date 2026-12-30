@@ -1,0 +1,126 @@
+namespace setup
+
+// Stage the same optical fields used by MetalRT. A World owns its field
+// bounds and immutable draw indices. Nothing survives into the next frame.
+priv fn cold_types(metal:str) -> str fails {Problem} {
+    let code=host_section(metal,"struct CryoField {","// Shared with solid light connections")?
+    for name in ["CryoField","CryoSet","CryoRay","CryoLight"] {
+        let body=host_section(code,"struct $name {","};")?
+        host_change(mut code,"$body};","typedef $body} $name;")?
+    }
+    code=code.replace("float4 ","V4 ").replace("float3 ","V ").replace("float2 ","V2 ")
+    code.replace("constant ","const ").replace("uint ","unsigned ")
+}
+
+priv fn cold_validate(host:str) -> str fails {Problem} {
+    let check=host_section(host,"bool bs_cryo_validate(","bool bs_cryo_add(")?
+    check=check.replace("bool bs_cryo_validate(const BsObject","static bool bs_cryo_validate(const Material")
+    let axis="o->cone.xyz - o->origin.xyz"
+    host_change(mut check,"simd_length_squared($axis)","dot($axis,$axis)")?
+    check=check.replace("simd_reduce_min(o->base)","lo(v_min3(o->base.xyz),o->base.w)")
+    check=check.replace("simd_reduce_max(o->base)","hi(peak(o->base.xyz),o->base.w)")
+    check.replace("simd_reduce_min(","v_min3(")
+}
+
+priv fn cold_bounds(host:str) -> str fails {Problem} {
+    let add=host_section(host,"bool bs_cryo_add(","#pragma GCC visibility pop")?
+    add=add.replace("bool bs_cryo_add(","static bool bs_cryo_add(").replace("const BsObject","const Material")
+    add=add.replace("BsCryo","Cryo").replace("CryoMax","32").replace("NSUInteger ","unsigned ")
+    add=add.replace("bs_err_set(err, cap,","snprintf(err, cap,").replace("simd_float3","V")
+    add=add.replace("simd_min(","vmin(").replace("simd_max(","vmax(").replace("simd_length(","norm(")
+    add=add.replace("simd_reduce_max(","peak(").replace("simd_abs(","vabs(").replace("simd_normalize(","unit(")
+    add=add.replace("simd_make_float3(","v3(").replace("simd_make_float4(","cold4(")
+    host_change(mut add,"simd_fract(seed * v3(.618034f, .414214f, .732051f))",
+        "cold_frac(seed * v3(.618034f, .414214f, .732051f))")?
+    host_change(mut add,"cold4(o->medium.xy, o->base.w, o->scatter.y)",
+        "(V4){o->medium.x,o->medium.y,o->base.w,o->scatter.y}")?
+    "static inline V cold_frac(V a) { return a-__builtin_elementwise_floor(a); }\n$add"
+}
+
+priv fn cold_scene(mut scene:str,host:str) fails {Problem} {
+    let validate=cold_validate(host)?
+    let bounds=cold_bounds(host)?
+    let hook="static bool material_validate("
+    host_change(mut scene,hook,"$validate\n$bounds\n$hook")?
+    host_change(mut scene,"if (kind==BS_DRAW_CRYO) return mat_fail(reason,cap,\"Scene3D cryo fields require the Metal backend\");",
+        "if (kind==BS_DRAW_CRYO) return bs_cryo_validate(m,reason,cap);")?
+    // Control words here overlap the texture slots for solid meshes.
+    let active="    unsigned jets=0;"
+    host_change(mut scene,active,"$active\n    unsigned droplets=0;")?
+    let bind="      if ((err=pt_bind(s->maps,&m,age==0))) return err;"
+    let skip="      if (m.finish.w==BS_DRAW_CRYO) {\n"
+    skip.push("        if ((m.medium.x || m.medium.y) && ++droplets>32) return \"Scene3D supports up to 32 active cryo fields\";\n")
+    skip.push("        continue;\n      }\n")
+    host_change(mut scene,bind,"$skip$bind")?
+    // The staged plume validator still rejects unsupported Aether paths.
+    // Only a verified SingleScatter plume may share the cold integrator.
+    host_change(mut scene,"bool field=kind==BS_DRAW_POINT_LIGHT","bool field=kind==BS_DRAW_CRYO || kind==BS_DRAW_POINT_LIGHT")?
+    let mist="    if (kind==BS_DRAW_MIST) w->lights[count-1-w->mists++]=j;"
+    let stage="    if (kind==BS_DRAW_CRYO) {\n      static _Thread_local char why[192];\n"
+    stage.push("      if (!bs_cryo_add(&w->cold,m,j,why,sizeof why)) { free(boxes); return why; }\n    }\n")
+    host_change(mut scene,mist,"$stage$mist")?
+}
+
+priv fn cold_transport(mut path:str,mut pane:str,mut transport:str,mut light:str,mut surface:str) fails {Problem} {
+    host_change(mut path,"if (w->panes || w->mists) h=pt_panes(","if (w->panes || w->mists || w->cold.lo.w) h=pt_panes(")?
+    // Preserve the previous flight distance at a reflection or refraction.
+    // A ray through a pane can have nonzero width before reaching the pane.
+    let params="Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,"
+    host_change(mut transport,params,"$params float incoming,")?
+    host_change(mut pane,params,"$params float incoming,")?
+    host_change(mut pane,"pt_panes(w,h,&r,time,n,1,pitch,&mask","pt_panes(w,h,&r,time,n,1,pitch,width,&mask")?
+    host_change(mut path,"pt_panes(w,h,&r,time,n,depth,spread,&mask","pt_panes(w,h,&r,time,n,depth,spread,width,&mask")?
+    host_change(mut path,"!w->panes && !w->stellar && !haze(w->c);","!w->panes && !w->cold.lo.w && !w->stellar && !haze(w->c);")?
+    host_change(mut path,"if (w->fire) fire_share=pt_cone(","if (w->fire || w->cold.lo.w) fire_share=pt_cone(")?
+    // Delta glints must follow the actual segment before taking their light.
+    let glint="if (w->fire || w->mists) return false;"
+    require(pane.split(glint).len()==3,"Unexpected Bloodshot pane and glint paths")?
+    pane=pane.replace(glint,"if (w->fire || w->mists || w->cold.lo.w) return false;")
+    let miss="    if (!found(h)) break;"
+    let march="    if (w->cold.lo.w && exterior) pt_cold(w,*r,h.t,time,n,i,pitch,incoming+walked*pitch,*pdf ? share : rgb(1),weight,sum);"
+    host_change(mut pane,miss,"$march\n$miss")?
+    let air="  if (haze(w->c) && peak(v)>0)"
+    host_change(mut light,air,"  if (w->cold.lo.w && peak(v)>0) v*=expf(-cryo_tau(&w->cold,pick.origin,pick.dir,pick.distance));\n$air")?
+    host_change(mut surface,"w->softboxes=w->light_count &&","w->softboxes=!w->cold.lo.w && w->light_count &&")?
+}
+
+priv fn windows_cryo(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let dir="$stage/src/linux/trace"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(dir)?,std.sys.Fs.resolve(".engine/src/linux/trace")?),
+        "Use a staged tracer for cryogenic fields")?
+    let shader="$stage/src/mac/shaders"
+    let metal=read("$shader/pathtrace_cryo.metal.inc")?.replace("\r\n","\n")
+    let host=read("$stage/src/mac/pathtrace_cryo_mac.m")?.replace("\r\n","\n")
+    let scattering=read("$shader/pathtrace_light.metal.inc")?.replace("\r\n","\n")
+    let segment=read("$shader/pathtrace_aether_trace_segment.metal.inc")?.replace("\r\n","\n")
+    let world=read("$dir/world.h")?.replace("\r\n","\n")
+    let types=cold_types(metal)?
+    let pack="static inline V4 cold4(V a,float b) {return (V4){a.x,a.y,a.z,b};}"
+    host_change(mut world,"typedef struct Maps Maps;","$types\n$pack\ntypedef struct Maps Maps;")?
+    host_change(mut world,"  uint32_t count,*lights,light_count,mists;","  uint32_t count,*lights,light_count,mists;\n  CryoSet cold;")?
+    let scene=read("$dir/scene.c")?.replace("\r\n","\n")
+    let dispatch=read("$dir/gpu/dispatch.c")?.replace("\r\n","\n")
+    let air=read("$dir/air.c")?.replace("\r\n","\n")
+    let api=read("$dir/air.h")?.replace("\r\n","\n")
+    let path=read("$dir/integrate.c")?.replace("\r\n","\n")
+    let pane=read("$dir/pane.c")?.replace("\r\n","\n")
+    let transport=read("$dir/transport.h")?.replace("\r\n","\n")
+    let light=read("$dir/light.c")?.replace("\r\n","\n")
+    let surface=read("$dir/surface.c")?.replace("\r\n","\n")
+    cold_scene(mut scene,host)?
+    cold_gpu("$dir/gpu",mut dispatch,metal,scattering,segment)?
+    cold_transport(mut path,mut pane,mut transport,mut light,mut surface)?
+    cold_optics(mut air,mut api,metal,scattering,segment)?
+    windows_coupled(dir,segment,mut path,mut pane,mut air,mut api)?
+    std.sys.write_text("$dir/world.h",world)?
+    std.sys.write_text("$dir/scene.c",scene)?
+    std.sys.write_text("$dir/air.c",air)?
+    std.sys.write_text("$dir/air.h",api)?
+    std.sys.write_text("$dir/gpu/dispatch.c",dispatch)?
+    std.sys.write_text("$dir/integrate.c",path)?
+    std.sys.write_text("$dir/light.c",light)?
+    std.sys.write_text("$dir/surface.c",surface)?
+    std.sys.write_text("$dir/pane.c",pane)?
+    std.sys.write_text("$dir/transport.h",transport)?
+    windows_coupled_gpu(stage)?
+}

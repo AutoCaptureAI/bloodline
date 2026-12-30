@@ -1,0 +1,129 @@
+namespace studio
+
+priv fn solo_state() -> Studio {
+    let s=Studio {project:initial(),show_media:true,media:boundary_fixture()}
+    s.media.precision=true
+    move s
+}
+
+test "Option down and reviewed picture only submit one identical job and preserve the next linked trim" {
+    provide {std.sys.MemFs,std.sys.Process.Test,ui.WindowHost,SoundHost} {
+        std.sys.Fs.make_dir_all(".runtime/media-8")?
+        let sh=ui.Window.headless(.Dark)
+        let w=1200.0f32
+        let h=800.0f32
+        let path=".runtime/media-8/request"
+        for op in ["roll","slip","slide"] {
+            for side in [0u64,1] {
+                let s=solo_state()
+                let local=s.clone()
+                let amount=if side==0 {"-1"} else {"+1"}
+                let action="media-precision-$op"
+                let m=Mouse {cells:[Cell {action:action.clone(),arg:side,r:rr(0.0,0.0,44.0,28.0)}]}
+                let click=ui.engine.HostEvent {kind:ui.engine.EV_DOWN,mods:4,a:128,b:128,t_ns:12}
+                event(mut s,mut sh,mut m,click,mut w,mut h)
+                let raw=read_local(path)
+                let job=std.json.decode<MediaJob>(raw)?
+                assert job.op==op && job.clip_id=="B" && job.frame==15 && job.revision==7 && job.value==0
+                assert job.delta==if side==0 { -1} else {1}
+                assert s.media.sync_layer==3 && s.media.busy && job.layer==0 && job.path==""
+                std.sys.Fs.remove(path)?
+                let .Some(p)=cut_local("$op $amount picture only",local.media) else {assert false;return}
+                assert p.op=="solo-$op" && p.value==job.delta && cut_contract(p)
+                local.media.director.open=true
+                local.media_job=direction_snapshot(local)
+                direction_intent(mut local,p)
+                assert local.media.director.description.contains("Picture only") && local.media.director.review
+                assert !std.sys.Fs.exists(path)?
+                direction_commit(mut local)
+                assert local.media.sync_layer==3 && local.media_job.submitting && read_local(path)==raw
+                std.sys.Fs.remove(path)?
+                s.media.busy=false
+                event(mut s,mut sh,mut m,ui.engine.HostEvent {mods:0,..click},mut w,mut h)
+                let next=std.json.decode<MediaJob>(read_local(path))?
+                assert next.value==3 && next.delta==job.delta && next.op==op && next.seq==job.seq+1
+                std.sys.Fs.remove(path)?
+            }
+        }
+    }
+}
+
+test "picture only previews use picture handles and reject approval after a changed link" {
+    provide {std.sys.MemFs,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".runtime/media-8")?
+        let sh=ui.Window.headless(.Dark)
+        let path=".runtime/media-8/request"
+        for op in ["roll","slip","slide"] {
+            let s=solo_state()
+            s.media.step=3
+            s.media.preview_trims=true
+            let base=if op=="slip" {"media-precision-show"} else {"media-precision-show-$op"}
+            let original=std.json.encode(s.media.cut)
+            assert cut_warning(s.media,CutProposal {op:op.clone(),frame:15,value:3})!=""
+            precision_action(mut s,solo_action(base,4),1)
+            assert s.media.director.review && !s.media.busy && s.media.sync_layer==3
+            update_slip(mut s,mut sh)
+            let preview=std.json.decode<MediaJob>(read_local(path))?
+            assert preview.op=="$op-preview" && preview.delta==3 && preview.value==0 && preview.clip_id=="B"
+            let span=s.media.slip_view.span
+            assert !span.linked && span.error=="" && s.media.slip_view.valid && s.media.busy
+            if op=="slip" {assert span.in_frame==23 && span.out_frame==34}
+            if op=="roll" {assert span.in_frame==34 && span.out_frame==9}
+            if op=="slide" {assert span.before==.Some(110) && span.after==.Some(9)}
+            std.sys.Fs.remove(path)?
+            s.media.busy=false
+            s.media.sync_layer=0
+            direction_commit(mut s)
+            assert s.media.director.error && !s.media.director.review && !s.media.slip_view.valid
+            assert !std.sys.Fs.exists(path)? && std.json.encode(s.media.cut)==original && s.media.sync_layer==0
+            let cancelled=solo_state()
+            precision_action(mut cancelled,solo_action(base,4),0)
+            assert cancelled.media.director.review
+            media_director_cancel(mut cancelled)
+            assert !cancelled.media.director.review && cancelled.media.sync_layer==3 && !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "picture only trims refuse ambiguous audio, groups, stale targets, exhausted handles and compound prompts" {
+    provide {std.sys.MemFs} {
+        let s=solo_state()
+        let .Some(p)=cut_local("Roll -2 picture only",s.media) else {assert false;return}
+        assert p.op=="solo-roll" && p.value== -2 && cut_warning(s.media,p)==""
+        s.media.cut.clips[4].at=9
+        assert cut_warning(s.media,p)=="" && cut_warning(s.media,solo_base(p))!=""
+        for op in ["solo-roll","solo-slip","solo-slide"] {
+            let j=CutProposal {op:op.clone(),frame:15,value:1}
+            for failcase in 0..8u64 {
+                let bad=solo_state()
+                if failcase==0 {bad.media.sync_layer=0}
+                if failcase==1 {bad.media.cut.clips[4].video=true}
+                if failcase==2 {bad.media.layer=3}
+                if failcase==3 {bad.media.cut.clips[1].audio=true}
+                if failcase==4 {bad.media.frame=14}
+                if failcase==5 {bad.media.links_stale=true}
+                if failcase==6 {bad.media.cut.clips[1].nested=true}
+                if failcase==7 {bad.media.cut.clips[1].source_frames=19}
+                assert cut_apply(mut bad,j)!="" && !bad.media.busy && bad.media.queued.is_none()
+            }
+            assert !cut_contract(CutProposal {value:0,..j.clone()})
+            assert !cut_contract(CutProposal {value:10001,..j.clone()})
+            assert !cut_contract(CutProposal {layer:1,..j.clone()})
+        }
+        s.media.cut.clips[2].audio=true
+        assert cut_warning(s.media,p)!=""
+        s.media.cut.clips[2].gain=0
+        assert cut_warning(s.media,p)!=""
+        s.media.cut.clips[2].audio=false
+        assert cut_warning(s.media,p)==""
+        s.media.slip_ids=["A","B"]
+        assert cut_warning(s.media,CutProposal {op:"solo-slip",frame:15,value:1})!=""
+        for text in ["roll 2 and export picture only","slip /tmp/shot picture only","slide picture only",
+            "roll 1 picture only on layer 3","remove picture only","slip -2 later picture only"] {
+            assert cut_local(text,s.media).is_none()
+        }
+        for action in ["media-precision-link","media-precision-near","media-precision-in","media-undo"] {
+            assert solo_action(action,4)==action
+        }
+    }
+}

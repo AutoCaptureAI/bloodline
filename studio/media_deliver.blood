@@ -1,0 +1,127 @@
+namespace studio
+
+// Format selection is shared with Director. Only the worker generates names.
+// Show the current cut, never an artifact from the previous import.
+priv fn draw_delivery(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    if v.shape.open {draw_canvas(v,mut sh,mut m,r);return}
+    if v.journal.open {draw_cut_history(v,mut sh,mut m,r);return}
+    if v.rtx.open {draw_rtx_delivery(v,mut sh,mut m,r);return}
+    let x=r.x+12.0
+    let w=r.w-24.0
+    let y=r.y+10.0
+    let tall=r.h>=418.0
+    let compact=r.h<329.0
+    if v.journal.versions.is_empty() {txt(mut sh,"Deliver",x,y+12.0,w-157.0,15.0,INK,3)}
+    else {button(mut sh,mut m,rr(x,y,w-158.0,25.0),"Versions","media-versions",0,false,"Open a checked copy of a recent autosave")}
+    button(mut sh,mut m,rr(x+w-153.0,y,90.0,25.0),"Frame size","media-canvas-open",0,false,"Fit or fill a new copy")
+    button(mut sh,mut m,rr(x+w-57.0,y,57.0,25.0),"Done","media-deliver")
+    y+=33.0
+    if rtx_workspace(v) {
+        let label=match v.cut.rtx_profiles {
+            1=>"RTX review · C9",2=>"RTX review · C10",3=>"RTX review · C9 / C10",_=>"RTX review · unavailable"
+        }
+        button(mut sh,mut m,rr(x,y,w,25.0),label,"media-rtx-panel",0,false,
+            "Check a cached Clarity MP4 · Mac Review movie remains the default")
+        y+=31.0
+    } else if tall {
+        txt(mut sh,"${v.cut.width} × ${v.cut.height}   ·   ${v.frames} frames   ·   r${v.cut.revision}",x,y+7.0,w,11.5,SOFT,4)
+        y+=26.0
+    }
+    let suffix=["MP4","MOV","MP4","WAV","PNG","EDL","CSV","JSON","KIT"]
+    let titles=["Review movie","ProRes master","H.264 · CRF 0","Stereo mix","Current frame","Edit list","Clip metadata","Save cut","Collect media"]
+    let notes=["H.264 · Sequence audio","10-bit 4:2:2 · One picture track","Large · Limited player support",
+        "48 kHz · 24-bit · ≤30 min","Still at f${v.frame}",
+        "CMX 3600 · Straight cuts","Timing, source IDs and gain","Keep original media links","Verified originals · Up to 1 GiB"]
+    let codes=[3u64,6,9,8,2,4,7,1,5]
+    let footer=if compact && !v.prior_available {4.0} else {39.0}
+    let gap=if compact {2.0} else {4.0}
+    let step=std.num.min(55.0,(r.y+r.h-y-footer)/codes.len().to_f32())
+    for i in 0..codes.len() {
+        let code=codes[i]
+        let card=rr(x,y,w,step-gap)
+        let color=if i<3 {SKY} else if i==3 {OKAY} else if i==4 {GOLD} else if i<7 {0xD0AAFA} else {SOFT}
+        let active=v.busy && v.op==delivery_op(code)
+        let hot=hit(mut m,card,"media-deliver-format",code,notes[i])
+        fill(mut sh,card,if active {0x263749} else if hot {HOVER} else {FIELD},5.0,if active {color} else {LINE})
+        let cy=y+card.h*0.5
+        txt(mut sh,suffix[i],x+8.0,cy,40.0,11.0,color,4)
+        bar(mut sh,x+49.0,cy-7.0,1.0,14.0,LINE)
+        let detail=card.h>=38.0
+        txt(mut sh,if active {"Creating…"} else if i==0 && rtx_workspace(v) {"Review movie · Mac"} else {titles[i]},x+58.0,cy-if detail {8.0} else {0.0},w-64.0,12.5,INK,2)
+        if detail {txt(mut sh,notes[i],x+58.0,cy+8.5,w-64.0,10.5,SUB)}
+        y+=step
+    }
+    if v.prior_available {
+        button(mut sh,mut m,rr(x,r.y+r.h-34.0,w-80.0,25.0),"Previous cut","media-previous",0,false,
+            "Open the preceding edited session’s last recovery snapshot")
+        if !v.saved.is_empty() {
+            button(mut sh,mut m,rr(x+w-75.0,r.y+r.h-34.0,75.0,25.0),"Copy path","media-copy",0,false,v.saved)
+        }
+    } else if !compact {
+        if !v.saved.is_empty() {
+            button(mut sh,mut m,rr(x,r.y+r.h-34.0,w,25.0),"Copy last output path","media-copy",0,false,v.saved)
+        } else {txt(mut sh,"New files go to exports/",x,r.y+r.h-20.0,w,11.5,SUB,1,1)}
+    }
+}
+
+// A selected version stays bound to its generation while the panel is open.
+// No new cut is requested until an explicit second click on Restore.
+priv fn draw_cut_history(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+12.0
+    let w=r.w-24.0
+    txt(mut sh,"Autosaves",x,r.y+22.0,w-70.0,15.0,INK,3)
+    button(mut sh,mut m,rr(x+w-63.0,r.y+10.0,63.0,25.0),"Back","media-versions")
+    let available=std.num.max(r.h-78.0,120.0)
+    let step=std.num.min(65.0,available/CUT_SLOTS.to_f32())
+    let y=r.y+44.0
+    for item in v.journal.versions {
+        let selected=v.journal.selected==item.generation
+        let box=rr(x,y,w,step-4.0)
+        let hot=hit(mut m,box,"media-version",item.generation,item.source)
+        fill(mut sh,box,if selected {0x263749} else if hot {HOVER} else {FIELD},5.0,if selected {SKY} else {LINE})
+        let detail=step>=39.0
+        let cy=y+box.h*0.5
+        let tag=if selected {"Restore"} else {"#${item.generation}"}
+        txt(mut sh,tag,x+8.0,cy,55.0,11.0,if selected {GOLD} else {SKY},3)
+        txt(mut sh,media_name(item.source),x+67.0,cy-if detail {8.0} else {0.0},w-74.0,12.0,INK,2)
+        if detail {txt(mut sh,"Revision ${item.revision}",x+67.0,cy+8.0,w-74.0,10.5,SUB)}
+        y+=step
+    }
+    let note=if v.journal.selected==0 {"Newest first · Select a version"} else {"Restore opens a checked copy"}
+    txt(mut sh,note,x,r.y+r.h-16.0,w,11.0,SOFT,1)
+}
+
+priv fn draw_rtx_delivery(v:Media,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let x=r.x+12.0
+    let w=r.w-24.0
+    let y=r.y+10.0
+    txt(mut sh,"RTX review",x,y+13.0,w-70.0,15.0,INK,3)
+    button(mut sh,mut m,rr(x+w-61.0,y,61.0,26.0),"Back","media-rtx-panel")
+    y+=49.0
+    txt(mut sh,"Afterburn Clarity",x,y,w,15.0,INK,3)
+    txt(mut sh,"1080p24  ·  H.264  ·  Mac audio",x,y+23.0,w,12.0,SOFT)
+    txt(mut sh,"Cached NVENC movie  ·  170 MiB",x,y+43.0,w,12.0,SOFT)
+    txt(mut sh,"No connection or new render",x,y+63.0,w,12.0,SUB)
+    y+=88.0
+    if v.busy && v.op=="rtx-review" {
+        button(mut sh,mut m,rr(x,y,w,30.0),"Cancel verification","media-rtx-cancel")
+        y+=42.0
+    } else if !rtx_unchanged(v) || v.cut.rtx_profiles==0 {
+        txt(mut sh,if !rtx_unchanged(v) {"Open the original edit."} else {"No checked copy available."},x,y+14.0,w,12.0,GOLD,2)
+        y+=34.0
+    } else if v.rtx.saved!="" && v.saved==v.rtx.saved {
+        txt(mut sh,"C${v.rtx.profile} copy verified in exports",x,y+10.0,w,12.0,OKAY,2)
+        y+=27.0
+        button(mut sh,mut m,rr(x,y,w-88.0,29.0),"Open export","media-rtx-open",0,true,"Open the flattened movie in a new Media session")
+        button(mut sh,mut m,rr(x+w-83.0,y,83.0,29.0),"Copy path","media-copy",0,false,v.saved)
+        y+=41.0
+    } else {
+        for id in [9u64,10u64] {
+            if !rtx_available(v.cut.rtx_profiles,id) {continue}
+            button(mut sh,mut m,rr(x,y,w,30.0),"Export RTX copy · C$id","media-rtx-export",id,true,"Check the edit, source and receipts before saving a new local MP4")
+            y+=38.0
+        }
+    }
+    if v.rtx.note!="" {txt(mut sh,v.rtx.note,x,y+7.0,w,12.0,GOLD,2);y+=21.0}
+    txt(mut sh,"Back → Review movie for Mac",x,y+9.0,w,12.0,SUB)
+}

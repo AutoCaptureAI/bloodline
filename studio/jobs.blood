@@ -1,0 +1,569 @@
+namespace studio
+
+pub fn read_local(path:str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+pub fn put_local(path:str, data:str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path,data)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+pub fn spawn_local(path:str, move args:Vec<str>,log:str) -> bool needs {std.sys.Process} {
+    let cmd=std.sys.command(path)
+    cmd.args=move args
+    spawn_logged(move cmd,log)
+}
+priv fn spawn_logged(move cmd:std.sys.Command,log:str) -> bool needs {std.sys.Process} {
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Null, stdout:.Null, stderr:.File {path:log.clone()}
+        own_group:true,reset_sigpipe:true,detached:true
+    }) catch { std.sys.IoError {..} => return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError {child: leftover, error: _}) => {std.sys.IoChild.abort(move leftover); false}
+    }
+}
+priv fn worker_offline(mut s:Studio) {
+    s.worker=false
+    s.batch=TaskInfo {}
+    s.still=TaskInfo {}
+    s.wave_job=TaskInfo {}
+    s.auto_play=false
+    s.queued_export=false
+    recheck(mut s)
+    if !s.project.shots.is_empty() {s.verdict="Offline"}
+    s.progress="Worker unavailable. Check $ACTIVE_WORKER and use Verify to reconnect."
+    notify(mut s,s.progress.clone())
+}
+pub fn launch(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    std.sys.Fs.make_dir_all(".runtime") ?? ()
+    std.sys.Fs.make_dir_all("exports") ?? ()
+    if !s.worker {
+        s.serial+=1
+        s.worker_session=s.serial
+        s.worker_retries=0
+        s.need_frame= !s.project.shots.is_empty()
+        s.progress=""
+    }
+    s.heartbeat=now_ms()
+    s.worker_probe=s.heartbeat+6200
+    s.worker=put_local(".runtime/heartbeat","${s.heartbeat}") &&
+        spawn_local(ACTIVE_WORKER,["--session","${s.worker_session}"],".runtime/worker-${s.worker_session}.log")
+    if !s.worker {worker_offline(mut s)}
+}
+
+// The kernel lock is released even after a crash. A resumed worker uses the
+// original session boundary so it can finish the outstanding .job files.
+pub fn watch_worker(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if !s.worker || now_ms()<s.worker_probe {return}
+    s.worker_probe=now_ms()+2300
+    let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/worker") catch { std.sys.IoError {..} => return } else {
+        s.worker_retries=0
+        return
+    }
+    std.sys.Fs.Lock.release(move lock)
+    if s.worker_retries>=2 {worker_offline(mut s);return}
+    s.worker_retries+=1
+    notify(mut s,"Reconnecting to Bloodshot…")
+    launch(mut s)
+}
+pub fn next_task(mut s:Studio, op:str) -> TaskInfo {
+    s.serial+=1
+    TaskInfo {id:s.serial,rev:s.revision,frame:s.frame,kind:op.clone(),started:now_ms(),wait_minutes:s.director_minutes}
+}
+pub fn contains_3d(p:Project) -> bool {
+    for clip in p.shots {if traced_shot(clip) {return true}}
+    false
+}
+priv fn ticket(s:Studio,kind:str,width:u64) -> str {
+    if kind=="refine" {return "still\n${s.frame}\n${monitor_width(s)}\ntransient\nfine\n"}
+    if kind=="preview" {
+        let count=window_count(s.project,s.frame)
+        if count>0 {return "range\n${s.frame}\n${s.preview_width}\ntransient\ncount=$count\n"}
+        return "preview\n${s.frame}\n${s.preview_width}\ntransient\n"
+    }
+    let result="$kind\n${s.frame}\n$width\ntransient\n"
+    if kind=="wave" && s.shared.enabled && !s.shared.paused && !s.shared.suspended {
+        result.push("peaks-v1\n")
+    }
+    if (kind=="render" || kind=="save") && contains_3d(s.project) {
+        if s.quality==0 {result.push("draft\n")}
+        if s.quality==2 {result.push("fine\n")}
+    }
+    if (kind=="verify" || kind=="render") && s.render_fps==60 {result.push("fps=60\n")}
+    result
+}
+// An export can occupy the delivery lane for minutes. Start the active
+// deadline from the worker's acknowledgement, not the time of submission.
+priv fn awaiting(mut job:TaskInfo,limit:u64) -> bool needs {std.sys.Fs} {
+    let t=now_ms()
+    if job.active_since==0 {
+        if read_local(".runtime/${job.id}.progress").is_empty() {
+            return t.saturating_sub(job.started)<43210000
+        }
+        job.active_since=t
+    }
+    t.saturating_sub(job.active_since)<limit
+}
+pub fn submit(mut s:Studio,kind:str,width:u64) -> TaskInfo needs { std.sys.Fs } {
+    if s.project.shots.is_empty() {return TaskInfo {}}
+    let task=next_task(mut s,kind)
+    let path=".runtime/${task.id}"
+    // Publish .job last. Every ticket captures its own device request so a
+    // restarted worker or a changed preference cannot reinterpret old work.
+    let mode=if s.trace_mode=="auto" {"auto"} else {"cpu"}
+    if put_local("$path.json",std.json.encode(s.project)) && put_local("$path.trace",mode) &&
+        put_local("$path.job",ticket(s,kind,width)) {
+        return task
+    }
+    notify(mut s,"Could not write a render request")
+    TaskInfo {}
+}
+pub fn batch_job(mut s:Studio,kind:str) needs { std.sys.Fs } {
+    if s.project.shots.is_empty() {notify(mut s,"Add a shot first");return}
+    if !s.worker {notify(mut s,"Render worker unavailable. Check $ACTIVE_WORKER.");return}
+    let count=if kind=="preview" {window_count(s.project,s.frame)} else {0u64}
+    if kind!="preview" {yield_idle_preview(mut s)}
+    if s.batch.id>0 {notify(mut s,"Another job is active"); return}
+    abandon_next(mut s)
+    let w=s.render_width
+    let inputs=if kind=="preview" && count==0 {preview_inputs(s.trace_mode) ?? ""} else {""}
+    let task=submit(mut s,kind,w)
+    if task.id==0 {return}
+    task.window=count
+    task.preview_inputs=move inputs
+    if count>0 {s.preview_id=0;s.preview_first=0;s.preview_count=0}
+    s.batch=move task
+    if kind=="preview" {
+        s.cached_frames=0
+        s.stream=PreviewStream {}
+        s.prepared_rev=s.revision
+    }
+    s.progress=if count==0 {"Queued · $kind"} else {"Preparing ${tc(s.frame)} – ${tc(s.frame+count)}"}
+    notify(mut s,s.progress.clone())
+}
+pub fn begin_play(mut s:Studio) needs {std.sys.Fs,SoundHost} {
+    if s.project.shots.is_empty() {return}
+    if !preview_covers(s,s.frame) {return}
+    s.playing=true
+    s.play_base=s.frame
+    s.auto_play=false
+    let sound=if patch_active(s) {s.patch.wave} else {s.preview_id}
+    if !play_sound(".runtime/$sound.wav",local_plate(s,s.frame)) {notify(mut s,"Audio playback unavailable · playing picture only")}
+    s.play_start=now_ms()
+    s.fraction=0.0
+    s.dirty=true
+}
+pub fn pause(mut s:Studio) needs {SoundHost} {
+    s.shared.previewing=false
+    if s.playing || s.auto_play {
+        s.refine_at=now_ms()+235
+        if draft_active(s) || s.poster.path.ends_with(".jpg") || s.poster.path.starts_with("verified/") ||
+            (s.fine_cache.get(s.frame) ?? "")!="" {s.need_frame=true}
+    }
+    if s.playing {stop_sound()}
+    s.stream.live=false
+    s.playing=false
+    s.auto_play=false
+    s.dirty=true
+}
+pub fn toggle_play(mut s:Studio,mut sh:ui.Window,mut m:Mouse) needs {std.sys.Fs,SoundHost,ui.WindowHost} {
+    if s.playing || s.auto_play {pause(mut s);return}
+    if s.project.shots.is_empty() {return}
+    if s.frame+1>=total(s.project) {seek(mut s,0)}
+    if begin_cached_play(mut s,mut sh,mut m) {return}
+    if draft_active(s) && s.batch.id==0 {batch_job(mut s,"preview")}
+    if playback_ready(mut s) {begin_play(mut s)}
+}
+priv fn playback_ready(mut s:Studio) -> bool needs {std.sys.Fs} {
+    if preview_covers(s,s.frame) || (total(s.project)<=FULL_TAKE && restore_preview(mut s)) {return true}
+    if s.batch.id==0 && !claim_next(mut s) && !patch_start(mut s) {batch_job(mut s,"preview")}
+    s.auto_play=s.batch.id>0 && s.batch.kind=="preview" && s.revision==s.batch.rev && pending_covers(s,s.frame)
+    if s.auto_play {s.stream.background=false;s.prepared_rev=s.revision}
+    if s.batch.kind=="preview" && !s.auto_play {notify(mut s,"Cancel the previous preview to play from here")}
+    false
+}
+pub fn director_send(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    let prompt=s.prompt.trim()
+    if prompt.is_empty() {s.focus="prompt"; return}
+    if s.ai.id>0 {notify(mut s,"Waiting for the last direction");return}
+    s.panel="director"
+    if s.remote {submit_direction(mut s,prompt);return}
+    let index=index_of(s)
+    say(mut s,"You",prompt)
+    s.prompt=""
+    s.prompt_scroll=0
+    s.focus=""
+    s.attach_frame=false
+    let old=snapshot(s)
+    let (pos,response)=direct_at(mut s.project,index,prompt)
+    if pos!=index || s.project.shots.len()!=old.project.shots.len() {s.frame=start_frame(s.project,pos)}
+    commit(mut s,move old)
+    say(mut s,"Director",response)
+}
+priv fn check_reply(mut s:Studio) needs {std.sys.Fs} {
+    if s.ai.id==0 {return}
+    let prefix=".runtime/${s.ai.id}"
+    let reply=read_local("$prefix.reply")
+    if reply.is_empty() && now_ms()-s.ai.started<director_wait_ms(s.ai.wait_minutes) {return}
+    if s.ai.rev!=s.revision {
+        say(mut s,"Director","The project changed while I was working. I kept your edits.")
+        notify(mut s,"Earlier reply ignored")
+    } else if reply.starts_with("ANSWER ") && reply.len()>7 {
+        say(mut s,provider_name(s.provider),reply[7..].trim())
+        notify(mut s,"Director replied  ·  Cut unchanged")
+    } else if reply.starts_with("OK ") {
+        let raw=read_local("$prefix.edit")
+        let next=try std.json.decode<Project>(raw)
+        if next is .Ok(p) {
+            let next_project=p.clone()
+            // Pre-Premiere helpers only ever patched shots or appended. Modern
+            // plans can reorder and remove them, so preserve their explicit flags.
+            if !raw.contains("\"premiere\"") && p.shots.len()>=s.project.shots.len() {
+                for i in 0..s.project.shots.len() {next_project.shots[i].premiere=s.project.shots[i].premiere}
+            }
+            accept_direction(mut s,next_project,reply[3..].trim())
+        }
+        else {say(mut s,"Director","Invalid edit. No changes made.");notify(mut s,"Original cut kept")}
+    } else {
+        if s.prompt.is_empty() && s.focus!="prompt" {s.prompt=s.pending_prompt.clone()}
+        say(mut s,provider_name(s.provider),if reply.is_empty() {"No reply within the ${s.ai.wait_minutes}-minute Director limit. Try a longer wait in Settings."} else {reply})
+        notify(mut s,"Director could not finish  ·  Cut unchanged")
+    }
+    if !reply.is_empty() {
+        std.sys.Fs.remove("$prefix.context") ?? ()
+        std.sys.Fs.remove("$prefix.ai") ?? ()
+    }
+    s.pending_prompt=""
+    s.ai=TaskInfo {}
+}
+priv fn poll_check(mut s:Studio) needs {std.sys.Fs} {
+    if s.check_job.id==0 {return}
+    let prefix=".runtime/${s.check_job.id}"
+    let result=read_local("$prefix.done").trim()
+    if result.is_empty() && awaiting(mut s.check_job,310000) {return}
+    if s.check_job.rev==s.revision {
+        s.report_title="Verification"
+        s.report_offset=0
+        s.report=result.clone()
+        let raw=read_local("$prefix.jsonreport")
+        if raw.len()>0 {s.report.push("\n\n");s.report.push(raw)}
+        if confirmed_report(s) {
+            s.checked=s.revision
+            s.verdict="CLEAN"
+        } else {
+            s.checked=0
+            s.verdict="Review"
+            if result.is_empty() {s.report="Worker timed out. Check .runtime/worker-${s.worker_session}.log."}
+            if result.starts_with("OK") {s.report="ERROR Incomplete or inconsistent verification report\n\n$raw"}
+            notify(mut s,if result.is_empty() {"Verification timed out"} else if result.starts_with("OK") {"Verification could not be confirmed"} else {result})
+            s.queued_export=false
+        }
+    }
+    s.check_job=TaskInfo {}
+    s.dirty=true
+}
+priv fn poll_batch(mut s:Studio) needs {std.sys.Fs,SoundHost} {
+    if s.batch.id==0 {return}
+    let id=s.batch.id
+    let kind=s.batch.kind.clone()
+    let prefix=".runtime/$id"
+    let result=read_local("$prefix.done").trim()
+    if result.is_empty() {
+        let status=read_local("$prefix.progress").trim()
+        if !status.is_empty() && status!=s.progress {
+            s.progress=status.clone()
+            if kind=="preview" && status.starts_with("Preview · ") && s.batch.rev==s.revision {
+                let parts=status.split(" ")
+                if parts.len()>=3 {
+                    let pair=parts[2].split("/")
+                    if pair.len()==2 {
+                        let ready=std.num.min(pending_frames(s),std.num.parse_u64(pair[0]) ?? 0)
+                        if whole_preview(s) {stream_progress(mut s,ready,now_ms())}
+                        else {
+                            if draft_active(s) && !s.playing && s.frame>=s.cached_frames && s.frame<ready {
+                                s.need_frame=true
+                            }
+                            s.cached_frames=ready
+                        }
+                    }
+                }
+            }
+            s.dirty=true
+        }
+        return
+    }
+    if result.starts_with("OK ") && kind=="preview" && !continuation_accepted(s,s.batch) {
+        result="ERROR Stale or incomplete continuation"
+    }
+    let success=result.starts_with("OK ")
+    if s.stream.live && (!success || s.batch.rev!=s.revision) {pause(mut s)}
+    s.stream=PreviewStream {}
+    // A failed GPU attempt can be retried from scratch in the same preview
+    // folder. Never attach the final device to an earlier progressive plate.
+    if kind=="preview" && trace_job_id(s.poster.path)==id {
+        s.poster.stamp=.None
+        s.shown_rev=0
+        s.trace_id=0
+        s.frame_trace=""
+        s.need_frame= !s.project.shots.is_empty()
+    }
+    if success {
+        if kind=="preview" && s.batch.rev==s.revision {
+            if s.batch.patch.id!=0 {
+                let wave=s.batch.patch.wave
+                if read_local(".runtime/$wave.done").is_empty() && s.wave_job.id==wave && awaiting(mut s.wave_job,310000) {return}
+                if !patch_install(mut s) {
+                    s.batch=TaskInfo {}
+                    batch_job(mut s,"preview")
+                    if s.batch.id==0 {s.auto_play=false}
+                    return
+                }
+                result="OK Updated ${s.patch.count} frames · reused ${total(s.project)-s.patch.count}"
+            } else {
+                if draft_active(s) {s.shown_rev=0;s.need_frame=true}
+                install_window(mut s,waveform("$prefix.wav"))
+            }
+            if s.batch.window==0 {
+                let _=save_preview_index(s.project,id,s.batch.preview_inputs,s.peaks,s.trace_mode,s.preview_width)
+            }
+            if s.auto_play && preview_covers(s,s.frame) {begin_play(mut s)}
+        } else if kind=="render" {s.render_path="exports/$id.mp4";s.last_movie=s.render_path.clone()}
+        else if kind=="save" {s.render_path="exports/$id.png"}
+        else if kind=="strip" {s.render_path="exports/$id-strip.png"}
+        else if kind!="preview" && s.batch.rev==s.revision {
+            s.report=read_local("$prefix.jsonreport")
+            s.report_offset=0
+            s.report_title=kind.clone()
+            s.right="report"
+        }
+    }
+    s.auto_play=false
+    s.cached_frames=0
+    s.progress=if success && s.batch.rev!=s.revision {"Earlier cut · $result"} else {result.clone()}
+    if success && (kind=="render" || kind=="preview" || kind=="save" || kind=="strip") {
+        let proof=trace_proof(id)
+        if !proof.is_empty() && !result.contains(proof) {s.progress.push(" · $proof")}
+    }
+    s.batch=TaskInfo {}
+    notify(mut s,s.progress.clone())
+}
+priv fn idle_monitor(s:Studio,m:Mouse) -> bool {
+    !s.playing && !s.auto_play && m.drag=="" && !s.show_media && !s.library && !s.model_open
+}
+priv fn stale_refinement(s:Studio,m:Mouse) -> bool {
+    if m.drag=="scrub" && s.still.kind=="still" {return s.still.rev!=s.revision || s.still.frame!=s.frame}
+    s.still.kind=="refine" && (s.still.rev!=s.revision || s.still.frame!=s.frame || !idle_monitor(s,m))
+}
+priv fn ready_for_fine(s:Studio,m:Mouse,t:u64) -> bool {
+    s.refine_at>0 && t>=s.refine_at && !s.need_frame && s.still.id==0 && s.batch.id==0 &&
+        idle_monitor(s,m) && s.frame_error=="" && s.shown_rev==s.revision && s.shown_frame==s.frame &&
+        traced_frame(s) && (s.fine_cache.get(s.frame) ?? "").is_empty()
+}
+priv fn poll_picture(mut s:Studio,mut sh:ui.Window,m:Mouse) needs {std.sys.Fs,ui.WindowHost,SoundHost} {
+    let moving=m.drag=="stage-light-slider" || m.drag=="canvas" || m.drag=="slider" || m.drag=="drag-key" || m.drag=="edge-in" || m.drag=="edge-out"
+    let busy_edit=moving || m.drag=="move-shot"
+    let scrubbing=m.drag=="scrub" || (s.scrub_until>0 && idle_monitor(s,m))
+    if s.still.id>0 {
+        let prefix=".runtime/${s.still.id}"
+        let outcome=read_local("$prefix.done").trim()
+        if !outcome.is_empty() || !awaiting(mut s.still,190000) {
+            if s.still.rev==s.revision {
+                if outcome.starts_with("OK ") {
+                    let file=if s.still.kind=="scrub" {"$prefix.bgra"} else {"$prefix.png"}
+                    if s.still.kind=="refine" {s.fine_cache.insert(s.still.frame,file)}
+                    else {s.cache.insert(s.still.frame,file)}
+                    if s.still.kind=="scrub" {remember_scrub(mut s,s.still.frame)}
+                    if s.frame==s.still.frame || m.drag=="scrub" {s.need_frame=true}
+                } else if s.still.frame==s.frame {
+                    s.frame_error=if outcome.is_empty() {"No response from render worker"} else {outcome.clone()}
+                    notify(mut s,s.frame_error.clone())
+                }
+            } else if moving && s.frame==s.still.frame && (s.still.kind=="still" || s.still.kind=="scrub") && outcome.starts_with("OK ") {
+                // A transient image during a long drag never earns a current
+                // revision or a CLEAN badge. Release waits for the exact pose.
+                let transient=if s.still.kind=="scrub" {"$prefix.bgra"} else {"$prefix.png"}
+                if s.poster.load(mut sh,transient) {
+                    s.shown_rev=s.still.rev
+                    s.shown_frame=s.frame
+                    s.dirty=true
+                }
+            }
+            s.still=TaskInfo {}
+        }
+    }
+    if !s.need_frame {return}
+    if idle_monitor(s,m) && (try s.fine_cache.get(s.frame)) is .Ok(final_path) {
+        if s.poster.load(mut sh,final_path) {
+            update_frame_trace(mut s,final_path)
+            s.frame_error=""
+            s.shown_rev=s.revision
+            s.shown_frame=s.frame
+            s.refine_at=0
+            s.need_frame=false
+            s.dirty=true
+            return
+        }
+        // A cache file can disappear during worker recovery. Keep the draft
+        // visible while asking for a new high-quality plate.
+        s.fine_cache=Map.new()
+        s.refine_at=now_ms()+300
+    }
+    let (picture,local)=plate_address(s,s.frame)
+    if !busy_edit && !s.picker && !preview_covers(s,s.frame) && (scrubbing || s.playing || s.auto_play) &&
+        range_picture(mut s,mut sh) {return}
+    let covered=preview_covers(s,s.frame)
+    let warm=s.batch.kind=="preview" && s.batch.rev==s.revision && s.frame>=pending_first(s) &&
+        s.frame-pending_first(s)<s.cached_frames
+    let fine_next=idle_monitor(s,m) && traced_frame(s) && s.refine_at>0 && s.batch.id==0
+    let refine= !covered && !moving && !scrubbing && !warm && !fine_next
+    let realtime=(s.playing || m.drag=="scrub") && !s.picker
+    let upgrade= !realtime && draft_active(s) && warm && s.poster.path.starts_with(".runtime/${s.preview_id}/")
+    if s.shown_rev==s.revision && s.shown_frame==s.frame && !s.poster.id.is_none() &&
+        (realtime || !s.poster.path.ends_with(".jpg")) &&
+        !upgrade && !s.poster.path.starts_with("verified/") &&
+        !(refine && s.poster.path.ends_with(".bgra")) {s.need_frame=false; return}
+    let path=if covered {".runtime/$picture/$local.bgra"} else {s.cache.get(s.frame) ?? ""}
+    if warm {path=".runtime/${s.batch.id}/${s.frame-pending_first(s)}.bgra"}
+    if refine && path.ends_with(".bgra") {path=""}
+    let hd_id=if warm {s.batch.id} else {picture}
+    let ram=realtime && s.preview_width==1280 && (covered || warm) && s.hd.partial==warm &&
+        hd_picture(mut s.poster,mut sh,s.hd,hd_id,s.frame)
+    // Don't wait for an HD read on the external drive during an upgrade.
+    // A ready Draft is the same frame and clock. Pause restores the HD plate.
+    if !ram && realtime && covered && (!warm || draft_active(s)) && s.preview_count==0 &&
+        picture==s.preview_id && hot_picture(mut s.poster,mut sh,s.hot,picture,local) {
+        ram=true
+        path=s.poster.path.clone()
+    }
+    // A late proxy must not block a whole frame deadline. Use the published
+    // original when the RAM reader is still catching up after a seek.
+    if !ram && covered && !warm && !(std.sys.Fs.exists(path) ?? false) {
+        path=".runtime/$picture/$local.png"
+        if !(std.sys.Fs.exists(path) ?? false) {path=s.cache.get(s.frame) ?? ""}
+    }
+    let expected=if warm {s.preview_width} else if covered && path.split("/").len()==3 {loaded_width(s)} else {0}
+    let ready=if ram {true} else if path.is_empty() {false} else if realtime && covered {
+        playback_plate(mut s.poster,mut sh,path,expected)
+    } else {s.poster.load(mut sh,path,expected)}
+    if !ready && warm && draft_active(s) {
+        path=".runtime/$picture/$local.bgra"
+        ready=hot_picture(mut s.poster,mut sh,s.hot,picture,local) || s.poster.load(mut sh,path,640)
+    }
+    if !ready && m.drag=="scrub" && !covered && !warm {show_nearby(mut s,mut sh)}
+    if ready {
+        update_frame_trace(mut s,path)
+        s.frame_error=""
+        s.shown_rev=s.revision
+        s.shown_frame=s.frame
+        s.need_frame=false
+        s.dirty=true
+    } else if s.stream.live {
+        // Never run audio across a missing plate or an interrupted take.
+        buffer_pause(mut s)
+    } else if s.still.id==0 && (moving || scrubbing || now_ms()>=s.changed+55) {
+        let fast=scrubbing || moving
+        let task=if fast {submit(mut s,"scrub",640)} else {submit(mut s,"still",monitor_width(s))}
+        s.still=move task
+        if s.still.id==0 {s.frame_error=s.status.clone()}
+        s.need_frame=false
+        s.dirty=true
+    }
+}
+pub fn tick(mut s:Studio,mut sh:ui.Window,m:Mouse) needs {std.sys.Fs,ui.WindowHost,SoundHost} {
+    let t=now_ms()
+    if s.ai.id>0 && s.reduced_motion && t/1000>m.motion.last/1000 {s.dirty=true}
+    if t>=m.motion.last+14 && (s.playing || m.motion.last<m.motion.until) {s.dirty=true}
+    if s.status_at>0 && m.motion.last<=s.status_at+2300 && t>s.status_at+2300 {s.dirty=true}
+    if s.model_open && s.discovery.id>0 && t>=m.motion.last+32 {s.dirty=true}
+    if t>=m.motion.last+38 && (s.batch.id>0 || s.verdict=="Checking" || s.media.busy || s.still.id>0) {s.dirty=true}
+    if s.stream.live && (!s.worker || !whole_preview(s)) {pause(mut s)}
+    if s.shared.previewing && (!s.worker || s.picker) {pause(mut s)}
+    if s.batch.kind=="preview" && s.batch.rev!=s.revision {
+        let _=put_local(".runtime/${s.batch.id}.cancel","cancel")
+        s.batch=TaskInfo {}
+        s.progress=""
+    }
+    if s.playing && s.project.shots.is_empty() {pause(mut s)}
+    if s.playing {
+        let ticks=playback_ticks(s,t)
+        let frame=ticks/1000000
+        s.fraction=(ticks%1000000).to_f32()/1000000.0
+        if frame>=total(s.project) {
+            pause(mut s)
+            if s.looped {next_window(mut s,0)}
+            else {seek(mut s,total(s.project)-1)}
+        } else if s.shared.previewing && !preview_covers(s,frame) && !range_cached(s,frame) {
+            next_window(mut s,frame)
+        } else if s.stream.live && frame>=s.cached_frames {
+            buffer_pause(mut s)
+            seek(mut s,std.num.min(frame,s.cached_frames))
+        } else if s.preview_count>0 && frame>=playable_end(s) {
+            next_window(mut s,playable_end(s))
+        } else if s.frame!=frame {seek(mut s,frame)}
+    }
+    if s.headless {return}
+    look_ahead(mut s)
+    if s.still.id>0 && stale_refinement(s,m) {
+        let _=put_local(".runtime/${s.still.id}.cancel","cancel")
+        s.still=TaskInfo {}
+        s.refine_at=t+280
+        s.dirty=true
+    }
+    if t>=s.heartbeat+1200 {
+        s.heartbeat=t
+        let _=put_local(".runtime/heartbeat","$t")
+        if !s.saved && s.autosave_rev!=s.revision && m.drag=="" {
+            if put_local(".runtime/recovery.blood",project_source(s.project)) {s.autosave_rev=s.revision}
+            else {notify(mut s,"Recovery copy failed. Check free space and permissions.")}
+        }
+    }
+    let poll_ms=if s.auto_play || s.stream.live {32u64} else {65u64}
+    if t>=s.polled+poll_ms {
+        s.polled=t
+        if m.drag=="" {check_reply(mut s)}
+        poll_models(mut s)
+        if !s.worker {return}
+        poll_check(mut s)
+        poll_batch(mut s)
+        if s.project.shots.is_empty() {return}
+        poll_wave(mut s)
+        prefetch_idle(mut s,m,t)
+        if s.need_check && m.drag=="" && t>=s.changed+420 {
+            if s.peaks.is_empty() && std.json.encode(s.project)==std.json.encode(initial()) {s.peaks=waveform("assets/default.wav")}
+            let task=submit(mut s,"verify",s.render_width)
+            s.check_job=move task
+            s.need_check=false
+            if s.check_job.id==0 {
+                s.queued_export=false
+                s.verdict="Review"
+                s.report="Unable to submit verification. Check write access to .runtime."
+            } else {s.verdict="Checking"}
+            s.dirty=true
+        }
+        if s.queued_export && s.checked==s.revision && s.verdict=="CLEAN" {yield_idle_preview(mut s)}
+        if s.queued_export && s.checked==s.revision && s.verdict=="CLEAN" && s.batch.id==0 {
+            s.queued_export=false
+            batch_job(mut s,"render")
+        }
+    }
+    if !s.worker || s.project.shots.is_empty() {return}
+    if s.scrub_until>0 && t>=s.scrub_until {
+        s.scrub_until=0
+        if idle_monitor(s,m) && !preview_covers(s,s.frame) {s.need_frame=true}
+    }
+    if s.need_frame || (s.still.id>0 && (t==s.polled || m.drag!="" || s.scrub_until>0)) {poll_picture(mut s,mut sh,m)}
+    if ready_for_fine(s,m,t) {
+        s.refine_at=0
+        s.still=submit(mut s,"refine",monitor_width(s))
+        if s.still.id==0 {s.frame_error=s.status.clone()}
+        s.dirty=true
+    }
+    if s.right=="scopes" && idle_monitor(s,m) && !s.settings_open && !s.show_native && scope_ready(s) &&
+        s.scopes.generation!=s.poster.generation {
+        s.scopes=scope_read(s.poster)
+        s.dirty=true
+    }
+    if s.preview_id>0 && !s.playing && m.drag=="" && !s.show_media && !s.show_native && !s.settings_open {update_strip(mut s,mut sh,loaded_width(s))}
+}

@@ -1,0 +1,193 @@
+namespace plateqa
+
+// std.sys.Unix returns ENOSYS on Windows. Bind Winsock's local AF_UNIX
+// directly. No IP listener, outbound connection or shell is involved.
+priv extern service Local {
+    fn socket(family:i32,kind:i32,protocol:i32) -> u64 = "socket"
+    fn bind(s:u64,@ptr addr:[u8],n:i32) -> i32 = "bind"
+    fn listen(s:u64,backlog:i32) -> i32 = "listen"
+    fn accept(s:u64,addr:u64,size:u64) -> u64 = "accept"
+    fn nonblocking(s:u64,code:u32,@ptr mut yes:[u32]) -> i32 = "ioctlsocket"
+    fn send(s:u64,@ptr bytes:[u8],n:i32,flags:i32) -> i32 = "send"
+    fn recv(s:u64,@ptr mut bytes:[u8],n:i32,flags:i32) -> i32 = "recv"
+    fn close(s:u64) -> i32 = "closesocket"
+    fn error() -> i32 = "WSAGetLastError"
+    fn unlink(@ptr path:[u16]) -> i32 = "DeleteFileW"
+}
+
+priv fn pause() needs {std.sys.Clock} {std.sys.Clock.sleep(std.time.Duration {ns:5_000_000})}
+
+priv fn receive(fd:u64) -> Vec<u8> needs {Local,std.sys.Clock} fails {Problem} {
+    let packet:[u8;4096]=[0;4096]
+    let need=16u64
+    let pos=0u64
+    let until=std.sys.Clock.now()+3_000_000_000
+    while pos<need {
+        require(std.sys.Clock.now()<until,"request timed out")?
+        let n=Local.recv(fd,mut packet[pos..need],(need-pos).to_i32(),0)
+        if n<0 && Local.error()==10035 {pause();continue}
+        require(n>0,"request truncated")?
+        pos+=n.to_u64()
+        if pos==16 {
+            need=16+std.bytes.load_u32_le(packet,12).to_u64()
+            require(need>16 && need<=4096,"fixture request exceeds 4 KiB")?
+        }
+    }
+    packet[0..need].to_vec()
+}
+
+priv fn send_all(fd:u64,b:[u8]) needs {Local,std.sys.Clock} fails {Problem} {
+    let pos=0u64
+    let until=std.sys.Clock.now()+3_000_000_000
+    while pos<b.len() {
+        require(std.sys.Clock.now()<until,"reply timed out")?
+        let n=Local.send(fd,b[pos..],(b.len()-pos).to_i32(),0)
+        if n<0 && Local.error()==10035 {pause();continue}
+        require(n>0,"reply interrupted")?
+        pos+=n.to_u64()
+    }
+}
+
+priv fn nonblocking(fd:u64) needs {Local} fails {Problem} {
+    let yes=[1u32]
+    require(Local.nonblocking(fd,0x8004667e,mut yes)==0,"cannot use bounded socket waits")?
+}
+
+@derive(std.Json)
+priv struct Session {
+    session_id:str, socket_path:str, token:str, started_at:u64, log_file:str, protocol:u64=6
+}
+
+priv fn serve(dir:str,mode:str) needs {Local,std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Random}
+    fails {Problem,std.sys.IoError,std.os.Errno} {
+    let modes:Vec<str>=["normal","change","late-change","same-digest","mismatch","wrong-digest",
+        "wrong-id","wrong-frame","missing","reject","wrong-scene","stall"]
+    require(modes.contains(mode),"unknown test mode")?
+    let root=dir.replace("/","\\")
+    let temp=(std.sys.Env.var("TEMP") ?? "").replace("\\","/")
+    let slash=root.replace("\\","/")
+    let parent=std.path.parent(slash) ?? ""
+    let name=std.path.file_name(slash) ?? ""
+    require(!temp.is_empty() && std.text.eq_fold(temp,parent) && !name.is_empty(),"choose a fresh child of TEMP")?
+    for c in name.chars() {
+        require((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='_' || c=='-',"unsafe runtime name")?
+    }
+    let sock="$root\\qa.sock"
+    require(sock.len()<=107,"socket path exceeds 107 UTF-8 bytes")?
+    std.sys.Fs.create_dir(root)?
+    std.sys.Fs.create_dir("$root\\sessions")?
+    for g in 1..3u64 {
+        for f in 1..3u64 {
+            let plate=solid((g-1)*2+f)
+            std.sys.Fs.write_atomic("$root\\g${g}f$f.exr",plate.view_of())?
+        }
+    }
+    std.sys.wsa_ensure()?
+    let fd=Local.socket(1,1,0)
+    require(fd!=std.u64.MAX,"AF_UNIX is unavailable")?
+    let addr:[u8;110]=[0;110]
+    addr[0]=1
+    for i in 0..sock.len() {addr[i+2]=sock.byte(i)}
+    if Local.bind(fd,addr,110)!=0 {
+        let code=Local.error()
+        let _=Local.close(fd)
+        fail Problem {reason:"AF_UNIX bind failed ($code)"}
+    }
+    defer {
+        let _=Local.close(fd)
+        let path=std.sys.utf8_to_utf16_nul(sock)
+        let _=Local.unlink(path.view_of())
+    }
+    nonblocking(fd)?
+    require(Local.listen(fd,4)==0,"listen refused")?
+    let random=std.sys.Random.bytes(24)?
+    let token="qa-${std.bytes.load_u64_le(random.view_of(),0)}-${std.bytes.load_u64_le(random.view_of(),8)}-${std.bytes.load_u64_le(random.view_of(),16)}"
+    let record="$root\\sessions\\$SESSION.json"
+    let log="$root\\fixture.log"
+    let start=std.sys.Clock.now()
+    let session=Session {session_id:SESSION,socket_path:sock.clone(),token:if mode=="reject" {"invalid"} else {token.clone()},
+        started_at:start/1_000_000_000,log_file:log.clone()}
+    let events="READY $mode\n"
+    std.sys.Fs.write_atomic(log,events)?
+    std.sys.Fs.write_atomic(record,std.json.encode(session))?
+    defer {std.sys.Fs.remove(record) ?? ()}
+    std.sys.Stdio.eprintln("READY $root")
+    let pid=std.sys.Process.pid()
+    let generation=1u64
+    let served=0u64
+    let sequences=0u64
+    let deadline=start+60_000_000_000
+    let check=start
+    while served<128 && std.sys.Clock.now()<deadline {
+        if std.sys.Clock.now()>=check {
+            if std.sys.Fs.exists("$root\\stop")? {break}
+            check=std.sys.Clock.now()+100_000_000
+        }
+        let client=Local.accept(fd,0,0)
+        if client==std.u64.MAX {
+            let code=Local.error()
+            require(code==10035,"accept failed ($code)")?
+            pause()
+            continue
+        }
+        defer {let _=Local.close(client)}
+        nonblocking(client)?
+        let packet=receive(client)?
+        let id=std.bytes.load_u32_le(packet.view_of(),8)
+        let request=parse(move packet,token) catch {
+            Problem {reason}=>{
+                let err=denied(id)
+                send_all(client,err.view_of())?
+                events.push("Refused $reason\n")
+                std.sys.Fs.write_atomic(log,events)?
+                if mode=="reject" && reason=="authentication failed" {return}
+                fail Problem {reason:move reason}
+            }
+        }
+        let beat=envelope(0x81,id,[])
+        if mode=="stall" {
+            // Heartbeats prove progress but must never extend the client's
+            // absolute five-second deadline on its first SessionInfo.
+            require(!request.sequence && !request.digest,"expected initial SessionInfo")?
+            events.push("SessionInfo · heartbeat every 150 ms, no terminal reply\n")
+            std.sys.Fs.write_atomic(log,events)?
+            let end=std.sys.Clock.now()+6_000_000_000
+            while std.sys.Clock.now()<end {
+                if (try send_all(client,beat.view_of())) is .Err(_) {break}
+                std.sys.Clock.sleep(std.time.Duration {ns:150_000_000})
+            }
+            return
+        }
+        send_all(client,beat.view_of())?
+        let answer=reply(request,root,pid,generation,mode)
+        send_all(client,answer.view_of())?
+        let kind=if request.sequence {"RenderSequence frames=${std.json.encode(request.frames)}"} else {"SessionInfo digest=${request.digest}"}
+        events.push("heartbeat $id · $kind · generation $generation\n")
+        std.sys.Fs.write_atomic(log,events)?
+        if request.sequence {
+            sequences+=1
+            if mode=="change" || (sequences==2 && (mode=="late-change" || mode=="same-digest")) {generation=2}
+        }
+        deadline=std.num.min(start+60_000_000_000,std.sys.Clock.now()+15_000_000_000)
+        served+=1
+    }
+    require(served>0,"no client connected")?
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,Local} {
+        let args=std.os.args()
+        if args.len()<1 || args.len()>2 {
+            std.sys.Stdio.eprintln("Usage: plate_fixture <new runtime path inside TEMP> [mode]  (see tests/plates/README.md)")
+            return 2
+        }
+        try {
+            serve(args[0],args.get(1) ?? "normal")?
+            0
+        } catch {
+            Problem {reason}=>{std.sys.Stdio.eprintln(reason);1}
+            std.sys.IoError {path,..}=>{std.sys.Stdio.eprintln("I/O error $path");1}
+            std.os.Errno {code}=>{std.sys.Stdio.eprintln("Winsock or entropy error $code");1}
+        }
+    }
+}

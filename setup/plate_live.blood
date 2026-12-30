@@ -1,0 +1,177 @@
+namespace setup
+
+// Native Film only. The pinned EXR bank owns all slot lifetimes and the
+// decoded linear image. Strip the project FD variant but retain the BKU1
+// direct path and lazy prefetch. Keep the ordinary studio build unchanged.
+priv fn live_plate_core(mut core:str) fails {Problem} {
+    let media="#include \"win/media_shared.h\""
+    host_change(mut core,media,"$media\n#include \"plate_wire.h\"")?
+    plate_replace(mut core,"    if (s->kind == BS_EP_STREAM_FD) {","    } else if (s->kind == BS_EP_STREAM_DIRECT) {","")?
+    host_change(mut core,"    } else if (s->kind == BS_EP_STREAM_DIRECT) {",
+        "    if (s->kind == BS_EP_STREAM_DIRECT) {")?
+    host_change(mut core,"origin + (int64_t)(count - 1) > 1048574","origin > 1048574 - (int64_t)(count - 1)")?
+    let cfg="!cfg || cfg_n < 7 ||"
+    host_change(mut core,cfg,"$cfg cfg[3]>1 || cfg[4]>4 || cfg[5]>2 || cfg[6]>1 ||\n        (layer_n && (!layer || memchr(layer,0,layer_n))) ||")?
+}
+
+// Reuse the pinned Blood parser for the daemon's SessionRecord. Read the
+// bytes once, on the native no-follow handle. No token enters a diagnostic.
+priv fn live_plate_record(wire:str)->str fails {Problem} {
+    let body=host_section(wire,"    if raw.len() >= 3u64 && raw[0]","priv fn proj_bw_endpoint_problem_for(")?
+    require(body.contains("PROJ_BW_PROTOCOL_VERSION") && body.contains("proj_parse_json(text)") &&
+        body.contains("!pjson_str_eq(pjson_clone(sid_v), session)"),"Unexpected BKU1 record parser")?
+    let source=r#"namespace bloodshot
+priv fn live_record(session:str,raw:Vec<u8>) -> ProjBwRecord fails {ProjBwError,ProjError} {
+    let path="BKU1 SessionRecord"
+"#
+    source.push("\n$body")
+    source.push(r#"
+@export("bloodshot_live_record")
+pub fn bloodshot_live_record(id:[u8],json:[u8],mut path:[u8],mut auth:[u8]) -> u64 {
+    if json.len==0 || json.len>65536 || id.len==0 || id.len>64 {return 0}
+    let name=std.text.from_utf8_slice(id) ?? ""
+    let record=live_record(name,json.to_vec()) catch {_=>return 0}
+    let socket=record.socket_path
+    let token=record.token ?? ""
+    if proj_bw_endpoint_problem(socket).is_some() || socket.len()>=path.len || token.len()>=auth.len {return 0}
+    for i in 0..socket.len() {path[i]=socket.byte(i)}
+    path[socket.len()]=0
+    for i in 0..token.len() {
+        if token.byte(i)==0 {return 0}
+        auth[i]=token.byte(i)
+    }
+    auth[token.len()]=0
+    1
+}
+"#)
+    move source
+}
+
+// Keep Bloodshot's authenticated request codec, envelope checks, heartbeat
+// loop, reply decoder and error mapping. Replace only the POSIX transport
+// with nonblocking Windows AF_UNIX. A single deadline spans the whole RPC.
+priv fn live_plate_wire(mut wire:str) fails {Problem} {
+    host_change(mut wire,"#include \"posix_ipc.h\"","#include <winsock2.h>")?
+    let signature=host_section(wire,"static inline bool bs_pw_roundtrip(","    *body_out = NULL;")?
+    let socket=r#"#if defined(_WIN32)
+static inline bool bl_plate_path(const char *path) {
+    if (!path || !((path[0]>='A' && path[0]<='Z') || (path[0]>='a' && path[0]<='z')) ||
+        path[1]!=':' || (path[2]!='/' && path[2]!='\\') || strchr(path+2,':')) return false;
+    wchar_t root[]={(wchar_t)path[0],L':',L'\\',0};
+    UINT kind=GetDriveTypeW(root);
+    if (kind!=DRIVE_FIXED && kind!=DRIVE_REMOVABLE && kind!=DRIVE_RAMDISK) return false;
+    // A local-looking folder can be a junction to a remote share. Only
+    // inspect parents here: the socket itself is a Winsock reparse point
+    // and regular files have their own final-handle no-follow checks.
+    wchar_t wide[BS_MEDIA_WIDE_MAX];
+    if (!bs_media_utf8_to_wide(path,wide,BS_MEDIA_WIDE_MAX)) return false;
+    for (wchar_t *p=wide;*p;p++) if (*p==L'/') *p=L'\\';
+    for (wchar_t *p=wide+3;*p;) {
+        wchar_t *end=wcschr(p,L'\\');
+        if (end) *end=0;
+        if (!wcscmp(p,L".") || !wcscmp(p,L"..")) return false;
+        if (!end) break;
+        if (*p) {
+            DWORD flags=GetFileAttributesW(wide);
+            if (flags==INVALID_FILE_ATTRIBUTES || !(flags&FILE_ATTRIBUTE_DIRECTORY) ||
+                (flags&FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        }
+        *end=L'\\';
+        p=end+1;
+    }
+    return true;
+}
+static inline bool bl_plate_ready(SOCKET fd,bool writing,uint64_t deadline,char *err,size_t cap) {
+    for (;;) {
+        uint64_t now=GetTickCount64();
+        if (now>=deadline) return bs_pw_fail(err,cap,"BKU1 request timed out");
+        uint64_t left=deadline-now;
+        struct timeval tv={(long)(left/1000),(long)((left%1000)*1000)};
+        fd_set set,excepts;
+        FD_ZERO(&set); FD_SET(fd,&set);
+        FD_ZERO(&excepts); FD_SET(fd,&excepts);
+        int r=select(0,writing?NULL:&set,writing?&set:NULL,&excepts,&tv);
+        if (r==0) return bs_pw_fail(err,cap,"BKU1 request timed out");
+        if (r<0 && WSAGetLastError()==WSAEINTR) continue;
+        if (r<0 || FD_ISSET(fd,&excepts)) return bs_pw_fail(err,cap,"BKU1 local socket wait failed");
+        return true;
+    }
+}
+static inline bool bl_plate_transfer(SOCKET fd,const uint8_t *src,uint8_t *dst,size_t n,uint64_t deadline,char *err,size_t cap) {
+    for (size_t off=0;off<n;) {
+        if (!bl_plate_ready(fd,src!=NULL,deadline,err,cap)) return false;
+        int count=src ? send(fd,(const char*)src+off,(int)(n-off),0)
+                      : recv(fd,(char*)dst+off,(int)(n-off),0);
+        if (count>0) {off+=(size_t)count; continue;}
+        if (count==0) return bs_pw_fail(err,cap,"BKU1 peer closed during request");
+        int code=WSAGetLastError();
+        if (code!=WSAEWOULDBLOCK && code!=WSAEINTR)
+            return bs_pw_fail(err,cap,"BKU1 transfer failed (%d)",code);
+    }
+    return true;
+}
+"#
+    plate_replace(mut wire,"#if !defined(_WIN32)\nstatic inline bool bs_pw_send_all(","// Send one encoded BKU1 request",socket)?
+    let connect=r#"    struct {ADDRESS_FAMILY sun_family; char sun_path[108];} addr={0};
+    if (!bl_plate_path(socket_path) || strlen(socket_path)>=sizeof addr.sun_path)
+        return bs_pw_fail(err,cap,"Expected a local BKU1 socket path up to 107 bytes");
+    addr.sun_family=AF_UNIX;
+    memcpy(addr.sun_path,socket_path,strlen(socket_path)+1);
+    for (char *q=addr.sun_path;*q;q++) if (*q=='/') *q='\\';
+    uint64_t deadline=GetTickCount64()+timeout_ms;
+    SOCKET fd=WSASocketW(AF_UNIX,SOCK_STREAM,0,NULL,0,WSA_FLAG_NO_HANDLE_INHERIT);
+    if (fd==INVALID_SOCKET) return bs_pw_fail(err,cap,"BKU1 requires local AF_UNIX support (%d)",WSAGetLastError());
+    u_long nonblocking=1;
+    if (ioctlsocket(fd,FIONBIO,&nonblocking)) {
+        closesocket(fd);
+        return bs_pw_fail(err,cap,"Cannot configure BKU1 socket");
+    }
+    if (connect(fd,(const struct sockaddr*)&addr,sizeof addr)!=0) {
+        int code=WSAGetLastError();
+        if (code!=WSAEWOULDBLOCK && code!=WSAEINPROGRESS) {
+            closesocket(fd);
+            return bs_pw_fail(err,cap,"Cannot connect to BKU1 session (%d)",code);
+        }
+        int soerr=0,sz=sizeof soerr;
+        if (!bl_plate_ready(fd,true,deadline,err,cap)) {closesocket(fd); return false;}
+        if (getsockopt(fd,SOL_SOCKET,SO_ERROR,(char*)&soerr,&sz) || soerr) {
+            closesocket(fd);
+            return bs_pw_fail(err,cap,"BKU1 connection failed (%d)",soerr);
+        }
+    }
+"#
+    plate_replace(mut wire,"    struct sockaddr_un addr;","    if (!bs_pw_send_all(",connect)?
+    wire=wire.replace("close(fd);","closesocket(fd);")
+    wire=wire.replace("bs_pw_recv_exact(fd, ","bl_plate_transfer(fd, NULL, ")
+    host_change(mut wire,"bs_pw_send_all(fd, req->data, req->len","bl_plate_transfer(fd, req->data, NULL, req->len")?
+    host_change(mut wire,"static inline bool bs_pw_roundtrip(","static inline bool bl_plate_rpc(")?
+    let wrapper=r#"    WSADATA data;
+    if (WSAStartup(MAKEWORD(2,2),&data)!=0) return bs_pw_fail(err,cap,"Cannot initialize Winsock");
+    bool ok=bl_plate_rpc(socket_path,req,id,expect_op,timeout_ms,body_out,len_out,err,cap);
+    WSACleanup();
+    return ok;
+}
+"#
+    let end="}\n#endif\n\n#endif"
+    host_change(mut wire,end,"}\n$signature$wrapper\n#endif\n\n#endif")?
+    require(wire.contains("env.flags != 0 || env.id != id") && wire.contains("BKU1 heartbeat must have an empty body") &&
+        !wire.contains("bs_posix_") && wire.split("bl_plate_transfer(fd,").len()==4,"Unexpected BKU1 wire transport")?
+}
+
+priv fn windows_live_plates(stage:str) needs {std.sys.Fs} fails {std.sys.IoError,Problem} {
+    let src="$stage/src"
+    let helper="$src/host/io/bloodline_live.blood"
+    require(!std.text.eq_fold(std.sys.Fs.resolve(src)?,std.sys.Fs.resolve(".engine/src")?) &&
+        !std.sys.Fs.exists(helper)?,"Use a fresh private stage for live stream plates")?
+    let wire=read("$src/plate_wire.h")?.replace("\r\n","\n")
+    let stream=read("$src/exr_plate_stream.h")?.replace("\r\n","\n")
+    let manifest=read("$src/package.blood")?
+    let record=live_plate_record(read("$src/project/media/plate_wire.blood")?.replace("\r\n","\n"))?
+    live_plate_wire(mut wire)?
+    live_plate_stream(mut stream)?
+    host_change(mut manifest,"\"advapi32\", \"dxguid\"","\"advapi32\", \"dxguid\", \"ws2_32\"")?
+    std.sys.write_text("$src/plate_wire.h",wire)?
+    std.sys.write_text("$src/exr_plate_stream.h",stream)?
+    std.sys.write_text("$src/package.blood",manifest)?
+    std.sys.write_text(helper,record)?
+}

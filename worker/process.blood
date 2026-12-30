@@ -1,0 +1,324 @@
+namespace worker
+
+priv struct Engine {
+    cwd: str
+    film: str
+    probe: str
+    env: Vec<str>
+    trace: Trace = .Cpu
+}
+
+priv fn engine() -> Engine needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let cwd = std.path.join(root, ".engine")
+    let target = std.path.join(cwd, "target")
+    let bin = "/opt/homebrew/opt/ffmpeg-full/bin"
+    let path = std.sys.Env.var("PATH") ?? ""
+    let env: Vec<str> = ["PATH=$bin:$path", "NO_COLOR=1"]
+    // Renderers do not need access to editor API credentials or inherited overrides.
+    for key in ["HOME","TMPDIR","LANG","SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    Engine {
+        cwd: move cwd
+        film: std.path.join(target, "bloodline")
+        probe: std.path.join(bin, "ffprobe")
+        trace: if std.os.target() is .MacOs { .Auto } else { parse_trace(std.sys.Env.var("BLOODSHOT_TRACE") ?? "cpu") ?? .Cpu }
+        env: move env
+    }
+}
+
+/// The explicit child block replaces inherited variables on Windows. Discard
+/// even mixed-case trace overrides before applying this request's limits.
+priv fn child_command(
+    engine: Engine, j: Job, executable: str, move args: Vec<str>
+) -> std.sys.Command {
+    let environment: Vec<str> = []
+    for value in engine.env {
+        if !std.text.ascii_lower_str(value).starts_with("bloodshot_") { environment.push(value.clone()) }
+    }
+    environment.push("BLOODSHOT_ROOT=${engine.cwd}")
+    if executable == engine.film && picture_op(j.op) {
+        environment.push("BLOODSHOT_TRACE=${trace_name(j.trace)}")
+        environment.push("BLOODSHOT_GPU_INFO=1")
+    }
+    match j.op {
+        .Preview | .Range => {
+            // Draft asks for one path per pixel while animating. Keep the extra
+            // bounce over a scrub for glass, and keep HD and delivery independent.
+            if j.width==640 {
+                environment.push("BLOODSHOT_SPP=1")
+                environment.push("BLOODSHOT_BOUNCES=3")
+            } else {
+                environment.push("BLOODSHOT_SPP=4")
+                environment.push("BLOODSHOT_BOUNCES=4")
+            }
+        }
+        .Scrub => {
+            environment.push("BLOODSHOT_SPP=1")
+            environment.push("BLOODSHOT_BOUNCES=2")
+        }
+        .Still | .Strip => {
+            if j.traced && refinement(j) {
+                environment.push("BLOODSHOT_SPP=24")
+                environment.push("BLOODSHOT_BOUNCES=6")
+            } else {
+                environment.push("BLOODSHOT_SPP=3")
+                environment.push("BLOODSHOT_BOUNCES=3")
+            }
+        }
+        .Save | .Render => {
+            // The probe and preflight verifier always use the clean environment.
+            if executable == engine.film && j.traced {
+                match j.quality {
+                    .Draft => {
+                        environment.push("BLOODSHOT_SPP=2")
+                        environment.push("BLOODSHOT_BOUNCES=3")
+                    }
+                    .Fine => {
+                        environment.push("BLOODSHOT_SPP=24")
+                        environment.push("BLOODSHOT_BOUNCES=6")
+                    }
+                    .Authored => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    let command = std.sys.command(executable)
+    command.cwd = engine.cwd.clone()
+    command.args = move args
+    command.env = .Some(move environment)
+    command
+}
+
+priv fn error_text(e: std.sys.IoError) -> str {
+    let detail = match e.kind {
+        .NotFound => "Missing file"
+        .Denied => "Access denied"
+        .TimedOut => "Timed out"
+        .Invalid => "Invalid path or argument"
+        .Other { code } => "I/O error $code"
+        _ => "I/O failure"
+    }
+    "$detail · ${e.path}"
+}
+
+priv fn fetch(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Issue, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    if !(info.kind is .File) || info.len > limit { fail problem("Invalid or oversized file · $path") }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail problem("Expected UTF-8 text · $path")
+        _ => ?
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn report(j: Job, status: str) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic("${base(j.id)}.progress", status) ?? ()
+}
+
+priv fn read_log(path: str) -> str needs { std.sys.Fs } {
+    fetch(path, 4_194_304) ?? ""
+}
+
+priv fn status_line(path: str) -> str needs { std.sys.Fs } {
+    let last = ""
+    let tail = diagnostic_tail(path) ?? ""
+    for line in tail.lines() {
+        if line.starts_with("render: frame ") { last = line.clone() }
+    }
+    last
+}
+
+priv fn failed_output(status: std.sys.Exit, stderr: str, stdout: str) -> Issue {
+    let code = match status {
+        .Code { code } => "exit $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unexpected exit"
+    }
+    let log = if stderr.is_empty() { stdout.clone() } else { stderr.clone() }
+    let last = ""
+    for line in log.lines() {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    if last.is_empty() { return problem("Bloodshot · $code · check native libraries") }
+    problem("Bloodshot · $code · $last")
+}
+
+@derive(Copy)
+priv struct Session {
+    watched: bool
+    serial: u64 = 0
+    last_tick: i64 = 0
+    last_change: u64
+    last_poll: u64 = 0
+}
+
+priv fn new_session(watched: bool, serial: u64 = 0) -> Session needs { std.sys.Clock } {
+    Session { watched, serial, last_change: std.sys.Clock.now() }
+}
+
+priv fn expired(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !s.watched { return false }
+    let now = std.sys.Clock.now()
+    if now - s.last_poll < 500_000_000 { return now - s.last_change > 60_000_000_000 }
+    s.last_poll = now
+    let tick = try { std.sys.Fs.stat(".runtime/heartbeat")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+    if tick != 0 && tick != s.last_tick {
+        s.last_change = now
+        s.last_tick = tick
+    }
+    now - s.last_change > 60_000_000_000
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 })
+}
+
+priv fn check_cancel(mut s: Session, j: Job) needs { std.sys.Fs, std.sys.Clock } fails { Issue } {
+    if expired(mut s) || stopping(s) { fail problem("Editor closed") }
+    if exists("${base(j.id)}.cancel") { fail problem("Cancelled") }
+}
+
+priv struct Outcome {
+    exit: std.sys.Exit
+    stdout: str
+    stderr: str
+    device: str = ""
+    evidence: TraceLog = TraceLog {}
+}
+
+priv fn succeeded(exit: std.sys.Exit) -> bool { exit is .Code { code: 0 } }
+
+/// A slow machine can finish a long preview or encode while frames keep
+/// arriving. Other children, including a single scrub, have a per-call limit.
+priv fn child_budget(op: Op) -> u64 {
+    match op {
+        .Still | .Scrub | .Preview | .Range => 180_000_000_000
+        .Render => 43_200_000_000_000
+        _ => 300_000_000_000
+    }
+}
+
+priv fn check_progress(op: Op, last_progress: u64, now: u64) fails { Issue } {
+    if now - last_progress < child_budget(op) { return }
+    match op {
+        .Preview | .Range => fail problem("Bloodshot preview stalled · no new frame for 180 seconds")
+        .Still | .Scrub => fail problem("Bloodshot could not produce this frame in 180 seconds")
+        .Render => fail problem("Bloodshot export stalled for 12 hours")
+        _ => fail problem("Bloodshot exceeded the five-minute time limit")
+    }
+}
+
+priv fn monitor(
+    mut s: Session, j: Job, mut child: std.sys.IoChild, err_path: str
+) needs { std.sys.Fs, std.sys.Clock } fails { Issue, std.sys.IoError } {
+    let last_progress = std.sys.Clock.now()
+    let next = last_progress
+    let inspect_queue = last_progress
+    let last = ""
+    let ready: u64 = 0
+    loop {
+        if (child.try_wait()?) is .Some(_) { return }
+        let now = std.sys.Clock.now()
+        if now >= next {
+            check_cancel(mut s, j)?
+            if refinement(j) && now >= inspect_queue {
+                if newer_picture(j.id) { fail problem("Superseded by a newer frame") }
+                inspect_queue = now + 80_000_000
+            }
+            if j.op is .Preview | .Range {
+                let start_frame = ready
+                while ready < j.total && advance_preview(j, ready)? { ready += 1 }
+                if ready > start_frame {
+                    last_progress = now
+                    report(j, preview_status(j, ready))
+                }
+            }
+            if j.op == .Render {
+                let progress = status_line(err_path)
+                if !progress.is_empty() && progress != last {
+                    last_progress = now
+                    report(j, progress)
+                    last = move progress
+                }
+            }
+            check_progress(j.op, last_progress, now)?
+            next = now + if j.op == .Still { 25_000_000 } else { 160_000_000 }
+        }
+        pause(if j.op == .Still { 3 } else { 12 })
+    }
+}
+
+/// No console, shell interpolation, captured pipe backpressure or detached render tree.
+priv fn run(
+    engine: Engine, mut session: Session, job: Job, executable: str, move args: Vec<str>
+) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    check_cancel(mut session, job)?
+    let command = child_command(engine, job, executable, move args)
+    let prefix = base(job.id)
+    let out = "$prefix.stdout"
+    let err = "$prefix.stderr"
+    // Clear only worker-owned logs via atomic replacement, never truncate through a link.
+    std.sys.Fs.write_atomic(out, "")?
+    defer remove_file(out)
+    std.sys.Fs.write_atomic(err, "")?
+    defer remove_file(err)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: out.clone() }
+        stderr: .File { path: err.clone() }
+        own_group: true
+        reset_sigpipe: true
+    })?
+    try { monitor(mut session, job, mut child, err)? } catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+    let exit = std.sys.IoChild.close_exit(move child)?
+    check_cancel(mut session, job)?
+    let stdout = read_log(out)
+    let stderr = diagnostic_tail(err) ?? ""
+    let evidence = TraceLog {}
+    if picture_op(job.op) && executable == engine.film {
+        let scan = scan_trace(err, 0, "") ?? (trace_log(stderr), 0u64)
+        evidence = move scan.0
+        if evidence.failure.is_empty() && driver_crash(exit, evidence) {
+            evidence.failure = "renderer stopped during hardware tracing"
+        }
+    }
+    Outcome { exit, stdout: move stdout, stderr: move stderr, evidence: move evidence }
+}
+
+priv fn run_film(
+    engine: Engine, mut s: Session, j: Job, destination: str
+) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Issue, std.sys.IoError } {
+    let snapshot = "../${base(j.id)}.snapshot"
+    let flags = engine_args(j, snapshot, destination)
+    let result = run(engine, mut s, j, engine.film, move flags)?
+    if !picture_op(j.op) { return move result }
+    if succeeded(result.exit) {
+        strict_device(j, result.evidence)?
+        result.device = device_name(result.evidence)
+        return move result
+    }
+    if !retry_gpu(j, result.evidence) { return move result }
+    check_cancel(mut s, j)?
+    if j.op is .Preview | .Range { report(j, "${preview_status(j, 0)} · retrying on CPU") }
+    else { report(j, "GPU unavailable · retrying on CPU") }
+    reset_stage(j)?
+    let cpu = Job { trace: .Cpu, ..j }
+    let retry = run(engine, mut s, cpu, engine.film, engine_args(cpu, snapshot, destination))?
+    if succeeded(retry.exit) { retry.device = compact("CPU · GPU retry · ${result.evidence.failure}") }
+    move retry
+}

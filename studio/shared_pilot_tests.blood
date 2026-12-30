@@ -1,0 +1,205 @@
+namespace studio
+
+priv fn pilot_fixture() -> Studio {
+    let path="/Users/test/evidence/preparation/windows/Pilot-252.mp4"
+    let shot=MediaClip {id:"clip1",path:path.clone(),frames:252,video:true,position:4,canvas_fill:true}
+    let cut=MediaCut {primary:path.clone(),cameras:[path.clone()],camera_offsets:[0],path:path.clone(),revision:1,
+        codec:"h264",rate:24,scale:1,width:640,height:360,pixels_w:640,pixels_h:360,
+        frames:252,starts:[0],offsets:[0],clips:[move shot]}
+    let m=Media {path,id:6,cut:move cut,frames:252}
+    let a=PilotCuts {ticket:9,session:8,rev:1,request:PilotRequest {media:6,rev:1,frames:252},stage:"pending"}
+    Studio {project:initial(),media:move m,show_media:true,serial:9,
+        shared:PreviewLane {enabled:true,session:8,mode:"Auto",pilot:move a}}
+}
+
+priv fn pilot_reply() -> RangePacket {
+    let packet=range_reply(RangeTask {id:9,session:8,rev:1})
+    packet.pilot=.Some([72,168])
+    packet.pilot_frames=252
+    move packet
+}
+
+test "each valid head trim invalidates the prior single-source result" {
+    let s=pilot_fixture()
+    assert pilot_bound(s) && pilot_trim(s.media)==.Some(0)
+    for trim in 1..7u64 {
+        s.media.cut.offsets[0]=trim
+        s.media.cut.camera_offsets[0]=trim.to_i64()
+        s.media.cut.clips[0].offset=trim
+        s.media.cut.clips[0].frames=252-trim
+        s.media.frames=252-trim
+        s.media.cut.frames=252-trim
+        assert pilot_trim(s.media)==.Some(trim)
+        assert !pilot_bound(s)
+    }
+}
+
+test "the camera source clock follows a ripple trim even with only one camera" {
+    let s=pilot_fixture()
+    s.media.cut.clips[0].offset=5
+    s.media.cut.offsets[0]=5
+    s.media.cut.clips[0].frames=247
+    s.media.frames=247
+    s.media.cut.frames=247
+    assert pilot_trim(s.media).is_none()
+    s.media.cut.camera_offsets[0]=5
+    assert pilot_trim(s.media)==.Some(5)
+    s.media.cut.camera_offsets[0]= -5
+    assert pilot_trim(s.media).is_none()
+}
+
+test "source changes, shifted clips, second tracks and incompatible video clocks dismiss marks" {
+    for reason in 0..19u64 {
+        let s=pilot_fixture()
+        if reason==0 {s.media.path="other.mp4"}
+        if reason==1 {s.media.cut.clips[0].path="other.mp4"}
+        if reason==2 {s.media.cut.clips[0].layer=1}
+        if reason==3 {s.media.cut.rate=30}
+        if reason==4 {s.media.cut.clips[0].at=1}
+        if reason==5 {s.media.cut.clips.push(MediaClip {})}
+        if reason==6 {s.media.cut.clips[0].nested=true}
+        if reason==7 {s.media.cut.revision+=1}
+        if reason==8 {s.media.pending=17}
+        if reason==9 {s.media.id+=1}
+        if reason==10 {s.media.cut.scale=1001}
+        if reason==11 {s.media.cut.cameras.push("angle2")}
+        if reason==12 {s.media.cut.audio=true}
+        if reason==13 {s.media.cut.camera_offsets[0]=1}
+        if reason==14 {s.media.cut.clips[0].position=1}
+        if reason==15 {s.shared.pilot.request.rev=2}
+        if reason==16 {s.media.cut.banked=true}
+        if reason==17 {s.media.cut.canvas_fitted=true}
+        if reason==18 {s.media.cut.clips[0].canvas_fill=false}
+        finish_range(mut s,pilot_reply())
+        assert !pilot_bound(s) && s.shared.pilot.cuts.is_empty()
+    }
+}
+
+test "only a settled Record monitor may reuse pixels or publish pilot results" {
+    for reason in 0..20u64 {
+        let s=pilot_fixture()
+        s.shared.load=SharedLoad {ram_mib:4096}
+        assert footage_allowed(s) && pilot_bound(s)
+        if reason==0 {s.media.source_view.open=true}
+        if reason==1 {s.media.source_cold=true}
+        if reason==2 {s.media.prime_record=true}
+        if reason==3 {s.media.next_record=1}
+        if reason==4 {s.media.shuttle.active=true}
+        if reason==5 {s.media.shuttle.review=true}
+        if reason==6 {s.media.trim_clock.open=true}
+        if reason==7 {s.media.trim.active=true}
+        if reason==8 {s.media.director.review=true}
+        if reason==9 {s.media.director.pending=true}
+        if reason==10 {s.media_job.submitting=true}
+        if reason==11 {s.media_job.proposal=.Some(CutProposal {op:"slip"})}
+        if reason==12 {s.media.slip_view.valid=true}
+        if reason==13 {s.media.multicam.open=true}
+        if reason==14 {s.media.switch_commit=.Some(MediaJob {seq:1,op:"camera-roll",frame:1})}
+        if reason==15 {s.media.queued=.Some(MediaJob {seq:2,op:"undo",frame:1})}
+        if reason==16 {s.media.busy=true;s.media.op="source-view"}
+        if reason==17 {s.media.deliver_open=true}
+        if reason==18 {s.media.shape.open=true}
+        if reason==19 {s.media.opening_startup=true}
+        assert !footage_allowed(s) && !pilot_bound(s)
+        finish_range(mut s,pilot_reply())
+        assert s.shared.pilot.cuts.is_empty()
+        s.shared.pilot.stage="ready"
+        s.shared.pilot.cuts=[72,168]
+        assert !pilot_visible(s)
+    }
+}
+
+test "pilot navigation keeps Scopes clear and only accepts known anchors" {
+    assert pilot_nav_mode(647.0)==0 && pilot_nav_mode(648.0)==1
+    assert pilot_nav_mode(815.0)==1 && pilot_nav_mode(816.0)==2
+    assert pilot_anchors([67,163],5,247) && !pilot_anchors([67,163],0,252)
+    let s=pilot_fixture()
+    let packet=pilot_reply()
+    packet.pilot=.Some([73,168])
+    finish_range(mut s,move packet)
+    assert s.shared.pilot.cuts.is_empty()
+    s.shared.pilot.stage="ready"
+    assert !pilot_visible(s)
+    s.shared.pilot.cuts=[72,168]
+    assert pilot_visible(s)
+    s.media.selects.open=true
+    assert !pilot_visible(s)
+}
+
+test "stale and duplicate completions cannot publish cuts or create preview frames" {
+    for reason in 0..10u64 {
+        let s=pilot_fixture()
+        let packet=pilot_reply()
+        if reason==0 {packet.id+=1}
+        if reason==1 {packet.session+=1}
+        if reason==2 {packet.rev+=1}
+        if reason==3 {packet.remote=true}
+        if reason==4 {packet.simulated=true}
+        if reason==5 {packet.first=5}
+        if reason==6 {packet.attempt=2}
+        if reason==7 {packet.problem="Cancelled"}
+        if reason==8 {packet.frames.push([1])}
+        if reason==9 {packet.width=1280}
+        finish_range(mut s,move packet)
+        assert s.shared.pilot.cuts.is_empty() && s.shared.pilot.stage=="pending"
+        finish_range(mut s,pilot_reply())
+        assert !pilot_visible(s) && s.shared.pilot.stage=="checking"
+        finish_range(mut s,RangePacket {id:9,session:8,rev:1,attempt:1,pilot:.Some([19,21])})
+        assert s.shared.pilot.cuts[0]==72 && s.shared.pilot.cuts[1]==168
+        assert s.shared.completed==0 && s.shared.cache.is_empty()
+    }
+}
+
+test "cancel, disable, disconnect and mode switches retire the analysis ticket" {
+    for command in ["shared-enable","shared-pause","shared-revoke","shared-disconnect",
+        "shared-purge","shared-cancel","shared-mode","shared-test","shared-preset"] {
+        let s=pilot_fixture()
+        shared_control(mut s,command,0)
+        finish_range(mut s,pilot_reply())
+        assert s.shared.pilot.ticket==0 && !pilot_visible(s)
+    }
+}
+
+test "new edges reset the first change and remove excluded peak competitors" {
+    let scores:Vec<u64>=[0,150000,100000,0,0,0,0,0]
+    assert pilot_window(scores,0,8)==.Some([1u64])
+    assert pilot_window(scores,1,7)==.Some([1u64])
+    assert pilot_window(scores,2,6)==.Some([])
+    assert pilot_window(scores,0,2)==.Some([1u64])
+    assert pilot_window(scores,7,1)==.Some([])
+    assert pilot_window(scores,0,0).is_none() && pilot_window(scores,1,8).is_none()
+    assert pilot_window(scores,9,1).is_none()
+    assert verified_cuts([],0,0,100).is_none()
+}
+
+test "empty verified cuts remain distinct from a missing result or wrong tail" {
+    for fault in 0..3u64 {
+        let s=pilot_fixture()
+        s.media.cut.frames=72
+        s.media.frames=72
+        s.media.cut.clips[0].frames=72
+        assert !pilot_bound(s)
+        s.shared.pilot.request.frames=72
+        assert pilot_bound(s)
+        let packet=pilot_reply()
+        packet.pilot=.Some([])
+        packet.pilot_failed=fault==1
+        packet.pilot_frames=if fault==2 {73} else {72}
+        finish_range(mut s,move packet)
+        assert s.shared.pilot.stage==if fault==0 {"checking"} else {"blocked"}
+    }
+    assert !pilot_anchors([0],72,30) && pilot_anchors([],72,30)
+    assert pilot_anchors([96],72,180) && !pilot_anchors([96],72,96)
+    assert pilot_base(5,246)==0 && pilot_base(5,247)==5
+}
+
+test "trims exceeding the source extent never qualify" {
+    for frames in [0u64,253,2000] {
+        let s=pilot_fixture()
+        s.media.cut.frames=frames
+        s.media.frames=frames
+        s.media.cut.clips[0].frames=frames
+        assert pilot_trim(s.media).is_none()
+        assert !pilot_anchors([],0,frames)
+    }
+}

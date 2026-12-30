@@ -1,0 +1,241 @@
+namespace studio
+
+priv struct PlatePanel {
+    browse:bool=false
+    source:str=""
+    mode:u64=0
+    frame:u64=1
+    count:u64=1
+    edit:str=""
+    checked:u64=0
+    ready:str=""
+    status:str=""
+    image:Display=Display {}
+    load:bool=false
+}
+
+priv fn plate_mode(i:u64)->str {
+    match i {0=>"workbench",1=>"wireframe",2=>"cycles-cpu",3=>"cycles-metal",_=>""}
+}
+
+priv fn baku_start(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    if s.native.job.id!=0 {return}
+    s.native.armed=false
+    s.native.tab="baku"
+    s.dirty=true
+}
+
+priv fn plate_field(field:str)->bool {field=="plate-first" || field=="plate-length"}
+
+priv fn plate_finish(mut s:Studio,field:str)->bool {
+    let n=std.num.parse_u64(s.plate.edit.trim()) ?? 0
+    let other=if field=="plate-first" {s.plate.count} else {s.plate.frame}
+    if n<1 || n>1048576u64-other {
+        s.plate.status="Enter a whole number from 1 to ${1048576u64-other}."
+        return false
+    }
+    if field=="plate-first" {s.plate.frame=n} else {s.plate.count=n}
+    s.plate.ready=""
+    s.plate.status=""
+    true
+}
+
+priv fn plate_action(mut s:Studio,action:str,arg:u64) needs {std.sys.Fs,std.sys.Process} {
+    if !s.show_native || s.native.tab!="baku" {return}
+    s.dirty=true
+    if plate_field(s.focus) {
+        let field=s.focus.clone()
+        s.focus=""
+        s.replace=false
+        if !plate_finish(mut s,field) {return}
+    }
+    if plate_field(action) && s.native.job.id==0 {
+        s.focus=action.clone()
+        s.plate.edit=if action=="plate-first" {"${s.plate.frame}"} else {"${s.plate.count}"}
+        s.replace=true
+        return
+    }
+    if action=="plate-back" {s.native.tab="source";return}
+    if s.native.job.id!=0 {return}
+    if action=="plate-pick" {s.plate.browse=true;return}
+    if action=="plate-media" && s.plate.count>1 && s.plate.ready!="" {
+        if s.media.busy {notify(mut s,"Finish the current media job first.");return}
+        let movie="${s.plate.ready}/review.mp4"
+        if !plate_file(movie) {notify(mut s,"Review movie unavailable. Check the plate folder.");return}
+        media_import(mut s,movie)
+        if s.media.path==movie && s.media.busy {
+            s.show_native=false
+            s.show_media=true
+            s.input=""
+        }
+        return
+    }
+    if action=="plate-folder" && s.plate.ready!="" {
+        let _=spawn_local("/usr/bin/open",[s.plate.ready.clone()],".runtime/plate-open.log")
+        return
+    }
+    if action=="plate-mode" && arg<4 {s.plate.mode=arg}
+    else if action=="plate-count" && arg>0 && arg<=1048576u64-s.plate.frame {s.plate.count=arg}
+    else if action=="plate-less" {s.plate.frame=std.num.max(1u64,s.plate.frame.saturating_sub(arg))}
+    else if action=="plate-more" && arg<=100 {s.plate.frame=std.num.min(1048576u64-s.plate.count,s.plate.frame+arg)}
+    else if action=="plate-render" {plate_submit(mut s);return}
+    else {return}
+    s.plate.frame=std.num.min(s.plate.frame,1048576u64-s.plate.count)
+    s.plate.ready=""
+    s.plate.status=""
+}
+
+priv fn plate_submit(mut s:Studio) needs {std.sys.Fs,std.sys.Process} {
+    let file=s.plate.source.clone()
+    let mode=plate_mode(s.plate.mode)
+    if s.native.job.id!=0 || !file.starts_with("/") || !file.lower().ends_with(".blend") || mode=="" {return}
+    let count=s.plate.count
+    if count==0 || count>1048575 || s.plate.frame==0 || s.plate.frame>1048576u64-count {return}
+    let task=next_task(mut s,"baku")
+    let id=task.id
+    let root=std.sys.Fs.resolve(".") ?? ""
+    let dest="$root/exports/Baku-$id"
+    let receipt="$root/.runtime/$id.plate"
+    let command=if count==1 {"./mac/blender-plate"} else {"./mac/plate-range/render"}
+    let args:Vec<str>=["--trusted",file.clone(),mode.clone(),"${s.plate.frame}"]
+    if count>1 {args.push("$count")}
+    args.push(dest.clone())
+    args.push(receipt.clone())
+    if root=="" || !project_directory("exports") || !project_directory(".runtime") ||
+        (std.sys.Fs.exists(dest) ?? true) || (std.sys.Fs.exists(receipt) ?? true) ||
+        !spawn_local(command,move args,".runtime/$id.plate.log") {
+        s.plate.status="Could not launch Baku. Check the app folder."
+        return
+    }
+    s.plate.checked=0
+    s.native.job=move task
+    s.plate.ready=""
+    s.plate.status="Rendering $mode · ${s.plate.frame}–${s.plate.frame+count-1}…"
+    s.native.report=s.plate.status.clone()
+}
+
+priv fn plate_file(path:str)->bool needs {std.sys.Fs} {
+    let .Ok(info)=try std.sys.Fs.lstat(path) else {return false}
+    info.kind is .File && info.len>0
+}
+
+priv fn plate_range_ok(dir:str,first:u64,count:u64,offset:u64=0)->bool needs {std.sys.Fs} {
+    if count==1 && offset==0 {return true}
+    let folder=if offset==0 {"$dir/frozen/plate/plates"} else {"$dir/frozen-$offset/plate/plates"}
+    let raw=preview_text("$folder/manifest.json",65536) ?? ""
+    let .Ok(doc)=try std.json.Value.parse(raw) else {return false}
+    let .Some(n)=doc.get_view("frames") else {return false}
+    let .Some(bounds)=doc.get_view("range") else {return false}
+    let .Ok(span)=try std.json.decode<Vec<u64>>(bounds.encode()) else {return false}
+    if n.encode()!="$count" || span.len()!=2 || span[0]!=first || span[1]!=first+count {return false}
+    for i in first..first+count {
+        let label="$i"
+        while label.len()<4 {label="0$label"}
+        if !plate_file("$folder/frame_$label.exr") {return false}
+    }
+    plate_file("$dir/review.mp4")
+}
+
+priv fn baku_poll(mut s:Studio)->bool needs {std.sys.Fs} {
+    if s.native.job.kind!="baku" || s.native.job.id==0 {return false}
+    let id=s.native.job.id
+    let result=preview_text(".runtime/$id.plate",128) ?? ""
+    let limit=1800000u64+s.plate.count*60000
+    if result=="" && now_ms().saturating_sub(s.native.job.started)<limit {
+        let update=preview_text(".runtime/$id.plate.progress",512) ?? ""
+        if update!="" && s.plate.status!=update.trim() {
+            s.plate.status=update.trim().clone()
+            s.native.report=s.plate.status.clone()
+            s.dirty=true
+        }
+        return true
+    }
+    let offset=s.plate.checked
+    let n=std.num.min(120u64,s.plate.count.saturating_sub(offset))
+    let dir="exports/Baku-$id"
+    s.plate.ready=""
+    s.plate.load=false
+    if result.trim()=="OK" && project_directory(dir) && plate_file("$dir/edit.json") &&
+        plate_file("$dir/plate.exr") && plate_file("$dir/preview.png") &&
+        n>0 && plate_range_ok(dir,s.plate.frame+offset,n,offset) {
+        s.plate.checked+=n
+        if s.plate.checked<s.plate.count {
+            s.plate.status="Checking ${s.plate.checked} of ${s.plate.count} frames…"
+            s.dirty=true
+            return true
+        }
+        s.plate.ready=std.sys.Fs.resolve(dir) ?? ""
+        s.plate.load=s.plate.ready!=""
+    }
+    s.plate.status=if s.plate.load {"Saved $dir · EXR, PNG and project"} else {"Plate failed. See .runtime/$id.plate.log"}
+    s.native.job=TaskInfo {}
+    s.native.report=s.plate.status.clone()
+    notify(mut s,s.plate.status.clone())
+    s.dirty=true
+    true
+}
+
+priv fn plate_tick(mut s:Studio,mut sh:ui.Window) needs {ui.desktop.Host,std.sys.Fs,ui.WindowHost} {
+    if s.plate.browse {
+        s.plate.browse=false
+        if s.show_native && s.native.tab=="baku" && s.native.job.id==0 {
+            let files=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title:.Some("Choose a trusted Blender scene"),allowed_extensions:["blend"]
+            })
+            if files is .Ok(paths) && paths is .Some(list) && list.len()==1 {
+                s.plate.source=list[0].clone()
+                s.plate.frame=1
+                s.plate.status=""
+                s.plate.ready=""
+            }
+            if files is .Err(_) {s.plate.status="The file picker could not open."}
+            s.dirty=true
+        }
+    }
+    if s.plate.load {
+        s.plate.load=false
+        if !s.plate.image.load(mut sh,"${s.plate.ready}/preview.png") {s.plate.status="Plate saved. Open the folder to inspect the image."}
+        s.dirty=true
+    }
+}
+
+priv fn baku_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
+    let p=s.plate
+    let x=r.x+16.0
+    let y=r.y+20.0
+    let w=r.w-32.0
+    let idle=s.native.job.id==0
+    txt(mut sh,"Baku  /  Blender plate",x,y,w-94.0,15.0,INK,3)
+    button(mut sh,mut m,rr(x+w-88.0,y-13.0,88.0,26.0),"Film source","plate-back")
+    let seconds=p.count/24
+    txt(mut sh,"640 × 360 · 24 fps · ${seconds}s ${p.count%24}f · End ${p.frame+p.count-1}",x,y+30.0,w,12.0,SUB)
+    native_btn(mut sh,mut m,rr(x,y+52.0,116.0,29.0),"Choose .blend","plate-pick",idle)
+    txt(mut sh,if p.source=="" {"No scene selected"} else {lib_tail(p.source,36)},x+126.0,y+66.0,w-126.0,12.0,SOFT)
+    let modes:Vec<str>=["Workbench","Wireframe","Cycles CPU","Cycles Metal"]
+    let cell=(w-6.0)*0.5
+    for i in 0u64..4 {
+        lib_button(mut sh,mut m,rr(x+(i%2).to_f32()*(cell+6.0),y+96.0+(i/2).to_f32()*33.0,cell,28.0),modes[i],"plate-mode",i,p.mode==i)
+    }
+    txt(mut sh,"Start",x,y+183.0,44.0,12.0,INK,2)
+    entry_box(s,mut sh,mut m,rr(x+50.0,y+170.0,std.num.min(107.0,w-228.0),26.0),"plate-first","${p.frame}","1")
+    for i in 0u64..4 {
+        let n=if i==0 || i==3 {10u64} else {1u64}
+        button(mut sh,mut m,rr(x+w-172.0+i.to_f32()*44.0,y+170.0,40.0,26.0),if i<2 {"−$n"} else {"+$n"},if i<2 {"plate-less"} else {"plate-more"},n)
+    }
+    txt(mut sh,"Frames",x,y+217.0,49.0,12.0,INK,2)
+    entry_box(s,mut sh,mut m,rr(x+50.0,y+204.0,std.num.min(107.0,w-228.0),26.0),"plate-length","${p.count}","1")
+    let choices=[1u64,24u64,120u64,720u64]
+    for i in 0u64..4 {
+        let value=choices[i]
+        lib_button(mut sh,mut m,rr(x+w-172.0+i.to_f32()*44.0,y+204.0,40.0,26.0),"$value","plate-count",value,p.count==value)
+    }
+    txt(mut sh,"Open trusted scenes only. Linked files may be read.",x,y+251.0,w,11.5,SUB)
+    native_btn(mut sh,mut m,rr(x,y+269.0,cell,30.0),"Trust & render","plate-render",idle && p.source!="",true)
+    native_btn(mut sh,mut m,rr(x+cell+6.0,y+269.0,cell,30.0),"Open folder","plate-folder",idle && p.ready!="")
+    let review=p.count>1 && p.ready!=""
+    if review {native_btn(mut sh,mut m,rr(x+w-117.0,y+307.0,117.0,26.0),"Open in Media","plate-media",idle && !s.media.busy)}
+    txt(mut sh,p.status,x,y+320.0,if review {w-121.0} else {w},11.5,SOFT)
+    if p.ready!="" && p.image.path=="${p.ready}/preview.png" && r.h>394.0 {
+        let _=p.image.draw(mut sh,rr(x,y+341.0,w,r.h-379.0))
+    }
+}

@@ -1,0 +1,101 @@
+namespace studio
+
+test "Windows film notes distinguish Windows shading and mesh limits by source line" {
+    let code = """
+// Scene3D.sphere_cloud()
+let m=bloodshot.Material3D {
+    medium:bloodshot.Medium3D {volume:vol},
+    masks:bloodshot.MaterialMasks3D {clearcoat:map.r()}
+}
+st.scene3d.sphere_cloud(cloud, pose, m)
+st.scene3d.sphere_cloud(more, pose, m)
+st.scene3d.pass_reveal=bloodshot.PassReveal3D {mode:.Clay,radius:1.2}
+"""
+    let rows=film_limits(code)
+    assert rows.len()==4
+    assert rows[0].api=="Material3D.medium" && rows[0].effect.contains("clear glass")
+    assert rows[1].api=="Material3D.masks"
+    assert rows[2].api=="Scene3D.sphere_cloud" && rows[2].effect.contains("mesh")
+    assert rows[3].api=="PassReveal3D"
+    let lines=code.lines()
+    for row in rows {assert row.line>0 && !lines[row.line-1].starts_with("//")}
+    assert lines[rows[2].line-1].contains("(cloud,")
+    assert film_limits("a\nb\nst.scene3d.cryo_jet(panel, q)")[0].line==3
+}
+
+test "Windows film notes skip comments, literals, disabled fields and ordinary surfaces" {
+    let text=r###"// Scene3D.sphere_cloud
+/* ignored /* scene.cryo_jet() */ st.card(card) */
+let s="a \"quoted\" value and st.scene3d.sphere_cloud(cloud,p,m)"
+let raw=r##"card " source and st.scene3d.cryo_shell(panel,p)"##
+let many="""
+st.card(bloodshot.LensCard {})
+bloodshot.MaterialMasks3D {clearcoat:mask}
+"""
+let a=bloodshot.Material3D {medium:bloodshot.Medium3D {},masks:bloodshot.MaterialMasks3D {},alpha_map:bloodshot.Map3D {},holdout:false}
+let b=Trace3D {pass_reveal: PassReveal3D {mode:.Off}}
+let c=Plume3D {render:.SingleScatter,curl_detail:0.0,droplet_um:0.00f32}
+let d=SomeStruct {medium:a,masks:b,mode:.Clay,holdout:true}
+let ball=bloodshot.Mesh3D.sphere(0.4,2)
+st.scene3d.instance(ball,pose,a)
+st.surface(rect,surface,1.0)
+foo.sphere_cloud_bounds(x)"###
+    assert film_limits(text).is_empty()
+}
+
+test "Windows film notes cover tracer and host rejections without blocking a reviewed film" {
+    let code = """
+let m=Material3D {alpha_map:mask, holdout:true}
+let plume=Plume3D {solver:PlumeSolver3D {coupled:true},render:.Hybrid,curl_detail:0.3}
+st.scene3d.cryo_shell(panel,q)
+st.card(card)
+st.stream_plate(plate,3)
+"""
+    let n=NativeView {built:true,clean:true,limits:film_limits(code)}
+    assert n.limits.len()==8 && n.limits[0].api=="Material3D.alpha_map"
+    assert n.limits[1].api=="Material3D.holdout"
+    assert n.limits[4].api=="Plume3D.curl_detail"
+    assert n.limits[5].effect.contains("SingleScatter")
+    assert n.limits[7].api=="Stage.stream_plate" && n.limits[7].effect.contains("BKU1")
+    native_forget(mut n)
+    assert n.limits.len()==8 && !n.built
+}
+
+test "Windows film notes are recomputed on source refresh and survive CLEAN" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("native/FirstLight")?
+        let s=Studio {project:initial()}
+        std.sys.Fs.write_atomic("native/FirstLight/film.blood","st.scene3d.sphere_cloud(c,m,t)")?
+        native_refresh(mut s)
+        assert s.native.limits.len()==1
+        s.native.clean=true
+        native_refresh(mut s)
+        assert s.native.limits.len()==1 && s.native.clean
+        std.sys.Fs.write_atomic("native/FirstLight/film.blood","let text=\"st.scene3d.sphere_cloud(c,m,t)\"")?
+        native_refresh(mut s)
+        assert s.native.limits.is_empty() && !s.native.clean
+    }
+}
+
+test "Windows film notes distinguish live feeds and coupled simulation from local options" {
+    let supported = """
+let p=ExrPlateSource.open_pattern(out)
+let a=LayerInst {adjustment:.Some(chain)}
+let s=PlumeSolver3D {open_bounds:true,scale_invariant:true,multigrid:true,flow_map:true}
+SceneReader.read_negative(r)
+gpu.LayerEffect.lut(table)
+"""
+    assert film_limits(supported).is_empty()
+    let limits=film_limits("ExrPlateSource.open_stream(socket)\nPlumeSolver3D {coupled:true}")
+    assert limits.len()==2 && limits[0].effect.contains("open_pattern") && limits[0].effect.contains("BKU1")
+    assert limits[1].effect.contains("Guide")
+}
+
+test "Windows notes distinguish CPU steam from ordinary plume modes and support baked depth" {
+    let limits=film_limits("Plume3D {render:.NullScatter,solver:PlumeSolver3D {steam_only:true}}\ngpu.LayerEffect.surface_grid(index)")
+    assert limits.len()==2
+    assert limits[0].api=="Plume3D.steam" && limits[0].effect.contains("CPU")
+    assert limits[1].api=="LayerEffect.surface_grid" && limits[1].effect.contains("Baked")
+    let flags=film_limits("PlumeSolver3D {steam_only:true}")
+    assert flags.len()==1 && flags[0].effect.contains("NullScatter")
+}

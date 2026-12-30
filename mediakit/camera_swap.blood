@@ -1,0 +1,125 @@
+namespace mediakit
+
+priv fn slot_name(n:u64,index:u64,shift:i64) -> str {"bl_cam_v1_${n}_${index+1}_$shift"}
+
+// Slot IDs are a directory, never clip IDs. A hand-authored project can
+// also have an event keyed to one. Do not make it follow a different file
+// or remove its key when camera order, count or alignment changes.
+priv fn protect_camera_keys(v:Version,bank:Vec<BankCamera>) fails {std.sys.IoError} {
+    for key in v.used {
+        if bank_key(key) {fail std.sys.io(.Invalid,"Camera slot is used by a clip")}
+    }
+    let c=v.info
+    for log in c.logs {
+        if !bank_key(log.key) {continue}
+        let retained=for i in 0..c.cameras.len() {
+            if c.cameras.len()==bank.len() && i<c.camera_offsets.len() &&
+                log.key==slot_name(bank.len(),i,bank[i].shift) &&
+                bank[i].shift==c.camera_offsets[i] && bank[i].path==c.cameras[i] {break true}
+        } else {false}
+        if !retained {fail std.sys.io(.Invalid,"This swap would move a source log to a different camera")}
+    }
+}
+
+// The stamped bank describes the accepted revision before the swap.
+// Use the stored offsets even when the master sound has a different In.
+priv fn swap_request(v:Version,j:Job) -> Vec<BankCamera> fails {std.sys.IoError} {
+    let c=v.info
+    if !c.banked || c.primary=="" || j.bank=="" || j.revision!=v.rev || c.revision!=v.rev || v.rev==0 ||
+        j.seq<=v.rev || j.seq>=2_000_000_000 || j.frame>=c.frames || j.layer!=0 || j.rate==0 || j.scale==0 ||
+        j.rate!=c.rate || j.scale!=c.scale || j.path!="" || j.clip_id!="" || j.delta!=0 || j.log_text!="" ||
+        j.undo_cursor!=0 || j.group_slide || !j.slip_ids.is_empty() || !j.ripple_hold.is_empty() || routed(j) {
+        fail std.sys.io(.Invalid,"Choose two cameras from the current saved setup")
+    }
+    if c.position_locks.contains(0) || c.full_locks.contains(0) {
+        fail std.sys.io(.Invalid,"Unlock the base picture track before swapping cameras")
+    }
+    let bank=std.json.decode<Vec<BankCamera>>(j.bank) ?? []
+    check_bank(bank,c.primary)?
+    verify_bank_order(c,bank)?
+    if j.value==0 || j.duration==0 || j.value==j.duration || j.value>bank.len() || j.duration>bank.len() {
+        fail std.sys.io(.Invalid,"Choose two different saved camera numbers")
+    }
+    let a=j.value-1
+    let b=j.duration-1
+    let first=bank[a].clone()
+    bank[a]=bank[b].clone()
+    bank[b]=move first
+    protect_camera_keys(v,bank)?
+    move bank
+}
+
+// Rewrite just the two slot names in the media object. Values, including
+// any aliases and escaped paths, are retained byte for byte. Matching by
+// parsed key keeps quoted lookalikes in event metadata out of the edit.
+priv fn swap_document(raw:str,c:MediaCut,j:Job) -> str fails {std.json.Bad,std.sys.IoError} {
+    let _=saved_cut(raw,true)?
+    let media=log_member(std.json.Cursor.new(raw),"media","")?
+    let fields=std.json.Cursor.new(media)
+    let a=j.value-1
+    let b=j.duration-1
+    let n=c.cameras.len()
+    let left=slot_name(n,a,c.camera_offsets[a])
+    let right=slot_name(n,b,c.camera_offsets[b])
+    let copied=0u64
+    let changed=0u64
+    let out=""
+    loop {
+        let start=fields.offset()
+        let .Some(field)=fields.next_field()? else {break}
+        let id=field.key_str()?
+        if id!=left && id!=right {continue}
+        let i=if id==left {a} else {b}
+        let other=if i==a {b} else {a}
+        if field.value.as_str()?!=c.cameras[i] {fail std.sys.io(.Invalid,"Camera source changed")}
+        // Only key syntax and the colon precede this already parsed value.
+        let lo=start
+        let bytes=field.value.raw()?.len()
+        let hi=fields.offset()-bytes
+        while lo<hi && media.byte(lo)!=34 {lo+=1}
+        while hi>lo && media.byte(hi-1)!=34 {hi-=1}
+        if hi<=lo+1 || lo<copied {fail std.sys.io(.Invalid,"Invalid camera directory")}
+        out.push(media[copied..lo])
+        out.push(std.json.encode(slot_name(n,other,c.camera_offsets[i])))
+        copied=hi
+        changed+=1
+    }
+    if changed!=2 {fail std.sys.io(.Invalid,"Expected both saved camera slots")}
+    out.push(media[copied..media.len()])
+    log_set(raw,"media",out)?
+}
+
+priv fn write_camera_swap(rt:Runtime,v:Version,j:Job,out:str) -> str
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let source=project(rt,v.rev)
+    let raw=portable_read(source)?
+    let next=swap_document(raw,v.info,j)?
+    let temp=std.r#test.TempDir.new_in(rt.dir,"camera-swap")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file=temp.join("base.json")?
+    std.sys.Fs.write_atomic(file,raw)?
+    verify_links(v.links,true)?
+    let base=invoke(rt,["fingerprint",file])?
+    if std.json.Cursor.new(base).field("revision")?.as_str()?!=v.hash || portable_read(source)?!=raw {
+        fail std.sys.io(.Invalid,"The camera setup changed. Reopen the cut before swapping.")
+    }
+    std.sys.Fs.write_atomic(out,next)?
+    let report=invoke(rt,["fingerprint",out.clone()])?
+    let hash=std.json.Cursor.new(report).field("revision")?.as_str()?
+    if hash==v.hash || portable_read(out)?!=next {fail std.sys.io(.Invalid,"Camera swap readback failed")}
+    move hash
+}
+
+priv fn verify_camera_swap(v:Version,next:Version,j:Job) fails {std.sys.IoError} {
+    let before=v.info
+    let after=next.info
+    if after.primary!=before.primary || after.frames!=before.frames || after.frame!=j.frame ||
+        after.width!=before.width || after.height!=before.height || after.rate!=before.rate || after.scale!=before.scale ||
+        v.names!=next.names || v.used!=next.used || before.source_ids!=after.source_ids ||
+        std.json.encode(before.clips)!=std.json.encode(after.clips) || std.json.encode(before.logs)!=std.json.encode(after.logs) {
+        fail std.sys.io(.Invalid,"Camera swap changed the underlying edit")
+    }
+    for id in v.names {
+        if v.details.lookup(id)!=next.details.lookup(id) {fail std.sys.io(.Invalid,"Camera swap changed an original clip")}
+    }
+}

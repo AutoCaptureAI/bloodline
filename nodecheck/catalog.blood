@@ -1,0 +1,94 @@
+namespace nodecheck
+
+// Only these compiled-in local paths are opened. The peer sees logical IDs.
+priv const PROJECT_DIGEST:str="7e337c38322a1d272b75f2c20af03dfbe1f656c8b24a475ae103a18880dd87c3"
+priv const PROJECT_FILE:str="examples/Bloodline Premiere/project.blood"
+
+@derive(std.Json)
+priv struct Asset { id:str,length:u64,sha256:str }
+@derive(std.Json)
+priv struct Catalog { version:u64,assets:Vec<Asset> }
+
+priv fn film_assets() -> Vec<str> {
+    [
+        "dim.png",
+        "director.png",
+        "emo-mark.svg",
+        "exploded.png",
+        "focus.png",
+        "game0.png",
+        "game1.png",
+        "game2.png",
+        "game3.png",
+        "game4.png",
+        "helix.png",
+        "inner.png",
+        "ivory.png",
+        "launch.png",
+        "library.png",
+        "mark.png",
+        "media.png",
+        "narration.wav",
+        "overview.png",
+        "premiere/bridge.png",
+        "premiere/chrome.png",
+        "premiere/dim.png",
+        "premiere/exploded.png",
+        "premiere/export.png",
+        "premiere/film0.png",
+        "premiere/film1.png",
+        "premiere/film10.png",
+        "premiere/film11.png",
+        "premiere/film2.png",
+        "premiere/film3.png",
+        "premiere/film4.png",
+        "premiere/film5.png",
+        "premiere/film6.png",
+        "premiere/film7.png",
+        "premiere/film8.png",
+        "premiere/film9.png",
+        "premiere/focus.png",
+        "premiere/helix.png",
+        "premiere/ignition.png",
+        "premiere/ink0.png",
+        "premiere/ink1.png",
+        "premiere/ink2.png",
+        "premiere/ink3.png",
+        "premiere/inner.png",
+        "premiere/iris.png",
+        "premiere/lamps.png",
+        "premiere/lit.png",
+        "premiere/outer.png",
+        "premiere/track.png",
+        "premiere/typein.png",
+        "roll0.png",
+        "roll1.png",
+        "roll2.png",
+        "roll3.png",
+        "roll4.png",
+        "roll5.png",
+        "scarlet.png",
+        "stage.png",
+        "timeline.png"
+    ]
+}
+
+priv fn directory(path:str) -> bool needs {std.sys.Fs} {
+    (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat.kind==.Dir
+}
+priv fn original_cut() -> bool needs {std.sys.Fs} {
+    if !directory("examples") || !directory("examples/Bloodline Premiere") {return false}
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(PROJECT_FILE,65536) else {return false}
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))==PROJECT_DIGEST
+}
+priv fn manifest() -> Option<str> needs {std.sys.Fs} {
+    if !directory("assets") || !directory("assets/film") || !directory("assets/film/premiere") {return .None}
+    let list:Vec<Asset>=[]
+    let files=film_assets()
+    for i in 0..files.len() {
+        let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow("assets/film/${files[i]}",16777216) else {return .None}
+        if data.is_empty() {return .None}
+        list.push(Asset {id:"film-$i",length:data.len(),sha256:std.enc.hex_32(std.crypto.sha256(data.view_of()))})
+    }
+    .Some(std.json.encode(Catalog {version:1,assets:move list}))
+}

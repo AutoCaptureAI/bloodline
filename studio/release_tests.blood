@@ -1,0 +1,78 @@
+namespace studio
+
+test "verification only admits a positive receipt paired with a complete report" {
+    let s=Studio {project:initial(),verdict:"Checking"}
+    let valid=r#"{"frames":288,"clean":true,"findings":{"total":0}}"#
+    s.report="OK CLEAN · 288 frames\n\n$valid"
+    assert confirmed_report(s)
+    for header in ["OK saved", "OK CLEANLY", "OK CLEAN · 289 frames", "ERROR", ""] {
+        s.report="$header\n\n$valid"
+        assert !confirmed_report(s)
+    }
+    for doc in [
+        "", "{}", "{", valid.replace("true","false"), valid.replace("288","287"),
+        valid.replace("total\":0","total\":1"), valid.replace("288","288,\"first_defect\":{\"frame\":16}")
+    ] {
+        s.report="OK CLEAN · 288 frames\n\n$doc"
+        assert !confirmed_report(s)
+    }
+}
+
+test "copy and recovery names skip case aliases and stay inside the byte budget" {
+    let names:Vec<str>=["EMBER COPY","Ember copy 2","Ember recovered"]
+    assert copy_name(names,"Ember","copy")=="Ember copy 3"
+    assert copy_name(names,"Ember","recovered")=="Ember recovered 2"
+    let name="Cósmico Cósmico Cósmico Cósmico Cósmico Cósmico Cósmico Cósmico Cósmico"
+    let id=copy_name(names,name,"recovered")
+    assert valid_project_name(id) && id.ends_with(" recovered")
+}
+
+test "model filter keeps exact IDs, accepts one search match and never submits" {
+    let s=Studio {project:initial(),models:["local/qwen:8b","remote/qwen","studio/blue"],model_open:true}
+    s.input="QWEN"
+    assert matching_models(s).len()==2
+    choose_typed(mut s)
+    assert !s.remote && s.model_open
+    s.input="BLUE"
+    choose_typed(mut s)
+    assert s.remote && s.provider=="studio/blue" && !s.model_open && s.ai.id==0
+    s.input="local/mine:latest"
+    choose_typed(mut s)
+    assert s.provider=="local/mine:latest" && s.ai.id==0
+}
+
+test "cancelled trim restores the previous position and saved state without changing history" {
+    let s=Studio {project:initial()}
+    let m=Mouse {time_rail:rr(0.0,0.0,720.0,48.0)}
+    let before=std.json.encode(s.project)
+    begin_gesture(mut s,mut m,"edge-in",0)
+    m.x=54.0
+    drag_to(mut s,m)
+    assert !s.saved
+    cancel_drag(mut s,mut m)
+    assert s.frame==48 && s.saved && m.drag=="" && s.undo.is_empty()
+    assert std.json.encode(s.project)==before
+}
+
+test "a disabled worker leaves no checking or export state" {
+    let s=Studio {project:initial(),worker:true,checked:1,verdict:"CLEAN",queued_export:true,auto_play:true}
+    s.batch=next_task(mut s,"render")
+    s.check_job=next_task(mut s,"verify")
+    worker_offline(mut s)
+    assert !s.worker && !s.auto_play && !s.queued_export && s.verdict=="Offline"
+    assert s.checked==0 && s.batch.id==0 && s.check_job.id==0 && s.need_check
+}
+
+test "quality only travels on final still and render tickets containing visible geometry" {
+    let s=Studio {project:initial(),quality:2}
+    assert ticket(s,"render",1280)=="render\n48\n1280\ntransient\n"
+    s.project.shots[0].scene="relic"
+    assert ticket(s,"render",1280).ends_with("transient\nfine\n")
+    for cmd in ["still","scrub","verify","preview","layout","params","strip","wave"] {
+        assert ticket(s,cmd,960).ends_with("transient\n")
+    }
+    s.quality=0
+    assert ticket(s,"save",960).ends_with("transient\ndraft\n")
+    s.project.shots[0].hidden=true
+    assert !contains_3d(s.project) && ticket(s,"save",960).ends_with("transient\n")
+}

@@ -1,0 +1,332 @@
+namespace link
+
+// Script an exact byte stream in memory. There are no handles, credentials,
+// certificate files, network calls or trust changes in these tests.
+priv layer Tape(input:[u8],expect:[u8],connected:bool): Stream {
+    fn take(token:u64,offset:u64,mut out:[u8],wait:u64) -> u64 {
+        if token!=42 || wait==0 || out.len()>65536 || offset>=input.len() {return 0}
+        // Simulate split headers, arbitrary TLS record boundaries and EOF.
+        let limit=if out.len()==4 {2u64} else {8191u64}
+        let n=std.num.min(limit,std.num.min(out.len(),input.len()-offset))
+        for i in 0..n {out[i]=input[offset+i]}
+        n
+    }
+    fn send(token:u64,offset:u64,data:[u8],wait:u64) -> bool {
+        if token!=42 || wait==0 || offset>expect.len() || data.len()>expect.len()-offset {return false}
+        for i in 0..data.len() {if data[i]!=expect[offset+i] {return false}}
+        true
+    }
+    fn stop(_token:u64) {}
+    fn alive(_token:u64) -> bool {connected}
+}
+
+priv layer Stalled: Stream {
+    fn take(_token:u64,_offset:u64,mut _out:[u8],_wait:u64) -> u64 {POLLING}
+    fn send(_token:u64,_offset:u64,_data:[u8],_wait:u64) -> bool {true}
+    fn stop(_token:u64) {}
+    fn alive(_token:u64) -> bool {true}
+}
+
+priv fn collect(mut s:Session,expected:Vec<str>) -> Pending needs {Stream,std.sys.Clock} fails {Error} {
+    collect_checked(mut s,expected,wait_for_reply)?
+}
+
+priv fn hello() -> dispatch.Hello {
+    dispatch.Hello {client:dispatch.digest("client"),peer:dispatch.digest("worker"),
+        session:dispatch.digest("session"),build:dispatch.digest("renderer"),
+        dependencies:dispatch.digest("dependencies")}
+}
+
+priv fn pair() -> Pair {
+    Pair {local:"10.0.0.7",remote:"10.0.0.8",port:47831,
+        client:dispatch.digest("client"),peer:dispatch.digest("worker"),
+        client_der:std.bytes.of_str("client"),peer_der:std.bytes.of_str("worker")}
+}
+
+priv fn disabled(p:Pair) -> bool needs {MacTLS,std.sys.Clock,std.sys.Stdio} {
+    let c=open(p,hello()) catch {Error.Disabled=>return true, other=>{std.sys.Stdio.eprintln("Unexpected gate error $other");return false}}
+    Link.close(move c)
+    false
+}
+
+test "both release gates refuse before any network or keychain operation" {
+    provide {Offline,std.sys.Host} {
+        assert !APPROVED_BUILD && MacTLS.enabled()==0
+        assert disabled(pair())
+        let p=Pair {approved:true,verified_both:true,revoked:false,..pair()}
+        assert disabled(p)
+        let bytes:[u8;32]=[0;32]
+        assert MacTLS.connect(0,0,0,[],0,[],0,0,mut bytes)==0
+        assert MacTLS.read(0,mut bytes,32,1)==0
+        assert MacTLS.write(0,bytes,32,1)==0
+        assert MacTLS.stop(0)==0 && MacTLS.alive(0)==0
+    }
+}
+
+test "confirmation, revocation, distinct identities and exact case-sensitive leaf pins" {
+    provide {Offline} {
+        assert (try verify(pair())) is .Err(.Unapproved)
+        let p=Pair {approved:true,verified_both:true,revoked:false,..pair()}
+        assert (try verify(p)) is .Ok
+        assert (try verify(Pair {approved:false,..p.clone()})) is .Err(.Unapproved)
+        assert (try verify(Pair {verified_both:false,..p.clone()})) is .Err(.Unapproved)
+        assert (try verify(Pair {revoked:true,..p.clone()})) is .Err(.Unapproved)
+        assert (try verify(Pair {client:p.peer.clone(),..p.clone()})) is .Err(.BadPin)
+        assert (try verify(Pair {peer_der:[],..p.clone()})) is .Err(.BadPin)
+        assert (try verify(Pair {peer_der:Vec.filled<u8>(8193,0),..p.clone()})) is .Err(.BadPin)
+        assert (try verify(Pair {peer_der:std.bytes.of_str("other"),..p.clone()})) is .Err(.BadPin)
+        assert (try verify(Pair {remote:p.local.clone(),..p.clone()})) is .Err(.BadAddress)
+        assert (try verify(Pair {port:443,..p.clone()})) is .Err(.BadAddress)
+        assert (try verify(Pair {port:65536,..p.clone()})) is .Err(.BadAddress)
+    }
+}
+
+test "canonical private numerical endpoints only" {
+    for s in ["10.0.0.1","172.16.0.1","172.31.255.5","192.168.11.126"] {
+        assert private_host(s).is_some()
+    }
+    for s in ["172.15.0.1","172.32.0.1","10.1.2.03","10.1.2.256","192.169.0.1",
+        "8.8.8.8","127.0.0.1","169.254.1.2","::1","10.1.2.3:42","localhost","10.1.2.-2"] {
+        assert private_host(s).is_none()
+    }
+}
+
+priv fn framed(s:str) -> Vec<u8> {dispatch.frame(s) ?? []}
+
+priv fn handshake() -> Session needs {Stream,std.sys.Clock} fails {Error} {
+    let c=Channel {token:42}
+    negotiate(mut c,hello(),after(3000)?)?
+}
+
+test "mismatching capabilities, old greetings, unbounded and invalid framing cannot negotiate" {
+    provide {std.sys.Clock.Fixed} {
+        let tx=framed(dispatch.hello(hello()) ?? "")
+        let other=dispatch.Hello {width:1280,..hello()}
+        let bad:Vec<Vec<u8>>=[framed(dispatch.ready(other) ?? ""),[0,0,0,0],[0,0,16,1],
+            [0,0,0,1,255],std.bytes.of_str("BLOODLINE-MTLS1\n"),[0,0,0]]
+        for rx in bad {
+            provide {Tape(rx.view_of(),tx.view_of(),true)} {
+                assert (try handshake()).is_err()
+            }
+        }
+    }
+}
+
+priv struct Fixture {
+    base:str, edit:str, raw:str, ask:Request
+    rx:Vec<u8>, tx:Vec<u8>, hashes:Vec<str>
+}
+
+priv fn fixture(fault:str) -> Fixture needs {std.sys.Fs} {
+    let h=hello()
+    let base=std.sys.Fs.read_text("../pilot/project.json") ?? ""
+    let edit=base.replace(r#""name":"Convergence","scene":"pulse","frames":30,"offset":0"#,
+        r#""name":"Convergence","scene":"pulse","frames":24,"offset":6"#)
+    let ask=Request {job:31,revision:8,first:1500,count:2,byte_limit:1843200}
+    let t=dispatch.Ticket {job:ask.job,revision:ask.revision,first:ask.first,count:ask.count,
+        peer:h.peer.clone(),session:h.session.clone(),backend:"wgpu-vulkan",
+        build:h.build.clone(),dependencies:h.dependencies.clone()}
+    let raw=dispatch.make_request(edit,t) ?? ""
+    let tx=framed(dispatch.hello(h) ?? "")
+    let rx=framed(dispatch.ready(h) ?? "")
+    let hashes:Vec<str>=[]
+    tx.append_move(framed(raw))
+    let verdict=if fault=="reject" {"rejected"} else {"accepted"}
+    rx.append_move(framed(dispatch.control(raw,verdict) ?? ""))
+    if fault=="cancel" {
+        tx.append_move(framed(dispatch.control(raw,"cancel") ?? ""))
+        rx.append_move(framed(dispatch.control(raw,"cancelled") ?? ""))
+    } else if fault=="unsolicited" {
+        rx.append_move(framed(dispatch.control(raw,"cancelled") ?? ""))
+    } else if fault=="fail" {
+        rx.append_move(framed(dispatch.control(raw,"failed") ?? ""))
+    } else if fault!="reject" {
+        let a=Vec.filled<u8>(921600,255)
+        let b=a.clone()
+        b[0]=17
+        hashes.push(dispatch.digest(a.view_of()))
+        hashes.push(dispatch.digest(b.view_of()))
+        let proof=dispatch.receipt(raw,hashes) ?? ""
+        if fault=="backend" {proof=proof.replace("wgpu-vulkan","cpu")}
+        rx.append_move(framed(proof))
+        if fault=="alpha" {a[3]=4}
+        if fault=="corrupt" {b[400]=0}
+        if fault=="reordered" {rx.append_move(move b);rx.append_move(move a)}
+        else if fault=="truncated" {rx.append_move(move a)}
+        else {rx.append_move(move a);rx.append_move(move b)}
+        if fault=="trailing" {rx.push(0)}
+        rx.append_move(framed(dispatch.control(raw,"end") ?? ""))
+    }
+    Fixture {base:move base,edit:move edit,raw:move raw,ask,rx:move rx,tx:move tx,hashes:move hashes}
+}
+
+test "an actual Premiere edit survives chunked I/O, discloses no source and yields one complete verified unit" {
+    provide {std.sys.Host} {
+        let f=fixture("")
+        assert !f.raw.is_empty() && f.base!=f.edit && !f.raw.contains("namespace")
+        provide {Tape(f.rx.view_of(),f.tx.view_of(),true)} {
+            let s=handshake()?
+            assert start(mut s,f.base,f.edit,f.ask)?==f.raw
+            let pending=collect(mut s,f.hashes)?
+            assert s.wire.sent==f.tx.len() && s.wire.received==f.rx.len()
+            let frames=publish(mut s,move pending,f.raw)?
+            assert frames.ticket.first==1500 && frames.ticket.count==2 && frames.ticket.revision==8
+            assert frames.frames.len()==2 && frames.frames[0][0]==255 && frames.frames[1][0]==17
+            assert s.lease.state()==.Committed
+            assert (try start(mut s,f.base,f.edit,f.ask)) is .Err(.Stale)
+        }
+    }
+}
+
+test "no corrupted, truncated, trailing, reordered, substituted or stale result gets through" {
+    provide {std.sys.Host} {
+        for fault in ["alpha","corrupt","truncated","trailing","backend","reordered","revoke","edit","late","unsolicited"] {
+            let f=fixture(fault)
+            provide {Tape(f.rx.view_of(),f.tx.view_of(),fault!="revoke")} {
+                let s=handshake()?
+                let _=start(mut s,f.base,f.edit,f.ask)?
+                if fault=="revoke" || fault=="edit" || fault=="late" {
+                    let pending=collect(mut s,f.hashes)?
+                    if fault=="late" {s.expires=Deadline {at:0}}
+                    let current=if fault=="edit" {""} else {f.raw.clone()}
+                    assert (try publish(mut s,move pending,current)).is_err()
+                } else {assert (try collect(mut s,f.hashes)).is_err()}
+                assert s.lease.state()==.Closed
+            }
+        }
+    }
+}
+
+test "local generation changes interrupt collection before allocating any frame" {
+    provide {std.sys.Host} {
+        let f=fixture("")
+        provide {Tape(f.rx.view_of(),f.tx.view_of(),true)} {
+            let s=handshake()?
+            let _=start(mut s,f.base,f.edit,f.ask)?
+            let before=s.wire.received
+            let superseded=f.edit!=f.base
+            assert (try collect_checked(mut s,f.hashes) {superseded}) is .Err(.Cancelled)
+            assert s.wire.received==before && s.lease.state()==.Closed
+        }
+    }
+}
+
+test "a mismatching local parity stamp rejects the receipt before any raw bytes" {
+    provide {std.sys.Host} {
+        let f=fixture("")
+        provide {Tape(f.rx.view_of(),f.tx.view_of(),true)} {
+            let s=handshake()?
+            let _=start(mut s,f.base,f.edit,f.ask)?
+            let bad=f.hashes.clone()
+            bad[1]=dispatch.digest("a different picture")
+            assert (try collect(mut s,bad)) is .Err(.Integrity)
+            assert s.wire.received<f.rx.len()-1843200 && s.lease.state()==.Closed
+        }
+    }
+}
+
+test "a stalled acknowledgement or transfer checks cancellation between idle polls" {
+    provide {std.sys.Host} {
+        let f=fixture("")
+        for ack in [true,false] {
+            provide {Tape(f.rx.view_of(),f.tx.view_of(),true)} {
+                let s=handshake()?
+                if !ack {let _=start(mut s,f.base,f.edit,f.ask)?}
+                let before=s.wire.received
+                provide {Stalled} {
+                    let polls=0u64
+                    if ack {
+                        assert (try start_checked(mut s,f.base,f.edit,f.ask) {polls+=1;polls>=4}) is .Err(.Cancelled)
+                    } else {
+                        assert (try collect_checked(mut s,f.hashes) {polls+=1;polls>=4}) is .Err(.Cancelled)
+                    }
+                    assert polls==4 && s.wire.received==before && s.lease.state()==.Closed
+                }
+            }
+        }
+    }
+}
+
+test "rejection, failed work, acknowledged cancellation and late completion" {
+    provide {std.sys.Host} {
+        for fault in ["reject","fail","cancel","race"] {
+            let f=fixture(fault)
+            provide {Tape(f.rx.view_of(),f.tx.view_of(),true)} {
+                let s=handshake()?
+                if fault=="reject" {
+                    assert (try start(mut s,f.base,f.edit,f.ask)) is .Err(.Rejected)
+                    assert s.lease.state()==.Failed
+                    continue
+                }
+                let _=start(mut s,f.base,f.edit,f.ask)?
+                if fault=="cancel" {
+                    stop(mut s)?
+                    assert s.lease.state()==.Cancelled
+                    assert s.wire.sent==f.tx.len() && s.wire.received==f.rx.len()
+                } else if fault=="fail" {
+                    assert (try collect(mut s,f.hashes)) is .Err(.Failed)
+                    assert s.lease.state()==.Failed
+                } else {
+                    assert (try stop(mut s)).is_err()
+                    assert s.lease.state()==.Closed
+                }
+            }
+        }
+    }
+}
+
+test "limits reject before allocation or transmission" {
+    provide {std.sys.Host} {
+        let f=fixture("")
+        provide {Tape(f.rx.view_of(),f.tx.view_of(),true)} {
+            let s=handshake()?
+            let sent=s.wire.sent
+            let r=Request {byte_limit:1843199,..f.ask}
+            assert (try start(mut s,f.base,f.edit,r)) is .Err(.Bounds)
+            assert s.wire.sent==sent
+            assert (try after(120001)) is .Err(.Bounds)
+            assert (try after(0)) is .Err(.Bounds)
+            assert (try remaining(Deadline {at:0})) is .Err(.Expired)
+        }
+    }
+}
+
+test "Windows contract transcript completes 24 frames before cancelling the next job" {
+    provide {std.sys.Host} {
+        let text=std.sys.Fs.read_text("../../dispatch/fixtures/controls.jsonl")?
+        assert dispatch.digest(text)=="1d9ba7106cf4020ec6ed8e87c9a764a3c98c4997f2df9e56f6d1d526748700b0"
+        let l=text.lines()
+        assert l.len()==12
+        let .Some(h)=dispatch.read_hello(l[0]) else {assert false;return}
+        let base=std.sys.Fs.read_text("../pilot/project.json")?
+        let trim=dispatch.reconstruct(l[2],base) ?? ""
+        let rose=dispatch.reconstruct(l[6],base) ?? ""
+        let tx:Vec<u8>=[]
+        let rx:Vec<u8>=[]
+        let hashes:Vec<str>=[]
+        for i in [0u64,2,6,8] {tx.append_move(framed(l[i]))}
+        for i in [1u64,3,4] {rx.append_move(framed(l[i]))}
+        for i in 0..24u64 {
+            let pixels=Vec.filled<u8>(921600,255)
+            for j in 0..230400u64 {pixels[j*4]=i.to_u8()}
+            hashes.push(dispatch.digest(pixels.view_of()))
+            rx.append_move(move pixels)
+        }
+        for i in [5u64,7,9] {rx.append_move(framed(l[i]))}
+        provide {Tape(rx.view_of(),tx.view_of(),true)} {
+            let c=Channel {token:42}
+            let s=negotiate(mut c,h,after(3000)?)?
+            let first=Request {job:42,revision:7,first:1500,count:24,byte_limit:22118400}
+            let second=Request {job:43,revision:8,first:887,count:3,byte_limit:2764800}
+            let active=start(mut s,base,trim,first)?
+            assert active==l[2]
+            let p=collect(mut s,hashes)?
+            let proof=publish(mut s,move p,active)?
+            assert proof.receipt==l[4] && proof.frames.len()==24 && proof.frames[23][921596]==23
+            assert start(mut s,base,rose,second)?==l[6]
+            stop(mut s)?
+            assert s.lease.state()==.Cancelled
+            assert s.wire.sent==tx.len() && s.wire.received==rx.len()
+        }
+    }
+}

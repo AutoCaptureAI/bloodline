@@ -1,0 +1,230 @@
+namespace studio
+
+priv fn review_stage(mut s:Studio,request:ReviewRequest,trial:bool) -> bool needs {std.sys.Fs,std.sys.Process} {
+    if review_busy(s) || !trusted_film(s.native) {return false}
+    let values=native_values(s.native.params)
+    let edits=values.clone()
+    if trial {
+        let r=s.native.review
+        if !review_matches(s) || r.trial!=0 || r.show_b || !review_intact(r.id,r.digest) {return false}
+        let .Some(proposal)=review_candidate(s.native.params,r.packet,r.note) else {return false}
+        if proposal!=r.after {return false}
+        edits=proposal.clone()
+    }
+    if edits.len()>64 {return false}
+    let task=next_task(mut s,if trial {"reviewB"} else {"reviewA"})
+    let id=task.id
+    if !review_ticket(id) || !review_free(review_folder(id)) {return false}
+    let p=request.packet
+    let cmd:Vec<str>=["$id",s.native.slug.clone(),"review",s.trace_mode.clone(),
+        "@delivery=${p.width}x${p.height}@${p.fps}","@frames=${review_numbers(p)}"]
+    for pair in edits {cmd.push(pair.clone())}
+    let path=".runtime/$id.source"
+    if !put_local(path,s.native.source) {return false}
+    if !spawn_local(NATIVE_TOOL,move cmd,".runtime/$id.review.log") {
+        std.sys.Fs.remove(path) ?? ()
+        return false
+    }
+    task.preview_inputs=std.json.encode(values)
+    s.native.job=move task
+    s.native.review_mode=s.trace_mode.clone()
+    s.native.review_next=request.clone()
+    s.native.request_slug=s.native.slug.clone()
+    s.native.armed=false
+    s.native.tab="report"
+    native_status(mut s,"Local review  ·  Checking the film and rendering four frames at ${p.width}×${p.height}, ${p.fps} fps")
+    true
+}
+
+priv fn review_direct(mut s:Studio,prompt:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let line=prompt.trim()
+    let prefix="/bs review"
+    if line!=prefix && !line.starts_with("$prefix ") {return false}
+    if review_busy(s) {notify(mut s,"Finish the current job or review first.");return true}
+    if line==prefix {
+        catalog_clear(mut s)
+        s.show_native=true
+        native_refresh(mut s)
+        s.native.tab="review"
+        if s.native.review.id!=0 {
+            let r=s.native.review
+            let id=if r.show_b {r.trial} else {r.id}
+            let digest=if r.show_b {r.alternative.clone()} else {r.digest.clone()}
+            if !review_matches(s) || !review_intact(id,digest) ||
+                s.native.review_display.path!="${review_folder(id)}/sheet.png" || s.native.review_display.id.is_none() {
+                native_status(mut s,"Stale review. Reopen Review or capture fresh frames.",true)
+            } else {review_describe(mut s)}
+        }
+        return true
+    }
+    let .Some(req)=review_request_line(line[prefix.len()..]) else {
+        notify(mut s,"Use $REVIEW_HELP. The control list is optional.")
+        return true
+    }
+    native_refresh(mut s)
+    s.show_native=true
+    if !trusted_film(s.native) {
+        native_status(mut s,"Select, review and build the film first. No frames were sent.",true)
+        return true
+    }
+    if s.native.params.loaded && review_controls(s.native.params,req.allow).is_none() {
+        native_status(mut s,"Choose only editable float or integer controls, or omit the list.",true)
+        return true
+    }
+    catalog_clear(mut s)
+    if !review_stage(mut s,req,false) {native_status(mut s,"Cannot start local review. Check the film and job folder.",true)}
+    true
+}
+
+// The preview, not a path supplied by a project or model, designates the
+// permitted PNG. Read once and copy the exact verified bytes to this request.
+priv fn review_send(mut s:Studio) -> bool needs {std.sys.Fs,std.sys.Process} {
+    if !s.remote || review_busy(s) || !review_matches(s) {return false}
+    let r=s.native.review
+    if r.trial!=0 || r.show_b || s.native.review_display.path!="${review_folder(r.id)}/sheet.png" ||
+        s.native.review_display.id.is_none() {return false}
+    let .Some(bytes)=review_sheet(r.id) else {return false}
+    if review_hash(bytes.view_of())!=r.digest {return false}
+    let task=next_task(mut s,"critique")
+    let id=task.id
+    if !review_ticket(id) {return false}
+    let packet=std.json.encode(r.packet)
+    let base=".runtime/$id"
+    if !put_local("$base.review.json",packet) {return false}
+    let args:Vec<str>=["--critique","$id",s.provider.clone(),wait_flag(task.wait_minutes)]
+    if !(try std.sys.Fs.write_atomic("$base.frame.png",bytes)).is_ok() ||
+        !spawn_local(DIRECTOR_TOOL,move args,"$base.review.log") {
+        std.sys.Fs.remove("$base.review.json") ?? ()
+        std.sys.Fs.remove("$base.frame.png") ?? ()
+        return false
+    }
+    task.preview_inputs=std.json.encode(native_values(s.native.params))
+    s.native.review_mode=s.trace_mode.clone()
+    s.native.review_provider=s.provider.clone()
+    s.native.job=move task
+    s.native.request_slug=s.native.slug.clone()
+    native_status(mut s,"Asking ${provider_name(s.provider)} to inspect the four frames. No changes applied.")
+    true
+}
+
+priv fn review_response(mut s:Studio,answer:str) -> bool needs {std.sys.Fs} {
+    if !review_matches(s) || s.native.review.trial!=0 ||
+        !review_intact(s.native.review.id,s.native.review.digest) {return false}
+    let packet=s.native.review.packet.clone()
+    let .Some(checked)=agent.validated_critique(std.json.encode(packet),answer) else {return false}
+    let .Ok(note)=try std.json.decode<ReviewNote>(checked) else {return false}
+    let values:Vec<str>=[]
+    let original=""
+    if !note.control.is_empty() {
+        let .Some(candidate)=review_candidate(s.native.params,packet,note) else {return false}
+        values=move candidate
+        for c in packet.controls {if c.name==note.control {original=c.value.clone()}}
+    }
+    s.native.review.reviewer=provider_name(s.native.review_provider)
+    s.native.review.after=move values
+    s.native.review.original=move original
+    s.native.review.note=move note
+    true
+}
+
+@derive(std.Json)
+priv struct ReviewReceipt {
+    id:u64, parent:u64, film:str, source_sha256:str, sheet_sha256:str, schema_sha256:str
+    mode:str, scale:u64, checked_frames:u64, overrides:Vec<str>, baseline:ReviewPacket
+    scan:ReviewScan, proposal:Option<ReviewNote>
+}
+
+priv fn review_accept_sheet(mut s:Studio,id:u64,frames:u64,trial:bool) -> bool needs {std.sys.Fs} {
+    let req=s.native.review_next.clone()
+    if req.packet.frames.len()!=4 || req.packet.frames[3]>=frames {return false}
+    let .Some(bytes)=review_sheet(id) else {return false}
+    let dir=review_folder(id)
+    let .Some(schema)=preview_text("$dir/params.json",1048576) else {return false}
+    let .Some(scan)=review_scan(req.packet,"$dir/motion.json") else {return false}
+    if !review_blackout(req.packet,bytes.view_of(),mut scan) {return false}
+    let schema_hash=review_hash(schema)
+    let digest=review_hash(bytes.view_of())
+    let values=if trial {s.native.review.after.clone()} else {native_values(s.native.params)}
+    let .Some(page)=review_settings(schema,values) else {return false}
+    let r=VisualReview {}
+    if trial {
+        if !review_matches(s) || s.native.review.trial!=0 || schema_hash!=s.native.review.schema ||
+            frames!=s.native.review.checked_frames ||
+            !review_intact(s.native.review.id,s.native.review.digest) ||
+            std.json.encode(req.packet)!=std.json.encode(s.native.review.packet) {return false}
+        r=s.native.review.clone()
+        r.trial=id
+        r.scan_b=scan.clone()
+        r.alternative=digest.clone()
+        r.show_b=true
+    } else {
+        let .Some(controls)=review_controls(page,req.allow) else {return false}
+        if s.native.params.loaded && (s.native.params.original!=page.original ||
+            std.json.encode(s.native.params.items)!=std.json.encode(page.items)) {return false}
+        r=VisualReview {id,cursor:req.cursor,checked_frames:frames,scan_a:scan.clone(),mode:s.trace_mode.clone(),before:values.clone(),packet:req.packet.clone(),
+            digest:digest.clone(),schema:schema_hash.clone()}
+        r.packet.take=id
+        r.packet.controls=move controls
+    }
+    let receipt=ReviewReceipt {id,scan,parent:if trial {r.id} else {0},film:s.native.slug.clone(),
+        source_sha256:review_hash(s.native.source),sheet_sha256:digest,schema_sha256:schema_hash,
+        mode:s.trace_mode.clone(),scale:1,checked_frames:frames,overrides:values,baseline:r.packet.clone(),
+        proposal:if trial {.Some(r.note.clone())} else {.None}}
+    if !review_free("$dir/review.json") || !put_local("$dir/review.json",std.json.encode_pretty(receipt)) {return false}
+    if !trial {
+        page.frames=s.native.params.frames
+        page.frame=s.native.params.frame
+        s.native.params=move page
+    }
+    s.native.review=move r
+    true
+}
+
+// Only an explicit user action can choose a candidate. The normal parameter
+// setter invalidates prior delivery authority. Never transfer CLEAN from B.
+priv fn review_choose(mut s:Studio,restore:bool) -> bool needs {std.sys.Fs} {
+    if review_busy(s) || !review_matches(s) {return false}
+    let r=s.native.review.clone()
+    if r.trial==0 || restore!=r.applied {return false}
+    if !restore && (!r.show_b || r.scan_b.failed || !review_intact(r.id,r.digest) ||
+        !review_intact(r.trial,r.alternative)) {return false}
+    let page=s.native.params.clone()
+    for i in 0..page.items.len() {
+        if page.items[i].name!=r.note.control {continue}
+        let value=if restore {r.original.clone()} else {r.note.value.clone()}
+        let expected=if restore {r.before.clone()} else {r.after.clone()}
+        page.items[i].value=value.clone()
+        if native_values(page)!=expected || !native_set(mut s.native,i,value) {return false}
+        r.applied= !restore
+        r.show_b= !restore
+        s.native.review=move r
+        return true
+    }
+    false
+}
+
+priv fn review_finish(mut s:Studio,reply:str) -> bool needs {std.sys.Fs} {
+    let task=std.mem.replace(mut s.native.job,TaskInfo {})
+    if s.native.slug!=s.native.request_slug || !trusted_film(s.native) {
+        native_forget(mut s.native)
+        native_status(mut s,"The program changed. Review and rebuild it before continuing.",true)
+        return false
+    }
+    if !reply.starts_with("OK ") || s.trace_mode!=s.native.review_mode ||
+        task.preview_inputs!=std.json.encode(native_values(s.native.params)) {
+        native_status(mut s,if reply.starts_with("ERROR ") {reply.clone()} else {"Stale or missing review. No change applied."},true)
+        return false
+    }
+    let ok=if task.kind=="critique" {
+        s.remote && s.provider==s.native.review_provider &&
+            review_response(mut s,preview_text(".runtime/${task.id}.critique",4096) ?? "")
+    } else {
+        review_accept_sheet(mut s,task.id,native_clean_frames(reply),task.kind=="reviewB")
+    }
+    if !ok {
+        native_status(mut s,"Cannot match the review to the current build, settings, frames or allowed controls. No change applied.",true)
+        return false
+    }
+    review_describe(mut s)
+    true
+}
