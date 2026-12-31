@@ -79,7 +79,7 @@ priv fn review_run(rt:Runtime,i:ReviewInput,tool:str,move args:Vec<str>) -> str
 
 priv fn review_packets(rt:Runtime,i:ReviewInput,path:str,stream:str,count:u64) -> str
     needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
-    let tool="/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
+    let tool=ffprobe_path()
     let entries="packet=pts,dts,duration,size,flags,data_hash:stream=codec_name,pix_fmt,sample_rate,channels,sample_aspect_ratio,display_aspect_ratio,start_pts,time_base,duration_ts,nb_frames"
     let result=review_run(rt,i,tool,["-v","error","-protocol_whitelist","file","-select_streams",stream.clone(),
         "-show_packets","-show_data_hash","sha256","-show_entries",entries,"-of","compact=p=0",path.clone()])?
@@ -140,7 +140,7 @@ priv fn review_remix(rt:Runtime,r:ReviewRecord,i:ReviewInput,seq:u64,dest:str) -
     if !review_missing(dest) {fail std.sys.io(.Exists,"Review staging file already exists")}
     let done=false
     defer {if !done {std.sys.Fs.remove(dest) ?? ()}}
-    let _=review_run(rt,i,"/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg",
+    let _=review_run(rt,i,ffmpeg_path(),
         ["-nostdin","-v","error","-xerror","-n","-protocol_whitelist","file","-i",video.clone(),
          "-protocol_whitelist","file","-i",sound.clone(),"-map","0:v:0","-map","1:a:0","-map_metadata","-1",
          "-map_chapters","-1","-c","copy","-movie_timescale","48000","-movflags","+faststart",dest.clone()])?

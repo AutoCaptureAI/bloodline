@@ -1,0 +1,31 @@
+namespace setup
+
+pub fn ffmpeg_probe_path() -> str {
+    if std.os.target() is .MacOs {
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
+    } else {
+        "/usr/bin/ffprobe"
+    }
+}
+
+/// Native film MP4 encoding backend passed to Bloodshot `--render`.
+pub fn native_film_render_backend() -> str {
+    if std.os.target() is .MacOs { "avfoundation" } else { "ffmpeg" }
+}
+
+/// Flags for staging `.native-engine` into a private build tree.
+pub fn native_engine_copy_flag() -> str {
+    if std.os.target() is .MacOs { "-cR" } else { "-a" }
+}
+
+/// Forward the local Clang wrapper and wgpu-native loader path on Linux builds.
+pub fn append_toolchain_env(mut env: Vec<str>) needs { std.sys.Env } {
+    if std.os.target() is .MacOs { return }
+    for key in ["BLOOD_CC", "LD_LIBRARY_PATH"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+}
+
+pub fn ffmpeg_probe_missing_message() -> str {
+    if std.os.target() is .MacOs { "Missing Homebrew ffprobe." } else { "Missing ffprobe." }
+}

@@ -1,0 +1,18 @@
+namespace mediakit
+
+test "mediakit platform: ffmpeg paths and project CLI follow the host OS" {
+    if std.os.target() is .MacOs {
+        assert ffmpeg_bin_dir() == "/opt/homebrew/opt/ffmpeg-full/bin"
+        assert ffmpeg_path().ends_with("/ffmpeg")
+        assert ffprobe_path().ends_with("/ffprobe")
+        assert project_cli_name() == "project-mac"
+        assert ffmpeg_path_env("host") == "PATH=/opt/homebrew/opt/ffmpeg-full/bin:host"
+    } else {
+        assert ffmpeg_bin_dir() == "/usr/bin"
+        assert ffmpeg_path() == "/usr/bin/ffmpeg"
+        assert ffprobe_path() == "/usr/bin/ffprobe"
+        assert project_cli_name() == "project-linux"
+        assert ffmpeg_path_env("host") == "PATH=/usr/bin:host"
+    }
+    assert ffmpeg_path_env("") == "PATH=${ffmpeg_bin_dir()}"
+}

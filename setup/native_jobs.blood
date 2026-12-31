@@ -90,6 +90,7 @@ priv fn environment(cwd: str, mode: str) -> Vec<str> needs { std.sys.Env } {
         env.push("BLOODSHOT_TRACE=$mode")
         env.push("BLOODSHOT_GPU_INFO=1")
     }
+    setup.append_toolchain_env(mut env)
     move env
 }
 
@@ -334,7 +335,7 @@ priv fn film_args(op: str, output: str, selected: Selection) -> Vec<str> {
         args.push("--render")
         args.push("../$output")
         args.push("--backend")
-        args.push("avfoundation")
+        args.push(setup.native_film_render_backend())
         if selected.span is .Some(span) {
             args.append_move(["--no-audio","--from","f${span.first}","--to","f${span.last+1}"])
         }
@@ -367,8 +368,8 @@ priv fn probe(cwd: str, output: str, movie: bool, frames: u64, fmt:MovieFormat=M
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env }
     fails { std.sys.IoError, Rejected } {
     expect(regular(output), "Bloodshot did not produce $output.")?
-    let bin = "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
-    expect(regular(bin), "Missing Homebrew ffprobe.")?
+    let bin = setup.ffmpeg_probe_path()
+    expect(regular(bin), setup.ffmpeg_probe_missing_message())?
     let cmd = std.sys.command(bin)
     let plate = output.ends_with(".exr")
     let fields = if movie {"stream=width,height,r_frame_rate,nb_frames"}
@@ -446,7 +447,7 @@ priv fn job(id: str, slug: str, op: str, mode: str, edits: [str]) -> str
         defer std.r#test.TempDir.close_quiet(move temp)
         let stage = std.sys.Fs.resolve(temp.path())?
         let clone = std.sys.command("/bin/cp")
-        clone.args = ["-cR",".native-engine/pkg",".native-engine/src",".native-engine/tools",".native-engine/workspace.blood",stage.clone()]
+        clone.args = [setup.native_engine_copy_flag(),".native-engine/pkg",".native-engine/src",".native-engine/tools",".native-engine/workspace.blood",stage.clone()]
         let _ = run(clone,"Stage pinned Bloodshot")?
         stage_sampler(stage)?
         if mode=="metal-ties" {stage_geometry(stage)?}

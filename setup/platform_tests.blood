@@ -1,0 +1,30 @@
+namespace setup
+
+test "setup platform: probe path, render backend and engine copy flags follow the host" {
+    if std.os.target() is .MacOs {
+        assert ffmpeg_probe_path() == "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
+        assert native_film_render_backend() == "avfoundation"
+        assert native_engine_copy_flag() == "-cR"
+        assert ffmpeg_probe_missing_message() == "Missing Homebrew ffprobe."
+    } else {
+        assert ffmpeg_probe_path() == "/usr/bin/ffprobe"
+        assert native_film_render_backend() == "ffmpeg"
+        assert native_engine_copy_flag() == "-a"
+        assert ffmpeg_probe_missing_message() == "Missing ffprobe."
+    }
+}
+
+test "setup platform: forwards Blood toolchain env on Linux only" {
+    provide {std.sys.Env.Test} {
+        std.sys.Env.Test.set("BLOOD_CC", "/tmp/blood-cc")
+        std.sys.Env.Test.set("LD_LIBRARY_PATH", "/tmp/wgpu/lib")
+        let env: Vec<str> = ["PATH=host"]
+        append_toolchain_env(mut env)
+        if std.os.target() is .MacOs {
+            assert env == ["PATH=host"]
+        } else {
+            assert env.contains("BLOOD_CC=/tmp/blood-cc")
+            assert env.contains("LD_LIBRARY_PATH=/tmp/wgpu/lib")
+        }
+    }
+}

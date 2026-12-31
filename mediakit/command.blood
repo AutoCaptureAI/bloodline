@@ -14,20 +14,21 @@ priv fn review_route(ready:bool,args:[str]) -> str {
         args[3].ends_with(".mp4") && args[4]=="--base" && args[5].len()==64 {
         return "project-export-mac"
     }
-    "project-mac"
+    project_cli_name()
 }
 
 test "mediakit: only ordinary review movie jobs select the pinned helper" {
+    let cli = project_cli_name()
     let hash="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let args=["render","a.json","-o","out.mp4","--base",hash.clone()]
     assert review_route(true,args)=="project-export-mac"
-    assert review_route(false,args)=="project-mac"
-    assert review_route(true,["render","a.json","-o","out.mp4","--base",hash.clone(),"--engine","metal"])=="project-mac"
-    assert review_route(true,["render","a.json","--engine","ffmpeg","--codec","prores","-o","out.mov","--base",hash.clone()])=="project-mac"
-    assert review_route(true,["render","a.json","--engine","ffmpeg","--codec","h264","--quality","0","-o","out.mp4","--base",hash.clone()])=="project-mac"
-    assert review_route(true,["init","in.mp4","-o","out.json"])=="project-mac"
-    assert review_route(true,["probe","in.mp4"])=="project-mac"
-    assert review_route(true,["manifest","a.json"])=="project-mac"
+    assert review_route(false,args)==cli
+    assert review_route(true,["render","a.json","-o","out.mp4","--base",hash.clone(),"--engine","metal"])==cli
+    assert review_route(true,["render","a.json","--engine","ffmpeg","--codec","prores","-o","out.mov","--base",hash.clone()])==cli
+    assert review_route(true,["render","a.json","--engine","ffmpeg","--codec","h264","--quality","0","-o","out.mp4","--base",hash.clone()])==cli
+    assert review_route(true,["init","in.mp4","-o","out.json"])==cli
+    assert review_route(true,["probe","in.mp4"])==cli
+    assert review_route(true,["manifest","a.json"])==cli
 }
 
 
@@ -53,7 +54,6 @@ priv fn runtime(id: u64) -> Runtime needs { std.sys.Env, std.sys.Fs } fails { st
     }
     let root = std.sys.Fs.resolve(".engine")?
     let target = std.path.join(root, "target")
-    let bin = "/opt/homebrew/opt/ffmpeg-full/bin"
     let dir = std.sys.Fs.resolve(".runtime/media-$id")?
     let env: Vec<str> = [
         "BLOODSHOT_NATIVE_ROOT=$root"
@@ -61,13 +61,13 @@ priv fn runtime(id: u64) -> Runtime needs { std.sys.Env, std.sys.Fs } fails { st
         "BLOODSHOT_PROJECT_VARISPEED=$target/project_varispeed"
     ]
     let path = std.sys.Env.var("PATH") ?? ""
-    env.push("PATH=$bin:$path")
+    env.push(ffmpeg_path_env(path))
     for key in ["HOME","TMPDIR","LANG","SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
                 "PROGRAMDATA", "ProgramFiles", "ProgramFiles(x86)", "COMSPEC", "PATHEXT",
                 "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"] {
         if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
     }
-    for tool in ["project-mac", "project_render", "project_varispeed"] {
+    for tool in [project_cli_name(), "project_render", "project_varispeed"] {
         let path = std.path.join(target, "$tool")
         if !std.sys.Fs.exists(path)? { fail std.sys.io(.NotFound, "Missing $path. Run setup tools first.") }
     }

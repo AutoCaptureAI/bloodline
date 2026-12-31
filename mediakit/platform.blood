@@ -1,0 +1,32 @@
+namespace mediakit
+
+/// Homebrew ffmpeg-full on macOS; distro packages on Linux.
+pub fn ffmpeg_bin_dir() -> str {
+    if std.os.target() is .MacOs { "/opt/homebrew/opt/ffmpeg-full/bin" } else { "/usr/bin" }
+}
+
+pub fn ffmpeg_path() -> str {
+    if std.os.target() is .MacOs {
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+    } else {
+        "/usr/bin/ffmpeg"
+    }
+}
+
+pub fn ffprobe_path() -> str {
+    if std.os.target() is .MacOs {
+        "/opt/homebrew/opt/ffmpeg-full/bin/ffprobe"
+    } else {
+        "/usr/bin/ffprobe"
+    }
+}
+
+/// Bloodshot project CLI beside `project_render` and `project_varispeed`.
+pub fn project_cli_name() -> str {
+    if std.os.target() is .MacOs { "project-mac" } else { "project-linux" }
+}
+
+pub fn ffmpeg_path_env(host_path: str) -> str {
+    let bin = ffmpeg_bin_dir()
+    if host_path.is_empty() { "PATH=$bin" } else { "PATH=$bin:$host_path" }
+}
