@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -17,6 +17,14 @@ jobs:
           test "$(uname -m)" = arm64
           brew install ffmpeg-full
           set -eu
+          # The pinned Mach-O includes both the linker and SDK versions.
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+          if [ ! -d "$SDKROOT" ]; then
+            export SDKROOT=/Applications/Xcode_26.5.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk
+          fi
+          xcodebuild -version
+          test "$(plutil -extract Version raw -o - "$SDKROOT/SDKSettings.json")" = 26.5
           mkdir -p .tools/blood/bin
           curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o .tools/compiler.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
           printf '%s\n' 'f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  .tools/compiler.tar.gz' | /usr/bin/shasum -a 256 -c -
@@ -25,7 +33,14 @@ jobs:
           export BLOOD_STD_STORE="$PWD/.tools/blood/bin/std-store"
           (cd mac/manage && "$BLOOD_BIN" build manage.main -o ../manage-tools)
           ./mac/manage-tools fetch
-          ./mac/manage-tools prepare
+          ./mac/manage-tools prepare || {
+            host=.engine/target/bloodline.next/bloodline
+            if [ -f "$host" ]; then
+              shasum -a 256 "$host"
+              xcrun vtool -show-build "$host"
+            fi
+            exit 1
+          }
           ./mac/manage-tools build
           ./mac/manage-tools check
       - name: Audit tracked source and verify generated files are ignored

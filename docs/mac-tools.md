@@ -18,3 +18,24 @@ Use the resulting GLB for inspection. The optional Godot check requires the enti
 ## External plates
 
 The Blender adapter requires a separately installed Baku runtime. Use only trusted projects. Scene files can reference other files on disk. Import a frozen EXR sequence with its take manifest and keep the frame directories together.
+
+## Renderer toolchain
+
+Bloodline verifies the full Bloodshot executable before using it. The Mach-O build metadata includes the linker and SDK versions. For the current pin, use Xcode 26.3 (17C529, linker 1230.1) with the macOS 26.5 SDK. Both can be selected for the build shell without changing system settings.
+
+If Xcode 26.3 is installed as `/Applications/Xcode.app` and you have the 26.5 command line tools SDK, run the following in the shell you will use for the [build](../README.md#build-from-a-fresh-checkout). Adjust the paths for your installation.
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+xcodebuild -version
+plutil -extract Version raw -o - "$SDKROOT/SDKSettings.json"
+```
+
+If `prepare` reports `Bloodshot host pin`, inspect the rejected binary before retrying in a fresh checkout. Preserve its digest and build metadata with your report. Never substitute the new digest for the reviewed pin.
+
+```sh
+host=.engine/target/bloodline.next/bloodline
+shasum -a 256 "$host"
+xcrun vtool -show-build "$host"
+```
