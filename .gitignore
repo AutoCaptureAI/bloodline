@@ -100,3 +100,8 @@
 !/docs/images/mechanism.jpg
 !/docs/images/koi.jpg
 !/docs/images/medusa.jpg
+
+# Local development reports and stop markers.
+**/NIGHTLOG.md
+**/REPORT.md
+**/STOP

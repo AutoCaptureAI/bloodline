@@ -4,6 +4,12 @@
 
 [Build on Apple silicon](#build-from-a-fresh-checkout) · [Explore the example films](#example-films) · [Make a first cut](#make-a-first-cut) · [MIT license](LICENSE)
 
+## Unofficial community Linux port
+
+**Unofficial community Linux port, not affiliated with or endorsed by The Emonad Foundation.** This fork adds Wayland and Vulkan support to [Bloodline](https://github.com/LordEmonad/bloodline), the original project by The Emonad Foundation. macOS remains the upstream supported platform. See the [Linux build guide](docs/linux-omarchy.md) for installation and known limitations.
+
+Bloodline's original code remains under the [MIT license](LICENSE), Copyright (c) 2026 The Emonad Foundation. Original attribution, third-party notices and asset terms are retained in [NOTICE.md](NOTICE.md).
+
 > [!WARNING]
 > **Bloodline is in early development.** Expect bugs and possible changes to the project format. Work on copies, keep separate backups of your projects and original media, and check the full export before delivery.
 
