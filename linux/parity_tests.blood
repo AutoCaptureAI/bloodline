@@ -155,8 +155,8 @@ test "Linux frame parity against Mac gallery JPEGs" {
         let header="Frame parity (Linux Vulkan stills vs docs/images)"
         let b1=compare_still(root,"docs/images/butterfly.jpg",".runtime/proof/Butterfly/f142.png","Butterfly f142")?
         let b2=compare_still(root,"docs/images/mechanism.jpg",".runtime/proof/Butterfly/f580.png","Butterfly f580")?
-        let b3=compare_still(root,"docs/images/koi.jpg",".runtime/proof/Underwater/f90.png","Underwater f90")?
-        let b4=compare_still(root,"docs/images/medusa.jpg",".runtime/proof/Underwater/f330.png","Underwater f330")?
+        let b3=compare_still(root,"docs/images/koi.jpg",".runtime/proof/Underwater/f114.png","Underwater f114")?
+        let b4=compare_still(root,"docs/images/medusa.jpg",".runtime/proof/Underwater/f337.png","Underwater f337")?
         write_parity_report("$header\n$b1\n$b2\n$b3\n$b4\n")?
     }
 }
