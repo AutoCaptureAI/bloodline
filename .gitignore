@@ -39,6 +39,8 @@
 /assets/library.tsv
 /mac/manage-tools
 /linux/manage-tools
+/studio/linux_host.o
+/studio/libblinux_host.a
 /mac/bs
 /mac/blender-plate
 /mac/connect-chatgpt.command
