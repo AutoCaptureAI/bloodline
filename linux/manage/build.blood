@@ -107,6 +107,8 @@ priv fn build(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoErr
     let root=c.root
     directory("$root/dist")?
     directory("$root/.runtime")?
+    let _=execute(c,"$root/studio","$root/.tools/bin/clang",["-c","-O2","-pthread","linux_host.c","-o","linux_host.o"])?
+    let _=execute(c,"$root/studio","/usr/bin/ar",["rcs","libblinux_host.a","linux_host.o"])?
     product(c,"setup","setup.native_jobs.main","dist/native")?
     product(c,"mediakit","mediakit.main","dist/mediakit")?
     product(c,"worker","worker.main","dist/worker")?

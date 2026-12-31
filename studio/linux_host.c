@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -204,4 +206,80 @@ int64_t bl_linux_audio_position_us(void) {
     }
     uint64_t elapsed = monotonic_ns() - audio_start_ns;
     return (int64_t)(audio_seek_s * 1000000.0) + (int64_t)(elapsed / 1000ull);
+}
+
+static int exe_in_path(const char *name, char *out, size_t cap) {
+    const char *path = getenv("PATH");
+    if (path == NULL || path[0] == '\0') path = "/usr/local/bin:/usr/bin:/bin";
+    const char *p = path;
+    while (*p != '\0') {
+        const char *end = strchr(p, ':');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n > 0 && n + strlen(name) + 2 < cap) {
+            memcpy(out, p, n);
+            out[n] = '/';
+            strcpy(out + n + 1, name);
+            if (access(out, X_OK) == 0) return 1;
+        }
+        if (end == NULL) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int have_display(void) {
+    const char *w = getenv("WAYLAND_DISPLAY");
+    const char *x = getenv("DISPLAY");
+    return (w != NULL && w[0] != '\0') || (x != NULL && x[0] != '\0');
+}
+
+/* ---- Linux desktop error popup ---- */
+
+/* 0 stderr only, 1 zenity dialog, 2 desktop notification. */
+uint32_t bl_linux_alert_backend(void) {
+    if (!have_display()) return 0;
+    char exe[4096];
+    if (exe_in_path("zenity", exe, sizeof(exe))) return 1;
+    if (exe_in_path("notify-send", exe, sizeof(exe))) return 2;
+    return 0;
+}
+
+static void spawn_detached(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t inner = fork();
+        if (inner < 0) _exit(127);
+        if (inner > 0) _exit(0);
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    (void)waitpid(pid, NULL, 0);
+}
+
+void bl_linux_alert_show(const unsigned char *text, size_t n) {
+    char body[2048];
+    if (text == NULL || n == 0) return;
+    if (n >= sizeof(body)) n = sizeof(body) - 1;
+    memcpy(body, text, n);
+    body[n] = '\0';
+    uint32_t backend = bl_linux_alert_backend();
+    char exe[4096];
+    if (backend == 1 && exe_in_path("zenity", exe, sizeof(exe))) {
+        char arg[2060];
+        snprintf(arg, sizeof(arg), "--text=%s", body);
+        char *argv[] = {exe, "--error", "--title=Bloodline", "--no-markup", arg, NULL};
+        spawn_detached(argv);
+    } else if (backend == 2 && exe_in_path("notify-send", exe, sizeof(exe))) {
+        char *argv[] = {exe, "--app-name=Bloodline", "--urgency=critical", "Bloodline", body, NULL};
+        spawn_detached(argv);
+    }
 }

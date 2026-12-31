@@ -1,0 +1,24 @@
+namespace studio
+
+pub extern service LinuxDialog {
+    priv fn alert_backend() -> u32 = "bl_linux_alert_backend"
+    priv fn alert_show(@ptr text:[u8],n:u64) = "bl_linux_alert_show"
+}
+
+pub fn linux_alert_choice(has_display:bool,has_zenity:bool,has_notify:bool) -> u32 {
+    if !has_display {return 0}
+    if has_zenity {return 1}
+    if has_notify {return 2}
+    0
+}
+
+pub fn linux_alert_backend() -> u32 needs {LinuxDialog} {
+    if !(std.os.target() is .Linux) {return 0}
+    LinuxDialog.alert_backend()
+}
+
+pub fn linux_alert_popup(text:str) needs {LinuxDialog} {
+    if !(std.os.target() is .Linux) || text.is_empty() || text.contains("\0") {return}
+    let bytes=std.bytes.of_str(text)
+    LinuxDialog.alert_show(bytes,bytes.len())
+}

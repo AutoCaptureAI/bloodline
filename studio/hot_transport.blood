@@ -225,7 +225,7 @@ priv fn hot_picture(mut d:Display,mut sh:ui.Window,hot:HotCache,id:u64,frame:u64
 }
 
 priv fn run_transport_window() -> u8 needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,
-    std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Stdio,ui.desktop.Host,std.tasks.Tasks,link.MacTLS} {
+    std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Stdio,ui.desktop.Host,std.tasks.Tasks,link.MacTLS,LinuxDialog} {
     std.sys.Fs.make_dir_all(".runtime") catch { std.sys.IoError {..} => {alert_user("Bloodline needs write access to its folder. Extract the whole app to a writable location.");return 3} }
     let .Some(lock)=std.sys.Fs.try_lock_path(".runtime/editor") catch {
         std.sys.IoError {..} => {alert_user("Could not lock the workspace. Check write access to .runtime.");return 3}

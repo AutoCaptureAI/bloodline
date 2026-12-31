@@ -94,11 +94,12 @@ priv fn mac_enter(root:str) -> bool needs {FolderHost} {
     FolderHost.enter(name)==0
 }
 
-priv fn linux_alert(text:str) needs {std.sys.Stdio} {
+priv fn linux_alert(text:str) needs {std.sys.Stdio,LinuxDialog} {
     let _=std.sys.Stdio.eprintln(text)
+    linux_alert_popup(text)
 }
 
-pub fn alert_user(text:str) needs {FolderHost,std.sys.Stdio} {
+pub fn alert_user(text:str) needs {FolderHost,std.sys.Stdio,LinuxDialog} {
     if std.os.target() is .Linux {
         linux_alert(text)
         return

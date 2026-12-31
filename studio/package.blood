@@ -34,6 +34,8 @@ Package {
             "bl_drag_enter",
             "bl_drag_perform",
             "bl_hit_test",
+            "bl_linux_alert_backend",
+            "bl_linux_alert_show",
             "bl_linux_chdir_bytes",
             "bl_read_devices",
             "bounds",

@@ -1,0 +1,9 @@
+namespace studio
+
+test "Linux alert backend prefers zenity, then notify-send, and skips without a display" {
+    assert linux_alert_choice(false,true,true)==0
+    assert linux_alert_choice(true,true,true)==1
+    assert linux_alert_choice(true,true,false)==1
+    assert linux_alert_choice(true,false,true)==2
+    assert linux_alert_choice(true,false,false)==0
+}

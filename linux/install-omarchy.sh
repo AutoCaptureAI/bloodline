@@ -22,6 +22,8 @@ PACKAGES=(
   zlib
   dbus
   libxcb
+  zenity
+  libnotify
   unzip
   curl
 )
