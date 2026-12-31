@@ -1,6 +1,7 @@
 namespace studio
 
 test "Mac keeps the MetalRT backend and leaves foreign preferences intact" {
+    if !(std.os.target() is .MacOs) {return}
     provide {std.sys.Env.Test,std.sys.MemFs} {
         std.sys.Fs.make_dir_all(".runtime")?
         std.sys.write_text(TRACE_PREFERENCE,"cpu")?

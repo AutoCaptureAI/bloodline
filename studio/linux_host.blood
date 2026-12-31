@@ -72,7 +72,7 @@ pub fn parse_thermal_millidegree_c(text:str) -> Option<u64> {
 pub fn parse_power_supply_status(text:str) -> u64 {
     for line in text.split("\n") {
         if !line.starts_with("STATUS=") {continue}
-        let status=line[6..line.len()].trim().lower()
+        let status=std.text.ascii_lower_str(line[7..line.len()].trim())
         if status=="charging" || status=="discharging" || status=="not charging" {return 1}
         if status=="full" {return 0}
     }
