@@ -418,7 +418,7 @@ pub fn act(mut s:Studio,mut sh:ui.Window,mut m:Mouse,action:str,arg:u64,box:ui.R
                     s.project.name=copy_name(list_projects(),s.project.name,"recovered")
                 }
                 commit(mut s,move old)
-                notify(mut s,"Recovered autosave · Cmd+Z restores previous cut")
+                notify(mut s,"Recovered autosave · ${shortcut_mod()}+Z restores previous cut")
             } else {notify(mut s,"No recovery file available")}
         }
         "folder" | "open-export"=>{

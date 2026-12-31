@@ -14,12 +14,14 @@ Omarchy or Arch with:
 - Wayland UI stack: `wayland`, `libxkbcommon`, `dbus`, `libxcb`
 - Text rendering: `freetype2`, `harfbuzz`, `fontconfig`, `cairo`, `fribidi`
 - Media helpers: `libpng`, `zlib`, `libexif`, `glu`
+- File and folder dialogs: `xdg-desktop-portal` and `xdg-desktop-portal-gtk` (the GTK backend draws the chooser on Hyprland). `zenity` is the fallback picker and the error dialog; `libnotify` (`notify-send`) is the fallback error notification.
 
 Install missing packages (example):
 
 ```sh
 sudo pacman -S --needed clang ffmpeg vulkan-icd-loader libpulse wayland libxkbcommon \
-  freetype2 harfbuzz fontconfig cairo fribidi libexif glu libpng zlib dbus libxcb unzip curl
+  freetype2 harfbuzz fontconfig cairo fribidi libexif glu libpng zlib dbus libxcb unzip curl \
+  xdg-desktop-portal xdg-desktop-portal-gtk zenity libnotify
 ```
 
 ## Build
@@ -51,12 +53,14 @@ The product binary is `./Bloodline` (`Linux Vulkan` in `--version`).
 | UI audio preview (Studio Preview & Media Monitor) | PipeWire / PulseAudio via `libpulse-simple.so.0` (play, pause, seek, playhead sync) |
 | Project CLI | `.engine/target/project-linux` init, probe, render |
 | Mediakit / library / worker / dispatch offline tests | In `manage-tools check` |
-| Native file & folder dialogs (`ui.desktop`) | **Mac / Windows only** (`ui.desktop` uses a stub on Linux) |
+| Native file & folder dialogs | Linux uses the xdg-desktop-portal FileChooser (GTK backend on Omarchy), then zenity or kdialog. Covers Relink / Reconnect media, Import / Open video, cut or EDL, the Blender scene picker, and Choose queue folder. If no picker is available, the status text says to install `xdg-desktop-portal-gtk` or `zenity`. Blood's own `ui.desktop` stub is unchanged. |
+| Shortcut labels | Linux and other non-Mac builds show Ctrl (Ctrl+S, Ctrl+Z, Ctrl+Shift+Z, Ctrl+E, Ctrl+,). macOS keeps Cmd. |
+| Error popups | Linux writes the error to stderr and also shows `zenity --error`, or `notify-send` if zenity is missing. The popup is detached, so the editor does not wait for it. With no display, only stderr is used. |
 | Window drag-and-drop (`wl_data_device`) | **Mac only** (Blood's pinned `pkg/ui` Wayland shell currently declines drops) |
 | macOS MetalRT UI, Director OpenCode pairing, Mac regression shell | **Mac only** |
 | Codesigning, notarization, PC pairing | **Mac only** |
 
-Linux replaces macOS host glue with `studio/linux_host.blood` and `studio/linux_host.c` (cwd, counters, PipeWire/PulseAudio WAV playback for Studio and Media slots, stderr alerts).
+Linux replaces macOS host glue with `studio/linux_host.blood` and `studio/linux_host.c` (cwd, counters, PipeWire/PulseAudio WAV playback for Studio and Media slots, desktop error popups, and portal file and folder dialogs).
 
 ## Hyprland launch
 

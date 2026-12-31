@@ -101,5 +101,5 @@ priv fn accept_direction(mut s:Studio,p:Project,reply:str) {
     }
     commit(mut s,move old)
     say(mut s,provider_name(s.provider),reply)
-    notify(mut s,"Direction applied  ·  Cmd+Z to undo")
+    notify(mut s,"Direction applied  ·  ${shortcut_mod()}+Z to undo")
 }
