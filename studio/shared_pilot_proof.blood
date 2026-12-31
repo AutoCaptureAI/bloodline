@@ -14,7 +14,7 @@ priv fn pilot_button(m:Mouse,op:str,arg:u64) -> bool {
 
 priv fn pilot_wait(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
     jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,tag:str) -> bool
-    needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,FolderHost} {
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,FolderHost,std.sys.Process} {
     let start=std.perf.now_ns()
     loop {
         pump_ranges(mut s,m,jobs,returns)
@@ -38,7 +38,7 @@ priv fn pilot_wait(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
 // Keep this path off stdout so that the original four-row audit stays exact.
 priv fn pilot_range_wait(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
     jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,expected:Vec<u64>) -> bool
-    needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,FolderHost} {
+    needs {ui.WindowHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,FolderHost,std.sys.Process} {
     let start=std.perf.now_ns()
     loop {
         pump_ranges(mut s,m,jobs,returns)
@@ -132,7 +132,7 @@ priv fn pilot_range_proof(mut s:Studio,mut sh:ui.Window,mut m:Mouse,
 
 // Re-evaluate the authenticated results for the same edit windows as the
 // separate native direct-decode reference. Never use its labels as input.
-priv fn pilot_index_ranges(path:str) -> bool needs {std.sys.Fs,std.sys.Clock} {
+priv fn pilot_index_ranges(path:str) -> bool needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
     let starts=[0u64,5,17,0,0,5,72,71,73,168,40,167,167,168,250,100,1,1,69,168,2,0,18,53,72,53,169,90,68,0]
     let ends=[252u64,252,252,168,169,169,252,169,170,252,151,169,168,169,252,104,251,72,171,250,17,1,245,212,168,70,170,178,74,74]
     let rows="start,end,cuts\n"

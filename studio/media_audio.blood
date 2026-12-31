@@ -124,7 +124,7 @@ priv fn poll_mix(mut s:Studio,now:u64) needs {std.sys.Fs} {
     }
 }
 
-priv fn media_open_monitor(path:str) -> bool needs {SoundHost} {
+priv fn media_open_monitor(path:str) -> bool needs {SoundHost,std.sys.Fs} {
     let file="$path.wav"
     audio_open(1,file)==48000
 }
@@ -140,7 +140,7 @@ priv fn mix_sample(v:Media,now:u64)->u64 {
     absolute.saturating_sub(media_offset(v.cut,v.sound.current.first))
 }
 
-priv fn media_listen(v:Media,now:u64) -> bool needs {SoundHost} {
+priv fn media_listen(v:Media,now:u64) -> bool needs {SoundHost,std.sys.Fs} {
     if !media_open_monitor(v.sound.path) {return false}
     let at=mix_sample(v,now)
     if audio_start(1,at)!=0 {return true}

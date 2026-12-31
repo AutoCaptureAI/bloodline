@@ -7,7 +7,7 @@ priv const PROOF_DIR:str="../evidence/editor"
 
 priv fn exercise_unit(mut s:Studio,mut sh:ui.Window,jobs:std.sync.Channel<RangeTask>,
     returns:std.sync.Channel<RangePacket>,label:str) -> bool
-    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} {
     let m=Mouse {}
     seek(mut s,1500)
     let start=std.perf.now_ns()
@@ -143,7 +143,7 @@ priv fn offline_view(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<R
 // Do not admit the historical Windows text variant by visual similarity.
 priv fn rose_proof(mut s:Studio,mut sh:ui.Window,jobs:std.sync.Channel<RangeTask>,
     returns:std.sync.Channel<RangePacket>) -> bool
-    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} {
     s.preview_width=640
     seek(mut s,887)
     shot_action(mut s,"palette",2)

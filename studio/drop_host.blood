@@ -109,6 +109,7 @@ priv fn mac_attach_drop(parent:MacObject) -> u64 needs {DropHost} {
 }
 
 pub fn drop_start() -> u64 needs {FolderHost,DropHost} {
+    if std.os.target() is .Linux {return 0}
     let window=mac_window()
     if window.raw==0 {return 0}
     let .Some(parent)=DropHost.content(window) else {return 0}
@@ -116,6 +117,7 @@ pub fn drop_start() -> u64 needs {FolderHost,DropHost} {
 }
 
 pub fn drop_stop(hwnd:u64) needs {DropHost} {
+    if std.os.target() is .Linux {return}
     let key=DropHost.key(c"blActiveDropView")
     if DropHost.get(DropHost.views(),key) is .Some(view) {
         if hwnd==view.raw {
@@ -126,6 +128,7 @@ pub fn drop_stop(hwnd:u64) needs {DropHost} {
 }
 
 priv fn drop_take(hwnd:u64) -> Option<str> needs {DropHost} {
+    if std.os.target() is .Linux {return .None}
     if hwnd==0 {return .None}
     let .Some(view)=DropHost.get(DropHost.views(),DropHost.key(c"blActiveDropView")) else {return .None}
     if hwnd!=view.raw {return .None}

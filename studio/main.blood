@@ -3,7 +3,7 @@ namespace studio
 // The title bar is outside the editor. Let AppKit fit the content view and
 // emit the same resize as a manual drag, keeping Metal and pointer units equal.
 priv fn startup_window(mut sh:ui.Window,mut w:f32,mut h:f32,mut events:[ui.engine.HostEvent]) -> bool
-    needs {ui.WindowHost,FolderHost} {
+    needs {ui.WindowHost,FolderHost,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     if sh.window_display() is .Some(display) {
         let area=display.visible_rect()
         if area.w>0.0 && area.h>0.0 {
@@ -34,11 +34,15 @@ priv fn run_window(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channe
     jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
     commands:std.sync.Channel<u64>,events_link:std.sync.Channel<str>,
     desk:std.sync.Channel<DeskCommand>,desk_events:std.sync.Channel<DeskEvent>) -> u8
-    needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,std.sys.Process,std.sys.Fs,ui.desktop.Host} {
+    needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio,ui.desktop.Host} {
     let w:f32=1240.0
     let h:f32=745.0
     let sh=ui.Window.open(w,h,"Bloodline",.Dark,.Standard {})
-    if !sh.is_open() {alert_user("Could not open the studio window. Check your Metal graphics driver.");return 2}
+    if !sh.is_open() {
+        let hint=if std.os.target() is .Linux {"Check your Vulkan driver and Wayland compositor."} else {"Check your Metal graphics driver."}
+        alert_user("Could not open the studio window. $hint")
+        return 2
+    }
     defer sh.close()
     defer stop_sound()
     let events=Vec.filled<ui.engine.HostEvent>(128,ui.engine.HostEvent { kind:0,mods:0,a:0,b:0,t_ns:0 })
@@ -129,10 +133,11 @@ priv fn run_window(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channe
     0
 }
 pub fn main() -> u8 {
-    provide {link.Offline,ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Host,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+    provide {link.Offline,ui.WindowHost,SoundHost,FolderHost,DropHost,LinuxRoot,std.sys.Host,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
         let args=std.os.args()
         if args.len()>0 && args[0]=="--version" {
-            std.sys.Stdio.write_out("Bloodline 0.9.3 (37) · Alpha · The Emonad Foundation · Blood 0.0.23 · macOS MetalRT\n") ?? ()
+            let backend=if std.os.target() is .Linux {"Linux Vulkan"} else {"macOS MetalRT"}
+            std.sys.Stdio.write_out("Bloodline 0.9.3 (37) · Alpha · The Emonad Foundation · Blood 0.0.23 · $backend\n") ?? ()
             return 0
         }
         if !enter_root() {

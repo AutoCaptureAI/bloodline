@@ -1,0 +1,9 @@
+namespace studio
+
+pub fn linux_audio_stop(_slot:u32) {}
+
+pub fn linux_audio_open(_slot:u32,_path:str) -> u32 {0}
+
+pub fn linux_audio_start(_slot:u32,_sample:u64) -> i32 {0}
+
+pub fn linux_audio_position_us(_slot:u32) -> i64 {-1}

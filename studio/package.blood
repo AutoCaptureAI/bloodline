@@ -34,6 +34,7 @@ Package {
             "bl_drag_enter",
             "bl_drag_perform",
             "bl_hit_test",
+            "bl_linux_chdir_bytes",
             "bl_read_devices",
             "bounds",
             "center",
@@ -119,6 +120,7 @@ Package {
             "windows"
         ]
         macos: Link { frameworks: ["AppKit","AVFoundation","IOKit"] }
+        linux: Link { lib_dirs: ["."], libs: ["blinux_host"] }
     } }
     deps: [
         Dep { name: "dispatch" }

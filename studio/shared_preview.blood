@@ -232,7 +232,7 @@ priv fn idle_compute_busy(s:Studio) -> bool {
 }
 
 priv fn pump_ranges(mut s:Studio,m:Mouse,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>)
-    needs {FolderHost} {
+    needs {FolderHost,std.sys.Fs,std.sys.Clock,std.sys.Process} {
     if !s.shared.enabled && !s.shared.cancel && returns.len()==0 {return}
     range_maintenance(mut s,jobs,returns)
     if !s.shared.enabled || s.shared.unavailable {return}

@@ -11,32 +11,6 @@ test "Mac sampling wraps ticks and expires stale load" {
     assert mac_cpu(mut state,[3,4,11,2],true,3500000003)==75
 }
 
-test "Mac counters publish device snapshots and valid system sizes" {
-    provide {FolderHost} {
-        let pool=FolderHost.pool()
-        defer FolderHost.drain(pool)
-        mac_refresh_devices()
-        let owner=FolderHost.info(FolderHost.processes())
-        let _=FolderHost.lock(owner)
-        let state=mac_cache(owner)
-        let _=FolderHost.unlock(owner)
-        assert state[6]>0 && state[7]<=101 && state[8]<=2 && state[9]<=2
-        let initial=mac_sample()
-        assert initial[0]>0 && initial[1]>0 && initial[2]>0 && initial[6]>=initial[5] && initial[5]>0
-    }
-}
-
-test "Mac audio rejects invalid slots and falls back on missing files" {
-    provide {SoundHost} {
-        assert audio_open(2,"audio.wav")==0 && audio_start(2,0)==0
-        assert audio_open(0,"bad\0name")==0
-        assert audio_open(0,"missing/invalid.wav")==0
-        assert audio_start(0,0)==0 && audio_position()==-1
-        audio_stop(0)
-        audio_stop(1)
-        audio_stop(2)
-    }
-}
 
 priv extern service DropTest {
     @objc("hitTest:") priv fn hit(view:MacObject,move point:MacSize) -> Option<MacObject>

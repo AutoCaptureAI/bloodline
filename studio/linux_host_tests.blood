@@ -1,0 +1,31 @@
+namespace studio
+
+test "Linux meminfo parser reads total and available MiB" {
+    let text="MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n"
+    let (total,avail)=parse_meminfo_mib(text)
+    assert total==16000 && avail==8000
+}
+
+test "Linux proc stat parser reads cpu totals" {
+    let line="cpu  4705 0 3413 136239 378 0 1236 0 0 0"
+    if parse_proc_stat_idle_total(line) is .Some((total,idle)) {
+        assert total>idle && idle==136239+378
+    } else {assert false}
+}
+
+test "Linux thermal parser accepts millidegree sysfs values" {
+    assert parse_thermal_millidegree_c("55000\n") is .Some(55000)
+}
+
+test "Linux power parser maps battery status lines" {
+    assert parse_power_supply_status("STATUS=Discharging\n")==1
+    assert parse_power_supply_status("STATUS=Full\n")==0
+}
+
+test "Linux host counter sample returns bounded values" {
+    if !(std.os.target() is .Linux) {return}
+    provide {std.sys.Host} {
+    let values=linux_host_sample()
+    assert values[2]>0 && values[6]>=values[0] && values[7]<=101 && values[8]<=101
+    }
+}

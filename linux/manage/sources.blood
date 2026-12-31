@@ -156,7 +156,8 @@ priv fn prepare(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoE
     clang_wrapper(c)?
     let root=c.root
     directory("$root/dist")?
-    product(c,"setup","setup.stage_linux.main",".tools/packages")?
+    run(c,"$root/.tools/bin/clang",["-c","-O2","linux_host.c","-o","linux_host.o"],true)?
+    cwd set in run - need cwd studio
     run(c,"$root/.tools/packages",[])?
     product(c,".engine","bloodshot.bloodline.main",".engine/target/bloodline")?
     pins(c)?

@@ -94,7 +94,15 @@ priv fn mac_enter(root:str) -> bool needs {FolderHost} {
     FolderHost.enter(name)==0
 }
 
-pub fn alert_user(text:str) needs {FolderHost} {
+priv fn linux_alert(text:str) needs {std.sys.Stdio} {
+    let _=std.sys.Stdio.eprintln(text)
+}
+
+pub fn alert_user(text:str) needs {FolderHost,std.sys.Stdio} {
+    if std.os.target() is .Linux {
+        linux_alert(text)
+        return
+    }
     let pool=FolderHost.pool()
     defer FolderHost.drain(pool)
     let alert=FolderHost.create(FolderHost.alerts())
@@ -113,6 +121,7 @@ priv fn mac_window() -> MacObject needs {FolderHost} {
 }
 
 priv fn set_caption(width:f32,height:f32) needs {FolderHost} {
+    if std.os.target() is .Linux {return}
     let pool=FolderHost.pool()
     defer FolderHost.drain(pool)
     let w=mac_window()

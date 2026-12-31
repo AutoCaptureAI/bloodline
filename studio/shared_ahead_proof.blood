@@ -12,14 +12,14 @@ priv struct AheadRows {
 
 priv fn ahead_pump(mut s:Studio,mut sh:ui.Window,m:Mouse,
     jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>)
-    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process} {
+    needs {ui.WindowHost,SoundHost,FolderHost,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     pump_ranges(mut s,m,jobs,returns)
     media_tick(mut s,mut sh)
     pilot_tick(mut s,jobs)
     forecast_tick(mut s,m,jobs)
 }
 
-priv fn ahead_sleep(s:Studio,m:Mouse) needs {std.sys.Clock} {
+priv fn ahead_sleep(s:Studio,m:Mouse) needs {std.sys.Clock,std.sys.Process,std.sys.Fs} {
     let delay=monitor_wait(s,m,now_ms())
     if delay>0 {std.sys.Clock.sleep(std.time.Duration {ns:(delay*1000000).to_i64()})}
 }

@@ -30,7 +30,7 @@ priv fn fault_start(mut s:Studio,scenario:str) {
 }
 
 priv fn fault_submit(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>)
-    -> bool needs {FolderHost,std.sys.Clock} {
+    -> bool needs {FolderHost,std.sys.Clock,std.sys.Process,std.sys.Fs} {
     let stop=now_ms()+12000
     while s.shared.active.id==0 {
         if now_ms()>=stop || returns.is_closed() || s.shared.failed {return false}
@@ -40,7 +40,7 @@ priv fn fault_submit(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.s
     s.shared.active.first==1523 && s.shared.active.count==1
 }
 
-priv fn fault_next(returns:std.sync.Channel<RangePacket>) -> Option<RangePacket> needs {std.sys.Clock} {
+priv fn fault_next(returns:std.sync.Channel<RangePacket>) -> Option<RangePacket> needs {std.sys.Clock,std.sys.Process,std.sys.Fs} {
     let stop=now_ms()+40000
     while now_ms()<stop && !returns.is_closed() {
         if returns.try_recv() is .Ok(p) {return .Some(move p)}
@@ -55,7 +55,7 @@ priv fn fault_empty(s:Studio) -> bool {
 }
 
 priv fn fault_stop(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
-                   mut trial:FaultTrial) -> bool needs {std.sys.Clock,std.sys.Fs} {
+                   mut trial:FaultTrial) -> bool needs {std.sys.Clock,std.sys.Fs,std.sys.Process} {
     // Cancel a request already taken by the worker, using the real UI
     // command or a distant seek. The worker polls its channel during delay.
     let stop=now_ms()+5000
@@ -87,7 +87,7 @@ priv fn fault_stop(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.syn
 }
 
 priv fn fault_late(mut s:Studio,returns:std.sync.Channel<RangePacket>,mut trial:FaultTrial)
-    -> bool needs {std.sys.Clock} {
+    -> bool needs {std.sys.Clock,std.sys.Process,std.sys.Fs} {
     // Let the old render finish despite an intervening undo/redo. Identical
     // serialized bytes after redo must not authorize a prior revision.
     let old=std.json.encode(s.project)
@@ -105,7 +105,7 @@ priv fn fault_late(mut s:Studio,returns:std.sync.Channel<RangePacket>,mut trial:
 }
 
 priv fn fault_render(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
-                     mut trial:FaultTrial) -> bool needs {FolderHost,std.sys.Clock,std.sys.Fs} {
+                     mut trial:FaultTrial) -> bool needs {FolderHost,std.sys.Clock,std.sys.Fs,std.sys.Process} {
     let kind=trial.scenario
     if !fault_submit(mut s,jobs,returns) || !s.shared.active.simulated {return false}
     trial.job=s.shared.active.id
@@ -160,7 +160,7 @@ priv fn fault_render(mut s:Studio,jobs:std.sync.Channel<RangeTask>,returns:std.s
 }
 
 priv fn fault_frame(mut s:Studio,mut sh:ui.Window,mut trial:FaultTrial) -> bool
-    needs {ui.WindowHost,SoundHost,std.sys.Fs} {
+    needs {ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Process,std.sys.Clock} {
     if s.shared.completed==0 {return s.shared.cache.is_empty()}
     let mouse=Mouse {drag:"scrub"}
     poll_picture(mut s,mut sh,mouse)
@@ -176,7 +176,7 @@ priv fn fault_frame(mut s:Studio,mut sh:ui.Window,mut trial:FaultTrial) -> bool
 }
 
 priv fn fault_proof(jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>) -> u8
-    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    needs {FolderHost,ui.WindowHost,SoundHost,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} {
     let sh=ui.Window.open(1360.0,846.0,"Shared fault QA",.Dark,.Headless {scale:.Scale1x})
     defer sh.close()
     if !sh.is_open() {return 2}

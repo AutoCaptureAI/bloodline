@@ -104,7 +104,8 @@ priv fn mac_cpu(mut state:[u64;11],ticks:[u32;4],valid:bool,now:u64) -> u64 {
     state[1]
 }
 
-priv fn mac_sample() -> [u64;12] needs {FolderHost} {
+priv fn mac_sample() -> [u64;12] needs {FolderHost,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    if std.os.target() is .Linux {return linux_host_sample()}
     let pool=FolderHost.pool()
     defer FolderHost.drain(pool)
     let out:[u64;12]=[0;12]
