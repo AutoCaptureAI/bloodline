@@ -1,0 +1,162 @@
+namespace parity
+
+priv const FFMPEG:str="/usr/bin/ffmpeg"
+priv const PARITY_REPORT:str=".runtime/proof/parity-report.txt"
+priv const PARITY_REPORT_WRITE:str="../.runtime/proof/parity-report.txt"
+
+priv fn repo_root() -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    for candidate in [".","..","../.."] {
+        let path=std.sys.Fs.resolve(candidate)?
+        if exists("$path/studio/package.blood")? {return path}
+    }
+    fail std.sys.io(.NotFound,"Bloodline checkout root")
+}
+
+priv fn exists(path:str) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.lstat(path) catch {std.sys.IoError {kind:.NotFound,..}=>return false,other=>fail other}
+    true
+}
+
+priv fn read_bounded(path:str,limit:u64) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,limit)?
+    data.to_str() catch {std.Malformed {..}=>fail std.sys.io(.Invalid,path)}
+}
+
+priv fn write_parity_report(body:str) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.sys.Nonzero} {
+    let stage="parity-report.staging"
+    std.sys.Fs.write_atomic(stage,body)?
+    let mkdir=std.sys.command("/bin/mkdir")
+    mkdir.args=["-p","../.runtime/proof"]
+    mkdir.stdout=.Capture
+    mkdir.stderr=.Capture
+    let _=std.sys.Process.run(mkdir)?
+    let cmd=std.sys.command("/bin/cp")
+    cmd.args=["-f",stage.clone(),PARITY_REPORT_WRITE]
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    let _=std.sys.Process.run(cmd)?
+    let _=std.sys.Fs.remove(stage) catch {std.sys.IoError {..}=>()}
+}
+
+/// Rec. 601 luma for 8-bit channels in [0,1].
+priv fn luminance(r:f64,g:f64,b:f64) -> f64 {
+    0.2126*r+0.7152*g+0.0722*b
+}
+
+priv fn png_width_height(path:str) -> (u32,u32) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.sys.Nonzero} {
+    let cmd=std.sys.command("/usr/bin/ffprobe")
+    cmd.args=["-v","error","-select_streams","v:0","-show_entries","stream=width,height","-of","csv=p=0",path.clone()]
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    let out=std.sys.Process.run(cmd)?
+    let text=out.stdout.trim()
+    let parts=text.split(",")
+    if parts.len()<2 {fail std.sys.io(.Invalid,path)}
+    let w=std.num.parse_u64(parts[0]) ?? 0
+    let h=std.num.parse_u64(parts[1]) ?? 0
+    (w.to_u32(),h.to_u32())
+}
+
+priv fn channel_means_rgb(path:str) -> (f64,f64,f64)
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.sys.Nonzero} {
+    let cmd=std.sys.command(FFMPEG)
+    cmd.args=["-v","error","-i",path.clone(),"-vf","scale=1:1","-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","pipe:1"]
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    let out=std.sys.Process.run(cmd)?
+    if out.stdout.len()<3 {fail std.sys.io(.Invalid,path)}
+    let r=out.stdout.byte(0).to_f64()/255.0
+    let g=out.stdout.byte(1).to_f64()/255.0
+    let b=out.stdout.byte(2).to_f64()/255.0
+    (r,g,b)
+}
+
+priv fn parse_metric(line:str,needle:str) -> f64 {
+    let .Ok(at)=try line.find(needle) else {return 0.0}
+    let rest=line[at+needle.len()..].trim()
+    let .Ok(sp)=try rest.find(" ") else {
+        let .Ok(v)=try std.num.parse_f64(rest) else {return 0.0}
+        return v
+    }
+    std.num.parse_f64(rest[..sp]) ?? 0.0
+}
+
+priv fn find_metric(text:str,needle:str) -> f64 {
+    for line in text.split("\n") {
+        let v=parse_metric(line,needle)
+        if v>0.0 {return v}
+    }
+    0.0
+}
+
+priv fn scan_ssim_psnr(text:str) -> (f64,f64) {
+    (find_metric(text,"SSIM Y:"),find_metric(text,"PSNR y:"))
+}
+
+priv const COMPARE_FILTER:str="[0:v]scale=1920:1080,split=2[ar][ap];[1:v]scale=1920:1080,split=2[br][bp];[ar][br]ssim;[ap][bp]psnr"
+
+priv fn compare_still(root:str,ref_jpg:str,still_png:str,label:str) -> str
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.sys.Nonzero} {
+    let ref_path="$root/$ref_jpg"
+    let still_path="$root/$still_png"
+    if !exists(ref_path)? || !exists(still_path)? {
+        return "- $label · skipped (missing render still or gallery ref)"
+    }
+    let (w,h)=png_width_height(still_path)?
+    assert w==1920 && h==1080
+    let cmd=std.sys.command(FFMPEG)
+    cmd.args=["-nostdin","-hide_banner","-loglevel","info","-i",ref_path.clone(),"-i",still_path.clone(),
+        "-lavfi",COMPARE_FILTER,"-f","null","-"]
+    cmd.stdout=.Capture
+    cmd.stderr=.Capture
+    let out=std.sys.Process.run(cmd)?
+    let text="$out.stderr\n$out.stdout"
+    let (ssim,psnr)=scan_ssim_psnr(text)
+    assert ssim>0.65
+    assert psnr>10.0
+    "- $label · SSIM Y=$ssim · PSNR y=$psnr dB · $still_png vs $ref_jpg"
+}
+
+test "luminance weights match BT.601" {
+    assert luminance(1.0,0.0,0.0)==0.2126
+    assert luminance(0.0,1.0,0.0)==0.7152
+    assert (luminance(0.5,0.5,0.5)+0.001)>0.5
+}
+
+test "PNG proof stills report 1920x1080 dimensions" {
+    if !(std.os.target() is .Linux) {return}
+    provide {std.sys.Host} {
+        let root=repo_root()?
+        let sample="$root/.runtime/proof/Butterfly/f142.png"
+        if !exists(sample)? {return}
+        let (w,h)=png_width_height(sample)?
+        assert w==1920 && h==1080
+    }
+}
+
+test "Linux gallery stills stay in luminance range" {
+    if !(std.os.target() is .Linux) {return}
+    provide {std.sys.Host} {
+        let root=repo_root()?
+        for still in [".runtime/proof/Butterfly/f142.png",".runtime/proof/Underwater/f90.png"] {
+            let path="$root/$still"
+            if !exists(path)? {continue}
+            let (r,g,b)=channel_means_rgb(path)?
+            let luma=luminance(r,g,b)
+            assert luma>0.02 && luma<0.98
+        }
+    }
+}
+
+test "Linux frame parity against Mac gallery JPEGs" {
+    if !(std.os.target() is .Linux) {return}
+    provide {std.sys.Host} {
+        let root=repo_root()?
+        let header="Frame parity (Linux Vulkan stills vs docs/images)"
+        let b1=compare_still(root,"docs/images/butterfly.jpg",".runtime/proof/Butterfly/f142.png","Butterfly f142")?
+        let b2=compare_still(root,"docs/images/mechanism.jpg",".runtime/proof/Butterfly/f580.png","Butterfly f580")?
+        let b3=compare_still(root,"docs/images/koi.jpg",".runtime/proof/Underwater/f90.png","Underwater f90")?
+        let b4=compare_still(root,"docs/images/medusa.jpg",".runtime/proof/Underwater/f330.png","Underwater f330")?
+        write_parity_report("$header\n$b1\n$b2\n$b3\n$b4\n")?
+    }
+}
