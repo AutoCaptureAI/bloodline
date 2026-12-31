@@ -181,8 +181,8 @@ priv fn media_toolbar(v:Media,mut sh:ui.Window,mut m:Mouse,x:f32,cy:f32,right:f3
         after=v.frame+1<c.at+c.frames
         remove=c.layer>0 || v.cut.starts.len()>1
     }
-    tl_button(mut sh,mut m,rr(x,cy-14.0,29.0,28.0),"media-undo","Undo media edit   Cmd+Z",0xE7A7,"",enabled && v.cut.undo)
-    tl_button(mut sh,mut m,rr(x+33.0,cy-14.0,29.0,28.0),"media-redo","Redo media edit   Cmd+Shift+Z",0xE7A6,"",enabled && v.cut.redo)
+    tl_button(mut sh,mut m,rr(x,cy-14.0,29.0,28.0),"media-undo","Undo media edit   ${shortcut_mod()}+Z",0xE7A7,"",enabled && v.cut.undo)
+    tl_button(mut sh,mut m,rr(x+33.0,cy-14.0,29.0,28.0),"media-redo","Redo media edit   ${shortcut_mod()}+Shift+Z",0xE7A6,"",enabled && v.cut.redo)
     bar(mut sh,x+73.0,cy-9.0,1.0,18.0,LINE)
     tl_button(mut sh,mut m,rr(x+83.0,cy-14.0,67.0,28.0),"media-split","Split the selected clip   S",0xE8C6,"Split",enabled && before)
     tl_button(mut sh,mut m,rr(x+153.0,cy-14.0,81.0,28.0),"media-trim-in","Start at the playhead   I",0xE76C,"Trim in",enabled && before)

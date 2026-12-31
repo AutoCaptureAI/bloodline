@@ -239,12 +239,12 @@ pub fn module_action(mut s: Studio, action: str, arg: u64) needs { std.sys.Fs } 
         s.bank.active = false
         s.list_offset = ix.saturating_sub(1)
         commit(mut s, move old)
-        notify(mut s, "Inserted an independent copy of $id · Cmd+Z to undo")
+        notify(mut s, "Inserted an independent copy of $id · ${shortcut_mod()}+Z to undo")
     } else if action == "module-look" {
         mod_grade(mut s.project.shots[ix], entry.shot)
         let same = std.json.encode(old.project) == std.json.encode(s.project)
         commit(mut s, move old)
-        notify(mut s, if same { "Look already matches $id" } else { "Applied look from $id · Cmd+Z to undo" })
+        notify(mut s, if same { "Look already matches $id" } else { "Applied look from $id · ${shortcut_mod()}+Z to undo" })
     }
 }
 

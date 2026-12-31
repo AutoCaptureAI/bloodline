@@ -30,7 +30,7 @@ priv fn ease_panel(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
         let rect=rr(a,b,bw,bh)
         let enabled=can_ease(s,p,action)
         let on=ease_active(s,p,action)
-        let hover=enabled && hit(mut m,rect,action,p,"Apply ${ease_label(action)} to ${field_name(p)}   ·   Cmd+Z to undo")
+        let hover=enabled && hit(mut m,rect,action,p,"Apply ${ease_label(action)} to ${field_name(p)}   ·   ${shortcut_mod()}+Z to undo")
         fill(mut sh,rect,if on {0x41252E} else if hover {HOVER} else {FIELD},6.0,if on {ACCENT} else {LINE})
         let color=if on || hover {ACCENT} else if enabled {0xCBADFF} else {FAINT}
         for j in 0..24u64 {

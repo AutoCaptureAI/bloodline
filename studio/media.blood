@@ -911,7 +911,7 @@ priv fn media_reply(mut s:Studio,mut sh:ui.Window,dir:str,body:str) needs {ui.Wi
             notify(mut s,"Restored the cut · Kept unsaved camera changes in Multicam")
         } else if s.media.op=="move" && media_selected(s.media) is .Some(index) {
             let start=cut.clips[index].at
-            notify(mut s,"Moved clip to frame $start · Preflight passed · Cmd+Z to undo")
+            notify(mut s,"Moved clip to frame $start · Preflight passed · ${shortcut_mod()}+Z to undo")
         } else if s.media.op=="comp" {
             notify(mut s,"Linked picture only · No child audio · Refresh links after editing the saved cut")
         } else if s.media.op=="refresh" {
@@ -1061,7 +1061,7 @@ priv fn movie_path(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
     // the full path into the editable field, including non-ASCII folders.
     let path=if editing {s.input.clone()} else {media_name(s.media.path)}
     let clip=rr(r.x,r.y,r.w-247.0,r.h)
-    let over=hit(mut m,clip,"media-path",0,"Paste a local file path   Cmd+V")
+    let over=hit(mut m,clip,"media-path",0,"Paste a local file path   ${shortcut_mod()}+V")
     fill(mut sh,clip,BASE,6.0,if editing {ACCENT} else if over {FAINT} else {LINE})
     let cy=r.y+r.h*0.5
     symbol(mut sh,0xE8B7,clip.x+18.0,cy,13.0,SOFT)
@@ -1121,7 +1121,7 @@ priv fn media_empty(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
         txt(mut sh,s.last_movie,bx+164.0,cy+107.0,bw-165.0,12.0,SOFT)
     } else {
         symbol(mut sh,0xE8B7,bx+8.0,cy+106.0,14.0,SUB)
-        txt(mut sh,"Press Cmd+O to choose a file or paste a path from Finder.",bx+27.0,cy+106.0,bw-28.0,12.5,SOFT)
+        txt(mut sh,if std.os.target() is .MacOs {"Press Cmd+O to choose a file or paste a path from Finder."} else {"Press ${shortcut_mod()}+O to choose a file or paste a path from the file manager."},bx+27.0,cy+106.0,bw-28.0,12.5,SOFT)
     }
 }
 

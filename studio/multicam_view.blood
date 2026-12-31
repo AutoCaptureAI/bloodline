@@ -365,8 +365,8 @@ pub fn draw_multicam(s:Studio,mut sh:ui.Window,mut m:Mouse,r:ui.Rect) {
             else if v.cut.banked {"$keys · Picture   ·   Swap numbers   R"}
             else {"$keys · Cut on this page and keep the original audio."}
         if start<right-336.0 {txt(mut sh,line,start,cy,right-312.0-start,12.0,if issue!="" {GOLD} else {SOFT},1)}
-        tl_button(mut sh,mut m,rr(right-300.0,cy-14.0,28.0,28.0),"media-undo","Undo   Cmd+Z",0xE7A7,"",!live && media_can_edit(v) && v.cut.undo)
-        tl_button(mut sh,mut m,rr(right-266.0,cy-14.0,28.0,28.0),"media-redo","Redo   Cmd+Shift+Z",0xE7A6,"",!live && media_can_edit(v) && v.cut.redo)
+        tl_button(mut sh,mut m,rr(right-300.0,cy-14.0,28.0,28.0),"media-undo","Undo   ${shortcut_mod()}+Z",0xE7A7,"",!live && media_can_edit(v) && v.cut.undo)
+        tl_button(mut sh,mut m,rr(right-266.0,cy-14.0,28.0,28.0),"media-redo","Redo   ${shortcut_mod()}+Shift+Z",0xE7A6,"",!live && media_can_edit(v) && v.cut.redo)
         if live {
             button(mut sh,mut m,rr(right-220.0,cy-14.0,115.0,28.0),"Apply pass","media-play",0,true)
         } else if v.multicam.fault!="" {

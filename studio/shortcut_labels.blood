@@ -1,0 +1,9 @@
+namespace studio
+
+pub fn shortcut_mod() -> str {
+    if std.os.target() is .MacOs {"Cmd"} else {"Ctrl"}
+}
+
+pub fn shortcut_label(key:str) -> str {
+    "${shortcut_mod()}+${key}"
+}

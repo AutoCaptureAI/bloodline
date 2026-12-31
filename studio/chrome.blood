@@ -93,9 +93,9 @@ pub fn nav(s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32) {
     } else if s.saved {s.project.name.clone()} else {"${s.project.name}  •"}
     txt(mut sh,title,196.0,25.0,135.0,13.0,INK,2)
     symbol(mut sh,0xE70D,344.0,25.0,10.0,SUB)
-    icon_btn(mut sh,mut m,386.0,26.0,0xE74E,"save",if s.show_media {"Save cut   Cmd+S"} else {"Save project   Cmd+S"})
-    icon_btn(mut sh,mut m,424.0,26.0,0xE7A7,"undo","Undo   Cmd+Z")
-    icon_btn(mut sh,mut m,454.0,26.0,0xE7A6,"redo","Redo   Cmd+Shift+Z")
+    icon_btn(mut sh,mut m,386.0,26.0,0xE74E,"save",if s.show_media {"Save cut   ${shortcut_mod()}+S"} else {"Save project   ${shortcut_mod()}+S"})
+    icon_btn(mut sh,mut m,424.0,26.0,0xE7A7,"undo","Undo   ${shortcut_mod()}+Z")
+    icon_btn(mut sh,mut m,454.0,26.0,0xE7A6,"redo","Redo   ${shortcut_mod()}+Shift+Z")
     if w>=1190.0 {
         let center=w*0.5
         let r=rr(center-129.0,10.0,258.0,32.0)
@@ -120,7 +120,7 @@ pub fn nav(s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32) {
     }
     native_nav(s,mut sh,mut m,w)
     let color=if s.project.shots.is_empty() {SUB} else if s.verdict=="CLEAN" {OKAY} else if s.verdict=="Review" {ACCENT} else {GOLD}
-    icon_btn(mut sh,mut m,w-294.0,26.0,0xE713,"settings","Studio settings    Cmd+,",s.settings_open)
+    icon_btn(mut sh,mut m,w-294.0,26.0,0xE713,"settings","Studio settings    ${shortcut_mod()}+,",s.settings_open)
     let vb=rr(w-263.0,11.0,116.0,30.0)
     let vh=hit(mut m,vb,"report",0,"Studio project verification")
     let tint=if s.show_media {SUB} else {color}
@@ -146,7 +146,7 @@ pub fn nav(s:Studio,mut sh:ui.Window,mut m:Mouse,w:f32) {
         bar(mut sh,0.0,51.0,w,1.0,LINE)
         return
     }
-    let hot=hit(mut m,r,"export",0,if s.show_media {"Export H.264 MP4   Cmd+E"} else {"Render and delivery options"})
+    let hot=hit(mut m,r,"export",0,if s.show_media {"Export H.264 MP4   ${shortcut_mod()}+E"} else {"Render and delivery options"})
     let (ek,ep)=control_response(m,r,"export",0,hot)
     let lift=if m.motion.instant {0.0} else {ek*0.8-ep*1.5}
     let inset=if m.motion.instant {0.0} else {ep}

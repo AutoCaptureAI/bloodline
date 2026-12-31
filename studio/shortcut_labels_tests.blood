@@ -1,0 +1,10 @@
+namespace studio
+
+test "Shortcut labels use Ctrl off the Mac and Cmd on the Mac" {
+    let label=shortcut_mod()
+    if std.os.target() is .MacOs {assert label=="Cmd"} else {assert label=="Ctrl"}
+    assert shortcut_label("S")=="${label}+S"
+    assert shortcut_label("Shift+Z")=="${label}+Shift+Z"
+    assert shortcut_label(",")=="${label}+,"
+    assert shortcut_label("E")=="${label}+E"
+}

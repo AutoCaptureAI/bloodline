@@ -47,6 +47,7 @@ The product binary is `./Bloodline` (`Linux Vulkan` in `--version`).
 | Pinned Blood 0.0.23 + Bloodshot Linux host/renderer | Verified via `linux/manage-tools` pins |
 | Native films (Butterfly, Underwater, …) | Render stills and MP4 with Vulkan |
 | Bloodline UI (Studio, Media, Native Film) | Wayland window; `--screenshot` for headless proof |
+| Shortcut labels | Linux and other non-Mac builds show Ctrl (Ctrl+S, Ctrl+Z, Ctrl+Shift+Z, Ctrl+E, Ctrl+,). macOS keeps Cmd. |
 | Project CLI | `.engine/target/project-linux` init, probe, render |
 | Mediakit / library / worker / dispatch offline tests | In `manage-tools check` |
 | macOS MetalRT UI, AppKit drop, AVFoundation audio preview | **Mac only** |
