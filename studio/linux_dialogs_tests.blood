@@ -1,0 +1,40 @@
+namespace studio
+
+test "Linux dialog extension list joins filters with newlines" {
+    assert linux_dialog_extensions(["mp4","mov","m4v"])=="mp4\nmov\nm4v"
+    assert linux_dialog_extensions([])==""
+    assert linux_dialog_extensions(["blend"])=="blend"
+    assert linux_dialog_extensions([" mp4 ","","bad/name"])=="mp4"
+}
+
+test "Linux dialog kind separates folder pickers from file pickers" {
+    let folder=ui.desktop.OpenFileOptions {can_choose_files:false,can_choose_directories:true}
+    let file=ui.desktop.OpenFileOptions {allowed_extensions:["mp4"]}
+    assert linux_dialog_kind(folder)==1
+    assert linux_dialog_kind(file)==0
+}
+
+test "Linux picker unavailable message names what to install" {
+    assert linux_picker_missing_message(true).contains("xdg-desktop-portal-gtk")
+    assert linux_picker_missing_message(true).contains("zenity")
+    assert linux_picker_missing_message(false).contains("xdg-desktop-portal-gtk")
+}
+
+test "Linux dialog helper returns scripted path, cancel and unavailable" {
+    if !(std.os.target() is .Linux) {return}
+    provide {LinuxDialog,ui.desktop.Host.Live,std.sys.Host} {
+        let script=std.sys.Env.var("BLOODLINE_DIALOG_RESULT") ?? ""
+        if script.is_empty() {return}
+        let opts=ui.desktop.OpenFileOptions {title:.Some("Test"),allowed_extensions:["mp4"]}
+        let result=try desktop_open_files(opts)
+        if script=="cancel" {
+            assert result is .Ok(.None)
+        } else if script=="unavailable" {
+            assert result is .Err(_)
+        } else {
+            if result is .Ok(paths) && paths is .Some(list) {
+                assert list.len()==1 && list[0]==script
+            } else {assert false}
+        }
+    }
+}

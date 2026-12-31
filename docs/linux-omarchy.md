@@ -13,12 +13,14 @@ Omarchy or Arch with:
 - Wayland UI stack: `wayland`, `libxkbcommon`, `dbus`, `libxcb`
 - Text rendering: `freetype2`, `harfbuzz`, `fontconfig`, `cairo`, `fribidi`
 - Media helpers: `libpng`, `zlib`, `libexif`, `glu`
+- File and folder dialogs: `xdg-desktop-portal` and `xdg-desktop-portal-gtk` (the GTK backend draws the chooser on Hyprland). `zenity` and `kdialog` are fallback pickers.
 
 Install missing packages (example):
 
 ```sh
 sudo pacman -S --needed clang ffmpeg vulkan-icd-loader wayland libxkbcommon \
-  freetype2 harfbuzz fontconfig cairo fribidi libexif glu libpng zlib dbus libxcb unzip curl
+  freetype2 harfbuzz fontconfig cairo fribidi libexif glu libpng zlib dbus libxcb unzip curl \
+  xdg-desktop-portal xdg-desktop-portal-gtk zenity
 ```
 
 ## Build
@@ -47,6 +49,7 @@ The product binary is `./Bloodline` (`Linux Vulkan` in `--version`).
 | Pinned Blood 0.0.23 + Bloodshot Linux host/renderer | Verified via `linux/manage-tools` pins |
 | Native films (Butterfly, Underwater, …) | Render stills and MP4 with Vulkan |
 | Bloodline UI (Studio, Media, Native Film) | Wayland window; `--screenshot` for headless proof |
+| Native file & folder dialogs | Linux uses the xdg-desktop-portal FileChooser (GTK backend on Omarchy), then zenity or kdialog. Covers Relink / Reconnect media, Import / Open video, cut or EDL, the Blender scene picker, and Choose queue folder. If no picker is available, the status text says to install `xdg-desktop-portal-gtk` or `zenity`. Blood's own `ui.desktop` stub is unchanged. |
 | Project CLI | `.engine/target/project-linux` init, probe, render |
 | Mediakit / library / worker / dispatch offline tests | In `manage-tools check` |
 | macOS MetalRT UI, AppKit drop, AVFoundation audio preview | **Mac only** |

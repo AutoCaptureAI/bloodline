@@ -175,11 +175,11 @@ priv fn baku_poll(mut s:Studio)->bool needs {std.sys.Fs} {
     true
 }
 
-priv fn plate_tick(mut s:Studio,mut sh:ui.Window) needs {ui.desktop.Host,std.sys.Fs,ui.WindowHost} {
+priv fn plate_tick(mut s:Studio,mut sh:ui.Window) needs {ui.desktop.Host,std.sys.Fs,ui.WindowHost,LinuxDialog} {
     if s.plate.browse {
         s.plate.browse=false
         if s.show_native && s.native.tab=="baku" && s.native.job.id==0 {
-            let files=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            let files=try desktop_open_files(ui.desktop.OpenFileOptions {
                 title:.Some("Choose a trusted Blender scene"),allowed_extensions:["blend"]
             })
             if files is .Ok(paths) && paths is .Some(list) && list.len()==1 {
@@ -188,7 +188,7 @@ priv fn plate_tick(mut s:Studio,mut sh:ui.Window) needs {ui.desktop.Host,std.sys
                 s.plate.status=""
                 s.plate.ready=""
             }
-            if files is .Err(_) {s.plate.status="The file picker could not open."}
+            if files is .Err(_) {s.plate.status=if std.os.target() is .Linux {linux_picker_missing_message(false)} else {"The file picker could not open."}}
             s.dirty=true
         }
     }

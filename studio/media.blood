@@ -357,7 +357,7 @@ priv fn bed_formats() -> Vec<str> {
     ["wav","mp3","m4a","flac","aac","ogg","opus","aif","aiff"]
 }
 
-priv fn browse_movie(mut s:Studio) needs {std.sys.Fs,std.sys.Process,ui.desktop.Host,SoundHost} {
+priv fn browse_movie(mut s:Studio) needs {std.sys.Fs,std.sys.Process,ui.desktop.Host,SoundHost,LinuxDialog} {
     let op=s.media.browse_op.clone()
     let value=s.media.browse_value
     s.media.browse=false
@@ -372,10 +372,10 @@ priv fn browse_movie(mut s:Studio) needs {std.sys.Fs,std.sys.Process,ui.desktop.
     media_stop(mut s.media.sound)
     if op=="relink" || op=="reconnect" {
         let title=if op=="reconnect" {"Find missing files by exact name"} else {"Replace all movie and audio paths by exact name"}
-        let choice=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        let choice=try desktop_open_files(ui.desktop.OpenFileOptions {
             title:.Some(move title),prompt:.Some("Relink"),can_choose_files:false,can_choose_directories:true
         })
-        if choice is .Err(_) {notify(mut s,"Folder picker unavailable");return}
+        if choice is .Err(_) {notify(mut s,if std.os.target() is .Linux {linux_picker_missing_message(true)} else {"Folder picker unavailable"});return}
         if choice is .Ok(files) && files is .Some(paths) && paths.len()==1 {
             if op=="reconnect" {
                 let path=s.media.offline.clone()
@@ -399,11 +399,11 @@ priv fn browse_movie(mut s:Studio) needs {std.sys.Fs,std.sys.Process,ui.desktop.
         "nest"|"comp"=>["json"]
         _=>["mp4","mov","m4v","mkv","json","edl"]
     }
-    let result=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+    let result=try desktop_open_files(ui.desktop.OpenFileOptions {
         title:.Some(move title),allowed_extensions:move extensions
     })
     if result is .Err(_) {
-        notify(mut s,"Paste a path in the source field, then choose the action again.")
+        notify(mut s,if std.os.target() is .Linux {linux_picker_missing_message(false)} else {"Paste a path in the source field, then choose the action again."})
         return
     }
     if result is .Ok(files) && files is .Some(paths) && !paths.is_empty() {

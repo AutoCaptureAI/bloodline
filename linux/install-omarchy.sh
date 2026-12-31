@@ -22,6 +22,9 @@ PACKAGES=(
   zlib
   dbus
   libxcb
+  xdg-desktop-portal
+  xdg-desktop-portal-gtk
+  zenity
   unzip
   curl
 )

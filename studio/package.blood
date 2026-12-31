@@ -35,6 +35,7 @@ Package {
             "bl_drag_perform",
             "bl_hit_test",
             "bl_linux_chdir_bytes",
+            "bl_linux_dialog_open",
             "bl_read_devices",
             "bounds",
             "center",

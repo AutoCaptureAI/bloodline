@@ -36,7 +36,7 @@ priv fn exchange_folder_ok(folder:str) -> bool {
         !folder.contains("\r") && folder.trim()==folder && !folder.contains("/../") && !folder.ends_with("/..")
 }
 
-priv fn exchange_dialog(mut s:Studio) needs {std.sys.Fs,ui.desktop.Host} {
+priv fn exchange_dialog(mut s:Studio) needs {std.sys.Fs,ui.desktop.Host,LinuxDialog} {
     let action=s.exchange.dialog
     s.exchange.dialog=0
     if !s.settings_open || !s.shared.page || s.exchange.ticket!=0 {return}
@@ -48,11 +48,11 @@ priv fn exchange_dialog(mut s:Studio) needs {std.sys.Fs,ui.desktop.Host} {
     if action!=1 && action!=2 {return}
     let folder=""
     if action==1 {
-        let pick=try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        let pick=try desktop_open_files(ui.desktop.OpenFileOptions {
             title:.Some("Choose a private work folder available to both computers"),
             prompt:.Some("Use queue"),can_choose_files:false,can_choose_directories:true
         })
-        let .Ok(choice)=pick else {notify(mut s,"Folder picker unavailable");return}
+        let .Ok(choice)=pick else {notify(mut s,if std.os.target() is .Linux {linux_picker_missing_message(true)} else {"Folder picker unavailable"});return}
         let .Some(paths)=choice else {return}
         if paths.len()!=1 || !exchange_folder_ok(paths[0]) {notify(mut s,"Choose a dedicated private folder");return}
         folder=paths[0].clone()

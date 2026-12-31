@@ -34,7 +34,7 @@ priv fn run_window(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channe
     jobs:std.sync.Channel<RangeTask>,returns:std.sync.Channel<RangePacket>,
     commands:std.sync.Channel<u64>,events_link:std.sync.Channel<str>,
     desk:std.sync.Channel<DeskCommand>,desk_events:std.sync.Channel<DeskEvent>) -> u8
-    needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio,ui.desktop.Host} {
+    needs {ui.WindowHost,SoundHost,FolderHost,DropHost,std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio,ui.desktop.Host,LinuxDialog} {
     let w:f32=1240.0
     let h:f32=745.0
     let sh=ui.Window.open(w,h,"Bloodline",.Dark,.Standard {})
@@ -133,7 +133,7 @@ priv fn run_window(requests:std.sync.Channel<HotRequest>,packets:std.sync.Channe
     0
 }
 pub fn main() -> u8 {
-    provide {link.Offline,ui.WindowHost,SoundHost,FolderHost,DropHost,LinuxRoot,std.sys.Host,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+    provide {link.Offline,ui.WindowHost,SoundHost,FolderHost,DropHost,LinuxRoot,LinuxDialog,std.sys.Host,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
         let args=std.os.args()
         if args.len()>0 && args[0]=="--version" {
             let publisher=if std.os.target() is .Linux {"Unofficial community Linux port · Original copyright © 2026 The Emonad Foundation"} else {"The Emonad Foundation"}
@@ -176,6 +176,6 @@ pub fn main() -> u8 {
         if args.len()==1 && (args[0]=="--compute-exchange" || args[0]=="--compute-film" || args[0]=="--compute-clock" || args[0]=="--shared-proof" || args[0]=="--shared-review" || args[0]=="--shared-faults" || args[0]=="--shared-playback" || args[0]=="--shared-footage" || args[0]=="--shared-analysis" || args[0]=="--shared-switch" || args[0]=="--shared-clarity" || args[0]=="--shared-ahead" || args[0]=="--shared-autolink") {
             provide {std.tasks.PoolTasks} {return shared_proof(args[0])}
         }
-        provide {std.tasks.PoolTasks} { run_transport_window() }
+        provide {std.tasks.PoolTasks,LinuxDialog} { run_transport_window() }
     }
 }

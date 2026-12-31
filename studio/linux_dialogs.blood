@@ -1,0 +1,56 @@
+namespace studio
+
+// Linux file and folder dialogs. The desktop portal is tried first, then
+// zenity or kdialog. Other platforms keep the native ui.desktop picker.
+
+pub extern service LinuxDialog {
+    priv fn open(kind:u32,@ptr title:[u8],title_n:u64,@ptr exts:[u8],exts_n:u64,@ptr mut out:[u8],out_cap:u64) -> i32 = "bl_linux_dialog_open"
+}
+
+pub fn linux_picker_missing_message(folder:bool) -> str {
+    if folder {
+        "Folder picker unavailable. Install xdg-desktop-portal-gtk, or zenity, then try again."
+    } else {
+        "File picker unavailable. Install xdg-desktop-portal-gtk, or zenity, or paste a path."
+    }
+}
+
+pub fn linux_dialog_extensions(exts:Vec<str>) -> str {
+    let out=""
+    for e in exts {
+        let clean=e.trim()
+        if clean.is_empty() || clean.contains("\n") || clean.contains("\0") || clean.contains("/") {continue}
+        if !out.is_empty() {out="${out}\n"}
+        out="${out}${clean}"
+    }
+    out
+}
+
+pub fn linux_dialog_kind(opts:ui.desktop.OpenFileOptions) -> u32 {
+    if opts.can_choose_directories && !opts.can_choose_files {1} else {0}
+}
+
+priv fn linux_open_files(opts:ui.desktop.OpenFileOptions) -> Option<Vec<str>> needs {LinuxDialog} fails {ui.desktop.Error} {
+    let folder=linux_dialog_kind(opts)==1
+    let title=opts.title ?? "Bloodline"
+    let exts=if folder {""} else {linux_dialog_extensions(opts.allowed_extensions)}
+    if title.contains("\0") || exts.len()>500 || title.len()>500 {
+        fail ui.desktop.Error.InvalidInput {message:"dialog text is too long"}
+    }
+    let tb=std.bytes.of_str(title)
+    let eb=std.bytes.of_str(exts)
+    let out:[u8;4096]=[0;4096]
+    let n=LinuxDialog.open(linux_dialog_kind(opts),tb,tb.len(),eb,eb.len(),mut out,4096)
+    if n<0 {fail ui.desktop.Error.Failed {message:linux_picker_missing_message(folder)}}
+    if n==0 {return .None}
+    let path=try { std.text.from_utf8_slice(out[0..n.to_u64()])? } catch {
+        std.Malformed {..} => {fail ui.desktop.Error.Failed {message:"The picker returned a path that is not valid text."}}
+    }
+    if path.is_empty() {return .None}
+    .Some([path])
+}
+
+pub fn desktop_open_files(opts:ui.desktop.OpenFileOptions) -> Option<Vec<str>> needs {ui.desktop.Host,LinuxDialog} fails {ui.desktop.Error} {
+    if std.os.target() is .Linux {return linux_open_files(opts)?}
+    ui.desktop.open_files(opts)?
+}
