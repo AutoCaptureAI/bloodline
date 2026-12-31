@@ -29,6 +29,10 @@ pub extern service SoundHost {
     @objc("isPlaying") priv fn playing(obj:MacObject) -> bool
     @objc("currentTime") priv fn time(obj:MacObject) -> f64
     @objc("setCurrentTime:") priv fn seek(obj:MacObject,t:f64)
+    priv fn linux_open(slot:u32,@ptr bytes:[u8],n:u64) -> u32 = "bl_linux_audio_open"
+    priv fn linux_start(slot:u32,sample:u64) -> i32 = "bl_linux_audio_start"
+    priv fn linux_stop(slot:u32) = "bl_linux_audio_stop"
+    priv fn linux_position_us(slot:u32) -> i64 = "bl_linux_audio_position_us"
 }
 
 priv fn audio_key(slot:u32) -> u64 needs {SoundHost} {

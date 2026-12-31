@@ -205,7 +205,7 @@ priv fn media_audio_tick(mut s:Studio, now:u64) -> bool needs {std.sys.Fs,std.sy
         if media_listen(s.media,now) {s.media.sound.active=true}
         else {
             s.media.sound.mix=if s.media.sound.current.next>0 || s.media.sound.current.first>0 {"quiet"} else {"silent"}
-            notify(mut s,"macOS could not open the monitor WAV")
+            notify(mut s,if std.os.target() is .Linux {"Linux could not open the monitor WAV"} else {"macOS could not open the monitor WAV"})
         }
         s.dirty=true
     }

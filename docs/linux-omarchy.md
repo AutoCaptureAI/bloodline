@@ -10,6 +10,7 @@ Omarchy or Arch with:
 
 - `clang`, `curl`, `unzip`, `ffmpeg`
 - Vulkan: `vulkan-icd-loader` and a working GPU driver
+- Audio: PipeWire (with `pipewire-pulse`) or PulseAudio, plus `libpulse` (`libpulse-simple.so.0`)
 - Wayland UI stack: `wayland`, `libxkbcommon`, `dbus`, `libxcb`
 - Text rendering: `freetype2`, `harfbuzz`, `fontconfig`, `cairo`, `fribidi`
 - Media helpers: `libpng`, `zlib`, `libexif`, `glu`
@@ -17,7 +18,7 @@ Omarchy or Arch with:
 Install missing packages (example):
 
 ```sh
-sudo pacman -S --needed clang ffmpeg vulkan-icd-loader wayland libxkbcommon \
+sudo pacman -S --needed clang ffmpeg vulkan-icd-loader libpulse wayland libxkbcommon \
   freetype2 harfbuzz fontconfig cairo fribidi libexif glu libpng zlib dbus libxcb unzip curl
 ```
 
@@ -47,13 +48,15 @@ The product binary is `./Bloodline` (`Linux Vulkan` in `--version`).
 | Pinned Blood 0.0.23 + Bloodshot Linux host/renderer | Verified via `linux/manage-tools` pins |
 | Native films (Butterfly, Underwater, …) | Render stills and MP4 with Vulkan |
 | Bloodline UI (Studio, Media, Native Film) | Wayland window; `--screenshot` for headless proof |
+| UI audio preview (Studio Preview & Media Monitor) | PipeWire / PulseAudio via `libpulse-simple.so.0` (play, pause, seek, playhead sync) |
 | Project CLI | `.engine/target/project-linux` init, probe, render |
 | Mediakit / library / worker / dispatch offline tests | In `manage-tools check` |
-| macOS MetalRT UI, AppKit drop, AVFoundation audio preview | **Mac only** |
-| Director OpenCode pairing, Mac regression shell | **Mac only** |
+| Native file & folder dialogs (`ui.desktop`) | **Mac / Windows only** (`ui.desktop` uses a stub on Linux) |
+| Window drag-and-drop (`wl_data_device`) | **Mac only** (Blood's pinned `pkg/ui` Wayland shell currently declines drops) |
+| macOS MetalRT UI, Director OpenCode pairing, Mac regression shell | **Mac only** |
 | Codesigning, notarization, PC pairing | **Mac only** |
 
-Linux replaces macOS host glue with `studio/linux_host.blood` (cwd, counters, stderr alerts). Drag-and-drop is a no-op. Audio preview in the UI is stubbed on Linux in this port (timeline/export audio via Bloodshot still works).
+Linux replaces macOS host glue with `studio/linux_host.blood` and `studio/linux_host.c` (cwd, counters, PipeWire/PulseAudio WAV playback for Studio and Media slots, stderr alerts).
 
 ## Hyprland launch
 

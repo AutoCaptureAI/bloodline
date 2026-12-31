@@ -29,3 +29,31 @@ test "Linux host counter sample returns bounded values" {
     assert values[2]>0 && values[6]>=values[0] && values[7]<=101 && values[8]<=101
     }
 }
+
+test "Linux audio rejects invalid slots, NUL paths and missing files" {
+    if !(std.os.target() is .Linux) {return}
+    provide {SoundHost,std.sys.Host} {
+        assert audio_open(2,"../assets/default.wav")==0
+        assert audio_start(2,0)==0
+        assert audio_open(0,"bad\0name.wav")==0
+        assert audio_open(0,"missing/invalid.wav")==0
+        assert audio_start(0,0)==0
+        assert audio_position()==-1
+        audio_stop(0)
+        audio_stop(1)
+        audio_stop(2)
+    }
+}
+
+test "Linux audio opens valid WAV and reports sample rate on both slots" {
+    if !(std.os.target() is .Linux) {return}
+    provide {SoundHost,std.sys.Host} {
+        let rate0=audio_open(0,"../assets/default.wav")
+        assert rate0==48000
+        let rate1=audio_open(1,"../assets/default.wav")
+        assert rate1==48000
+        audio_stop(0)
+        audio_stop(1)
+        assert audio_position()==-1
+    }
+}

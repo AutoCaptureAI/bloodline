@@ -9,6 +9,7 @@ PACKAGES=(
   clang
   ffmpeg
   vulkan-icd-loader
+  libpulse
   wayland
   libxkbcommon
   freetype2
