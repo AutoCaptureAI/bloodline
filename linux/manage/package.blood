@@ -1,0 +1,8 @@
+Package {
+    name: "manage"
+    entry: "manage.main"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    caps: [.Fs,.Env,.Process,.Stdio,.Clock]
+    ffi: Ffi { symbols: ["umask"] }
+}

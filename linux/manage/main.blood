@@ -1,0 +1,110 @@
+namespace manage
+
+priv extern service Permissions {
+    priv fn mask(bits:u16) -> u16 = "umask"
+}
+
+priv struct Context { root:str, env:Vec<str> }
+
+priv fn require(ok:bool,name:str) fails {std.sys.IoError} {
+    if !ok {fail std.sys.io(.Invalid,name)}
+}
+
+priv fn parent(path:str) -> str {
+    std.path.parent_in(std.path.host_flavor(),path) ?? ""
+}
+
+priv fn absent(path:str) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let _=std.sys.Fs.lstat(path) catch {std.sys.IoError {kind:.NotFound,..}=>return true,other=>fail other}
+    false
+}
+
+priv fn directory(path:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if absent(path)? {std.sys.Fs.create_dir_mode(path,448)?}
+    require(std.sys.Fs.lstat(path)?.kind==.Dir,path)?
+}
+
+priv fn regular(path:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    require(std.sys.Fs.lstat(path)?.kind==.File,path)?
+}
+
+priv fn read(path:str,limit:u64=8388608) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,limit)?
+    data.to_str() catch {std.Malformed {..}=>fail std.sys.io(.Invalid,path)}
+}
+
+priv fn write(path:str,data:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if !absent(path)? {regular(path)?}
+    std.sys.Fs.write_atomic(path,data)?
+}
+
+priv fn context(root:str) -> Context needs {std.sys.Fs,std.sys.Env} fails {std.sys.IoError} {
+    require(std.sys.Fs.lstat(root)?.kind==.Dir,root)?
+    regular("$root/studio/package.blood")?
+    let bin="$root/.tools/blood/bin"
+    let wgpu="$root/.tools/wgpu/lib"
+    let clang="$root/.tools/bin/clang"
+    let home=std.sys.Env.var("HOME") ?? "/tmp"
+    let tmp=std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let env:Vec<str>=[
+        "PATH=$bin:$SEARCH","BLOOD_BIN=$bin/blood","BLOOD_STD_STORE=$bin/std-store",
+        "BLOOD_CC=$clang","LD_LIBRARY_PATH=$wgpu","BLOODSHOT_ROOT=$root/.engine",
+        "NO_COLOR=1","HOME=$home","TMPDIR=$tmp"
+    ]
+    for key in ["LANG","LC_ALL","TERM","USER","LOGNAME","WAYLAND_DISPLAY","XDG_RUNTIME_DIR"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {env.push("$key=$v")}
+    }
+    Context {root:root.clone(),env:move env}
+}
+
+priv fn execute(c:Context,dir:str,exe:str,move args:Vec<str>,capture:bool=false)
+    -> str needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.command(exe)
+    cmd.cwd=dir.clone()
+    cmd.args=move args
+    cmd.env=.Some(c.env.clone())
+    cmd.stdout=if capture {.Capture} else {.Inherit}
+    cmd.stderr=.Inherit
+    let output=std.sys.Process.run_status(cmd)?
+    if output.status!=(std.sys.Exit.Code {code:0}) {fail std.sys.io(.Invalid,"$exe ${output.status}")}
+    output.stdout
+}
+
+priv fn run(c:Context,exe:str,move args:Vec<str>) needs {std.sys.Process} fails {std.sys.IoError} {
+    let _=execute(c,c.root,exe,move args)?
+}
+
+priv fn compiler(c:Context,dir:str,move args:Vec<str>) needs {std.sys.Process} fails {std.sys.IoError} {
+    let _=execute(c,"${c.root}/$dir","${c.root}/.tools/blood/bin/blood",move args)?
+}
+
+priv fn manage(c:Context,args:Vec<str>) needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    if args.len()==2 && args[0]=="audit" {audit(args[1])?;return}
+    require(args.len()==1,"Expected fetch, prepare, build, check, or audit <root>")?
+    match args[0] {
+        "fetch"=>fetch(c)?
+        "prepare"=>prepare(c)?
+        "build"=>build(c)?
+        "check"=>offline_check(c)?
+        _=>fail std.sys.io(.Invalid,"Unknown command")
+    }
+}
+
+priv fn start() needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let exe=std.sys.Process.self_path()?
+    let root=parent(parent(exe))
+    require(exe=="$root/linux/manage-tools","Use linux/manage-tools from the repository root")?
+    let c=context(root)?
+    manage(c,std.os.args())?
+}
+
+pub fn main() -> u8 {
+    provide {Permissions,std.sys.Host} {
+        let _=Permissions.mask(63)
+        start() catch {std.sys.IoError {kind,path,..}=>{
+            std.sys.Stdio.eprintln("Bloodline · $kind · $path")
+            return 1
+        }}
+        0
+    }
+}

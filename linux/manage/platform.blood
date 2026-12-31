@@ -1,0 +1,8 @@
+namespace manage
+
+priv const BLOOD_ARCHIVE_SHA:str="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+priv const BLOOD_BINARY_SHA:str="94a976eface5c6d2aa6e47ecc67791e0efbd041c6cc01b56c430428855e3d654"
+priv const WGPU_ZIP_SHA:str="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+priv const HOST_SHA:str="5071443e26b5241ab97a520ac00f49ce51bdb507cfa00082ac73ee9867b019b2"
+priv const PROJECT_LINUX_SHA:str="8df5fa8167587705681de2dfd2634295604a2af5fed3e4157b376282442fbac4"
+priv const SEARCH:str="/usr/bin:/bin"

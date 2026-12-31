@@ -1,0 +1,171 @@
+namespace manage
+
+priv fn digest_file(path:str,limit:u64) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,limit)?
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn compiler_pin(c:Context) needs {std.sys.Fs} fails {std.sys.IoError} {
+    require(digest_file("${c.root}/.tools/blood/bin/blood",67108864)?==BLOOD_BINARY_SHA,
+        "Expected the Blood 0.0.23 linux-x86_64 compiler")?
+}
+
+priv fn source_archive(c:Context,key:str,url:str,sha:str,relative:str)
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root=c.root
+    let dst="$root/$relative"
+    let cache="$root/.tools/downloads"
+    let archive="$cache/$key.tar.gz"
+    let tmp="$archive.part"
+    let stage="$dst.staging"
+    if !absent(dst)? {
+        require(std.sys.Fs.lstat(dst)?.kind==.Dir && read("$dst/.bloodline-origin",128)?==sha,
+            "Unexpected dependency at $dst. Use a fresh checkout.")?
+        return
+    }
+    require(absent(stage)?,"Inspect the incomplete stage at $stage")?
+    directory(cache)?
+    if absent(archive)? {
+        require(absent(tmp)?,"Inspect the interrupted download at $tmp")?
+        run(c,"/usr/bin/curl",["-q","--proto","=https","--proto-redir","=https","--fail","--silent","--show-error",
+            "--location","--retry","3","--max-time","600","--output",tmp.clone(),url.clone()])?
+        require(digest_file(tmp,134217728)?==sha,"Unexpected SHA-256 for $tmp")?
+        std.sys.Fs.rename(tmp,archive)?
+    } else {
+        require(digest_file(archive,134217728)?==sha,"Unexpected SHA-256 for $archive")?
+    }
+    std.sys.Fs.create_dir_mode(stage,448)?
+    run(c,"/usr/bin/tar",["-xzf",archive.clone(),"--strip-components=1","-C",stage.clone()])?
+    regular("$stage/LICENSE")?
+    require(absent("$stage/.bloodline-origin")?,stage)?
+    write("$stage/.bloodline-origin",sha)?
+    std.sys.Fs.rename(stage,dst)?
+}
+
+priv fn toolchain_archive(c:Context,url:str,sha:str)
+    needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root=c.root
+    let bin="$root/.tools/blood/bin"
+    if !absent("$bin/blood")? {
+        compiler_pin(c)?
+        return
+    }
+    let cache="$root/.tools/downloads"
+    let archive="$cache/blood-linux-x86_64.tar.gz"
+    let tmp="$archive.part"
+    let stage="$bin.staging"
+    directory(cache)?
+    require(absent(stage)?,stage)?
+    if absent(archive)? {
+        require(absent(tmp)?,"Inspect the interrupted download at $tmp")?
+        run(c,"/usr/bin/curl",["-q","--proto","=https","--proto-redir","=https","--fail","--silent","--show-error",
+            "--location","--retry","3","--max-time","600","--output",tmp.clone(),url.clone()])?
+        require(digest_file(tmp,134217728)?==sha,"Unexpected SHA-256 for $tmp")?
+        std.sys.Fs.rename(tmp,archive)?
+    } else {
+        require(digest_file(archive,134217728)?==sha,"Unexpected SHA-256 for $archive")?
+    }
+    directory(bin)?
+    std.sys.Fs.create_dir_mode(stage,448)?
+    run(c,"/usr/bin/tar",["-xzf",archive.clone(),"-C",stage.clone()])?
+    for name in ["blood","blood-dev","std-store"] {
+        let src="$stage/$name"
+        let dst="$bin/$name"
+        require(!absent(src)?,src)?
+        if !absent(dst)? {run(c,"/bin/rm",["-rf",dst.clone()])?}
+        std.sys.Fs.rename(src,dst)?
+    }
+    std.sys.Fs.remove(stage)?
+    compiler_pin(c)?
+}
+
+priv fn wgpu_native(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root=c.root
+    let lib="$root/.tools/wgpu/lib/libwgpu_native.so"
+    if !absent(lib)? {
+        regular(lib)?
+        return
+    }
+    let cache="$root/.tools/downloads"
+    let archive="$cache/wgpu-v29.0.1.1.zip"
+    let tmp="$archive.part"
+    let stage="$root/.tools/wgpu.staging"
+    directory(cache)?
+    let url="https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip"
+    if absent(archive)? {
+        require(absent(tmp)?,"Inspect the interrupted download at $tmp")?
+        run(c,"/usr/bin/curl",["-q","--proto","=https","--proto-redir","=https","--fail","--silent","--show-error",
+            "--location","--retry","3","--max-time","600","--output",tmp.clone(),url.clone()])?
+        require(digest_file(tmp,134217728)?==WGPU_ZIP_SHA,"Unexpected SHA-256 for $tmp")?
+        std.sys.Fs.rename(tmp,archive)?
+    } else {
+        require(digest_file(archive,134217728)?==WGPU_ZIP_SHA,"Unexpected SHA-256 for $archive")?
+    }
+    require(absent(stage)?,stage)?
+    std.sys.Fs.create_dir_mode(stage,448)?
+    run(c,"/usr/bin/unzip",["-q",archive.clone(),"-d",stage.clone()])?
+    let dst="$root/.tools/wgpu"
+    if !absent(dst)? {run(c,"/bin/rm",["-rf",dst.clone()])?}
+    std.sys.Fs.rename(stage,dst)?
+    regular(lib)?
+}
+
+priv const CLANG_WRAPPER:str=r##"#!/usr/bin/env bash
+WGPU_DIR="@@ROOT@@/.tools/wgpu"
+is_compile=0
+args=()
+for arg in "$@"; do
+  if [[ "$arg" == "-c" ]]; then is_compile=1; fi
+  args+=("$arg")
+  if [[ "$arg" == "-Werror" ]]; then
+    args+=("-Wno-error=deprecated-builtins")
+  fi
+done
+if [[ "$is_compile" == "1" ]]; then
+  exec /usr/bin/clang -isystem "$WGPU_DIR/include" "${args[@]}"
+else
+  exec /usr/bin/clang -isystem "$WGPU_DIR/include" -L"$WGPU_DIR/lib" -Wl,-rpath,"$WGPU_DIR/lib" "${args[@]}"
+fi
+"##
+
+priv fn clang_wrapper(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let root=c.root
+    let path="$root/.tools/bin/clang"
+    directory("$root/.tools/bin")?
+    let script=CLANG_WRAPPER.replace("@@ROOT@@",root)
+    write(path,script)?
+    run(c,"/bin/chmod",["755",path.clone()])?
+}
+
+priv fn fetch(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    toolchain_archive(c,"https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
+        BLOOD_ARCHIVE_SHA)?
+    wgpu_native(c)?
+    clang_wrapper(c)?
+    source_archive(c,"blood","https://github.com/anomalyco/blood/archive/f3fc22cb0beab5bef698feaf274a7d472deb61af.tar.gz",
+        "c60354962c04f70e8a442c07977edf244d5383e2d626469df023f9e4fc55b4f9",".tools/src")?
+    source_archive(c,"engine","https://github.com/anomalyco/bloodshot/archive/ff7732d4d40683674059ffa9d87e336167136947.tar.gz",
+        "64c839c50e6a69776ff0be6c71f198df50774db196d03e061fec32e31a7e3088",".engine")?
+    source_archive(c,"native","https://github.com/anomalyco/bloodshot/archive/77da20a60cdfb62350a8d5d530d8c4bfa17f0304.tar.gz",
+        "77b210c24e4e0de72757525eb22a9f107b6b870afbfa7ef9c9cafe61b569f6b9",".native-engine")?
+}
+
+priv fn prepare(c:Context) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    compiler_pin(c)?
+    wgpu_native(c)?
+    clang_wrapper(c)?
+    let root=c.root
+    directory("$root/dist")?
+    product(c,"setup","setup.stage_linux.main",".tools/packages")?
+    run(c,"$root/.tools/packages",[])?
+    product(c,".engine","bloodshot.bloodline.main",".engine/target/bloodline")?
+    pins(c)?
+    product(c,".engine","bloodshot.project_cli.main",".engine/target/project-linux")?
+    product(c,".engine","bloodshot.project_render.main",".engine/target/project_render")?
+    let _=execute(c,"$root/.engine","$root/.tools/bin/clang",["-std=c23","-Wall","-Wextra","-Werror","-Wno-error=deprecated-builtins","-O3",
+        "scripts/project/varispeed.c","-lm","-o","target/project_varispeed"])?
+    product(c,"library","library.main","dist/library")?
+    run(c,"$root/dist/library",["--index"])?
+    run(c,"$root/dist/library",["--check"])?
+    deps(c)?
+}

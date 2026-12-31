@@ -1,0 +1,32 @@
+namespace manage
+
+test "linux manage pins name the Blood linux-x86_64 toolchain and host binaries" {
+    assert BLOOD_BINARY_SHA == "94a976eface5c6d2aa6e47ecc67791e0efbd041c6cc01b56c430428855e3d654"
+    assert WGPU_ZIP_SHA == "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+    assert HOST_SHA == "5071443e26b5241ab97a520ac00f49ce51bdb507cfa00082ac73ee9867b019b2"
+    assert PROJECT_LINUX_SHA == "8df5fa8167587705681de2dfd2634295604a2af5fed3e4157b376282442fbac4"
+}
+
+test "staging refuses symlinked dependencies and preserves their targets" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all("dest")?
+        write("src/name.blood","candidate")?
+        write("other","untouched")?
+        std.sys.Fs.symlink("../other","dest/name.blood")?
+        assert (try units("src","dest",["name"])).is_err()
+        assert read("other")?=="untouched"
+    }
+}
+
+test "clang wrapper script is rooted in the checkout wgpu tree" {
+    provide {std.sys.MemFs,std.sys.Process.Test} {
+        std.sys.Fs.make_dir_all("/repo/.tools/bin")?
+        std.sys.Fs.make_dir_all("/repo/.tools/wgpu/lib")?
+        let c=Context {root:"/repo",env:[]}
+        clang_wrapper(c)?
+        let text=read("/repo/.tools/bin/clang")?
+        assert !text.contains("@@ROOT@@") && text.contains("/repo/.tools/wgpu")
+        assert text.contains("deprecated-builtins")
+    }
+}

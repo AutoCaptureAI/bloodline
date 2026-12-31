@@ -14,6 +14,7 @@
 !/dispatch/
 !/film/
 !/library/
+!/linux/
 !/mac/
 !/mediakit/
 !/native/
@@ -37,6 +38,7 @@
 /docs/BLOODSHOT_FEATURES.tsv
 /assets/library.tsv
 /mac/manage-tools
+/linux/manage-tools
 /mac/bs
 /mac/blender-plate
 /mac/connect-chatgpt.command

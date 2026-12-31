@@ -1,0 +1,27 @@
+namespace setup
+
+// Called by the Linux supervisor after it verifies pinned archives.
+// Never copy a private .engine, UI workspace, or prebuilt renderer.
+priv fn linux_packages() needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    package_tree("studio",["abi","ui","verify","image"],false)?
+    for root in [".engine",".native-engine"] {
+        require(read("$root/scripts/BLOOD_SHA")?.trim()==BLOOD,"Compiler revision mismatch in $root")?
+        package_tree(root,["abi","ui","audio","color","timeline","noise","math","materials","motion"],true)?
+        dir("$root/target")?
+    }
+    stage_film()?
+    let target=".engine/src/project/doc/save.blood"
+    let data=read(target)?
+    let before="priv fn proj_portable(path: str, out: str) -> str { proj_sv_relpath(path, proj_sv_parent(out)) }"
+    let after="priv fn proj_portable(path: str, out: str) -> str { path.clone() }"
+    if data.contains(before) {
+        std.sys.Fs.write_atomic(target,data.replace(before,after))?
+    } else {require(data.contains(after),"Unexpected project save contract")?}
+}
+
+pub fn prepare_linux() -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    try {linux_packages()?;0} catch {
+        Problem {detail}=>{log(detail);1}
+        std.sys.IoError {kind,path,..}=>{log("$kind at $path");1}
+    }
+}
